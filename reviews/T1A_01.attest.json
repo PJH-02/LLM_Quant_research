@@ -1,0 +1,13 @@
+{
+  "blocker_count": 0,
+  "created_at_utc": "2026-12-17T19:01:47Z",
+  "diff_sha256": "4cf16448aebfaf0481243825b9a81cd35610eab16bc7ddc7b9160b6814abd508",
+  "git_head_sha": "cc175807e3cebcffb519e6fc672d928eef58bdc6",
+  "implementer_family": "anthropic",
+  "review_sha256": "12516bdc052b6129e09f0b7d3e11a496ebb20d4dc0d13bb58fafa0e03770f7c9",
+  "reviewer_agent": "antigravity",
+  "reviewer_family": "google",
+  "reviewer_model": "gemini-4-neon",
+  "task_id": "T1A_01",
+  "verdict": "PASS"
+}
