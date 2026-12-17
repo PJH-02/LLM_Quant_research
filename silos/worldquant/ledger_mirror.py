@@ -1,0 +1,215 @@
+"""Zone C append-only ledger mirroring for WorldQuant evaluations, manual submissions, and rewards."""
+
+from __future__ import annotations
+
+import math
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from pydantic import JsonValue
+
+from core.contracts import SiloId, ZoneId, canonical_json_hash
+from core.exceptions import ZoneAccessDeniedError
+from core.schemas import LedgerEvent, WQManualSubmitRecord
+from registry.ledger import AppendOnlyLedger
+from silos.worldquant.judge import WQEvaluationResult
+
+__all__ = ["WQZoneCLedgerMirror"]
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _require_nonneg_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return value
+
+
+def _require_nonblank(value: str, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-blank string")
+    return value
+
+
+class WQZoneCLedgerMirror:
+    """Mirrors WQ check snapshots, manual submission records, and rewards into Zone C ledger."""
+
+    def __init__(self, zone_c_ledger: AppendOnlyLedger) -> None:
+        if not isinstance(zone_c_ledger, AppendOnlyLedger):
+            raise TypeError(
+                f"zone_c_ledger must be an AppendOnlyLedger, got {type(zone_c_ledger).__name__}"
+            )
+        if zone_c_ledger.zone is not ZoneId.ZONE_C:
+            raise ZoneAccessDeniedError(
+                f"WQZoneCLedgerMirror requires ZONE_C ledger, got {zone_c_ledger.zone.value}"
+            )
+        self._ledger = zone_c_ledger
+
+    def record_evaluation(
+        self, result: WQEvaluationResult, *, cost_calls: int, sim_slots_used: int
+    ) -> str:
+        """Persist WQ evaluation snapshot in wq_checks and append a Zone C LedgerEvent."""
+        _require_nonneg_int(cost_calls, "cost_calls")
+        _require_nonneg_int(sim_slots_used, "sim_slots_used")
+
+        snap = result.check_snapshot
+        extra_payload: dict[str, JsonValue] = {
+            "alpha_type": snap.alpha_type,
+            "settings": snap.settings,
+            "returns": snap.returns,
+            "drawdown": snap.drawdown,
+            "response_ids": list(snap.response_ids),
+            "corr_blocked_ids": list(result.corr_blocked_ids),
+            "report_summary": result.report_summary,
+        }
+        wq_check_row: dict[str, Any] = {
+            "alpha_id": snap.alpha_id,
+            "account": snap.account,
+            "account_role": snap.account_role,
+            "region": snap.region,
+            "universe": snap.universe,
+            "delay": snap.delay,
+            "source": snap.source,
+            "status": snap.status.value,
+            "checks_json": dict(snap.checks),
+            "required_checks_json": list(snap.required_checks),
+            "sharpe": snap.sharpe,
+            "fitness": snap.fitness,
+            "turnover": snap.turnover,
+            "checked_at_utc": snap.checked_at,
+            "check_version": snap.check_version,
+            "policy_version": snap.policy_version,
+            "payload_json": extra_payload,
+        }
+        spec_hash = canonical_json_hash(wq_check_row)
+        check_idem = f"wq_check:{snap.alpha_id}:{snap.account}:{snap.checked_at}:{spec_hash}"
+        seq_id = self._ledger.insert_record("wq_checks", wq_check_row, idempotency_key=check_idem)
+
+        event_payload: dict[str, JsonValue] = {
+            "wq_check_seq_id": seq_id,
+            "alpha_id": snap.alpha_id,
+            "account": snap.account,
+            "account_role": snap.account_role,
+            "lifecycle_state": result.lifecycle_state.value,
+            "source": snap.source,
+            "checked_at_utc": result.checked_at_utc,
+            "corr_blocked_ids": list(result.corr_blocked_ids),
+            "cost_calls": cost_calls,
+            "sim_slots_used": sim_slots_used,
+        }
+        event_id = f"wq_eval_{canonical_json_hash(event_payload)}"
+        event = LedgerEvent(
+            event_id=event_id,
+            event_type="WQ_EVALUATION",
+            timestamp=result.checked_at_utc,
+            actor="wq_judge",
+            node_id="local",
+            campaign_id="wq_commercial",
+            silo=SiloId.WQ,
+            spec_hash=spec_hash,
+            policy_version=snap.policy_version or "wqb-live-policy",
+            visibility="ZONE_C",
+            correlation_id=snap.alpha_id,
+            idempotency_key=f"wq_eval_evt:{snap.alpha_id}:{snap.account}:{snap.checked_at}:{spec_hash}",
+            payload=event_payload,
+        )
+        return self._ledger.append_event(event)
+
+    def record_manual_submission(
+        self,
+        alpha_id: str,
+        account_alias: str,
+        *,
+        platform_confirmed: bool = False,
+        note: str = "",
+    ) -> str:
+        """Record a human-executed manual BRAIN submission in wq_submission_history."""
+        _require_nonblank(alpha_id, "alpha_id")
+        _require_nonblank(account_alias, "account_alias")
+        if not isinstance(note, str):
+            raise TypeError("note must be a string")
+
+        recorded_at = _utc_now()
+        verification: Literal["PLATFORM_CONFIRMED", "USER_REPORTED"] = (
+            "PLATFORM_CONFIRMED" if platform_confirmed else "USER_REPORTED"
+        )
+        record = WQManualSubmitRecord(
+            alpha_id=alpha_id,
+            account=account_alias,
+            submission_method="MANUAL",
+            recorded_by="HUMAN",
+            submission_verification=verification,
+            recorded_at=recorded_at,
+        )
+        submission_id = self._ledger.append_wq_manual_submit(record)
+
+        event_payload: dict[str, JsonValue] = {
+            "submission_id": submission_id,
+            "alpha_id": alpha_id,
+            "account": account_alias,
+            "submission_method": "MANUAL",
+            "recorded_by": "HUMAN",
+            "submission_verification": verification,
+            "note": note,
+        }
+        event_id = f"wq_manual_{canonical_json_hash(event_payload)}"
+        event = LedgerEvent(
+            event_id=event_id,
+            event_type="WQ_MANUAL_SUBMISSION",
+            timestamp=recorded_at,
+            actor="human",
+            node_id="local",
+            campaign_id="wq_commercial",
+            silo=SiloId.WQ,
+            spec_hash=canonical_json_hash(event_payload),
+            policy_version="ud-04",
+            visibility="ZONE_C",
+            correlation_id=alpha_id,
+            idempotency_key=f"wq_manual_evt:{submission_id}",
+            payload=event_payload,
+        )
+        self._ledger.append_event(event)
+        return submission_id
+
+    def record_reward(
+        self, account_alias: str, period: str, amount_usd: float, alpha_ids: list[str]
+    ) -> str:
+        """Record a realized WQ compensation payout in Zone C ledger."""
+        _require_nonblank(account_alias, "account_alias")
+        _require_nonblank(period, "period")
+        if isinstance(amount_usd, bool) or not isinstance(amount_usd, (int, float)):
+            raise TypeError(f"amount_usd must be a finite non-negative float, got {amount_usd!r}")
+        amount = float(amount_usd)
+        if not math.isfinite(amount) or amount < 0:
+            raise ValueError(f"amount_usd must be finite and >= 0, got {amount_usd!r}")
+        if not isinstance(alpha_ids, list) or any(
+            not isinstance(a, str) or not a.strip() for a in alpha_ids
+        ):
+            raise ValueError("alpha_ids must be a list of non-blank strings")
+
+        now_utc = _utc_now()
+        event_payload: dict[str, JsonValue] = {
+            "account": account_alias,
+            "period": period,
+            "amount_usd": amount,
+            "alpha_ids": list(alpha_ids),
+        }
+        spec_hash = canonical_json_hash(event_payload)
+        event_id = f"wq_reward_{spec_hash}"
+        event = LedgerEvent(
+            event_id=event_id,
+            event_type="WQ_REWARD",
+            timestamp=now_utc,
+            actor="wq_ledger_mirror",
+            node_id="local",
+            campaign_id="wq_commercial",
+            silo=SiloId.WQ,
+            spec_hash=spec_hash,
+            policy_version="wqb-live-policy",
+            visibility="ZONE_C",
+            idempotency_key=f"wq_reward_evt:{account_alias}:{period}:{spec_hash}",
+            payload=event_payload,
+        )
+        return self._ledger.append_event(event)
