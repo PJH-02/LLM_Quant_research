@@ -1,16 +1,24 @@
 """Provenance-aware context packs: who may see what (11 §8, H04, P18).
 
 The compiler is a trusted, deterministic filter between candidate evidence and a prompt.
-Zone B, OOS, PASS-bit and Shadow/LIVE status never reach a pack, in any mode. Mode and
+Two firewalls hold in every mode: Zone B, OOS, PASS-bit, Stage 4/5 and Shadow/LIVE status
+never reach a pack, and neither do secrets, credentials or raw alpha expressions. Mode and
 role rules then strip peer-performance provenance (FRESH), other candidates' performance
-(ENGINEER), self-assessment and rankings (BLIND_AUDIT), evaluation outcomes
-(RETROSPECTIVE) and Own-private material (WQ). With ``strict=True`` any such candidate is
-a caller bug and raises; otherwise it is dropped and its ID recorded.
+and peer-derived material (ENGINEER), self-assessment, rankings and peer-derived material
+(BLIND_AUDIT), evaluation outcomes (RETROSPECTIVE) and cross-silo material (Own-private in
+WQ, WQ in Own modes, save a vetted WQ_SUMMARY for the DIRECTOR in summary modes).
+
+Rules match lower-cased token runs of the item's kind, every segment of every provenance
+tag, and the keys and provenance metadata values (``zone``, ``source_kind``,
+``provenance_tags``, ...) found anywhere in structured ``content``; prose values are never
+tokenized. With ``strict=True`` any barred candidate is a caller bug and raises; otherwise
+it is dropped and its ID recorded.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
@@ -26,6 +34,7 @@ __all__ = [
     "ContextContaminationError",
     "ContextItem",
     "ContextMode",
+    "ContextPackIntegrityError",
     "estimate_tokens",
     "exclusion_reasons",
     "pack_content_sha256",
@@ -44,51 +53,78 @@ ContextMode = Literal[
 CONTEXT_MODES: frozenset[str] = frozenset(get_args(ContextMode))
 ROLES: frozenset[str] = frozenset({"DIRECTOR", "RESEARCHER", "ENGINEER", "REVIEWER"})
 
+# Rules match *token sequences*: ``kind``, every tag (all ``:``-separated segments) and the
+# structured metadata in ``content`` are lower-cased and split on any non-alphanumeric run,
+# so ``"window:oos"``, ``"OOS_RESULT"``, ``"STAGE4_WINNER"`` and ``"oosSharpe"`` all carry
+# a barred token while ``"boost"`` or ``"stagecoach"`` do not.
+Pattern = tuple[str, ...]
+_TOKEN_SPLIT = re.compile(r"[^0-9a-z]+")
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
+def _tokens(text: str) -> Pattern:
+    """``"window:OOS"`` -> ``("window", "oos")``; camelCase splits: ``"oosSharpe"``."""
+    split = _CAMEL_BOUNDARY.sub("_", text).lower()
+    return tuple(token for token in _TOKEN_SPLIT.split(split) if token)
+
+
+def _patterns(*names: str) -> frozenset[Pattern]:
+    return frozenset(_tokens(name) for name in names)
+
+
 # Firewall: never admissible in any mode (H04, P18, 04 §3).
-_SEALED_KINDS = frozenset(
-    {"ZONE_B_SEALED", "OOS_PASS_FAIL", "SHADOW_LIVE_STATUS", "STAGE4_RESULT", "STAGE5_RESULT"}
-)
-_SEALED_TAGS = frozenset(
-    {
-        "zone_b",
-        "zone_b_sealed",
-        "sealed",
-        "oos",
-        "oos_pass_fail",
-        "pass_fail",
-        "pass_bit",
-        "held_out",
-        "shadow_live",
-        "shadow_live_status",
-        "live_status",
-        "stage4",
-        "stage5",
-    }
-)
+_SEALED = _patterns(
+    "zone_b", "zoneb", "sealed", "oos", "out_of_sample", "pass_fail", "passfail", "pass_bit",
+    "passbit", "held_out", "heldout", "holdout", "shadow_live", "shadowlive", "live_status",
+    "stage4", "stage5", "stage_4", "stage_5",
+)  # fmt: skip
+# Firewall: secrets, credentials and raw expressions never reach any prompt (11 §8, UD-04).
+_SECRET = _patterns(
+    "secret", "secrets", "trading_secret", "account_secret", "credential", "credentials",
+    "wq_credentials", "api_key", "apikey", "password", "passwd", "cookie", "cookies",
+    "private_key", "access_token", "auth_token", "session_token", "bearer_token",
+    "raw_expression", "wq_expression", "alpha_expression",
+)  # fmt: skip
+# A bare ``token`` key in content is a credential; ``token_count`` is not.
+_SECRET_EXACT_KEYS = _patterns("token")
 
 # Performance rankings shared by several isolation rules.
-_RANKING_KINDS = frozenset({"LEADERBOARD", "DEV_PERF_RANKING", "STRATEGY_RANKING", "PEER_SCORE"})
-_RANKING_TAGS = frozenset({"leaderboard", "perf_ranking", "ranking"})
+_RANKING = _patterns(
+    "leaderboard", "ranking", "perf_ranking", "dev_perf_ranking", "strategy_ranking",
+    "peer_score",
+)  # fmt: skip
+_PEER_PERF = _patterns(
+    "peer_result", "peer_perf", "peer_priority", "peer_score", "derived_from_peer_perf",
+    "dev_perf_summary", "dev_perf_ranking",
+)  # fmt: skip
+_FRESH = _RANKING | _PEER_PERF
+_ENGINEER = _FRESH | _patterns(
+    "other_card_perf", "researcher_narrative", "dev_narrative", "narrative"
+)
+_BLIND = (
+    _RANKING
+    | _PEER_PERF
+    | _patterns(
+        "author_self_assess", "self_assess", "self_assessment", "other_card_perf", "performance"
+    )
+)
+_RETRO = _RANKING | _patterns(
+    "pass_fail_derived", "verdict", "verdict_outcome", "verdict_derived", "success_id",
+    "eval_perf",
+)  # fmt: skip
 
-_FRESH_KINDS = _RANKING_KINDS | {"PEER_RESULT", "DEV_PERF_SUMMARY"}
-_FRESH_TAGS = _RANKING_TAGS | {"derived_from_peer_perf", "peer_perf", "peer_priority"}
-
-_ENGINEER_KINDS = _FRESH_KINDS | {"OTHER_CARD_PERF", "RESEARCHER_NARRATIVE", "DEV_NARRATIVE"}
-_ENGINEER_TAGS = _RANKING_TAGS | {"other_card_perf", "narrative", "peer_perf"}
-
-_BLIND_KINDS = _RANKING_KINDS | {
-    "AUTHOR_SELF_ASSESS",
-    "PEER_RESULT",
-    "OTHER_CARD_PERF",
-    "DEV_PERF_SUMMARY",
-}
-_BLIND_TAGS = _RANKING_TAGS | {"author_self_assess", "self_assessment", "performance"}
-
-_RETRO_KINDS = _RANKING_KINDS | {"PASS_FAIL_DERIVED", "VERDICT_OUTCOME", "EVAL_PERF"}
-_RETRO_TAGS = _RANKING_TAGS | {"pass_fail_derived", "verdict_derived", "success_id", "eval_perf"}
-
-_OWN_PRIVATE_TAGS = frozenset({"own", "own_private"})
+# Silo isolation (11 §1.4): Own-private markers never enter WQ packs, WQ markers never enter
+# Own packs. The one exception is a vetted WQ_SUMMARY for the DIRECTOR in summary modes.
+_OWN_PRIVATE = _patterns("own", "own_private", "zone_a", "zonea")
+_WQ_MARKERS = _patterns("wq", "worldquant", "zone_c", "zonec")
 _WQ_SHARED_FOR_DIRECTOR = "WQ_SUMMARY"
+_WQ_SUMMARY_MODES = frozenset({"KNOWLEDGE", "CROSS_RESEARCH"})
+_WQ_SUMMARY_BARRED = _patterns("raw", "expression", "expr", "formula", "code")
+
+# Content keys whose (string) values are provenance metadata rather than prose.
+_META_VALUE_KEYS = frozenset(
+    {"source_kind", "kind", "zone", "provenance_tags", "provenance", "tags", "tag"}
+)
 
 # Packing priority: policy/spec > direct observation > atom > lesson > anything else.
 _PRIORITY: dict[str, int] = {
@@ -107,6 +143,10 @@ _EXPOSURE_TAG = "exposure"
 
 class ContextContaminationError(PermissionError):
     """A candidate that must never reach this context pack was submitted in strict mode."""
+
+
+class ContextPackIntegrityError(ValueError):
+    """A context pack is malformed, forged or inconsistent with its own contents."""
 
 
 def _nonblank(value: object, name: str) -> str:
@@ -162,17 +202,44 @@ class ContextItem:
         return decoded
 
     @classmethod
-    def from_packed(cls, entry: dict[str, Any]) -> ContextItem:
-        tags = entry.get("provenance_tags")
-        return cls(
-            item_id=entry.get("item_id"),  # type: ignore[arg-type]
-            source_kind=entry.get("source_kind"),  # type: ignore[arg-type]
-            zone=entry.get("zone"),  # type: ignore[arg-type]
-            provenance_tags=tuple(tags) if isinstance(tags, list) else tags,  # type: ignore[arg-type]
-            content=entry.get("content"),  # type: ignore[arg-type]
-            derived_from_peer_perf=entry.get("derived_from_peer_perf"),  # type: ignore[arg-type]
-            contains_sealed_or_oos=entry.get("contains_sealed_or_oos"),  # type: ignore[arg-type]
+    def from_packed(cls, entry: Any) -> ContextItem:
+        """Rebuild an item from its packed form; the form must be exactly what ``packed`` gives."""
+        if not isinstance(entry, dict):
+            raise TypeError(f"packed item must be a dict, got {type(entry).__name__}")
+        keys = set(entry)
+        if keys != _PACKED_ITEM_KEYS:
+            raise ValueError(
+                f"packed item keys mismatch; missing {sorted(_PACKED_ITEM_KEYS - keys)}, "
+                f"unexpected {sorted(str(key) for key in keys - _PACKED_ITEM_KEYS)}"
+            )
+        tags = entry["provenance_tags"]
+        if not isinstance(tags, list):
+            raise TypeError("packed item provenance_tags must be a list")
+        restored = cls(
+            item_id=entry["item_id"],
+            source_kind=entry["source_kind"],
+            zone=entry["zone"],
+            provenance_tags=tuple(tags),
+            content=entry["content"],
+            derived_from_peer_perf=entry["derived_from_peer_perf"],
+            contains_sealed_or_oos=entry["contains_sealed_or_oos"],
         )
+        if restored.packed() != entry or entry["zone"] != restored.zone.value:
+            raise ValueError(f"packed item {restored.item_id!r} is not in canonical form")
+        return restored
+
+
+_PACKED_ITEM_KEYS = frozenset(
+    {
+        "item_id",
+        "source_kind",
+        "zone",
+        "provenance_tags",
+        "content",
+        "derived_from_peer_perf",
+        "contains_sealed_or_oos",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -217,48 +284,84 @@ def pack_content_sha256(
     )
 
 
-def _tag_keys(tags: Iterable[str]) -> set[str]:
-    """Normalized tag keys: ``"Exposure:EXP-1"`` -> ``"exposure"``."""
-    return {tag.split(":", 1)[0].strip().lower() for tag in tags}
+def _present(value: Any) -> bool:
+    """A content key counts unless its value is an explicit ``None`` or ``False``."""
+    return value is not None and value is not False
 
 
-def _flagged(kind: str, keys: set[str], kinds: frozenset[str], tags: frozenset[str]) -> bool:
-    return kind in kinds or not keys.isdisjoint(tags)
+def _content_labels(content: dict[str, Any]) -> tuple[list[Pattern], list[Pattern]]:
+    """Token labels from structured ``content``: (present keys, provenance metadata values).
+
+    Only dict keys and the string values of metadata keys (``zone``, ``source_kind``,
+    ``provenance_tags``, ...) are labelled; free-text prose values are never tokenized.
+    """
+    keys: list[Pattern] = []
+    values: list[Pattern] = []
+    stack: list[Any] = [content]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for raw_key, value in node.items():
+                key = _tokens(str(raw_key))
+                if _present(value):
+                    keys.append(key)
+                if "_".join(key) in _META_VALUE_KEYS:
+                    texts = value if isinstance(value, list) else [value]
+                    values.extend(_tokens(text) for text in texts if isinstance(text, str))
+                stack.append(value)
+        elif isinstance(node, list):
+            stack.extend(node)
+    return keys, values
+
+
+def _matches(labels: Iterable[Pattern], patterns: frozenset[Pattern]) -> bool:
+    """Whether any label contains any pattern as a contiguous token run."""
+    for label in labels:
+        for pattern in patterns:
+            width = len(pattern)
+            if any(label[i : i + width] == pattern for i in range(len(label) - width + 1)):
+                return True
+    return False
 
 
 def exclusion_reasons(item: ContextItem, *, role: str, context_mode: str) -> list[str]:
     """Every rule that bars ``item`` from a pack for this role and mode (empty if admissible)."""
     kind = item.source_kind.strip().upper()
-    keys = _tag_keys(item.provenance_tags)
+    content_keys, content_values = _content_labels(item.content)
+    labels = [
+        _tokens(item.source_kind),
+        *(_tokens(tag) for tag in item.provenance_tags),
+        *content_keys,
+        *content_values,
+    ]
+    peer_derived = item.derived_from_peer_perf or _matches(labels, _PEER_PERF)
     reasons: list[str] = []
-    if (
-        item.contains_sealed_or_oos
-        or item.zone is ZoneId.ZONE_B
-        or _flagged(kind, keys, _SEALED_KINDS, _SEALED_TAGS)
-    ):
+    if item.contains_sealed_or_oos or item.zone is ZoneId.ZONE_B or _matches(labels, _SEALED):
         reasons.append("ZONE_B_OOS_PASS_BIT_FIREWALL")
+    if _matches(labels, _SECRET) or any(key in _SECRET_EXACT_KEYS for key in content_keys):
+        reasons.append("SECRET_CREDENTIAL_EXPRESSION_FIREWALL")
     if context_mode == "WQ":
-        if (
-            item.zone is not ZoneId.ZONE_C
-            or kind.startswith("OWN_")
-            or any(key == "own" or key.startswith("own_") for key in keys)
-        ):
+        if item.zone is not ZoneId.ZONE_C or _matches(labels, _OWN_PRIVATE):
             reasons.append("WQ_EXCLUDES_OWN_PRIVATE")
-    elif item.zone is ZoneId.ZONE_C and not (
-        role == "DIRECTOR" and kind == _WQ_SHARED_FOR_DIRECTOR
+    elif (
+        role == "DIRECTOR"
+        and kind == _WQ_SHARED_FOR_DIRECTOR
+        and item.zone is ZoneId.ZONE_C
+        and context_mode in _WQ_SUMMARY_MODES
     ):
+        if _matches(labels, _WQ_SUMMARY_BARRED):
+            reasons.append("DIRECTOR_WQ_SUMMARY_NOT_VETTED")
+    elif item.zone is ZoneId.ZONE_C or _matches(labels, _WQ_MARKERS):
         reasons.append("OWN_EXCLUDES_WQ_ZONE")
-    if context_mode == "FRESH" and (
-        item.derived_from_peer_perf or _flagged(kind, keys, _FRESH_KINDS, _FRESH_TAGS)
-    ):
+    if context_mode == "FRESH" and (peer_derived or _matches(labels, _FRESH)):
         reasons.append("FRESH_PEER_PERF_PROVENANCE")
-    if role == "ENGINEER" and _flagged(kind, keys, _ENGINEER_KINDS, _ENGINEER_TAGS):
+    if role == "ENGINEER" and (peer_derived or _matches(labels, _ENGINEER)):
         reasons.append("ENGINEER_EXCLUDES_OTHER_PERF_AND_NARRATIVE")
-    if context_mode == "BLIND_AUDIT" and _flagged(kind, keys, _BLIND_KINDS, _BLIND_TAGS):
+    if context_mode == "BLIND_AUDIT" and (peer_derived or _matches(labels, _BLIND)):
         reasons.append("BLIND_AUDIT_EXCLUDES_SELF_ASSESS_AND_RANKING")
-    if context_mode == "RETROSPECTIVE" and _flagged(kind, keys, _RETRO_KINDS, _RETRO_TAGS):
+    if context_mode == "RETROSPECTIVE" and _matches(labels, _RETRO):
         reasons.append("RETROSPECTIVE_EXCLUDES_EVALUATION_OUTCOMES")
-    if context_mode == "CROSS_RESEARCH" and _flagged(kind, keys, _RANKING_KINDS, _RANKING_TAGS):
+    if context_mode == "CROSS_RESEARCH" and _matches(labels, _RANKING):
         reasons.append("CROSS_RESEARCH_EXCLUDES_UNRELATED_RANKING")
     return reasons
 
@@ -373,29 +476,74 @@ class ContextCompiler:
 
     @staticmethod
     def verify_pack(pack: CompiledContextPack) -> None:
-        """Re-check a pack before use: hash binding and every isolation rule, fail closed.
+        """Re-check a pack before use: structure, hash binding and every isolation rule.
 
-        Raises ``ValueError`` for a malformed or mismatched pack and
-        ``ContextContaminationError`` for a barred item.
+        Fails closed: ``ContextPackIntegrityError`` (a ``ValueError``) for a malformed,
+        forged or mismatched pack and ``ContextContaminationError`` for a barred item.
         """
-        _validate_scope(pack.role, pack.task_id, pack.context_mode)
-        expected = pack_content_sha256(
-            role=pack.role,
-            task_id=pack.task_id,
-            context_mode=pack.context_mode,
-            items=pack.items,
-            excluded_item_ids=pack.excluded_item_ids,
-            inherited_exposure_refs=pack.inherited_exposure_refs,
-        )
+        if not isinstance(pack, CompiledContextPack):
+            raise ContextPackIntegrityError(
+                f"expected a CompiledContextPack, got {type(pack).__name__}"
+            )
+        try:
+            _validate_scope(pack.role, pack.task_id, pack.context_mode)
+        except TypeError as exc:
+            raise ContextPackIntegrityError(f"context pack scope is malformed: {exc}") from exc
+        for name in ("items", "excluded_item_ids", "inherited_exposure_refs"):
+            if not isinstance(getattr(pack, name), list):
+                raise ContextPackIntegrityError(f"context pack {name} must be a list")
+        for name in ("excluded_item_ids", "inherited_exposure_refs"):
+            values = getattr(pack, name)
+            if not all(isinstance(value, str) and value.strip() for value in values):
+                raise ContextPackIntegrityError(f"context pack {name} must hold non-blank strings")
+            if values != sorted(set(values)):
+                raise ContextPackIntegrityError(f"context pack {name} must be sorted and unique")
+        if not isinstance(pack.snapshot_id, str) or not isinstance(pack.content_sha256, str):
+            raise ContextPackIntegrityError(
+                "context pack snapshot_id/content_sha256 must be strings"
+            )
+        try:
+            expected = pack_content_sha256(
+                role=pack.role,
+                task_id=pack.task_id,
+                context_mode=pack.context_mode,
+                items=pack.items,
+                excluded_item_ids=pack.excluded_item_ids,
+                inherited_exposure_refs=pack.inherited_exposure_refs,
+            )
+        except (TypeError, ValueError) as exc:
+            raise ContextPackIntegrityError(
+                f"context pack {pack.snapshot_id} is not plain JSON"
+            ) from exc
         if expected != pack.content_sha256 or pack.snapshot_id != f"ctx-{expected[:24]}":
-            raise ValueError(
+            raise ContextPackIntegrityError(
                 f"context pack {pack.snapshot_id}: content_sha256 does not match its contents"
             )
+
+        restored: list[ContextItem] = []
         for entry in pack.items:
-            restored = ContextItem.from_packed(entry)
-            reasons = exclusion_reasons(restored, role=pack.role, context_mode=pack.context_mode)
+            try:
+                restored.append(ContextItem.from_packed(entry))
+            except TypeError as exc:
+                raise ContextPackIntegrityError(f"context pack {pack.snapshot_id}: {exc}") from exc
+        item_ids = [candidate.item_id for candidate in restored]
+        if len(set(item_ids)) != len(item_ids):
+            raise ContextPackIntegrityError(
+                f"context pack {pack.snapshot_id} has duplicate item_ids"
+            )
+        if not set(item_ids).isdisjoint(pack.excluded_item_ids):
+            raise ContextPackIntegrityError(
+                f"context pack {pack.snapshot_id} both admits and excludes an item"
+            )
+        if pack.inherited_exposure_refs != _exposure_refs(restored):
+            raise ContextPackIntegrityError(
+                f"context pack {pack.snapshot_id}: inherited_exposure_refs do not match "
+                "the exposure tags of its items"
+            )
+        for candidate in restored:
+            reasons = exclusion_reasons(candidate, role=pack.role, context_mode=pack.context_mode)
             if reasons:
                 raise ContextContaminationError(
                     f"context pack {pack.snapshot_id} carries barred item "
-                    f"{restored.item_id}: {', '.join(reasons)}"
+                    f"{candidate.item_id}: {', '.join(reasons)}"
                 )

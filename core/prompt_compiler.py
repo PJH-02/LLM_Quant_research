@@ -86,7 +86,24 @@ _ADAPTER_FILE_KEYS = {
     "limits_provenance",
     "guidance",
 }
-_ESCAPES = {"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"}
+# Escaped inside every JSON payload: tag delimiters, C1/DEL controls, Unicode line and
+# paragraph separators, and bidi/format controls that could disguise text. Korean and other
+# printable Unicode stays readable.
+_UNSAFE_JSON_CHARS = re.compile(
+    "[<>&\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]"
+)
+# Header values must be one printable line: no C0/C1 controls, separators or bidi controls.
+_UNSAFE_HEADER_CHARS = re.compile(
+    "[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]"
+)
+_ADAPTER_TEXT_KEYS = (
+    "adapter_id",
+    "family",
+    "instruction_placement",
+    "reasoning_effort",
+    "json_schema_mode",
+    "limits_provenance",
+)
 
 
 def normalized_sha256(text: str) -> str:
@@ -95,11 +112,18 @@ def normalized_sha256(text: str) -> str:
 
 
 def _safe_json(value: Any) -> str:
-    """Compact deterministic JSON with ``<``, ``>``, ``&`` escaped: no tag can be formed."""
+    """Compact deterministic JSON with tag delimiters and invisible controls escaped.
+
+    ``<``, ``>``, ``&``, C1/DEL controls, U+2028/U+2029 and bidi/format controls become
+    ``\\uXXXX`` escapes (valid JSON, so the payload still round-trips): no tag can be formed
+    and no line break or reordering can hide inside a value.
+    """
     text = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
-    for raw, escaped in _ESCAPES.items():
-        text = text.replace(raw, escaped)
-    return text
+    return _UNSAFE_JSON_CHARS.sub(lambda match: f"\\u{ord(match.group()):04x}", text)
+
+
+def _single_line(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and not _UNSAFE_HEADER_CHARS.search(value)
 
 
 def _is_blank(value: Any) -> bool:
@@ -196,9 +220,11 @@ def _require_mapping(value: Any, where: str, keys: set[str]) -> dict[str, Any]:
 
 
 def _require_str(value: Any, where: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise PolicyViolationError(f"skill manifest: {where} must be a non-blank string")
-    return value
+    if not _single_line(value):
+        raise PolicyViolationError(
+            f"skill manifest: {where} must be a non-blank single-line string"
+        )
+    return str(value)
 
 
 def _require_str_set(value: Any, where: str, *, allow_empty: bool = True) -> frozenset[str]:
@@ -383,9 +409,14 @@ class PromptCompiler:
         tokens = settings["max_context_tokens"]
         if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 1:
             raise PolicyViolationError(f"{label}: max_context_tokens must be a positive int")
+        for key in _ADAPTER_TEXT_KEYS:
+            if not _single_line(settings[key]):
+                raise PolicyViolationError(f"{label}: {key} must be a non-blank single-line string")
         guidance = settings["guidance"]
-        if not isinstance(guidance, list) or not all(isinstance(g, str) for g in guidance):
-            raise PolicyViolationError(f"{label}: guidance must be a list of strings")
+        if not isinstance(guidance, list) or not all(_single_line(g) for g in guidance):
+            raise PolicyViolationError(
+                f"{label}: guidance must be a list of non-blank single-line strings"
+            )
         return settings
 
     # ------------------------------------------------------------- read-only views
@@ -429,6 +460,15 @@ class PromptCompiler:
         skill = self.skill_entry(skill_id if skill_id is not None else job.task_id)
         role = self._roles[job.role]
         self._check_authorization(job, skill, role, adapter)
+        if context_pack.task_id not in {job.task_id, skill.skill_id}:
+            raise PolicyViolationError(
+                f"context pack task_id {context_pack.task_id!r} is bound to neither job "
+                f"task_id {job.task_id!r} nor skill {skill.skill_id!r}"
+            )
+        if not _single_line(job.output_schema_version):
+            raise PolicyViolationError(
+                "job output_schema_version must be a non-blank single-line string"
+            )
         _check_output_schema(output_schema)
 
         # Re-verify every pinned file now: edits after construction must not slip in.
