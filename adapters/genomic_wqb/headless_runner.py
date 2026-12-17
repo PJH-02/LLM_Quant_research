@@ -8,6 +8,7 @@ submission endpoint (UD-04 / D-16 / R-28), and a Tier-2 result is never cached i
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -61,7 +62,7 @@ class _SimFailure(Exception):
 
 def _assert_guarded(client: object) -> SafeWqbSessionFacade:
     """Reject every client that is not the allowlisted no-submit facade."""
-    if not isinstance(client, SafeWqbSessionFacade):
+    if type(client) is not SafeWqbSessionFacade:
         raise PolicyViolationError(
             f"WQ client {type(client).__name__} is not a no-submit guarded facade (UD-04)"
         )
@@ -79,14 +80,48 @@ def _alpha_id_of(poll_result: object) -> str | None:
     return None
 
 
-def _failed_check_names(harvest: dict[str, Any]) -> list[str]:
+_METRIC_KEYS = frozenset(
+    {"Sharpe", "sharpe", "Turnover", "turnover", "Return", "return", "returns", "Returns"}
+    | {"Fitness", "fitness", "Drawdown", "drawdown"}
+)
+
+
+def _parse_numeric_string(value: object) -> object:
+    """Parse a finite numeric string; anything else is returned untouched (judge fails it)."""
+    if not isinstance(value, str) or not value.strip():
+        return value
+    try:
+        parsed = float(value.strip())
+    except ValueError:
+        return value
+    return parsed if math.isfinite(parsed) else value
+
+
+def _normalize_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
+    """Real ``harvest_alpha`` serialises metrics as strings; bool/NaN/garbage stay invalid."""
+    return {k: (_parse_numeric_string(v) if k in _METRIC_KEYS else v) for k, v in metrics.items()}
+
+
+def _bucket(harvest: dict[str, Any], name: str) -> list[Any]:
+    status = harvest.get("is_status")
+    items = status.get(name) if isinstance(status, dict) else None
+    return list(items) if isinstance(items, list) else []
+
+
+def _check_names(items: list[Any]) -> list[str]:
     names: list[str] = []
-    fails = harvest.get("fail")
-    if isinstance(fails, list):
-        for item in fails:
-            name = item.get("name") if isinstance(item, dict) else item
-            if isinstance(name, str) and name.strip():
-                names.append(name.strip().upper())
+    for item in items:
+        name = item.get("name") if isinstance(item, dict) else item
+        if isinstance(name, str) and name.strip():
+            names.append(name.strip().upper())
+    return names
+
+
+def _failed_check_names(harvest: dict[str, Any]) -> list[str]:
+    names = _check_names(_bucket(harvest, "fail"))
+    top = harvest.get("fail")
+    if isinstance(top, list):
+        names += [n for n in _check_names(top) if n not in names]
     return names
 
 
@@ -148,7 +183,11 @@ class HeadlessGenomicRunner:
             settings.setdefault("region", "USA")
             settings.setdefault("delay", 1)
             progress_url = client.submit_simulation(spec.expression, settings)
-            if not isinstance(progress_url, str) or progress_url == "RATE_LIMITED":
+            if (
+                not isinstance(progress_url, str)
+                or not progress_url.strip()
+                or progress_url == "RATE_LIMITED"
+            ):
                 raise _SimFailure(f"simulation not accepted: {progress_url!r}")
             alpha_id = _alpha_id_of(client.poll(progress_url))
             if alpha_id is None:
@@ -181,8 +220,20 @@ class HeadlessGenomicRunner:
                 {"error": "harvest returned no metrics"},
                 1,
             )
-        payload: dict[str, Any] = dict(harvest["metrics"])
+        errored = _bucket(harvest, "error")
+        pending = _bucket(harvest, "pending")
         failed = _failed_check_names(harvest)
+        if errored or pending:
+            kind = "error" if errored else "pending"
+            names = _check_names(errored or pending)
+            return (
+                alias,
+                alpha_id,
+                WQLifecycleState.CHECKS_FAIL,
+                {"error": f"harvest is_status {kind} checks: {names}", "failed_checks": failed},
+                1,
+            )
+        payload: dict[str, Any] = _normalize_metrics(dict(harvest["metrics"]))
         if failed:
             payload["passed"] = False
         state, report = evaluate_tier1_metrics(alpha_id, alias, payload)

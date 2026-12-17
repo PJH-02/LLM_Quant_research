@@ -27,7 +27,14 @@ __all__ = ["DORMANT_THRESHOLD", "W05BaselineEngine"]
 
 DORMANT_THRESHOLD = 5
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_UNLEARNABLE = frozenset({WQLifecycleState.CHECK_UNVERIFIED, WQLifecycleState.GENERATED})
+_UNLEARNABLE = frozenset(
+    {
+        WQLifecycleState.CHECK_UNVERIFIED,
+        WQLifecycleState.CHECKS_PENDING,
+        WQLifecycleState.UNVERIFIABLE_WITHOUT_SUBMIT,
+        WQLifecycleState.GENERATED,
+    }
+)
 _TURNOVER_DIRECTIVES = ("decay", "smoothing")
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
 
@@ -58,7 +65,8 @@ class W05BaselineEngine:
         self.bandit_means: dict[str, float] = {}
         self.bandit_counts: dict[str, int] = {}
         self.elites: list[WQCandidateSpec] = []
-        self.dormant_families: dict[str, str] = {}  # family -> mutation class at dormancy
+        self.dormant_families: dict[str, str] = {}  # family -> first mutation class at dormancy
+        self._dormant_classes: dict[str, set[str]] = {}  # family -> every dormant class
         self.directed_queue: list[WQCandidateSpec] = []
         self._streak: dict[str, tuple[str, int]] = {}  # family -> (check, consecutive failures)
         self._submittable: dict[str, list[dict[str, Any]]] = {}
@@ -74,8 +82,7 @@ class W05BaselineEngine:
 
     def _is_blocked(self, spec: WQCandidateSpec) -> bool:
         """A DORMANT family resumes only when the mutation class changes."""
-        dormant_class = self.dormant_families.get(spec.family)
-        return dormant_class is not None and _mutation_class(spec) == dormant_class
+        return _mutation_class(spec) in self._dormant_classes.get(spec.family, set())
 
     def generate_candidates(
         self,
@@ -192,12 +199,14 @@ class W05BaselineEngine:
         if not failed:
             self._streak.pop(family, None)
             return
-        check = failed[0]
+        check = f"{failed[0]}|{_mutation_class(spec)}"  # streak is per check and mutation class
         prev_check, count = self._streak.get(family, ("", 0))
         count = count + 1 if prev_check == check else 1
         self._streak[family] = (check, count)
-        if count >= DORMANT_THRESHOLD and family not in self.dormant_families:
-            self.dormant_families[family] = _mutation_class(spec)
+        if count >= DORMANT_THRESHOLD and not self._is_blocked(spec):
+            mutation = _mutation_class(spec)
+            self._dormant_classes.setdefault(family, set()).add(mutation)
+            self.dormant_families.setdefault(family, mutation)
 
     def _queue_turnover_mutation(self, spec: WQCandidateSpec) -> None:
         issue = "Turnover of 100.0% is above cutoff of 70%."
@@ -289,8 +298,10 @@ class W05BaselineEngine:
             slots += outcome.sim_slots_consumed
             if outcome.cache_hit:
                 continue
-            if "error" in outcome.tier1_metrics or state is WQLifecycleState.CHECK_UNVERIFIED:
-                continue  # ERROR / UNVERIFIED: neither learning nor failure streak input
+            if "error" in outcome.tier1_metrics or (
+                state in _UNLEARNABLE and state is not WQLifecycleState.GENERATED
+            ):
+                continue  # ERROR / undetermined checks: neither learning nor streak input
             failed = self._failed_checks(outcome)
             self._track_failures(spec, failed)
             if any("TURNOVER" in name for name in failed):

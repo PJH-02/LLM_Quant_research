@@ -69,6 +69,9 @@ class FakeBrain:
         self.alpha_expr: dict[str, str] = {}
         self.tier1_fail: dict[str, list[str]] = {}  # expr -> failing check names
         self.sim_fail: set[str] = set()
+        self.string_metrics = False  # real WqbApiClient.harvest_alpha serialises as str
+        self.is_status: dict[str, dict[str, list[Any]]] = {}  # expr -> bucket overrides
+        self.progress: dict[str, Any] = {}  # expr -> forced submit_simulation return
         self.check: dict[str, Any] | None = None
         self.counter = 0
 
@@ -80,6 +83,8 @@ class FakeBrain:
             self.calls.append((alias, "submit_simulation"))
             if code in self.sim_fail:
                 return None
+            if code in self.progress:
+                return self.progress[code]
             self.counter += 1
             alpha_id = f"{alias}-{self.counter}"
             self.alpha_expr[alpha_id] = code
@@ -92,10 +97,20 @@ class FakeBrain:
         def harvest_alpha(alpha_id: str) -> Any:
             self.calls.append((alias, "harvest_alpha"))
             code = self.alpha_expr[alpha_id]
-            return {
-                "metrics": dict(GOOD),
-                "fail": [{"name": n} for n in self.tier1_fail.get(code, [])],
+            metrics: dict[str, Any] = {
+                k: (str(v) if self.string_metrics else v) for k, v in GOOD.items()
             }
+            status: dict[str, list[Any]] = {
+                "pass": [],
+                "fail": [{"name": n} for n in self.tier1_fail.get(code, [])],
+                "error": [],
+                "pending": [],
+                "warning": [],
+            }
+            status.update(self.is_status.get(code, {}))
+            if self.string_metrics:
+                return {"metrics": metrics, "is_status": status}
+            return {"metrics": metrics, "fail": status["fail"], "is_status": status}
 
         def check_alpha(alpha_id: str, *a: Any, **k: Any) -> Any:
             self.calls.append((alias, "check_alpha"))
@@ -344,3 +359,131 @@ def test_generate_candidates_merges_seeds_and_runs_offline(env: Env) -> None:
 def test_outcome_is_frozen_dataclass() -> None:
     fields = WQSimOutcome.__dataclass_fields__
     assert {"tier1_account", "cache_hit", "sim_slots_consumed", "tier2_result"} <= set(fields)
+
+
+# ------------------------------------------------------------------ attempt-2 regressions
+
+
+def _tier2_calls(env: Env) -> int:
+    return len([1 for _, m in env.brain.calls if m == "check_alpha"])
+
+
+def test_real_harvest_contract_string_metrics_clean_advances_to_tier2(env: Env) -> None:
+    env.brain.string_metrics = True
+    env.brain.check = SUBMITTABLE_CHECK
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier1_state is WQLifecycleState.METRIC_CHECKED
+    assert out.tier2_result is not None and _tier2_calls(env) == 1
+
+
+@pytest.mark.parametrize("string_metrics", [True, False])
+def test_is_status_fail_blocks_tier1(env: Env, string_metrics: bool) -> None:
+    env.brain.string_metrics = string_metrics
+    env.brain.is_status[expr(3)] = {"fail": [{"name": "low_sharpe"}, "HIGH_TURNOVER"]}
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier1_state is WQLifecycleState.CHECKS_FAIL
+    assert out.tier1_metrics["failed_checks"] == ["LOW_SHARPE", "HIGH_TURNOVER"]
+    assert out.tier2_result is None and _tier2_calls(env) == 0
+
+
+@pytest.mark.parametrize("bucket", ["error", "pending"])
+def test_is_status_error_or_pending_blocks_tier1_and_is_unlearnable(env: Env, bucket: str) -> None:
+    env.brain.string_metrics = True
+    env.brain.is_status[expr(3)] = {bucket: [{"name": "SELF_CORRELATION"}]}
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier1_state is WQLifecycleState.CHECKS_FAIL
+    assert "error" in out.tier1_metrics
+    assert out.tier2_result is None and _tier2_calls(env) == 0
+    env.feed([spec(3)])
+    summary = env.engine.run_round(campaign_id="c1", round_num=1)
+    assert summary["bandit_updates"] == 0 and env.engine.bandit_means == {}
+
+
+def test_garbage_string_metric_fails_closed(env: Env) -> None:
+    env.brain.string_metrics = True
+    original = env.brain.attach
+
+    def attach(alias: str, role: str, root: Path) -> SafeWqbSessionFacade:
+        facade = original(alias, role, root)
+        inner = facade._client
+        real = inner.harvest_alpha
+        inner.harvest_alpha = lambda a: {
+            **real(a),
+            "metrics": {**real(a)["metrics"], "Sharpe": "nan"},
+        }
+        return facade
+
+    env.brain.attach = attach  # type: ignore[method-assign]
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier1_state is WQLifecycleState.CHECKS_FAIL and _tier2_calls(env) == 0
+
+
+@pytest.mark.parametrize(
+    "tier2_check",
+    [
+        {
+            "checks": [{"name": "LOW_SHARPE", "result": "PENDING"}],
+            "required_checks": ["LOW_SHARPE"],
+        },
+        {
+            "checks": [{"name": "SELF_CORR", "result": "PASS"}],
+            "required_checks": ["SELF_CORR"],
+            "requires_submit_only_check": True,
+        },
+    ],
+)
+def test_undetermined_checks_do_not_train_or_wipe_streak(
+    env: Env, tier2_check: dict[str, Any]
+) -> None:
+    env.brain.tier1_fail[expr(2)] = ["LOW_SHARPE"]
+    env.feed([spec(2)])
+    env.engine.run_round(campaign_id="c1", round_num=1)
+    streak_before = dict(env.engine._streak)
+    env.engine.bandit_means.clear()
+    env.engine.bandit_counts.clear()
+    env.brain.check = tier2_check
+    env.feed([spec(3)])
+    summary = env.engine.run_round(campaign_id="c1", round_num=2)
+    assert set(summary["state_counts"]) <= {
+        WQLifecycleState.CHECKS_PENDING.value,
+        WQLifecycleState.UNVERIFIABLE_WITHOUT_SUBMIT.value,
+    }
+    assert summary["bandit_updates"] == 0
+    assert env.engine.bandit_means == {} and env.engine.elites == []
+    assert env.engine._streak == streak_before
+
+
+def test_safe_facade_subclass_is_rejected_before_any_call(env: Env) -> None:
+    class Sub(SafeWqbSessionFacade):
+        pass
+
+    real = env.brain.attach(STD, "standard", WQB_ROOT)
+    sub = Sub(real._client, STD, "standard")
+    runner = HeadlessGenomicRunner(
+        env.router, lambda alias: sub, env.budget, env.mirror, wqb_root=WQB_ROOT
+    )
+    with pytest.raises(PolicyViolationError):
+        runner.run_batch([spec(3)], campaign_id="c1")
+    assert env.brain.calls == [] and sim_slots_used(env) == 0
+
+
+@pytest.mark.parametrize("bad", ["", "   "])
+def test_blank_progress_url_is_a_sim_failure(env: Env, bad: str) -> None:
+    env.brain.progress[expr(3)] = bad
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert "error" in out.tier1_metrics and sim_slots_used(env) == 0
+
+
+def test_resumed_mutation_class_can_go_dormant_again(env: Env) -> None:
+    for n in range(2, 7):
+        env.brain.tier1_fail[expr(n)] = ["LOW_SHARPE"]
+        env.feed([spec(n)])
+        env.engine.run_round(campaign_id="c1", round_num=n)
+    assert env.engine._is_blocked(spec(9))
+    for n in range(10, 15):
+        env.brain.tier1_fail[expr(n)] = ["LOW_SHARPE"]
+        assert not env.engine._is_blocked(spec(n, directive="decay"))
+        env.feed([spec(n, directive="decay")])
+        env.engine.run_round(campaign_id="c1", round_num=n)
+    assert env.engine._is_blocked(spec(20, directive="decay"))
+    assert env.engine._is_blocked(spec(21))
