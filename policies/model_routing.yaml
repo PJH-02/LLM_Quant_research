@@ -1,0 +1,34 @@
+schema_version: "1.0"
+# Subscription CLIs only (flat daily call limits live in budget_defaults.yaml).
+allowed_clis: [agy, claude, codex]
+static_routing:
+  DIRECTOR:
+    primary: { cli: claude, model: "Opus 5.5 medium", effort: medium }
+    fallback: { cli: agy, model: "Gemini Neon", effort: high }
+  RESEARCHER:
+    primary: { cli: agy, model: "Hydrogen", effort: medium }
+    fallback: { cli: claude, model: "Sonnet", effort: medium }
+  ENGINEER:
+    primary: { cli: codex, model: "6.2 Sol", effort: high }
+    fallback: { cli: claude, model: "Opus 5.5", effort: high }
+  REVIEWER:
+    cross_family_required: true
+    candidates:
+      - { cli: codex, model: "6.3 Sol", effort: high, family: openai }
+      - { cli: claude, model: "Opus 5.5", effort: high, family: anthropic }
+      - { cli: agy, model: "Gemini Neon", effort: high, family: google }
+  TRIAGE_COMMENT:
+    primary: { cli: codex, model: "GPT Luna", effort: low }
+    fallback: { cli: agy, model: "Hydrogen", effort: low }
+retry_policy:
+  max_schema_repairs: 1
+  max_impl_failures_before_escalate: 2
+circuit_breaker:
+  quota_cooldown_minutes: 60
+  default_timeout_sec: 900
+quota_error_patterns:
+  - "rate limit"
+  - "quota exceeded"
+  - "usage limit"
+  - "too many requests"
+  - "429"

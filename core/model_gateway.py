@@ -1,0 +1,360 @@
+"""Subscription-CLI model gateway: routing, schema repair, quota breaker, transcripts."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import yaml
+from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+from pydantic import ValidationError
+
+from core.cli_adapters import (
+    CliInvocationResult,
+    CliRunner,
+    extract_json_text,
+    sha256_hex,
+)
+from core.contracts import (
+    CliProvider,
+    JobStatus,
+    LedgerProtocol,
+    SiloId,
+    canonical_json_hash,
+)
+from core.exceptions import BudgetExceededError, CliQuotaExhaustedError
+from core.schemas import BudgetDelta, JobResult, LedgerEvent, PromptJob
+
+__all__ = ["ModelGateway"]
+
+_LOG = logging.getLogger(__name__)
+_FAMILY = {
+    CliProvider.AGY: "google",
+    CliProvider.CLAUDE: "anthropic",
+    CliProvider.CODEX: "openai",
+}
+_SPOOFABLE = ("job_id", "card_id", "model_manifest_id", "prompt_sha256")
+_STDERR_TAIL = 500
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
+
+
+@dataclass
+class _Usage:
+    calls: int = 0
+    wall: float = 0.0
+    provider: CliProvider | None = None
+
+
+@dataclass(frozen=True)
+class _Route:
+    provider: CliProvider
+    model: str
+    effort: str
+
+
+def _utc_stamp(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat(timespec="microseconds").removesuffix("+00:00") + "Z"
+
+
+def _parse_routes(entries: list[dict[str, Any]]) -> list[_Route]:
+    return [
+        _Route(CliProvider(entry["cli"]), str(entry["model"]), str(entry.get("effort", "medium")))
+        for entry in entries
+    ]
+
+
+class ModelGateway:
+    def __init__(
+        self,
+        routing_config: Path,
+        runner: CliRunner,
+        budget_mgr: Any,
+        ledger: LedgerProtocol | None = None,
+        *,
+        transcript_dir: Path,
+        silo: SiloId = SiloId.CR,
+    ) -> None:
+        config = yaml.safe_load(routing_config.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise TypeError("model routing config must be a mapping")
+        allowed = {CliProvider(name) for name in config["allowed_clis"]}
+        self._routes: dict[str, list[_Route]] = {}
+        for role, spec in config["static_routing"].items():
+            if "candidates" in spec:
+                entries = list(spec["candidates"])
+            else:
+                entries = [spec["primary"], spec["fallback"]]
+            routes = _parse_routes(entries)
+            if any(route.provider not in allowed for route in routes):
+                raise ValueError(f"role {role} routes to a CLI outside allowed_clis")
+            self._routes[role] = routes
+        self._max_repairs = int(config["retry_policy"]["max_schema_repairs"])
+        breaker = config["circuit_breaker"]
+        self._cooldown = timedelta(minutes=float(breaker["quota_cooldown_minutes"]))
+        self._default_timeout = float(breaker["default_timeout_sec"])
+        self._runner = runner
+        self._budget = budget_mgr
+        self._ledger = ledger
+        self._transcript_dir = transcript_dir
+        self._silo = silo
+
+    # ------------------------------------------------------------------ routing
+    def _eligible(self, task_role: str, exclude_family: str | None) -> list[_Route]:
+        if task_role not in self._routes:
+            raise ValueError(f"unknown task role {task_role!r}")
+        return [
+            route
+            for route in self._routes[task_role]
+            if _FAMILY[route.provider] != exclude_family
+            and self._budget.is_cli_available(route.provider)
+        ]
+
+    def select_route(
+        self, task_role: str, *, exclude_family: str | None = None, attempt: int = 1
+    ) -> tuple[CliProvider, str, str]:
+        eligible = self._eligible(task_role, exclude_family)
+        if not eligible:
+            raise CliQuotaExhaustedError(
+                "all", detail=f"no eligible CLI for role {task_role} (exclude={exclude_family})"
+            )
+        route = eligible[(max(attempt, 1) - 1) % len(eligible)]
+        return route.provider, route.model, route.effort
+
+    # --------------------------------------------------------------- settlement
+    def _settle(
+        self,
+        job: PromptJob,
+        status: str,
+        provider: CliProvider | None,
+        calls: int,
+        wall: float,
+    ) -> None:
+        settle = getattr(self._budget, "settle", None)
+        if settle is None:
+            return
+        attempts: list[BudgetDelta] = []
+        if provider is not None and calls > 0:
+            attempts.append(
+                BudgetDelta(cli_provider=provider, calls=calls, session_wall_sec=max(wall, 0.0))
+            )
+        attempts.append(BudgetDelta())
+        for actual in attempts:
+            try:
+                settle(job.budget_reservation_id, actual=actual, status=status)
+                return
+            except (ValueError, BudgetExceededError) as exc:
+                # Provider mismatch / over-reserve / untracked reservation: try the next form.
+                _LOG.warning(
+                    "reservation %s settle attempt failed: %s", job.budget_reservation_id, exc
+                )
+
+    # -------------------------------------------------------------- transcripts
+    def _record(
+        self,
+        job: PromptJob,
+        seq: int,
+        prompt_text: str,
+        result: CliInvocationResult,
+        effort: str,
+    ) -> None:
+        self._transcript_dir.mkdir(parents=True, exist_ok=True)
+        stem = _SAFE_NAME.sub("_", job.job_id)
+        while True:
+            path = self._transcript_dir / f"{stem}__{seq:02d}_{result.cli_provider.value}.json"
+            if not path.exists():
+                break
+            seq += 1
+        record: dict[str, Any] = {
+            "job_id": job.job_id,
+            "card_id": job.card_id,
+            "model_manifest_id": job.model_manifest_id,
+            "budget_reservation_id": job.budget_reservation_id,
+            "seq": seq,
+            "cli_provider": result.cli_provider.value,
+            "model_name": result.model_name,
+            "effort": effort,
+            "prompt_text": prompt_text,
+            "prompt_sha256": result.prompt_sha256,
+            "raw_stdout": result.raw_stdout,
+            "raw_stderr": result.raw_stderr,
+            "output_sha256": result.output_sha256,
+            "exit_code": result.exit_code,
+            "wall_time_sec": result.wall_time_sec,
+            "quota_exhausted": result.quota_exhausted,
+        }
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump(record, handle, ensure_ascii=False, indent=2)
+        if self._ledger is None:
+            return
+        payload: dict[str, Any] = {
+            key: record[key]
+            for key in (
+                "job_id",
+                "card_id",
+                "model_manifest_id",
+                "cli_provider",
+                "model_name",
+                "prompt_sha256",
+                "output_sha256",
+                "exit_code",
+                "wall_time_sec",
+                "quota_exhausted",
+            )
+        }
+        payload["transcript_path"] = str(path)
+        key = f"model_gateway:{job.job_id}:{seq}"
+        self._ledger.append_event(
+            LedgerEvent(
+                event_id=key,
+                idempotency_key=key,
+                event_type="MODEL_CLI_INVOCATION",
+                timestamp=_utc_stamp(datetime.now(UTC)),
+                actor="model_gateway",
+                node_id="local",
+                campaign_id=job.mandate_id,
+                silo=self._silo,
+                spec_hash=canonical_json_hash(payload),
+                policy_version=job.policy_hash,
+                visibility="LOCAL",
+                correlation_id=job.job_id,
+                attempt=seq,
+                payload=payload,
+            )
+        )
+
+    # ------------------------------------------------------------------ parsing
+    @staticmethod
+    def _parse(
+        job: PromptJob, stdout: str, output_schema: dict[str, Any], prompt_sha: str
+    ) -> tuple[JobResult | None, str]:
+        text = extract_json_text(stdout)
+        if text is None:
+            return None, "response contains no parseable JSON object"
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            return None, "response JSON must be an object"
+        errors = sorted(
+            Draft202012Validator(output_schema).iter_errors(data),
+            key=lambda err: list(err.absolute_path),
+        )
+        if errors:
+            first = errors[0]
+            where = "/".join(str(part) for part in first.absolute_path) or "<root>"
+            return None, f"schema validation failed at {where}: {first.message}"
+        authoritative = {
+            "job_id": job.job_id,
+            "card_id": job.card_id,
+            "model_manifest_id": job.model_manifest_id,
+            "prompt_sha256": prompt_sha,
+        }
+        for key in _SPOOFABLE:
+            data.pop(key, None)
+        artifact = data.get("artifact")
+        if isinstance(artifact, dict):
+            for key in _SPOOFABLE:
+                if key in artifact:
+                    artifact[key] = authoritative[key]
+        try:
+            return JobResult.model_validate(data), ""
+        except ValidationError as exc:
+            return None, f"JobResult validation failed: {exc.errors(include_url=False)}"
+
+    def _repair_prompt(self, error: str, output_schema: dict[str, Any]) -> str:
+        return (
+            "Your previous response was rejected.\n"
+            f"Validation error: {error}\n"
+            "Reply with ONLY one JSON object that satisfies this output contract:\n"
+            + json.dumps(output_schema, ensure_ascii=False, sort_keys=True)
+        )
+
+    # ---------------------------------------------------------------- execution
+    def execute_job(
+        self,
+        job: PromptJob,
+        compiled_prompt: str,
+        output_schema: dict[str, Any],
+        *,
+        work_dir: Path,
+        exclude_family: str | None = None,
+    ) -> JobResult:
+        state = _Usage()
+        try:
+            result = self._run(job, compiled_prompt, output_schema, work_dir, exclude_family, state)
+        except CliQuotaExhaustedError:
+            self._settle(job, "CANCELLED", None, 0, 0.0)
+            raise
+        except BaseException:
+            self._settle(job, "ABORTED_LIMIT", state.provider, state.calls, state.wall)
+            raise
+        status = "SETTLED" if result.status is JobStatus.OK else "ABORTED_LIMIT"
+        self._settle(job, status, state.provider, state.calls, state.wall)
+        return result
+
+    def _run(
+        self,
+        job: PromptJob,
+        compiled_prompt: str,
+        output_schema: dict[str, Any],
+        work_dir: Path,
+        exclude_family: str | None,
+        state: _Usage,
+    ) -> JobResult:
+        original_sha = sha256_hex(compiled_prompt)
+        prompt = compiled_prompt
+        repairs = 0
+        seq = 0
+        exhausted: set[CliProvider] = set()
+        last_cooldown: str | None = None
+        deadline = datetime.fromisoformat(job.deadline)
+        while True:
+            remaining = (deadline - datetime.now(UTC)).total_seconds()
+            if remaining <= 0:
+                return self._failure("job deadline expired before CLI invocation")
+            routes = [
+                route
+                for route in self._eligible(job.role, exclude_family)
+                if route.provider not in exhausted
+            ]
+            if not routes:
+                raise CliQuotaExhaustedError(
+                    "all", last_cooldown, f"no eligible CLI left for role {job.role}"
+                )
+            route = routes[0]
+            seq += 1
+            result = self._runner.invoke(
+                route.provider,
+                route.model,
+                prompt,
+                timeout_sec=min(self._default_timeout, remaining),
+                work_dir=work_dir,
+                effort=route.effort,
+            )
+            self._record(job, seq, prompt, result, route.effort)
+            if result.quota_exhausted:
+                cooldown = _utc_stamp(datetime.now(UTC) + self._cooldown)
+                self._budget.mark_cli_quota_exhausted(route.provider, cooldown)
+                exhausted.add(route.provider)
+                last_cooldown = cooldown
+                continue
+            state.calls += 1
+            state.wall += result.wall_time_sec
+            state.provider = route.provider
+            if result.exit_code != 0:
+                tail = result.raw_stderr[-_STDERR_TAIL:]
+                return self._failure(f"CLI exit code {result.exit_code}: {tail}")
+            parsed, error = self._parse(job, result.raw_stdout, output_schema, original_sha)
+            if parsed is not None:
+                return parsed
+            if repairs >= self._max_repairs:
+                return self._failure(f"schema repair exhausted: {error}")
+            repairs += 1
+            prompt = self._repair_prompt(error, output_schema)
+
+    @staticmethod
+    def _failure(message: str) -> JobResult:
+        return JobResult(status=JobStatus.TECHNICAL_FAILURE, limitations=[message])
