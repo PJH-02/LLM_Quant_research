@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -210,3 +212,210 @@ def test_doc_manifest_marks_archive_unindexable() -> None:
         "PROMPT",
         "KNOWLEDGE_ATOM",
     }
+
+
+# --------------------------------------------------------------------------- #
+# Regression tests for the codex review findings (attempt 2)
+# --------------------------------------------------------------------------- #
+
+
+def _scan(tmp_path: Path, rel: str, source: str) -> list[str]:
+    target = tmp_path / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(source, encoding="utf-8")
+    return dev_gate.scan_forbidden_ast(tmp_path)
+
+
+def test_blocker1_nosubmit_client_only_exempts_blocking_def(tmp_path: Path) -> None:
+    rel = "adapters/genomic_wqb/nosubmit_client.py"
+    clean = (
+        "class NoSubmitWqbClient:\n"
+        "    def submit_alpha(self, *a: object) -> None:\n"
+        '        raise RuntimeError("submit_alpha is blocked")\n'
+    )
+    assert _scan(tmp_path, rel, clean) == []
+    bad = clean + (
+        "from GenomicWQB.server import worker\ndef go(client):\n    client.submit_alpha(1)\n"
+    )
+    joined = "\n".join(_scan(tmp_path, rel, bad))
+    assert "forbidden WQB import" in joined
+    assert "reference to submit_alpha" in joined
+
+
+def test_blocker1_aliased_imports_and_nested_calls(tmp_path: Path) -> None:
+    src = (
+        "from pkg import submit_alpha as fn\n"
+        "from GenomicWQB.server import worker as w\n"
+        "from GenomicWQB.server import check_sweep, wqb_backend\n"
+        "class C:\n"
+        "    def m(self):\n"
+        "        return fn()\n"
+    )
+    joined = "\n".join(_scan(tmp_path, "research/x.py", src))
+    assert "import of submit_alpha" in joined
+    assert "GenomicWQB.server.worker" in joined
+    assert "check_sweep" in joined and "wqb_backend" in joined
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "import os\nos.environ.update({'ALPHA_UNSEAL': '1'})\n",
+        "import os\nos.environ.setdefault('ALPHA_UNSEAL', '1')\n",
+        "import os\nos.environ.update(ALPHA_UNSEAL='1')\n",
+        "import os\nos.environ['ALPHA_UNSEAL'] = '1'\n",
+        "import os\nos.putenv('ALPHA_UNSEAL', '1')\n",
+        "import os\nos.environ |= {'ALPHA_UNSEAL': '1'}\n",
+    ],
+)
+def test_blocker2_alpha_unseal_writes_detected(tmp_path: Path, src: str) -> None:
+    assert any("ALPHA_UNSEAL" in e for e in _scan(tmp_path, "core/u.py", src))
+
+
+@pytest.mark.parametrize("literal", [r"r'history\example.md'", "'archive_v4_1\\\\foo.md'"])
+def test_blocker2_windows_archive_paths_detected(tmp_path: Path, literal: str) -> None:
+    errors = _scan(tmp_path, "core/w.py", f"P = {literal}\n")
+    assert any("archive path" in e for e in errors)
+
+
+def test_blocker3_committed_rename_of_unowned_file_is_caught(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    _git(repo, "checkout", "-q", "-b", "task/T9")
+    _git(repo, "mv", "base.txt", "owned.txt")
+    _git(repo, "commit", "-q", "-m", "rename")
+    dag = {"tasks": {"T9": _task(["owned.txt"])}}
+    errors = dev_gate.check_owned_paths("T9", dag, repo, "main")
+    assert any("base.txt" in e for e in errors)
+
+
+def test_blocker4_verify_rereads_review_frontmatter(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    dag = _write_dag(repo, {"T9": _task(["code.py"])})
+    _git(repo, "checkout", "-q", "-b", "task/T9")
+    (repo / "code.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "impl")
+    review = repo / "reviews" / "T9_review.md"
+    _make_review(review, "T9", "anthropic", "openai")
+    out = repo / "reviews" / "T9.attest.json"
+    review_attest.create_attestation("T9", "anthropic", "openai", review, out, repo)
+    # Flip the review to FAIL, then forge the stored digest in the JSON.
+    review.write_text(
+        review.read_text(encoding="utf-8")
+        .replace("verdict: PASS", "verdict: FAIL")
+        .replace("blocker_count: 0", "blocker_count: 1"),
+        encoding="utf-8",
+    )
+    data = json.loads(out.read_text(encoding="utf-8"))
+    data["review_sha256"] = hashlib.sha256(review.read_bytes()).hexdigest()
+    out.write_text(json.dumps(data), encoding="utf-8")
+    ok, errors = review_attest.verify_attestation("T9", out, repo, dag)
+    assert not ok
+    assert any("not PASS" in e for e in errors)
+
+
+def test_blocker4_verify_rejects_identity_mismatch_and_bool_blockers(tmp_path: Path) -> None:
+    fm = {
+        "task_id": "T9",
+        "implementer_family": "anthropic",
+        "reviewer_family": "openai",
+        "verdict": "PASS",
+        "blocker_count": False,
+    }
+    with pytest.raises(ValueError):
+        review_attest.validate_review_frontmatter(fm, "T9", "anthropic", "openai")
+    fm["blocker_count"] = 0
+    review_attest.validate_review_frontmatter(fm, "T9", "anthropic", "openai")
+    with pytest.raises(ValueError):
+        review_attest.validate_review_frontmatter(fm, "T9", "anthropic", "google")
+
+
+def test_major1_shared_spec_and_invalid_family_rejected(tmp_path: Path) -> None:
+    tasks = {"A": _task(["a.py"]), "B": _task(["b.py"], depends_on=["A"])}
+    tasks["B"]["reviewer_candidates"][0].pop("family")
+    result = validate_dag.validate_dag(_write_dag(tmp_path, tasks), tmp_path)  # same spec_file
+    assert any("already used" in e for e in result.errors)
+    assert any("invalid family" in e for e in result.errors)
+
+
+def test_major2_path_normalization_and_escape() -> None:
+    assert validate_dag.paths_overlap("Core/", "core/a.py")
+    assert validate_dag.paths_overlap("core/a.py", "core/./a.py")
+    assert validate_dag.paths_overlap("core\\a.py", "CORE/A.PY")
+    assert not validate_dag.paths_overlap("core/a.py", "core/b.py")
+    for bad in ("../x", "core/../../x", "/abs/x", "C:/x"):
+        with pytest.raises(ValueError):
+            validate_dag.normalize_repo_path(bad)
+
+
+def test_major2_ownership_gate_is_case_insensitive(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    _git(repo, "checkout", "-q", "-b", "task/T9")
+    (repo / "Core").mkdir()
+    (repo / "Core" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    dag = {"tasks": {"T9": _task(["core/"])}}
+    assert dev_gate.check_owned_paths("T9", dag, repo, "main") == []
+
+
+def _pin_dag(path: Path, commit: str, branch: str = "main") -> dict:
+    return {
+        "metadata": {
+            "external_pins": {"ext": {"path": str(path), "branch": branch, "commit": commit}}
+        }
+    }
+
+
+def test_major3_external_repo_branch_head_and_dirty(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "ext")
+    head = _git(repo, "rev-parse", "HEAD").strip()
+    dag = _pin_dag(repo, head[:7])
+    assert dev_gate.check_external_repos_clean(dag) == []
+    # Wrong checked-out branch while local main still matches the pin.
+    _git(repo, "checkout", "-q", "-b", "other")
+    assert any("branch" in e for e in dev_gate.check_external_repos_clean(dag))
+    _git(repo, "checkout", "-q", "main")
+    # Wrong commit.
+    assert any(
+        "pinned commit" in e for e in dev_gate.check_external_repos_clean(_pin_dag(repo, "deadbee"))
+    )
+    # Dirty tree fails by default, passes against a pre-run snapshot, fails again on new dirt.
+    (repo / "dirty.txt").write_text("x", encoding="utf-8")
+    assert any("new changes" in e for e in dev_gate.check_external_repos_clean(dag))
+    snap = dev_gate.external_snapshot(dag)
+    assert dev_gate.check_external_repos_clean(dag, snapshot=snap) == []
+    (repo / "more.txt").write_text("y", encoding="utf-8")
+    assert dev_gate.check_external_repos_clean(dag, snapshot=snap)
+    # Missing repo fails unless explicitly allowed.
+    missing = _pin_dag(tmp_path / "nope", "abc")
+    assert dev_gate.check_external_repos_clean(missing)
+    assert dev_gate.check_external_repos_clean(missing, allow_missing=True) == []
+
+
+def test_major4_phase_selection_and_docker_marker_injection() -> None:
+    dag = validate_dag.load_dag(REPO_ROOT / "plans" / "TASK_DAG.yaml")
+    _, errors = dev_gate.select_phase_tasks(dag, "P9")
+    assert errors
+    p0, _ = dev_gate.select_phase_tasks(dag, "P0")
+    p1a, _ = dev_gate.select_phase_tasks(dag, "P1A")
+    assert set(p0) < set(p1a) and "T2_01" not in p1a
+    cmds, _ = dev_gate.build_test_commands(dag, ["T0_01"], skip_docker=True)
+    pytest_cmds = [c for c in cmds if "pytest" in c]
+    assert pytest_cmds and all("-m" in c and "not docker" in c for c in pytest_cmds)
+    cmds, _ = dev_gate.build_test_commands(dag, ["T0_01"], skip_docker=False)
+    assert all("not docker" not in c for c in cmds)
+    docker_tasks = [t for t, s in dag["tasks"].items() if s.get("requires_docker")]
+    assert docker_tasks
+    assert dev_gate.build_test_commands(dag, docker_tasks[:1], skip_docker=False)[1]
+    assert not dev_gate.build_test_commands(dag, ["T0_01"], skip_docker=False)[1]
+
+
+def test_major5_changed_python_files_join_static_checks(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    _git(repo, "checkout", "-q", "-b", "task/T9")
+    (repo / "knowledge").mkdir()
+    (repo / "knowledge" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_x.py").write_text("", encoding="utf-8")
+    lint, types = dev_gate._static_targets(repo, "main")
+    assert "knowledge/__init__.py" in lint and "knowledge/__init__.py" in types
+    assert "tests" in lint and not any(t.startswith("tests") for t in types)

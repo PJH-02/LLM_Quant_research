@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import posixpath
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,7 +12,14 @@ from typing import Any
 
 import yaml
 
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from tools.review_attest import VALID_FAMILIES
+
 _GLOB_CHARS = "*?["
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 @dataclass(frozen=True)
@@ -49,21 +58,28 @@ def is_ancestor(ancestors_map: dict[str, set[str]], a: str, b: str) -> bool:
     return a in ancestors_map.get(b, set())
 
 
-def _normalize(path: str) -> str:
-    p = path.replace("\\", "/")
-    while p.startswith("./"):
-        p = p[2:]
-    # A glob owns everything below its non-glob directory prefix.
+def normalize_repo_path(path: str) -> str:
+    """Canonical repo-relative form: POSIX separators, no ``.``/``..``, lower-cased.
+
+    Lower-casing mirrors the case-insensitive Windows host. Absolute paths and paths
+    escaping the repository raise ``ValueError``. A glob keeps only its directory prefix.
+    """
+    p = path.strip().replace("\\", "/")
+    if p.startswith("/") or _DRIVE_RE.match(p):
+        raise ValueError(f"absolute path not allowed: {path!r}")
     for i, ch in enumerate(p):
         if ch in _GLOB_CHARS:
             p = p[:i].rsplit("/", 1)[0] if "/" in p[:i] else ""
             break
-    return p.rstrip("/")
+    norm = posixpath.normpath(p) if p else "."
+    if norm == ".." or norm.startswith("../"):
+        raise ValueError(f"path escapes repository root: {path!r}")
+    return "" if norm == "." else norm.lower()
 
 
 def paths_overlap(path_a: str, path_b: str) -> bool:
-    """True when the paths are equal or one is a directory prefix of the other."""
-    a, b = _normalize(path_a), _normalize(path_b)
+    """True when the normalized paths are equal or one is a directory prefix of the other."""
+    a, b = normalize_repo_path(path_a), normalize_repo_path(path_b)
     if a == "" or b == "":
         return True  # the repo root (or a root-level glob) overlaps everything
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
@@ -98,11 +114,17 @@ def validate_dag(dag_path: Path, repo_root: Path) -> DagValidationResult:
 
     # 1. spec files exist, and every plans/tasks/T*.md is registered.
     registered: set[str] = set()
+    spec_owner: dict[str, str] = {}
     for tid, spec in tasks.items():
         spec_file = spec.get("spec_file")
         if not spec_file:
             errors.append(f"{tid}: missing spec_file")
             continue
+        key = str(spec_file).replace("\\", "/").lower()
+        if key in spec_owner:
+            errors.append(f"{tid}: spec_file {spec_file} already used by {spec_owner[key]}")
+        else:
+            spec_owner[key] = tid
         registered.add(str(spec_file).replace("\\", "/"))
         if not (repo_root / spec_file).is_file():
             errors.append(f"{tid}: spec_file not found: {spec_file}")
@@ -113,7 +135,7 @@ def validate_dag(dag_path: Path, repo_root: Path) -> DagValidationResult:
     if tasks_dir.is_dir():
         for md in sorted(tasks_dir.glob("T*.md")):
             rel = md.relative_to(repo_root).as_posix()
-            if rel not in registered:
+            if rel not in registered and rel.lower() not in spec_owner:
                 errors.append(f"unregistered task spec: {rel}")
 
     # 2. cycles.
@@ -121,28 +143,46 @@ def validate_dag(dag_path: Path, repo_root: Path) -> DagValidationResult:
     if cyclic:
         errors.append(f"cycle detected among tasks: {', '.join(cyclic)}")
 
-    # 3. parallel tasks must own disjoint paths.
+    # 3. parallel tasks must own disjoint paths (normalized, repo-confined).
     anc = _ancestors_map(tasks)
+    owned: dict[str, list[str]] = {}
+    for tid, spec in tasks.items():
+        owned[tid] = []
+        for raw in spec.get("owned_paths") or []:
+            try:
+                normalize_repo_path(str(raw))
+            except ValueError as exc:
+                errors.append(f"{tid}: invalid owned_path: {exc}")
+            else:
+                owned[tid].append(str(raw))
     ids = sorted(tasks)
     for i, a in enumerate(ids):
         for b in ids[i + 1 :]:
             if is_ancestor(anc, a, b) or is_ancestor(anc, b, a):
                 continue
-            for pa in tasks[a].get("owned_paths") or []:
-                for pb in tasks[b].get("owned_paths") or []:
+            for pa in owned[a]:
+                for pb in owned[b]:
                     if paths_overlap(pa, pb):
                         errors.append(
                             f"owned_paths overlap between parallel {a} and {b}: {pa} / {pb}"
                         )
 
-    # 4. reviewers come from a different family than the implementer.
+    # 4. families are valid, and reviewers differ from the implementer.
     for tid, spec in tasks.items():
         fam = (spec.get("primary_agent") or {}).get("family")
+        if fam not in VALID_FAMILIES:
+            errors.append(f"{tid}: invalid primary_agent.family {fam!r}")
+        fallback = spec.get("fallback_agent")
+        if fallback is not None and fallback.get("family") not in VALID_FAMILIES:
+            errors.append(f"{tid}: invalid fallback_agent.family {fallback.get('family')!r}")
         cands = spec.get("reviewer_candidates") or []
         if not cands:
             errors.append(f"{tid}: no reviewer_candidates")
         for cand in cands:
-            if cand.get("family") == fam:
+            cfam = cand.get("family")
+            if cfam not in VALID_FAMILIES:
+                errors.append(f"{tid}: reviewer {cand.get('agent')} has invalid family {cfam!r}")
+            elif cfam == fam:
                 errors.append(f"{tid}: reviewer candidate {cand.get('agent')} shares family {fam}")
 
     return DagValidationResult(not errors, len(tasks), errors)

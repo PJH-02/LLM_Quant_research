@@ -121,6 +121,24 @@ def _check_families(implementer: str, reviewer: str) -> None:
         )
 
 
+def validate_review_frontmatter(
+    fm: dict[str, Any], task_id: str, implementer_family: str, reviewer_family: str
+) -> None:
+    """Shared by creation and verification; raises ``ValueError`` on any violation."""
+    _check_families(implementer_family, reviewer_family)
+    if fm.get("task_id") != task_id:
+        raise ValueError(f"review task_id {fm.get('task_id')!r} != {task_id!r}")
+    if fm.get("implementer_family") != implementer_family:
+        raise ValueError("review implementer_family does not match attested implementer_family")
+    if fm.get("reviewer_family") != reviewer_family:
+        raise ValueError("review reviewer_family does not match attested reviewer_family")
+    if fm.get("verdict") != "PASS":
+        raise ValueError(f"review verdict is {fm.get('verdict')!r}, not PASS")
+    blockers = fm.get("blocker_count")
+    if not isinstance(blockers, int) or isinstance(blockers, bool) or blockers != 0:
+        raise ValueError(f"blocker_count must be integer 0, got {blockers!r}")
+
+
 def create_attestation(
     task_id: str,
     implementer_family: str,
@@ -130,19 +148,8 @@ def create_attestation(
     repo_root: Path,
     base_ref: str = "main",
 ) -> AttestationPayload:
-    _check_families(implementer_family, reviewer_family)
     fm = parse_review_frontmatter(review_file)
-    if fm.get("task_id") != task_id:
-        raise ValueError(f"review task_id {fm.get('task_id')!r} != {task_id!r}")
-    if fm.get("implementer_family") != implementer_family:
-        raise ValueError("review implementer_family does not match --implementer-family")
-    if fm.get("reviewer_family") != reviewer_family:
-        raise ValueError("review reviewer_family does not match --reviewer-family")
-    if fm.get("verdict") != "PASS":
-        raise ValueError(f"review verdict is {fm.get('verdict')!r}, not PASS")
-    blockers = fm.get("blocker_count")
-    if not isinstance(blockers, int) or isinstance(blockers, bool) or blockers != 0:
-        raise ValueError(f"blocker_count must be 0, got {blockers!r}")
+    validate_review_frontmatter(fm, task_id, implementer_family, reviewer_family)
     payload = AttestationPayload(
         task_id=task_id,
         implementer_family=implementer_family,
@@ -184,6 +191,19 @@ def verify_attestation(
         errors.append(str(exc))
     if data.get("verdict") != "PASS" or data.get("blocker_count") != 0:
         errors.append("attestation verdict is not PASS with blocker_count == 0")
+    if isinstance(data.get("blocker_count"), bool):
+        errors.append("attestation blocker_count must be an integer")
+
+    review_file = repo_root / "reviews" / f"{task_id}_review.md"
+    if review_file.is_file():
+        try:
+            fm = parse_review_frontmatter(review_file)
+            validate_review_frontmatter(fm, task_id, impl, rev)
+            for key in ("reviewer_agent", "reviewer_model"):
+                if str(fm.get(key, "")) != str(data.get(key)):
+                    errors.append(f"{key} differs between review and attestation")
+        except ValueError as exc:
+            errors.append(f"review file invalid: {exc}")
 
     try:
         tasks = yaml.safe_load(dag_path.read_text(encoding="utf-8"))["tasks"]
@@ -197,7 +217,6 @@ def verify_attestation(
     except (OSError, KeyError, TypeError, yaml.YAMLError) as exc:
         errors.append(f"cannot cross-check DAG for {task_id}: {exc!r}")
 
-    review_file = repo_root / "reviews" / f"{task_id}_review.md"
     if not review_file.is_file():
         errors.append(f"review file missing: {review_file}")
     elif _sha256_file(review_file) != data.get("review_sha256"):
