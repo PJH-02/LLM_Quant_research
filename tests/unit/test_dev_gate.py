@@ -419,3 +419,365 @@ def test_major5_changed_python_files_join_static_checks(tmp_path: Path) -> None:
     lint, types = dev_gate._static_targets(repo, "main")
     assert "knowledge/__init__.py" in lint and "knowledge/__init__.py" in types
     assert "tests" in lint and not any(t.startswith("tests") for t in types)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "return getattr(c, 'submit_alpha')()",
+        "return submit_alpha()",
+        "return super().submit_alpha()",
+        "raise RuntimeError(getattr(c, 'submit_alpha')())",
+        "raise getattr(c, 'submit_alpha')()",
+        "message = 'submit_alpha'",
+    ],
+)
+def test_blocking_override_still_audits_executable_code(tmp_path: Path, statement: str) -> None:
+    source = f"def submit_alpha(c):\n    {statement}\n"
+    assert _scan(tmp_path, dev_gate.SUBMIT_BLOCK_FILE, source)
+
+
+def test_blocking_override_allows_docstring_and_exception_message(tmp_path: Path) -> None:
+    source = (
+        "def submit_alpha(c):\n"
+        "    '''submit_alpha is blocked.'''\n"
+        "    raise RuntimeError('submit_alpha is blocked')\n"
+    )
+    assert _scan(tmp_path, dev_gate.SUBMIT_BLOCK_FILE, source) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import importlib\nimportlib.import_module('GenomicWQB.server.app')",
+        "from importlib import import_module as load\nload('GenomicWQB.server.worker')",
+        "import importlib as il\nil.import_module('GenomicWQB.server.submit_push.api')",
+        "def f():\n    target = 'GenomicWQB.server.superalpha'\n    __import__(target)",
+        (
+            "from importlib import import_module as load\n"
+            "def f():\n    target = 'GenomicWQB.server.worker'\n    load(name=target)"
+        ),
+    ],
+)
+def test_dynamic_forbidden_imports(tmp_path: Path, source: str) -> None:
+    assert any("forbidden WQB import" in e for e in _scan(tmp_path, "core/dynamic.py", source))
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "f'/alphas/{ident}/submit'",
+        "'/alphas/{}/submit'.format(ident)",
+        "'/alphas/%s/submit' % ident",
+        "'/alphas/' + ident + '/submit'",
+        "'https://example.test/alphas/123/submit'",
+    ],
+)
+def test_submission_url_expressions(tmp_path: Path, expr: str) -> None:
+    assert any(
+        "submission URL" in e for e in _scan(tmp_path, "core/urls.py", f"session.post({expr})")
+    )
+
+
+def test_gate_audits_changed_python_across_repo(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    _git(repo, "checkout", "-q", "-b", "task/T9")
+    for directory in ("knowledge", "scripts", "skills", "tests", "tools"):
+        sub = repo / directory
+        sub.mkdir()
+        name = "dev_gate.py" if directory == "tools" else "plugin.py"
+        (sub / name).write_text("from GenomicWQB.server import worker\n", encoding="utf-8")
+    _git(repo, "add", "knowledge")
+    _git(repo, "commit", "-q", "-m", "plugin")
+    _git(repo, "add", "skills")
+    findings = "\n".join(dev_gate.scan_forbidden_ast(repo))
+    for path in (
+        "knowledge/plugin.py",
+        "scripts/plugin.py",
+        "skills/plugin.py",
+        "tools/dev_gate.py",
+    ):
+        assert path in findings
+    assert "tests/plugin.py" not in findings
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import os\nos.environ['alpha_unseal'] = '1'",
+        "import os\nos.environb.__setitem__(b'alpha_unseal', b'1')",
+        "from os import environ as env\nkey = 'alpha_unseal'\nenv.setdefault(key, '1')",
+        "import os as operating\noperating.environ.update(alpha_unseal='1')",
+        "import os\npayload = dict(alpha_unseal='1')\nos.environ.update(payload)",
+        "import os\ndata = [(b'alpha_unseal', b'1')]\nos.environb.update(dict(data))",
+        "import os\nkey, value = ('alpha_unseal', '1')\nos.putenv(key, value)",
+        "import os\npayload = {'ALPHA_UNSEAL': '1'}\nos.environ.update(payload)",
+        "from os import environb as env\npairs = [(b'alpha_unseal', b'1')]\nenv.update(pairs)",
+        "import os\npayload = {'alpha_unseal': '1'}\nos.environ.update(**payload)",
+        "from os import environ as env\npayload = {'alpha_unseal': '1'}\nenv |= payload",
+        "from os import putenv as put\nkey = b'alpha_unseal'\nput(key, b'1')",
+        "import os\nos.putenv('alpha_unseal', '1')",
+        "from os import putenv\nputenv('alpha_unseal', '1')",
+    ],
+)
+def test_windows_environment_write_variants(tmp_path: Path, source: str) -> None:
+    assert any("ALPHA_UNSEAL" in e for e in _scan(tmp_path, "core/env.py", source))
+
+
+def test_audit_ignores_unrelated_receivers_values_and_prose(tmp_path: Path) -> None:
+    source = (
+        "import os\n"
+        "metadata.update({'note': 'ALPHA_UNSEAL'})\n"
+        "metadata['ALPHA_UNSEAL'] = '1'\n"
+        "other.environ.update(ALPHA_UNSEAL='1')\n"
+        "os.environ.update({'note': 'ALPHA_UNSEAL'})\n"
+        "os.environ.update([('note', 'ALPHA_UNSEAL')])\n"
+        "note = 'This sentence mentions history and archive_v4_1/foo.md.'\n"
+        "label = 'history'\n"
+        "def f(os):\n    os.environ['ALPHA_UNSEAL'] = '1'\n"
+    )
+    assert _scan(tmp_path, "core/ordinary.py", source) == []
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "Path('HISTORY') / 'example.md'",
+        "PurePath('history', 'example.md')",
+        "os.path.join('ARCHIVE_V4_1', 'example.md')",
+        "Path('archive_v4_1') / 'example.md'",
+        "Path('folder with space', 'history', 'example.md')",
+        "root / 'history' / 'example.md'",
+        "'somewhere/HISTORY/example.md'",
+        "'HISTORY\\\\example.md'",
+    ],
+)
+def test_archive_path_components(tmp_path: Path, expr: str) -> None:
+    source = f"from pathlib import Path, PurePath\nimport os\npath = {expr}"
+    assert any("archive path" in e for e in _scan(tmp_path, "core/paths.py", source))
+
+
+@pytest.mark.parametrize("kind", ["untracked", "staged rename", "committed rename"])
+def test_owned_paths_preserve_whitespace_in_git_filenames(tmp_path: Path, kind: str) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    (repo / " owned.txt").write_text("contents\n", encoding="utf-8")
+    if kind != "untracked":
+        _git(repo, "add", "--", " owned.txt")
+        _git(repo, "commit", "-q", "-m", "add path with leading space")
+        _git(repo, "checkout", "-q", "-b", "task/T9")
+        _git(repo, "mv", "--", " owned.txt", "new.txt")
+        if kind == "committed rename":
+            _git(repo, "commit", "-q", "-m", "rename")
+    dag = {"tasks": {"T9": _task(["owned.txt", "new.txt"])}}
+    errors = dev_gate.check_owned_paths("T9", dag, repo, "main")
+    assert len(errors) == 1 and errors[0].endswith(":  owned.txt")
+    assert validate_dag.normalize_repo_path(" owned.txt ") == " owned.txt "
+
+
+def test_dag_spec_paths_are_canonical_and_confined(tmp_path: Path) -> None:
+    a, b = _task(["a.py"]), _task(["b.py"])
+    a["spec_file"] = "plans/tasks/T1.md"
+    b["spec_file"] = "plans/tasks/./T1.md"
+    dag = _write_dag(tmp_path, {"A": a, "B": b})
+    result = validate_dag.validate_dag(dag, tmp_path)
+    assert len(result.errors) == 1 and "already used" in result.errors[0]
+    a["spec_file"] = r"plans\tasks\sub\..\T1.md"
+    dag.write_text(yaml.safe_dump({"tasks": {"A": a}}), encoding="utf-8")
+    assert validate_dag.validate_dag(dag, tmp_path).ok
+    a["spec_file"] = "../T1.md"
+    dag.write_text(yaml.safe_dump({"tasks": {"A": a}}), encoding="utf-8")
+    errors = validate_dag.validate_dag(dag, tmp_path).errors
+    assert any("escapes repository root" in e for e in errors)
+    assert any("unregistered task spec" in e for e in errors)
+
+
+def _reviewed_change(
+    tmp_path: Path, impl: str = "anthropic", rev: str = "openai"
+) -> tuple[Path, Path, Path, Path]:
+    repo = _init_repo(tmp_path / "repo")
+    dag = _write_dag(repo, {"T9": _task(["code.py"])})
+    _git(repo, "checkout", "-q", "-b", "task/T9")
+    (repo / "code.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "implementation")
+    review = repo / "reviews" / "T9_review.md"
+    _make_review(review, "T9", impl, rev)
+    out = repo / "reviews" / "T9.attest.json"
+    review_attest.create_attestation("T9", impl, rev, review, out, repo)
+    return repo, dag, review, out
+
+
+def test_attestation_locks_index_and_worktree_even_with_refreshed_hash(tmp_path: Path) -> None:
+    repo, dag, _, out = _reviewed_change(tmp_path)
+    _git(repo, "add", "--", "reviews")
+    _git(repo, "commit", "-q", "-m", "review only")
+    ok, errors = review_attest.verify_attestation("T9", out, repo, dag)
+    assert ok, errors
+    before = review_attest.compute_worktree_diff_sha256(repo)
+    code = repo / "code.py"
+    code.write_text("x = 2\n", encoding="utf-8")
+    _git(repo, "add", "--", "code.py")
+    code.write_text("x = 1\n", encoding="utf-8")
+    assert _git(repo, "status", "--porcelain").startswith("MM code.py")
+    assert _git(repo, "show", ":code.py") == "x = 2\n"
+    after = review_attest.compute_worktree_diff_sha256(repo)
+    assert before != after
+    data = json.loads(out.read_text(encoding="utf-8"))
+    data["diff_sha256"] = after
+    out.write_text(json.dumps(data), encoding="utf-8")
+    ok, errors = review_attest.verify_attestation("T9", out, repo, dag)
+    assert not ok and any("index or worktree" in e for e in errors)
+
+
+def test_attestation_rejects_forged_digest_for_old_implementation_head(tmp_path: Path) -> None:
+    repo, dag, _, out = _reviewed_change(tmp_path)
+    (repo / "code.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo, "add", "--", "code.py")
+    _git(repo, "commit", "-q", "-m", "unreviewed implementation")
+    data = json.loads(out.read_text(encoding="utf-8"))
+    data["diff_sha256"] = review_attest.compute_worktree_diff_sha256(repo)
+    out.write_text(json.dumps(data), encoding="utf-8")
+    ok, errors = review_attest.verify_attestation("T9", out, repo, dag)
+    assert not ok
+    assert any("attested implementation tree" in e for e in errors)
+    assert any("diff_sha256 mismatch at attested" in e for e in errors)
+
+
+@pytest.mark.parametrize("kind", ["unstaged", "staged", "untracked"])
+def test_attestation_requires_clean_implementation_with_matching_digest(
+    tmp_path: Path, kind: str
+) -> None:
+    repo, dag, review, out = _reviewed_change(tmp_path)
+    name = "new.py" if kind == "untracked" else "code.py"
+    (repo / name).write_text("x = 2\n", encoding="utf-8")
+    if kind == "staged":
+        _git(repo, "add", "--", name)
+    review_attest.create_attestation("T9", "anthropic", "openai", review, out, repo)
+    ok, errors = review_attest.verify_attestation("T9", out, repo, dag)
+    assert not ok and any("index or worktree" in e for e in errors)
+
+
+def test_attestation_requires_a_commit_sha(tmp_path: Path) -> None:
+    repo, dag, _, out = _reviewed_change(tmp_path)
+    data = json.loads(out.read_text(encoding="utf-8"))
+    data["git_head_sha"] = "HEAD"
+    out.write_text(json.dumps(data), encoding="utf-8")
+    assert not review_attest.verify_attestation("T9", out, repo, dag)[0]
+
+
+def test_clean_attestation_keeps_original_digest_format(tmp_path: Path) -> None:
+    repo, dag, _, out = _reviewed_change(tmp_path)
+    committed = review_attest.git_bytes(
+        repo, "diff", "--binary", "main..HEAD", "--", ".", ":(exclude)reviews"
+    ).stdout
+    expected = hashlib.sha256(b"COMMITTED\0" + committed + b"PENDING\0").hexdigest()
+    assert json.loads(out.read_text(encoding="utf-8"))["diff_sha256"] == expected
+    assert review_attest.verify_attestation("T9", out, repo, dag)[0]
+
+
+def test_review_frontmatter_rejects_duplicate_keys_on_create_and_verify(tmp_path: Path) -> None:
+    repo, dag, review, out = _reviewed_change(tmp_path)
+    text = review.read_text(encoding="utf-8").replace(
+        "verdict: PASS", "verdict: FAIL\nverdict: PASS"
+    )
+    review.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate"):
+        review_attest.create_attestation("T9", "anthropic", "openai", review, out, repo)
+    data = json.loads(out.read_text(encoding="utf-8"))
+    data["review_sha256"] = hashlib.sha256(review.read_bytes()).hexdigest()
+    out.write_text(json.dumps(data), encoding="utf-8")
+    ok, errors = review_attest.verify_attestation("T9", out, repo, dag)
+    assert not ok and any("duplicate" in e for e in errors)
+
+
+@pytest.mark.parametrize(
+    ("impl", "rev", "matrix_family", "expected"),
+    [
+        ("openai", "google", "google", True),
+        ("openai", "google", None, True),
+        ("openai", "google", "anthropic", False),
+        ("google", "anthropic", "anthropic", True),
+        ("anthropic", "google", "google", False),
+        ("anthropic", "openai", "google", False),
+        ("anthropic", "openai", "openai", True),
+    ],
+)
+def test_attestation_applies_actual_implementer_family_policy(
+    tmp_path: Path, impl: str, rev: str, matrix_family: str | None, expected: bool
+) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    spec = _task(["code.py"])
+    spec["fallback_agent"] = {"family": "google"}
+    dag = _write_dag(repo, {"T9": spec})
+    data = yaml.safe_load(dag.read_text(encoding="utf-8"))
+    data["review_matrix"] = {} if matrix_family is None else {impl: [{"family": matrix_family}]}
+    dag.write_text(yaml.safe_dump(data), encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "task policy")
+    review = repo / "reviews" / "T9_review.md"
+    _make_review(review, "T9", impl, rev)
+    out = repo / "reviews" / "T9.attest.json"
+    review_attest.create_attestation("T9", impl, rev, review, out, repo)
+    ok, errors = review_attest.verify_attestation("T9", out, repo, dag)
+    assert ok is expected, errors
+
+
+@pytest.mark.parametrize("change", ["tracked", "index", "untracked edit", "untracked add"])
+def test_external_snapshot_detects_content_changes(tmp_path: Path, change: str) -> None:
+    repo = _init_repo(tmp_path / "external")
+    dag = _pin_dag(repo, _git(repo, "rev-parse", "HEAD").strip())
+    folder = repo / "untracked"
+    folder.mkdir()
+    tracked = repo / "base.txt"
+    tracked.write_text("first\n", encoding="utf-8")
+    if change == "index":
+        _git(repo, "add", "--", "base.txt")
+    (folder / "x").write_text("first\n", encoding="utf-8")
+    snap = dev_gate.external_snapshot(dag)
+    assert dev_gate.check_external_repos_clean(dag, snapshot=snap) == []
+    target = {"tracked": tracked, "index": tracked, "untracked edit": folder / "x"}.get(
+        change, folder / "y"
+    )
+    target.write_text("second\n", encoding="utf-8")
+    if change == "index":
+        _git(repo, "add", "--", "base.txt")
+    assert any("new changes" in e for e in dev_gate.check_external_repos_clean(dag, snapshot=snap))
+
+
+@pytest.mark.parametrize("kind", ["status", "rev-parse"])
+def test_external_snapshot_fails_closed_for_git_errors(tmp_path: Path, kind: str) -> None:
+    repo = tmp_path / "external"
+    repo.mkdir()
+    if kind == "rev-parse":
+        _git(repo, "init", "-q", "-b", "main")
+        assert _git(repo, "status", "--porcelain") == ""
+    dag = _pin_dag(repo, "abc")
+    with pytest.raises(RuntimeError, match=f"git .*{kind}.* failed"):
+        dev_gate.external_snapshot(dag)
+    assert any(kind in e for e in dev_gate.check_external_repos_clean(dag))
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("uv run pytest -m docker", ["uv", "run", "pytest", "-m", "(docker) and not docker"]),
+        (
+            "uv run pytest -q -m'slow or docker' tests",
+            ["uv", "run", "pytest", "-q", "-m", "(slow or docker) and not docker", "tests"],
+        ),
+        (
+            "uv run python -m pytest tests",
+            ["uv", "run", "python", "-m", "pytest", "tests", "-m", "not docker"],
+        ),
+        (
+            "python -m pytest -m docker tests",
+            ["python", "-m", "pytest", "-m", "(docker) and not docker", "tests"],
+        ),
+        ("python tools.py pytest", ["python", "tools.py", "pytest"]),
+        ("pytest -m=docker", ["pytest", "-m", "(docker) and not docker"]),
+        ("pytest -- tests", ["pytest", "-m", "not docker", "--", "tests"]),
+    ],
+)
+def test_skip_docker_rewrites_pytest_arguments_only(command: str, expected: list[str]) -> None:
+    dag = {"tasks": {"T9": {"acceptance_cmd": command}}}
+    assert dev_gate.build_test_commands(dag, ["T9"], skip_docker=True)[0] == [expected]

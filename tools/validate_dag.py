@@ -62,15 +62,11 @@ def normalize_repo_path(path: str) -> str:
     """Canonical repo-relative form: POSIX separators, no ``.``/``..``, lower-cased.
 
     Lower-casing mirrors the case-insensitive Windows host. Absolute paths and paths
-    escaping the repository raise ``ValueError``. A glob keeps only its directory prefix.
+    escaping the repository raise ``ValueError``. Filename whitespace is significant.
     """
-    p = path.strip().replace("\\", "/")
-    if p.startswith("/") or _DRIVE_RE.match(p):
+    p = path.replace("\\", "/")
+    if p.startswith("/") or any(_DRIVE_RE.match(part) for part in p.split("/")):
         raise ValueError(f"absolute path not allowed: {path!r}")
-    for i, ch in enumerate(p):
-        if ch in _GLOB_CHARS:
-            p = p[:i].rsplit("/", 1)[0] if "/" in p[:i] else ""
-            break
     norm = posixpath.normpath(p) if p else "."
     if norm == ".." or norm.startswith("../"):
         raise ValueError(f"path escapes repository root: {path!r}")
@@ -79,7 +75,15 @@ def normalize_repo_path(path: str) -> str:
 
 def paths_overlap(path_a: str, path_b: str) -> bool:
     """True when the normalized paths are equal or one is a directory prefix of the other."""
-    a, b = normalize_repo_path(path_a), normalize_repo_path(path_b)
+
+    def glob_prefix(path: str) -> str:
+        norm = normalize_repo_path(path)
+        for i, ch in enumerate(norm):
+            if ch in _GLOB_CHARS:
+                return norm[:i].rpartition("/")[0]
+        return norm
+
+    a, b = glob_prefix(path_a), glob_prefix(path_b)
     if a == "" or b == "":
         return True  # the repo root (or a root-level glob) overlaps everything
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
@@ -113,20 +117,25 @@ def validate_dag(dag_path: Path, repo_root: Path) -> DagValidationResult:
     tasks: dict[str, Any] = dag["tasks"]
 
     # 1. spec files exist, and every plans/tasks/T*.md is registered.
-    registered: set[str] = set()
     spec_owner: dict[str, str] = {}
     for tid, spec in tasks.items():
         spec_file = spec.get("spec_file")
-        if not spec_file:
+        if not isinstance(spec_file, str) or not spec_file:
             errors.append(f"{tid}: missing spec_file")
             continue
-        key = str(spec_file).replace("\\", "/").lower()
+        try:
+            key = normalize_repo_path(spec_file)
+            location = repo_root / posixpath.normpath(spec_file.replace("\\", "/"))
+            if not location.resolve().is_relative_to(repo_root.resolve()):
+                raise ValueError(f"path escapes repository root: {spec_file!r}")
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors.append(f"{tid}: invalid spec_file: {exc}")
+            continue
         if key in spec_owner:
             errors.append(f"{tid}: spec_file {spec_file} already used by {spec_owner[key]}")
         else:
             spec_owner[key] = tid
-        registered.add(str(spec_file).replace("\\", "/"))
-        if not (repo_root / spec_file).is_file():
+        if not location.is_file():
             errors.append(f"{tid}: spec_file not found: {spec_file}")
         for dep in spec.get("depends_on") or []:
             if dep not in tasks:
@@ -135,7 +144,7 @@ def validate_dag(dag_path: Path, repo_root: Path) -> DagValidationResult:
     if tasks_dir.is_dir():
         for md in sorted(tasks_dir.glob("T*.md")):
             rel = md.relative_to(repo_root).as_posix()
-            if rel not in registered and rel.lower() not in spec_owner:
+            if normalize_repo_path(rel) not in spec_owner:
                 errors.append(f"unregistered task spec: {rel}")
 
     # 2. cycles.

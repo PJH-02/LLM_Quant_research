@@ -6,8 +6,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -48,7 +50,7 @@ def git_bytes(
     )
     if check and proc.returncode != 0:
         msg = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"git {' '.join(args)} failed: {msg}")
+        raise RuntimeError(f"git {' '.join(args)} failed (exit {proc.returncode}): {msg}")
     return proc
 
 
@@ -56,18 +58,63 @@ def git_text(repo_root: Path, *args: str, check: bool = True) -> str:
     return git_bytes(repo_root, *args, check=check).stdout.decode("utf-8", errors="replace")
 
 
-def resolve_base(repo_root: Path, base_ref: str) -> str:
-    """Merge-base of ``base_ref`` and HEAD; falls back to ``base_ref`` then the empty tree."""
+def resolve_base(repo_root: Path, base_ref: str, head: str = "HEAD") -> str:
+    """Resolve the merge base for the given commit, with an empty tree for a missing base."""
     if git_bytes(repo_root, "rev-parse", "--verify", "--quiet", base_ref, check=False).returncode:
         return EMPTY_TREE_SHA
-    mb = git_bytes(repo_root, "merge-base", base_ref, "HEAD", check=False)
+    mb = git_bytes(repo_root, "merge-base", base_ref, head, check=False)
     if mb.returncode == 0 and mb.stdout.strip():
         return mb.stdout.decode("utf-8").strip()
     return base_ref
 
 
-def _excluded(path: str, prefixes: tuple[str, ...]) -> bool:
-    return any(path.startswith(p) for p in prefixes)
+def _pathspecs(prefixes: tuple[str, ...]) -> list[str]:
+    return [".", *(f":(exclude,literal){p.rstrip('/')}" for p in prefixes)]
+
+
+def _diff(repo_root: Path, *args: str, paths: list[str]) -> bytes:
+    return git_bytes(
+        repo_root,
+        "diff",
+        "--binary",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        *args,
+        "--",
+        *paths,
+    ).stdout
+
+
+def _diff_sha256(
+    committed: bytes,
+    staged: bytes = b"",
+    unstaged: bytes = b"",
+    untracked: Iterable[tuple[bytes, bytes]] | None = None,
+) -> str:
+    # Preserve existing attestations of clean trees.
+    if not (staged or unstaged or untracked):
+        return hashlib.sha256(b"COMMITTED\0" + committed + b"PENDING\0").hexdigest()
+    h = hashlib.sha256()
+    h.update(b"DIRTY\0")
+    for part in (committed, staged, unstaged):
+        h.update(len(part).to_bytes(8, "big"))
+        h.update(part)
+    for name, content in untracked or ():
+        h.update(len(name).to_bytes(8, "big"))
+        h.update(name)
+        h.update(len(content).to_bytes(8, "big"))
+        h.update(content)
+    return h.hexdigest()
+
+
+def git_file_bytes(path: Path) -> bytes:
+    """Read a symlink as Git sees it, without following its target."""
+    if path.is_symlink():
+        return os.readlink(path).encode("utf-8")
+    if not path.is_file():
+        raise OSError(f"expected a regular file or symlink: {path}")
+    return path.read_bytes()
 
 
 def compute_worktree_diff_sha256(
@@ -75,22 +122,34 @@ def compute_worktree_diff_sha256(
     base_ref: str = "main",
     exclude_prefixes: tuple[str, ...] = ("reviews/",),
 ) -> str:
-    """SHA-256 over committed diff, uncommitted tracked diff and untracked file contents."""
+    """Hash committed, staged, unstaged and untracked changes outside the exclusions."""
     base = resolve_base(repo_root, base_ref)
-    specs = [f":(exclude){p.rstrip('/')}" for p in exclude_prefixes]
-    h = hashlib.sha256()
-    committed = git_bytes(repo_root, "diff", "--binary", f"{base}..HEAD", "--", ".", *specs)
-    h.update(b"COMMITTED\0" + committed.stdout)
-    pending = git_bytes(repo_root, "diff", "--binary", "HEAD", "--", ".", *specs)
-    h.update(b"PENDING\0" + pending.stdout)
-    listing = git_bytes(repo_root, "ls-files", "-z", "--others", "--exclude-standard")
-    names = sorted(n for n in listing.stdout.decode("utf-8").split("\0") if n)
-    for name in names:
-        if _excluded(name, exclude_prefixes):
-            continue
-        h.update(b"UNTRACKED\0" + name.encode("utf-8") + b"\0")
-        h.update((repo_root / name).read_bytes())
-    return h.hexdigest()
+    paths = _pathspecs(exclude_prefixes)
+    committed = _diff(repo_root, f"{base}..HEAD", paths=paths)
+    staged = _diff(repo_root, "--cached", "HEAD", paths=paths)
+    unstaged = _diff(repo_root, paths=paths)
+    listing = git_bytes(repo_root, "ls-files", "-z", "--others", "--exclude-standard", "--", *paths)
+    names = sorted(n for n in listing.stdout.split(b"\0") if n)
+    untracked = (
+        ((n, git_file_bytes(repo_root / n.decode("utf-8"))) for n in names) if names else None
+    )
+    return _diff_sha256(committed, staged, unstaged, untracked)
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        self.flatten_mapping(node)
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                duplicate = key in mapping
+            except TypeError as exc:
+                raise ValueError(f"unhashable YAML frontmatter key: {key!r}") from exc
+            if duplicate:
+                raise ValueError(f"duplicate YAML frontmatter key: {key!r}")
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
 
 
 def parse_review_frontmatter(review_path: Path) -> dict[str, Any]:
@@ -100,7 +159,10 @@ def parse_review_frontmatter(review_path: Path) -> dict[str, Any]:
         raise ValueError(f"{review_path}: missing YAML frontmatter")
     for i in range(1, len(lines)):
         if lines[i].strip() == "---":
-            data = yaml.safe_load("\n".join(lines[1:i]))
+            try:
+                data = yaml.load("\n".join(lines[1:i]), Loader=_UniqueKeyLoader)
+            except yaml.YAMLError as exc:
+                raise ValueError(f"{review_path}: invalid YAML frontmatter: {exc}") from exc
             if not isinstance(data, dict):
                 raise ValueError(f"{review_path}: frontmatter is not a mapping")
             return data
@@ -180,8 +242,10 @@ def verify_attestation(
     errors: list[str] = []
     try:
         data = json.loads(attest_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         return False, [f"cannot read attestation: {exc}"]
+    if not isinstance(data, dict):
+        return False, ["attestation must be a JSON mapping"]
     if data.get("task_id") != task_id:
         errors.append(f"task_id mismatch: {data.get('task_id')!r} != {task_id!r}")
     impl, rev = str(data.get("implementer_family")), str(data.get("reviewer_family"))
@@ -191,7 +255,7 @@ def verify_attestation(
         errors.append(str(exc))
     if data.get("verdict") != "PASS" or data.get("blocker_count") != 0:
         errors.append("attestation verdict is not PASS with blocker_count == 0")
-    if isinstance(data.get("blocker_count"), bool):
+    if type(data.get("blocker_count")) is not int:
         errors.append("attestation blocker_count must be an integer")
 
     review_file = repo_root / "reviews" / f"{task_id}_review.md"
@@ -202,19 +266,22 @@ def verify_attestation(
             for key in ("reviewer_agent", "reviewer_model"):
                 if str(fm.get(key, "")) != str(data.get(key)):
                     errors.append(f"{key} differs between review and attestation")
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             errors.append(f"review file invalid: {exc}")
 
     try:
-        tasks = yaml.safe_load(dag_path.read_text(encoding="utf-8"))["tasks"]
-        spec = tasks[task_id]
-        dag_family = spec["primary_agent"]["family"]
-        if impl != dag_family:
-            errors.append(f"implementer_family {impl} != DAG primary family {dag_family}")
-        allowed = {c["family"] for c in spec.get("reviewer_candidates", [])}
-        if rev not in allowed:
-            errors.append(f"reviewer_family {rev} not in DAG reviewer_candidates {sorted(allowed)}")
-    except (OSError, KeyError, TypeError, yaml.YAMLError) as exc:
+        dag = yaml.safe_load(dag_path.read_text(encoding="utf-8"))
+        spec = dag["tasks"][task_id]
+        matrix = dag.get("review_matrix") or {}
+        if impl in matrix and rev not in {entry["family"] for entry in matrix[impl]}:
+            errors.append(f"reviewer_family {rev} not allowed by DAG review_matrix for {impl}")
+        if impl == spec["primary_agent"]["family"]:
+            allowed = {c["family"] for c in spec.get("reviewer_candidates", [])}
+            if rev not in allowed:
+                errors.append(
+                    f"reviewer_family {rev} not in DAG reviewer_candidates {sorted(allowed)}"
+                )
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
         errors.append(f"cannot cross-check DAG for {task_id}: {exc!r}")
 
     if not review_file.is_file():
@@ -222,15 +289,47 @@ def verify_attestation(
     elif _sha256_file(review_file) != data.get("review_sha256"):
         errors.append("review_sha256 mismatch (review edited after attestation)")
 
+    paths = _pathspecs(("reviews/",))
+    status = git_bytes(
+        repo_root,
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-uall",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--",
+        *paths,
+    ).stdout
+    if status:
+        errors.append("implementation index or worktree has staged, unstaged or untracked changes")
     current = compute_worktree_diff_sha256(repo_root, base_ref)
     if current != data.get("diff_sha256"):
         errors.append("diff_sha256 mismatch: code changed after review; re-review required")
 
     attested_head = str(data.get("git_head_sha", ""))
-    anc = git_bytes(repo_root, "merge-base", "--is-ancestor", attested_head, "HEAD", check=False)
-    if anc.returncode != 0:
-        errors.append("attested git_head_sha is not an ancestor of HEAD")
+    if not _is_ancestor_commit(repo_root, attested_head):
+        errors.append("attested git_head_sha must be a valid commit SHA and ancestor of HEAD")
+    else:
+        if _diff(repo_root, f"{attested_head}..HEAD", paths=paths):
+            errors.append("HEAD differs from the attested implementation tree")
+        base = resolve_base(repo_root, base_ref, attested_head)
+        attested_diff = _diff(repo_root, f"{base}..{attested_head}", paths=paths)
+        if _diff_sha256(attested_diff) != data.get("diff_sha256"):
+            errors.append("diff_sha256 mismatch at attested git_head_sha")
     return not errors, errors
+
+
+def _is_ancestor_commit(repo_root: Path, sha: str) -> bool:
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) is None:
+        return False
+    if git_bytes(repo_root, "cat-file", "-t", sha, check=False).stdout.strip() != b"commit":
+        return False
+    return (
+        git_bytes(repo_root, "merge-base", "--is-ancestor", sha, "HEAD", check=False).returncode
+        == 0
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
