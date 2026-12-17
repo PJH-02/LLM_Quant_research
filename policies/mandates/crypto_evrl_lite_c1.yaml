@@ -1,0 +1,82 @@
+# Crypto EVRL-Lite Campaign 1 mandate (T1B_07; 03 §2, 03 §6.1-6.2, 09 §3.4, 09 §3.6).
+# Every threshold below is pre-registered before any Card of this campaign is registered.
+# The spec lock (research/hypothesis/registration.py) pins these values into each lock record.
+schema_version: "1.0"
+
+# Fields of core.schemas.ResearchMandate, loaded verbatim.
+mandate:
+  schema_version: "1.0"
+  mandate_id: crypto_evrl_lite_c1
+  campaign_id: CR_EVRL_LITE_C1
+  silo: CR
+  zone: ZONE_A
+  objective: >-
+    Own Crypto EVRL-Lite campaign 1: >=1h directional, cross-sectional (A3) and funding
+    carry (A2, MultiLegPolicy) hypotheses on Binance USDT-M perpetuals, judged on NAV net
+    of the pessimistic perp:stress/robust_1 execution cost.
+  policy_version: crypto_evrl_lite_c1@1.0
+  allowed_dataset_ids:
+    - crypto_legacy_campaign_1
+  allowed_windows:
+    - window: discovery
+      start_utc: "2020-01-01T00:00:00Z"
+      end_utc: "2021-12-31T23:59:59.999Z"
+      warning_tags: [LOW_BREADTH_2020]
+    - window: is
+      start_utc: "2022-01-01T00:00:00Z"
+      end_utc: "2024-12-31T23:59:59.999Z"
+      warning_tags: []
+  allowed_tools: []
+  allowed_statistics:
+    - mvs_bundle
+    - pessimistic_cost_and_c_star
+    - nav_metrics
+    - same_spec_placebo
+    - hac
+    - feature_ablation
+
+lanes: [L1, L2]
+
+focus:
+  min_horizon_seconds: 3600 # >=1h; anything faster is outside this mandate
+  latency_competition_max_seconds: 1.0 # sub-second edges are latency races (R-19)
+  profiles:
+    - profile: A1
+      description: ">=1h directional time-series"
+      representation: TargetPositionPolicy
+    - profile: A3
+      description: cross-sectional rank spread
+      representation: TargetPositionPolicy
+    - profile: A2
+      description: funding carry with a hedge leg
+      representation: MultiLegPolicy
+
+# OOS (2025+) belongs to Zone B and is never evaluated under this Zone A mandate.
+oos:
+  start_utc: "2025-01-01T00:00:00Z"
+  allowed_in_zone_a: false
+
+cost:
+  factsheet: silos/crypto/factsheet.yaml
+  stage_3_primary_cost_model: "perp:stress/robust_1" # 10bp round-trip fee + 2 ticks slippage
+  reference_cost_models: # reported next to the primary only; never decision inputs
+    - "perp:stress/base"
+    - "perp:base/base" # 0% fee information column
+
+thresholds:
+  economic_rule: CALMAR_OR_SHARPE
+  min_net_calmar: 2.0
+  min_net_sharpe: 1.0
+  max_drawdown_abs: 0.25
+  refutation:
+    # REFUTED_IN_SCOPE only when the pre-registered CI upper bound of the net Sharpe
+    # is below the minimum economic effect (03 §6.1); low power alone never refutes.
+    metric: net_sharpe_annualized
+    min_economic_effect: 1.0
+    confidence_level: 0.95
+
+budgets:
+  max_refinements_per_root: 2
+  max_eda_per_question: 3
+  batch_k: 12
+  ready_execute_m: 6
