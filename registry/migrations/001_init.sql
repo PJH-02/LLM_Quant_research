@@ -511,7 +511,6 @@ CREATE TABLE IF NOT EXISTS wq_checks (
             account_role IS NOT NULL
             AND account_role IS 'research_consultant'
             AND source IS 'OFFICIAL'
-            AND json_array_length(required_checks_json) > 0
         )
     )
 );
@@ -679,6 +678,13 @@ WHEN NEW.status IS 'SUBMITTABLE' AND (
     )
 )
 BEGIN SELECT RAISE(ABORT, 'wq_submittable_requires_all_official_checks_pass'); END;
+-- JSON1 can truncate decoded keys and values at NUL. Reject it in the source text.
+CREATE TRIGGER IF NOT EXISTS trg_wq_checks_nul_guard BEFORE INSERT ON wq_checks
+WHEN instr(NEW.checks_json, char(0)) > 0
+    OR instr(lower(NEW.checks_json), '\u0000') > 0
+    OR instr(NEW.required_checks_json, char(0)) > 0
+    OR instr(lower(NEW.required_checks_json), '\u0000') > 0
+BEGIN SELECT RAISE(ABORT, 'wq_check_nul_forbidden'); END;
 
 CREATE TRIGGER IF NOT EXISTS trg_wq_submission_history_no_update
 BEFORE UPDATE ON wq_submission_history
@@ -747,12 +753,21 @@ OR (
     )
 )
 BEGIN SELECT RAISE(ABORT, 'verdict_evidence_tags_invalid'); END;
+CREATE TRIGGER IF NOT EXISTS trg_verdicts_nul_guard BEFORE INSERT ON verdicts
+WHEN instr(NEW.failure_tags_json, char(0)) > 0
+    OR instr(lower(NEW.failure_tags_json), '\u0000') > 0
+    OR instr(NEW.refutation_evidence_ref, char(0)) > 0
+BEGIN SELECT RAISE(ABORT, 'verdict_evidence_nul_forbidden'); END;
 
 -- Rows that name a zone must name this ledger's zone (UD-02 physical separation).
 CREATE TRIGGER IF NOT EXISTS trg_events_zone_guard BEFORE INSERT ON events
 WHEN NEW.zone IS NOT (SELECT zone FROM ledger_identity WHERE singleton = 1)
 BEGIN SELECT RAISE(ABORT, 'zone_mismatch'); END;
 CREATE TRIGGER IF NOT EXISTS trg_mandates_zone_guard BEFORE INSERT ON mandates
+WHEN NEW.zone IS NOT NULL
+    AND NEW.zone IS NOT (SELECT zone FROM ledger_identity WHERE singleton = 1)
+BEGIN SELECT RAISE(ABORT, 'zone_mismatch'); END;
+CREATE TRIGGER IF NOT EXISTS trg_mandates_zone_update_guard BEFORE UPDATE ON mandates
 WHEN NEW.zone IS NOT NULL
     AND NEW.zone IS NOT (SELECT zone FROM ledger_identity WHERE singleton = 1)
 BEGIN SELECT RAISE(ABORT, 'zone_mismatch'); END;

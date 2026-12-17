@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -662,7 +663,7 @@ def test_wq_checks_never_record_unofficial_submittable(ledger: AppendOnlyLedger)
         {"account_role": "pool"},
         {"account_role": None},
         {"account_role": None, "status": "SUBMISSION_CHECKED"},
-        {"required_checks_json": [], "status": "SUBMISSION_CHECKED"},
+        {"required_checks_json": [" "], "status": "SUBMISSION_CHECKED"},
     ]
     for override in rejected:
         with pytest.raises(ValueError):
@@ -703,13 +704,16 @@ def _raw_wq_check(conn: sqlite3.Connection, **overrides: Any) -> None:
         {"required_checks_json": '["\\t"]'},  # JSON-escaped tab
         {"required_checks_json": "[1]"},
         {"required_checks_json": "[]"},
-        {"required_checks_json": "[]", "status": "SUBMISSION_CHECKED"},
+        {"required_checks_json": '[" "]', "status": "SUBMISSION_CHECKED"},
         {"checks_json": '{"A":"PASS"," ":"PASS"}'},
         {"checks_json": '{"A":null}'},
         {"checks_json": '{"A":"MAYBE"}'},
         {"checks_json": '{"A":"PENDING"}'},
         {"checks_json": '{"A":"PASS"}', "required_checks_json": '["A","B"]'},
         {"checks_json": "{}"},
+        {"checks_json": r'{"A":"PASS\u0000ERROR"}'},
+        {"required_checks_json": r'["A\u0000B"]'},
+        {"checks_json": r'{"A\u0000B":"PASS"}'},
     ],
 )
 def test_wq_checks_schema_rejects_direct_sql_bypass(
@@ -723,6 +727,48 @@ def test_wq_checks_schema_rejects_direct_sql_bypass(
     finally:
         conn.close()
     assert _count(ledger.db_path, "wq_checks") == 1
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"checks_json": '{"A":"PASS"}\0'}, {"required_checks_json": '["A"]\0'}],
+)
+def test_wq_checks_schema_rejects_raw_nul(
+    ledger: AppendOnlyLedger, overrides: dict[str, str]
+) -> None:
+    with (
+        closing(_raw(ledger.db_path)) as conn,
+        pytest.raises(sqlite3.IntegrityError, match="wq_check_nul_forbidden"),
+    ):
+        _raw_wq_check(conn, **overrides)
+    assert _count(ledger.db_path, "wq_checks") == 0
+
+
+@pytest.mark.parametrize("via_sql", [False, True], ids=["ledger", "sql"])
+def test_submission_checked_accepts_empty_required_checks(
+    ledger: AppendOnlyLedger, via_sql: bool
+) -> None:
+    if via_sql:
+        with closing(_raw(ledger.db_path)) as conn:
+            _raw_wq_check(conn, status="SUBMISSION_CHECKED", required_checks_json="[]")
+    else:
+        ledger.insert_record(
+            "wq_checks",
+            {
+                "alpha_id": "alpha-api",
+                "account": "consultant-1",
+                "account_role": "research_consultant",
+                "source": "OFFICIAL",
+                "status": "SUBMISSION_CHECKED",
+                "checks_json": {"A": "PASS"},
+                "required_checks_json": [],
+                "checked_at_utc": TS,
+            },
+        )
+    rows = ledger.query_events(table="wq_checks")
+    assert [(row["status"], row["required_checks_json"]) for row in rows] == [
+        ("SUBMISSION_CHECKED", "[]")
+    ]
 
 
 # --------------------------------------------------------------------------- domain rules
@@ -796,11 +842,15 @@ def test_verdict_malformed_evidence_rejected(
         ("INCONCLUSIVE", "REJECT", '["NOT_INSUFFICIENT_EVIDENCE"]', None, None),
         ("INCONCLUSIVE", "REJECT", '"INSUFFICIENT_EVIDENCE"', None, None),
         ("INCONCLUSIVE", "REJECT", "[null]", None, None),
+        ("INCONCLUSIVE", "REJECT", r'["INSUFFICIENT_EVIDENCE\u0000OTHER"]', None, None),
+        ("INCONCLUSIVE", "REJECT", r'["ECONOMIC_THRESHOLD_NOT_MET\u0000OTHER"]', None, None),
+        ("INCONCLUSIVE", "REJECT", '["INSUFFICIENT_EVIDENCE"]\0', None, None),
         ("REFUTED_IN_SCOPE", None, "[]", "unknown", None),
         ("REFUTED_IN_SCOPE", None, "[]", 9e999, None),
         ("REFUTED_IN_SCOPE", None, "[]", None, "\t"),
         ("REFUTED_IN_SCOPE", None, "[]", None, "\u3000\u00a0"),
         ("REFUTED_IN_SCOPE", None, "[]", None, None),
+        ("REFUTED_IN_SCOPE", None, "[]", 0, "report#7\0other"),
     ],
 )
 def test_verdict_schema_rejects_direct_sql_bypass(
@@ -1055,33 +1105,43 @@ def test_cards_rowid_update_or_replace_rejected(ledger: AppendOnlyLedger) -> Non
     assert ledger.query_events(table="cards", filters={"seq_id": 2})[0]["version"] == 2
 
 
-def test_swapped_database_file_is_detected_on_every_operation(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "operation",
+    ["events", "view", "refinements", "append", "insert", "manual_submit"],
+)
+def test_swapped_database_file_is_detected_on_every_operation(
+    tmp_path: Path, operation: str
+) -> None:
     a = AppendOnlyLedger(tmp_path / "local.sqlite", ZoneId.ZONE_A)
     a.initialize()
+    a.append_event(_event(1))
     b = AppendOnlyLedger(tmp_path / "other.sqlite", ZoneId.ZONE_B)
     b.initialize()
     b.append_event(_event(5))
+    backup = a.db_path.with_name("backup.sqlite")
+    a.db_path.replace(backup)
     b.db_path.replace(a.db_path)
     snapshot = a.db_path.read_bytes()
-    operations: list[Callable[[], object]] = [
-        lambda: a.query_events(),
-        lambda: a.query_events(table="process_stats_view"),
-        lambda: a.get_card_refinement_count("root-1", "campaign-1"),
-        lambda: a.append_event(_event(6)),
-        lambda: a.insert_record("runs", MINIMAL_RECORDS["runs"]),
-        lambda: a.append_wq_manual_submit(_manual_submit()),
-    ]
-    for operation in operations:
-        with pytest.raises(ZoneAccessDeniedError, match="zone_mismatch"):
-            operation()
+    operations: dict[str, Callable[[], object]] = {
+        "events": lambda: a.query_events(),
+        "view": lambda: a.query_events(table="process_stats_view"),
+        "refinements": lambda: a.get_card_refinement_count("root-1", "campaign-1"),
+        "append": lambda: a.append_event(_event(6)),
+        "insert": lambda: a.insert_record("runs", MINIMAL_RECORDS["runs"]),
+        "manual_submit": lambda: a.append_wq_manual_submit(_manual_submit()),
+    }
     with pytest.raises(ZoneAccessDeniedError, match="zone_mismatch"):
-        a.initialize()  # refused before any migration statement runs
+        operations[operation]()
     assert a.db_path.read_bytes() == snapshot
-    with pytest.raises(RuntimeError, match="not initialized"):
-        a.query_events()  # stale initialization state was cleared
-    with sqlite3.connect(a.db_path) as conn:
+    with closing(_raw(a.db_path)) as conn:
         assert conn.execute("SELECT zone, event_id FROM events").fetchall() == [("ZONE_B", "evt-5")]
         assert conn.execute("SELECT zone FROM ledger_identity").fetchall() == [("ZONE_B",)]
+    a.db_path.replace(b.db_path)
+    backup.replace(a.db_path)
+    with pytest.raises(RuntimeError, match="not initialized"):
+        a.query_events()
+    a.initialize()
+    assert [row["event_id"] for row in a.query_events()] == ["evt-1"]
 
 
 def test_foreign_sqlite_file_is_not_adopted(tmp_path: Path) -> None:
@@ -1122,6 +1182,26 @@ def test_row_zone_must_match_ledger_zone(ledger: AppendOnlyLedger) -> None:
         conn.close()
     assert _count(ledger.db_path, "mandates") == 2
     assert _count(ledger.db_path, "prompt_jobs") == 1
+
+
+def test_mandate_zone_agreement_on_update(ledger: AppendOnlyLedger) -> None:
+    seq_id = ledger.insert_record("mandates", {"mandate_id": "m", "campaign_id": "c"})
+    with closing(_raw(ledger.db_path)) as conn:
+        assert conn.execute("PRAGMA recursive_triggers").fetchone() == (0,)
+        with pytest.raises(sqlite3.IntegrityError, match="zone_mismatch"):
+            conn.execute("UPDATE mandates SET zone='ZONE_B' WHERE mandate_id='m'")
+        with pytest.raises(sqlite3.IntegrityError, match="zone_mismatch"):
+            conn.execute(
+                "INSERT INTO mandates (seq_id, mandate_id, campaign_id, zone, created_at_utc) "
+                "VALUES (?, 'm', 'c', 'ZONE_A', ?) "
+                "ON CONFLICT(seq_id) DO UPDATE SET zone='ZONE_B'",
+                (seq_id, TS),
+            )
+        assert conn.execute("SELECT zone FROM mandates WHERE mandate_id='m'").fetchone() == (
+            "ZONE_A",
+        )
+        conn.execute("UPDATE mandates SET zone=NULL WHERE mandate_id='m'")
+        assert conn.execute("SELECT zone FROM mandates WHERE mandate_id='m'").fetchone() == (None,)
 
 
 @pytest.mark.parametrize(

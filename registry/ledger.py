@@ -298,7 +298,6 @@ _WQ_CHECK_FIELDS: Final = {
     "check_version": "check_version",
     "policy_version": "policy_version",
 }
-_OFFICIAL_WQ_STATES: Final = frozenset({"SUBMISSION_CHECKED", "SUBMITTABLE"})
 
 
 def _validate_verdict(record: Mapping[str, Any]) -> None:
@@ -310,9 +309,7 @@ def _validate_verdict(record: Mapping[str, Any]) -> None:
 
 def _validate_wq_check(record: Mapping[str, Any]) -> None:
     """Apply ``WQCheckSnapshot`` rules (UD-04) to the raw caller values."""
-    snapshot = WQCheckSnapshot.model_validate(_model_input(record, _WQ_CHECK_FIELDS))
-    if snapshot.status.value in _OFFICIAL_WQ_STATES and not snapshot.required_checks:
-        raise ValueError(f"{snapshot.status.value} requires a non-empty required_checks list")
+    WQCheckSnapshot.model_validate(_model_input(record, _WQ_CHECK_FIELDS))
 
 
 _RECORD_VALIDATORS: Final[dict[str, Callable[[Mapping[str, Any]], None]]] = {
@@ -379,6 +376,7 @@ class AppendOnlyLedger:
     def _verify_identity(self, conn: sqlite3.Connection) -> None:
         stored = self._stored_zone(conn)
         if stored != self.zone.value:
+            self._columns = {}
             raise ZoneAccessDeniedError(
                 f"zone_mismatch: {self.db_path} is bound to {stored or 'no zone'}, "
                 f"not {self.zone.value}"
@@ -426,9 +424,11 @@ class AppendOnlyLedger:
             finally:
                 conn.close()
 
-    def _require_initialized(self) -> None:
-        if not self._columns:
+    def _require_initialized(self) -> dict[str, frozenset[str]]:
+        columns = self._columns
+        if not columns:
             raise RuntimeError(f"ledger {self.db_path} is not initialized; call initialize()")
+        return columns
 
     # ------------------------------------------------------------------ schema
     def initialize(self) -> None:
@@ -514,8 +514,9 @@ class AppendOnlyLedger:
             raise ValueError(f"table {table!r} is not an allowed ledger table")
         return table
 
-    def _column(self, table: str, column: str) -> str:
-        if not isinstance(column, str) or column not in self._columns[table]:
+    @staticmethod
+    def _column(table: str, table_columns: frozenset[str], column: str) -> str:
+        if not isinstance(column, str) or column not in table_columns:
             raise ValueError(f"unknown column {column!r} for table {table!r}")
         return column
 
@@ -598,8 +599,9 @@ class AppendOnlyLedger:
         With ``idempotency_key``, a retry of the same record returns the original row id;
         reusing the key for a different record raises ``AppendOnlyViolationError``.
         """
-        self._require_initialized()
+        columns_by_table = self._require_initialized()
         table = self._table(table, INSERTABLE_TABLES)
+        table_columns = columns_by_table[table]
         if not isinstance(record, Mapping) or not record:
             raise ValueError("record must be a non-empty mapping")
         if idempotency_key is not None and (
@@ -607,14 +609,14 @@ class AppendOnlyLedger:
         ):
             raise ValueError("idempotency_key must be a non-blank string")
         for column in record:
-            self._column(table, column)
+            self._column(table, table_columns, column)
             if column in _GENERATED_COLUMNS:
                 raise ValueError(f"column {column!r} is assigned by the ledger")
         validator = _RECORD_VALIDATORS.get(table)
         if validator is not None:
             validator(record)
         row = {column: _sql_value(column, value) for column, value in record.items()}
-        if "zone" in self._columns[table]:
+        if "zone" in table_columns:
             if "zone" not in row:
                 row["zone"] = self.zone.value
             elif row["zone"] is not None and row["zone"] != self.zone.value:
@@ -623,7 +625,7 @@ class AppendOnlyLedger:
                     f"{self.zone.value} ledger"
                 )
         record_hash = canonical_json_hash(row)
-        if "created_at_utc" in self._columns[table] and row.get("created_at_utc") is None:
+        if "created_at_utc" in table_columns and row.get("created_at_utc") is None:
             row["created_at_utc"] = _utc_now()
         columns = list(row)
         sql = (
@@ -709,8 +711,9 @@ class AppendOnlyLedger:
         A ``None`` filter value matches SQL NULL (never zero). Tables are ordered by
         ``seq_id``; ``process_stats_view`` by its grouping columns.
         """
-        self._require_initialized()
+        columns_by_table = self._require_initialized()
         table = self._table(table, QUERYABLE_RELATIONS)
+        table_columns = columns_by_table[table]
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise TypeError(f"limit must be an integer, got {limit!r}")
         if not 1 <= limit <= _MAX_QUERY_LIMIT:
@@ -720,7 +723,7 @@ class AppendOnlyLedger:
         clauses: list[str] = []
         params: list[Any] = []
         for column, value in (filters or {}).items():
-            quoted = _quote(self._column(table, column))
+            quoted = _quote(self._column(table, table_columns, column))
             checked = _check_filter_value(column, value)
             if checked is None:
                 clauses.append(f"{quoted} IS NULL")
