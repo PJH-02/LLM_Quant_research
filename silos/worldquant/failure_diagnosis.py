@@ -38,7 +38,13 @@ _TECHNICAL = {
 }
 _RESEARCH_CHECKS = {"SHARPE", "FITNESS", "CORR", "CORRELATION"}
 _MutationClass = Literal[
-    "turnover", "decay", "settings", "neutralization", "universe", "field_swap", "operator_swap",
+    "turnover",
+    "decay",
+    "settings",
+    "neutralization",
+    "universe",
+    "field_swap",
+    "operator_swap",
 ]
 _SNAPSHOT_FIELDS = {
     "alpha_id",
@@ -114,9 +120,7 @@ class W1FailureDiagnoser:
     def __init__(self, gateway: ModelGateway, skill_dir: Path = _DEFAULT_SKILL_DIR) -> None:
         self._gateway = gateway
         self._skill_dir = skill_dir
-        self._runs: dict[
-            tuple[str, str, str | None, str | None, int | None, str], _FailureRun
-        ] = {}
+        self._runs: dict[tuple[str, str, str | None, str | None, int | None, str], _FailureRun] = {}
         self._lock = Lock()
 
     def _observe_failures(
@@ -155,7 +159,8 @@ class W1FailureDiagnoser:
                     counts.pop(name, None)
                     attempted.discard(name)
             repeated = {
-                name: counts[name] for name in sorted(eligible_checks - attempted)
+                name: counts[name]
+                for name in sorted(eligible_checks - attempted)
                 if counts.get(name, 0) >= 2
             }
             attempted.update(repeated)
@@ -203,7 +208,10 @@ class W1FailureDiagnoser:
         if family is not None:
             eligible = {name for name, tokens in parts.items() if tokens & _RESEARCH_CHECKS}
             repeated = self._observe_failures(
-                eval_result, campaign_id, family, eligible if mutation is None else set(),
+                eval_result,
+                campaign_id,
+                family,
+                eligible if mutation is None else set(),
             )
         if mutation is not None:
             return {
@@ -236,12 +244,16 @@ class W1FailureDiagnoser:
             diagnosis = _defer("Model gateway unavailable")
         else:
             diagnosis = _validate_diagnosis(call.result.artifact)
-        call.record(self._gateway._ledger, campaign_id, {
-            "outcome": diagnosis["action"],
-            "family": family,
-            "alpha_id": snapshot.alpha_id,
-            "failed_checks": list(repeated),
-        })
+        call.record(
+            self._gateway._ledger,
+            campaign_id,
+            {
+                "outcome": diagnosis["action"],
+                "family": family,
+                "alpha_id": snapshot.alpha_id,
+                "failed_checks": list(repeated),
+            },
+        )
         return diagnosis
 
 

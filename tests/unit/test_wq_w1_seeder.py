@@ -74,7 +74,9 @@ def draft(**overrides: Any) -> dict[str, Any]:
 
 
 def propose(
-    gateway: MagicMock, *atoms: dict[str, Any], mirror: WQZoneCLedgerMirror | None = None,
+    gateway: MagicMock,
+    *atoms: dict[str, Any],
+    mirror: WQZoneCLedgerMirror | None = None,
 ) -> list[WQCandidateSpec]:
     seeder = W1KnowledgeSeeder(gateway, mirror, SKILL_DIR)
     return seeder.propose_templates(
@@ -109,9 +111,10 @@ def propose(
 def test_filter_rejects_own_experiment_atoms(gateway: MagicMock, extra: dict[str, Any]) -> None:
     valid = public_atom()
     filtered = filter_public_atoms_for_wq([valid])
-    assert filtered == [
-        {key: valid[key] for key in ("atom_id", "pool", "body_text")}
-    ] and filtered[0] is not valid
+    assert (
+        filtered == [{key: valid[key] for key in ("atom_id", "pool", "body_text")}]
+        and filtered[0] is not valid
+    )
     with pytest.raises(ZoneIsolationFilterError):
         propose(gateway, valid, valid | extra)
     gateway.execute_job.assert_not_called()
@@ -148,18 +151,27 @@ def test_filter_requires_explicit_public_literature_in_pool_a(
 @pytest.fixture
 def canonical_atom() -> KnowledgeAtom:
     return KnowledgeAtom(
-        atom_id="A-001", pool="A", name="Liquidity constraints",
-        claim_type="theoretical", source_locator="Doe (2017), Section 2",
-        source_family="market_microstructure", evidence_scope={"market": "equities"},
-        transfer_status="dev_supported", contradictory_evidence=["exp-42 failed"],
-        is_public_literature=True, body_text="Liquidity constraints amplify price moves.",
+        atom_id="A-001",
+        pool="A",
+        name="Liquidity constraints",
+        claim_type="theoretical",
+        source_locator="Doe (2017), Section 2",
+        source_family="market_microstructure",
+        evidence_scope={"market": "equities"},
+        transfer_status="dev_supported",
+        contradictory_evidence=["exp-42 failed"],
+        is_public_literature=True,
+        body_text="Liquidity constraints amplify price moves.",
         raw_payload={"lesson_ids": ["exp-42"]},
     )
 
 
 @pytest.mark.parametrize("through_fts", [False, True])
 def test_canonical_public_provenance_reaches_seeder(
-    gateway: MagicMock, canonical_atom: KnowledgeAtom, tmp_path: Path, through_fts: bool,
+    gateway: MagicMock,
+    canonical_atom: KnowledgeAtom,
+    tmp_path: Path,
+    through_fts: bool,
 ) -> None:
     atom = canonical_atom.model_dump()
     if through_fts:
@@ -175,14 +187,22 @@ def test_canonical_public_provenance_reaches_seeder(
         store.index_atoms([canonical_atom], source_path=Path("knowledge/public.yaml"))
         (atom,) = store.search("liquidity", public_only_for_wq=True)
     safe = {
-        key: atom[key] for key in (
-            "atom_id", "pool", "name", "claim_type", "source_locator", "source_family", "body_text",
+        key: atom[key]
+        for key in (
+            "atom_id",
+            "pool",
+            "name",
+            "claim_type",
+            "source_locator",
+            "source_family",
+            "body_text",
         )
     }
     assert filter_public_atoms_for_wq([atom]) == [safe]
     assert filter_public_atoms_for_wq([atom | {"is_public_literature": False}]) == []
     gateway.execute_job.return_value = JobResult(
-        status=JobStatus.OK, artifact={"templates": [draft()]},
+        status=JobStatus.OK,
+        artifact={"templates": [draft()]},
     )
     assert len(propose(gateway, atom)) == 8
     prompt = gateway.execute_job.call_args.args[1]
@@ -207,7 +227,8 @@ def test_atom_projection_removes_experiment_state_and_performance(gateway: Magic
     }
     atom = public_atom() | own_derived
     gateway.execute_job.return_value = JobResult(
-        status=JobStatus.OK, artifact={"templates": [draft()]},
+        status=JobStatus.OK,
+        artifact={"templates": [draft()]},
     )
     assert len(propose(gateway, atom)) == 8
     prompt = gateway.execute_job.call_args.args[1]
@@ -227,38 +248,56 @@ def test_deep_atom_fails_with_zone_error() -> None:
 def test_runtime_imports_from_outside_repo(tmp_path: Path) -> None:
     process = subprocess.run(
         [
-            sys.executable, "-I", "-B", "-X", "utf8", "-c",
+            sys.executable,
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
             "import silos.worldquant.w1_seeder; import silos.worldquant.failure_diagnosis",
         ],
-        cwd=tmp_path, capture_output=True, encoding="utf-8", check=False,
+        cwd=tmp_path,
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
     )
     assert process.returncode == 0, process.stderr
 
 
 def test_default_skill_loading_outside_repo(
-    gateway: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    gateway: MagicMock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     gateway.execute_job.return_value = JobResult(
-        status=JobStatus.OK, artifact={"templates": [draft()]},
+        status=JobStatus.OK,
+        artifact={"templates": [draft()]},
     )
     seeder = W1KnowledgeSeeder(gateway)
     assert seeder.propose_templates(
-        region="USA", universe="TOP3000", delay=1, public_atoms=[public_atom()],
-        allowed_fields={"volume"}, allowed_ops={"rank", "ts_mean", "ts_zscore"},
-        recent_families=[], campaign_id="wq-test",
+        region="USA",
+        universe="TOP3000",
+        delay=1,
+        public_atoms=[public_atom()],
+        allowed_fields={"volume"},
+        allowed_ops={"rank", "ts_mean", "ts_zscore"},
+        recent_families=[],
+        campaign_id="wq-test",
     )
     template_prompt = gateway.execute_job.call_args.args[1]
     assert template_prompt.startswith(load_skill(SKILL_DIR, WQ_TEMPLATE).rstrip())
 
     gateway.execute_job.return_value = JobResult(
-        status=JobStatus.OK, artifact={"action": "DEFER", "reason": "Insufficient evidence"},
+        status=JobStatus.OK,
+        artifact={"action": "DEFER", "reason": "Insufficient evidence"},
     )
     diagnoser = W1FailureDiagnoser(gateway)
     for attempt in (1, 2):
         diagnoser.diagnose(
             official_result({"LOW_FITNESS": "FAIL"}, attempt=attempt),
-            campaign_id="wq-test", family="liquidity",
+            campaign_id="wq-test",
+            family="liquidity",
         )
     diagnosis_prompt = gateway.execute_job.call_args.args[1]
     assert diagnosis_prompt.startswith(load_skill(SKILL_DIR, WQ_FAILURE_DIAGNOSIS).rstrip())
@@ -276,7 +315,10 @@ def test_default_skill_loading_outside_repo(
     ],
 )
 def test_gateway_rejects_wrong_silo_or_zone_before_call(
-    gateway: MagicMock, tmp_path: Path, silo: SiloId, ledger_zone: ZoneId | None,
+    gateway: MagicMock,
+    tmp_path: Path,
+    silo: SiloId,
+    ledger_zone: ZoneId | None,
     transcript_zone: str,
 ) -> None:
     gateway._silo = silo
@@ -293,7 +335,8 @@ def test_seeder_records_zone_c_provenance(gateway: MagicMock, tmp_path: Path) ->
     ledger.initialize()
     mirror = WQZoneCLedgerMirror(ledger)
     gateway.execute_job.return_value = JobResult(
-        status=JobStatus.OK, artifact={"templates": [draft()]},
+        status=JobStatus.OK,
+        artifact={"templates": [draft()]},
     )
     other_atom = public_atom() | {"atom_id": "A-002"}
     assert len(propose(gateway, public_atom(), other_atom, mirror=mirror)) == 8
@@ -309,7 +352,8 @@ def test_seeder_records_zone_c_provenance(gateway: MagicMock, tmp_path: Path) ->
     assert propose(gateway, public_atom(), mirror=mirror) == []
     events = ledger.query_events(filters={"event_type": "WQ_SKILL_PROVENANCE"})
     assert {json.loads(event["payload_json"])["outcome"] for event in events} == {
-        "PROPOSED", "DEFER",
+        "PROPOSED",
+        "DEFER",
     }
 
 
@@ -484,16 +528,17 @@ def test_w1_quota_fallback(gateway: MagicMock, error: Exception) -> None:
     diagnoser = W1FailureDiagnoser(gateway, SKILL_DIR)
     assert (
         diagnoser.diagnose(
-            official_result({"LOW_FITNESS": "FAIL"}), campaign_id="wq-test", family="liquidity",
-        )[
-            "action"
-        ]
+            official_result({"LOW_FITNESS": "FAIL"}),
+            campaign_id="wq-test",
+            family="liquidity",
+        )["action"]
         == "DEFER"
     )
     assert (
         diagnoser.diagnose(
             official_result({"LOW_FITNESS": "FAIL"}, attempt=2),
-            campaign_id="wq-test", family="liquidity",
+            campaign_id="wq-test",
+            family="liquidity",
         )["action"]
         == "DEFER"
     )
@@ -514,14 +559,21 @@ def test_failure_diagnoser_models_only_distinct_repeated_official_failures(
     diagnoser = W1FailureDiagnoser(gateway, SKILL_DIR)
     first = official_result({check: "FAIL"})
     for campaign in ("wq-test", "wq-test", "another-campaign"):
-        assert diagnoser.diagnose(
-            first, campaign_id=campaign, family="liquidity",
-        )["action"] == "DEFER"
+        assert (
+            diagnoser.diagnose(
+                first,
+                campaign_id=campaign,
+                family="liquidity",
+            )["action"]
+            == "DEFER"
+        )
     gateway.execute_job.assert_not_called()
     assert (
         diagnoser.diagnose(
             official_result({check: "FAIL"}, attempt=2),
-            campaign_id="wq-test", family="liquidity", expression="rank(volume)",
+            campaign_id="wq-test",
+            family="liquidity",
+            expression="rank(volume)",
         )
         == proposal
     )
@@ -537,14 +589,16 @@ def test_failure_diagnoser_models_only_distinct_repeated_official_failures(
 def test_diagnosis_tracks_threshold_per_family_and_check(gateway: MagicMock) -> None:
     diagnoser = W1FailureDiagnoser(gateway, SKILL_DIR)
     gateway.execute_job.return_value = JobResult(
-        status=JobStatus.OK, artifact={"action": "DEFER", "reason": "Insufficient evidence"},
+        status=JobStatus.OK,
+        artifact={"action": "DEFER", "reason": "Insufficient evidence"},
     )
 
     def observe(attempt: int, family: str | None, **checks: str) -> None:
         evaluation = official_result(checks, attempt=attempt)
         if family == "beta":
             evaluation = replace(
-                evaluation, report_summary={"family": "beta", "expression": "rank(close)"},
+                evaluation,
+                report_summary={"family": "beta", "expression": "rank(close)"},
             )
             family = None
         diagnoser.diagnose(evaluation, campaign_id="wq-test", family=family)
@@ -575,9 +629,17 @@ def test_diagnosis_tracks_threshold_per_family_and_check(gateway: MagicMock) -> 
     "artifact",
     [
         {"action": "MutationClassProposal", "mutation_class": "unsupported", "reason": "change"},
-        {"action": "MutationClassProposal", "mutation_class": "submit_to_brain", "reason": "change"},
+        {
+            "action": "MutationClassProposal",
+            "mutation_class": "submit_to_brain",
+            "reason": "change",
+        },
         {"action": "MutationClassProposal", "mutation_class": "decay", "reason": "Submit this now"},
-        {"action": "MutationClassProposal", "mutation_class": "decay", "reason": "Use submit_alpha"},
+        {
+            "action": "MutationClassProposal",
+            "mutation_class": "decay",
+            "reason": "Use submit_alpha",
+        },
         {"action": "DEFER", "reason": "POST /alphas/x/submit"},
         *(
             {"action": "NewTemplateDraft", "draft": draft(**overrides), "reason": "New mechanism"}
@@ -595,14 +657,16 @@ def test_diagnosis_tracks_threshold_per_family_and_check(gateway: MagicMock) -> 
     ],
 )
 def test_diagnosis_defers_unapproved_classes_and_submission_text(
-    gateway: MagicMock, artifact: dict[str, Any],
+    gateway: MagicMock,
+    artifact: dict[str, Any],
 ) -> None:
     gateway.execute_job.return_value = JobResult(status=JobStatus.OK, artifact=artifact)
     diagnoser = W1FailureDiagnoser(gateway, SKILL_DIR)
     for attempt in (1, 2):
         result = diagnoser.diagnose(
             official_result({"LOW_FITNESS": "FAIL"}, attempt=attempt),
-            campaign_id="wq-test", family="liquidity",
+            campaign_id="wq-test",
+            family="liquidity",
         )
     gateway.execute_job.assert_called_once()
     assert result["action"] == "DEFER" and result["include_in_learning"] is False
@@ -610,7 +674,10 @@ def test_diagnosis_defers_unapproved_classes_and_submission_text(
 
 @pytest.mark.parametrize(("field", "expected"), [("fake_magic_field", 0), ("volume", 1)])
 def test_diagnosis_draft_requires_validation_before_seeding(
-    gateway: MagicMock, tmp_path: Path, field: str, expected: int,
+    gateway: MagicMock,
+    tmp_path: Path,
+    field: str,
+    expected: int,
 ) -> None:
     ledger = AppendOnlyLedger(tmp_path / "zone_c.sqlite", ZoneId.ZONE_C)
     ledger.initialize()
@@ -620,8 +687,11 @@ def test_diagnosis_draft_requires_validation_before_seeding(
         artifact={
             "action": "NewTemplateDraft",
             "draft": draft(
-                fields=[field], operators=["rank"], expression_template=f"rank({field})",
-                parameter_slots={}, source_atom_ids=[],
+                fields=[field],
+                operators=["rank"],
+                expression_template=f"rank({field})",
+                parameter_slots={},
+                source_atom_ids=[],
             ),
             "reason": "Additional evidence suggests volume should be used directly",
         },
@@ -630,7 +700,8 @@ def test_diagnosis_draft_requires_validation_before_seeding(
     for attempt in (1, 2):
         diagnosis = diagnoser.diagnose(
             official_result({"LOW_FITNESS": "FAIL"}, attempt=attempt),
-            campaign_id="wq-test", family="liquidity",
+            campaign_id="wq-test",
+            family="liquidity",
             expression="rank(own_sharpe)",
         )
     assert diagnosis["action"] == "NewTemplateDraft"
@@ -642,7 +713,9 @@ def test_diagnosis_draft_requires_validation_before_seeding(
 
     settings = {"region": "USA", "universe": "TOP3000", "delay": 1}
     candidates = draft_to_candidates(
-        WQTemplateDraft(**diagnosis["draft"]), allowed_fields={"volume"}, allowed_ops={"rank"},
+        WQTemplateDraft(**diagnosis["draft"]),
+        allowed_fields={"volume"},
+        allowed_ops={"rank"},
         settings=settings,
     )
     assert len(candidates) == expected

@@ -120,7 +120,11 @@ def _label(value: Any) -> str:
 
 
 def _check_atom(
-    value: Any, ancestors: set[int], *, origin_metadata: bool = False, depth: int = 0,
+    value: Any,
+    ancestors: set[int],
+    *,
+    origin_metadata: bool = False,
+    depth: int = 0,
 ) -> None:
     if depth > _MAX_DATA_DEPTH:
         raise ZoneIsolationFilterError("Pool A provenance exceeds the nesting limit")
@@ -156,7 +160,9 @@ def _check_atom(
                 if (name == "zone" or name.endswith("_zone")) and _label(item) in {"b", "zone_b"}:
                     raise ZoneIsolationFilterError("Restricted zone in Pool A atom")
                 _check_atom(
-                    item, ancestors, origin_metadata=origin_metadata or name in _ORIGIN_KEYS,
+                    item,
+                    ancestors,
+                    origin_metadata=origin_metadata or name in _ORIGIN_KEYS,
                     depth=depth + 1,
                 )
         else:
@@ -203,9 +209,7 @@ def filter_public_atoms_for_wq(atoms: list[dict[str, Any]]) -> list[dict[str, An
         _check_atom(atom, set())
         if not _is_public_literature(atom):
             continue
-        public = {
-            key: atom[key] for key in _PUBLIC_ATOM_FIELDS if _nonblank_text(atom.get(key))
-        }
+        public = {key: atom[key] for key in _PUBLIC_ATOM_FIELDS if _nonblank_text(atom.get(key))}
         atom_id = _atom_id(atom)
         if atom_id is not None:
             public["atom_id"] = atom_id
@@ -222,7 +226,8 @@ def filter_public_atoms_for_wq(atoms: list[dict[str, Any]]) -> list[dict[str, An
         projected.append(public)
     if len(projected) != len(atoms):
         _LOG.debug(
-            "Filtered out %d atoms without public Pool A provenance", len(atoms) - len(projected),
+            "Filtered out %d atoms without public Pool A provenance",
+            len(atoms) - len(projected),
         )
     return projected
 
@@ -426,10 +431,18 @@ def draft_to_candidates(
         not fields <= allowed_fields
         or not ops <= allowed_ops
         or not set(draft.source_atom_ids).issubset(source_atom_ids)
-        or _has_submission_text((
-            draft.economic_idea, draft.fields, draft.operators, draft.expression_template,
-            draft.parameter_slots, draft.expected_behavior, draft.family, draft.source_atom_ids,
-        ))
+        or _has_submission_text(
+            (
+                draft.economic_idea,
+                draft.fields,
+                draft.operators,
+                draft.expression_template,
+                draft.parameter_slots,
+                draft.expected_behavior,
+                draft.family,
+                draft.source_atom_ids,
+            )
+        )
     ):
         return []
     return [
@@ -446,7 +459,9 @@ def draft_to_candidates(
         )
         for expression in _expanded_expressions(draft)
         if not validate_generator_grammar(
-            expression, allowed_fields=fields, allowed_ops=ops,
+            expression,
+            allowed_fields=fields,
+            allowed_ops=ops,
             field_categories=field_categories or {},
         )
     ]
@@ -476,7 +491,10 @@ class _SkillCall:
     result: JobResult | None
 
     def record(
-        self, ledger: LedgerProtocol | None, campaign_id: str, details: dict[str, JsonValue],
+        self,
+        ledger: LedgerProtocol | None,
+        campaign_id: str,
+        details: dict[str, JsonValue],
     ) -> None:
         if ledger is None:
             return
@@ -581,7 +599,9 @@ class W1KnowledgeSeeder:
     """Generate Zone C candidates and associate accepted drafts with their literature."""
 
     def __init__(
-        self, gateway: ModelGateway, mirror: WQZoneCLedgerMirror | None = None,
+        self,
+        gateway: ModelGateway,
+        mirror: WQZoneCLedgerMirror | None = None,
         skill_dir: Path = _DEFAULT_SKILL_DIR,
     ) -> None:
         self._gateway = gateway
@@ -651,12 +671,16 @@ class W1KnowledgeSeeder:
                     if accepted:
                         candidates.extend(accepted)
                         cited_atom_ids.update(draft.source_atom_ids)
-        input_ids: list[JsonValue] = list(sorted(atom_ids))
-        cited_ids: list[JsonValue] = list(sorted(cited_atom_ids))
-        call.record(self._ledger, campaign_id, {
-            "outcome": "PROPOSED" if candidates else "DEFER",
-            "input_atom_ids": input_ids,
-            "source_atom_ids": cited_ids,
-            "candidate_count": len(candidates),
-        })
+        input_ids: list[JsonValue] = [*sorted(atom_ids)]
+        cited_ids: list[JsonValue] = [*sorted(cited_atom_ids)]
+        call.record(
+            self._ledger,
+            campaign_id,
+            {
+                "outcome": "PROPOSED" if candidates else "DEFER",
+                "input_atom_ids": input_ids,
+                "source_atom_ids": cited_ids,
+                "candidate_count": len(candidates),
+            },
+        )
         return candidates
