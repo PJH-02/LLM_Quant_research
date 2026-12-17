@@ -1,0 +1,22 @@
+schema_version: "1.0"
+genomic_wqb_root: "C:/Users/박제형/Desktop/GenomicWQB"
+pinned_commit: "2f57dd2"
+# Account metadata only. Passwords, cookies and tokens live exclusively in the Zone C
+# Fernet vault (adapters/genomic_wqb/vault.py), never in this repository.
+accounts:
+  - alias: "wq_rc_main"
+    role: "research_consultant"     # Tier-1 시뮬 + Tier-2 공식검사/상관/보고
+    tier1_sim_enabled: true
+    tier2_check_enabled: true
+    regions: ["USA", "GLB"]
+    default_universe: "TOP3000"
+    default_delay: 1
+    daily_sim_quota: 400
+  - alias: "wq_std_worker_1"
+    role: "standard"                # Tier-1 시뮬/핵심지표 전용 (Tier-2 금지)
+    tier1_sim_enabled: true
+    tier2_check_enabled: false
+    regions: ["USA"]
+    default_universe: "TOP3000"
+    default_delay: 1
+    daily_sim_quota: 200
