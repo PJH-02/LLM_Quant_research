@@ -1018,6 +1018,87 @@ BYPASS_CASES: list[tuple[str, str, str, ContextItem]] = [
         "RETROSPECTIVE",
         item("n10", "PROCESS_ERROR", content={"metrics": {"stage5_sharpe": 1.1}}),
     ),
+    (
+        "false-oos-pass-bit",
+        "RESEARCHER",
+        "FRESH",
+        item("n13", "OBSERVATION", content={"meta": {"oos_pass_bit": False}}),
+    ),
+    (
+        "false-camel-oos-pass-bit",
+        "RESEARCHER",
+        "FRESH",
+        item("n14", "OBSERVATION", content={"meta": {"oosPassBit": False}}),
+    ),
+    (
+        "false-retro-stage4-pass",
+        "REVIEWER",
+        "RETROSPECTIVE",
+        item("n15", "PROCESS_ERROR", content={"meta": {"stage4_pass": False}}),
+    ),
+    (
+        "false-shadow-live-promotion",
+        "RESEARCHER",
+        "KNOWLEDGE",
+        item("n16", "OBSERVATION", content={"meta": {"shadow_live_promoted": False}}),
+    ),
+    (
+        "false-api-key",
+        "DIRECTOR",
+        "KNOWLEDGE",
+        item("n17", "WQ_SUMMARY", zone=ZoneId.ZONE_C, content={"meta": {"api_key": False}}),
+    ),
+    (
+        "tuple-zone-b-row",
+        "RESEARCHER",
+        "KNOWLEDGE",
+        item(
+            "n18",
+            "OBSERVATION",
+            content={"rows": ({"zone": "ZONE_B", "contains_sealed_or_oos": True},)},
+        ),
+    ),
+    (
+        "tuple-provenance-tags",
+        "RESEARCHER",
+        "KNOWLEDGE",
+        item("n19", "OBSERVATION", content={"meta": {"provenance_tags": ("window:oos",)}}),
+    ),
+    (
+        "tuple-wq-summary-credentials",
+        "DIRECTOR",
+        "KNOWLEDGE",
+        item(
+            "n20",
+            "WQ_SUMMARY",
+            zone=ZoneId.ZONE_C,
+            content={"accounts": ({"api_key": "test-credential"},)},
+        ),
+    ),
+    (
+        "metadata-window-oos",
+        "RESEARCHER",
+        "KNOWLEDGE",
+        item("n21", "ATOM", content={"meta": {"window": "OOS"}}),
+    ),
+    (
+        "metadata-stage4",
+        "REVIEWER",
+        "RETROSPECTIVE",
+        item("n22", "PROCESS_ERROR", content={"meta": {"stage": "stage4"}}),
+    ),
+    (
+        "metadata-origin-own-private",
+        "RESEARCHER",
+        "WQ",
+        item("n23", "ATOM", zone=ZoneId.ZONE_C, content={"meta": {"origin": "own_private"}}),
+    ),
+    (
+        "metadata-source-peer-perf",
+        "RESEARCHER",
+        "FRESH",
+        item("n24", "ATOM", content={"meta": {"source": "peer_perf"}}),
+    ),
 ]
 
 
@@ -1041,9 +1122,11 @@ def test_provenance_bypass_vectors_blocked_lenient_and_strict(
         task_id="task-x",
         context_mode=mode,  # type: ignore[arg-type]
         candidates=[clean, barred],
+        strict=False,
     )
     assert [entry["item_id"] for entry in pack.items] == ["clean-1"]
     assert pack.excluded_item_ids == [barred.item_id]
+    ContextCompiler.verify_pack(pack)
     with pytest.raises(ContextContaminationError, match=re.escape(barred.item_id)):
         ContextCompiler().compile(
             role=role,
@@ -1051,6 +1134,37 @@ def test_provenance_bypass_vectors_blocked_lenient_and_strict(
             context_mode=mode,  # type: ignore[arg-type]
             candidates=[clean, barred],
             strict=True,
+        )
+
+
+@pytest.mark.parametrize("key", ["oos_pass_bit", "oosPassBit", "stage4_pass"])
+def test_false_outcome_key_never_reaches_prompt(compiler: PromptCompiler, key: str) -> None:
+    clean = _clean_for("FRESH")
+    barred = item("barred-1", "OBSERVATION", content={"meta": {key: False}})
+    context = researcher_pack([clean, barred])
+    prompt = compiler.compile_job(
+        job=make_job(context),
+        context_pack=context,
+        policy_digest_vars=DIGEST_VARS,
+        task_inputs=INSIGHT_INPUTS,
+        output_schema=OUTPUT_SCHEMA,
+        cli_provider="claude",
+    )
+    assert '"admissible"' in prompt.user_prompt
+    assert f'"{key}"' not in prompt.user_prompt
+
+    clean_pack = researcher_pack([clean])
+    forged = forge(clean_pack, items=[*clean_pack.items, barred.packed()])
+    with pytest.raises(ContextContaminationError, match="barred-1"):
+        ContextCompiler.verify_pack(forged)
+    with pytest.raises(PolicyViolationError, match="barred-1"):
+        compiler.compile_job(
+            job=make_job(forged),
+            context_pack=forged,
+            policy_digest_vars=DIGEST_VARS,
+            task_inputs=INSIGHT_INPUTS,
+            output_schema=OUTPUT_SCHEMA,
+            cli_provider="claude",
         )
 
 
@@ -1064,6 +1178,12 @@ def test_ordinary_prose_and_false_flags_are_not_false_positives() -> None:
             "contains_sealed_or_oos": False,
             "derived_from_peer_perf": False,
             "zone": "ZONE_A",
+            "meta": {
+                "window": "discovery",
+                "source": "pool_a",
+                "containsSealedOrOos": False,
+                "derivedFromPeerPerf": False,
+            },
             "rows": [{"boost": 1, "token_count": 12, "stagecoach": "x"}],
         },
     )

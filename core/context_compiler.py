@@ -123,8 +123,22 @@ _WQ_SUMMARY_BARRED = _patterns("raw", "expression", "expr", "formula", "code")
 
 # Content keys whose (string) values are provenance metadata rather than prose.
 _META_VALUE_KEYS = frozenset(
-    {"source_kind", "kind", "zone", "provenance_tags", "provenance", "tags", "tag"}
+    {
+        "source_kind",
+        "kind",
+        "zone",
+        "provenance_tags",
+        "provenance",
+        "tags",
+        "tag",
+        "window",
+        "stage",
+        "origin",
+        "source",
+    }
 )
+# Only these flags disclaim provenance when False. An outcome bit still carries information.
+_FALSE_DISCLAIMER_KEYS = _patterns("contains_sealed_or_oos", "derived_from_peer_perf")
 
 # Packing priority: policy/spec > direct observation > atom > lesson > anything else.
 _PRIORITY: dict[str, int] = {
@@ -284,11 +298,6 @@ def pack_content_sha256(
     )
 
 
-def _present(value: Any) -> bool:
-    """A content key counts unless its value is an explicit ``None`` or ``False``."""
-    return value is not None and value is not False
-
-
 def _content_labels(content: dict[str, Any]) -> tuple[list[Pattern], list[Pattern]]:
     """Token labels from structured ``content``: (present keys, provenance metadata values).
 
@@ -303,13 +312,13 @@ def _content_labels(content: dict[str, Any]) -> tuple[list[Pattern], list[Patter
         if isinstance(node, dict):
             for raw_key, value in node.items():
                 key = _tokens(str(raw_key))
-                if _present(value):
+                if value is not None and (value is not False or key not in _FALSE_DISCLAIMER_KEYS):
                     keys.append(key)
                 if "_".join(key) in _META_VALUE_KEYS:
-                    texts = value if isinstance(value, list) else [value]
+                    texts = value if isinstance(value, (list, tuple)) else [value]
                     values.extend(_tokens(text) for text in texts if isinstance(text, str))
                 stack.append(value)
-        elif isinstance(node, list):
+        elif isinstance(node, (list, tuple)):
             stack.extend(node)
     return keys, values
 
