@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Quant Research OS orchestrator local runtime state
+plans/.orchestrator_state.json
+scratch/
