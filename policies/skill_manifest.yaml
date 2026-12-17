@@ -1,0 +1,177 @@
+# Skill manifest (11 §2, §5, §11; T1B_03). Every pinned file is verified on load and on
+# every compile: sha256 = SHA-256(UTF-8(text with CRLF normalized to LF)).
+# active_in_evrl_lite: true = compiled in EVRL-Lite; markdown_only = preserved for Full EVRL.
+schema_version: "1.0"
+manifest_id: own_skills_evrl_lite
+hash_rule: sha256_utf8_lf_normalized
+global_policy_digest:
+  digest_id: global_policy_digest
+  version: "1.0.0"
+  file: global_policy_digest.md
+  required_inputs: [mandate_summary, policy_version]
+  sha256: 1838118169ef925d8ea85c10cbcc6eca4a704001843f55827d92fda2967a407b
+roles:
+  - role: DIRECTOR
+    version: "1.0.0"
+    file: roles/director.md
+    allowed_tools: [summary_read]
+    sha256: b93a578cfc43bdf812e05bc1034a4e3d79fb83792f3ac67a32e0158d131729fd
+  - role: RESEARCHER
+    version: "1.0.0"
+    file: roles/researcher.md
+    allowed_tools: [eda_request, knowledge_fts5_search]
+    sha256: afe7f7c5f68326a9996060824515b2607c335cb4eb00b56e94aff408720eb0c9
+  - role: ENGINEER
+    version: "1.0.0"
+    file: roles/engineer.md
+    allowed_tools: [sandbox_tier_a_run, sandbox_tier_a_test]
+    sha256: 85f655c042e74f6b68afe2dca727d9abb7ae95004bee54ddcf898e64e31043e4
+  - role: REVIEWER
+    version: "1.0.0"
+    file: roles/reviewer.md
+    allowed_tools: [code_read, fixture_run, result_read]
+    sha256: 1d228ea42104dab25e6cf01c5505ddc9526067553122a9bf20b01dce7f9a728a
+skills:
+  - skill_id: insight_discovery
+    version: "1.0.0"
+    file: common/insight_discovery.md
+    allowed_roles: [RESEARCHER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: true
+    allowed_tools: [knowledge_fts5_search]
+    output_schema_id: own.insight_discovery.questions.v1
+    required_inputs: [observation_refs, research_focus]
+    sha256: dda50a7b9e2b4d37a50e81242db0f418e645974c740bfe8392c8bf21345b8ebe
+  - skill_id: eda_plan
+    version: "1.0.0"
+    file: common/eda_plan.md
+    allowed_roles: [RESEARCHER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: true
+    allowed_tools: [eda_request, knowledge_fts5_search]
+    output_schema_id: own.eda_plan.eda_request.v1
+    required_inputs: [observation_refs, research_question]
+    sha256: b2e2aee3ce2b8bb9c37781a7aa02a8811e8edd0401f663643cc1cbd68ec4babf
+  - skill_id: eda_interpret
+    version: "1.0.0"
+    file: common/eda_interpret.md
+    allowed_roles: [RESEARCHER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: true
+    allowed_tools: [knowledge_fts5_search]
+    output_schema_id: own.eda_interpret.interpretation.v1
+    required_inputs: [eda_request_ref, eda_result_ref, research_question]
+    sha256: e594e890bb86ec9bce06f2c877630003d355e4a5f03aa59c1ef0465e1c0fb1ca
+  - skill_id: hypothesis_card
+    version: "1.0.0"
+    file: common/hypothesis_card.md
+    allowed_roles: [RESEARCHER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: true
+    allowed_tools: [knowledge_fts5_search]
+    output_schema_id: own.hypothesis_card.card_draft.v1
+    required_inputs: [evidence_refs, research_question]
+    sha256: f9c58c99a7565185d87d31922bfb0e694c62e2bc314e6a90eb1f0f7f5869aa9f
+  - skill_id: implement_and_debug
+    version: "1.0.0"
+    file: common/implement_and_debug.md
+    allowed_roles: [ENGINEER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: true
+    allowed_tools: [sandbox_tier_a_run, sandbox_tier_a_test]
+    output_schema_id: own.implement_and_debug.implementation_report.v1
+    required_inputs: [capability_ref, spec_ref]
+    sha256: 10c97bc7ae027201a9b9c16a4b20834a0d306672054732a1ff3ffbfa0c077067
+  - skill_id: falsification_audit
+    version: "1.0.0"
+    file: common/falsification_audit.md
+    allowed_roles: [REVIEWER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: true
+    allowed_tools: [code_read, fixture_run]
+    output_schema_id: own.falsification_audit.audit_findings.v1
+    required_inputs: [code_ref, spec_ref]
+    sha256: 8c0a042eed1eef67138bf15310573ed2f7b1625c1e64c4d69d9f689197a5bc11
+  - skill_id: symmetric_autopsy
+    version: "1.0.0"
+    file: common/symmetric_autopsy.md
+    allowed_roles: [REVIEWER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: true
+    allowed_tools: [code_read, result_read]
+    output_schema_id: own.symmetric_autopsy.lesson.v1
+    required_inputs: [hypothesis_version, run_refs]
+    sha256: 568af3c1280bfad2736ec7b55f5c39d3dfdcc9a28322027dba7bdda0247c349b
+  - skill_id: open_discovery
+    version: "1.0.0"
+    file: common/open_discovery.md
+    allowed_roles: [RESEARCHER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: true
+    allowed_tools: [eda_request, knowledge_fts5_search]
+    output_schema_id: own.open_discovery.questions.v1
+    required_inputs: [discovery_scope]
+    sha256: 9c7247beb10099658c1345ea09fe221ec693e83542f6233adecec6b94b8e7bb1
+  - skill_id: data_opportunity
+    version: "1.0.0"
+    file: common/data_opportunity.md
+    allowed_roles: [DIRECTOR, RESEARCHER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: true
+    allowed_tools: [knowledge_fts5_search, summary_read]
+    output_schema_id: own.data_opportunity.data_opportunity.v1
+    required_inputs: [data_source]
+    sha256: 01c06fab50a0f1ed875c5c0d66f41a0d1208cd0849f94770ea0eb341bb2df8a7
+  - skill_id: lesson_derivation
+    version: "1.0.0"
+    file: common/lesson_derivation.md
+    allowed_roles: [RESEARCHER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: true
+    allowed_tools: [knowledge_fts5_search]
+    output_schema_id: own.lesson_derivation.derivation_proposal.v1
+    required_inputs: [lesson_refs, parent_card_ref]
+    sha256: 671de10052b52c2df1b7b30020bf708d1173f41496a23335da74cdd344699c52
+  - skill_id: academic_extension
+    version: "1.0.0"
+    file: common/academic_extension.md
+    allowed_roles: [RESEARCHER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: markdown_only
+    allowed_tools: [knowledge_fts5_search]
+    output_schema_id: own.academic_extension.atom_card_draft.v1
+    required_inputs: [paper_ref]
+    sha256: 280b72a887349879f610ebb91d86f147ea81d1ba9b4fadbfe35b2abe4456feb2
+  - skill_id: contradiction_research
+    version: "1.0.0"
+    file: common/contradiction_research.md
+    allowed_roles: [RESEARCHER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: markdown_only
+    allowed_tools: [eda_request, knowledge_fts5_search]
+    output_schema_id: own.contradiction_research.contradiction_report.v1
+    required_inputs: [contradiction_refs]
+    sha256: 23ce8fe32752e08cf3c2a883b38dfa1272177677ccfc7242ec15af8eea410955
+  - skill_id: procedural_retrospective
+    version: "1.0.0"
+    file: common/procedural_retrospective.md
+    allowed_roles: [RESEARCHER, REVIEWER]
+    allowed_zones: [ZONE_A]
+    active_in_evrl_lite: markdown_only
+    allowed_tools: [code_read, knowledge_fts5_search, result_read]
+    output_schema_id: own.procedural_retrospective.skill_proposal.v1
+    required_inputs: [campaign_ref, process_record_refs]
+    sha256: b92398b3c12bb0942b217736a4593e369ca16c3bcd3fdb2cafbc3c96d47b0434
+model_adapters:
+  - cli: agy
+    version: "1.0.0"
+    file: model_adapters/agy_adapter.yaml
+    sha256: ec40dcbd9329bdefbc6ea331f13e4854d240e9d9d489828f18084cb6c066e3e7
+  - cli: claude
+    version: "1.0.0"
+    file: model_adapters/claude_adapter.yaml
+    sha256: d979453428d120c38554621aa4a97a569e35215aff4ed7f30c493c3d549da363
+  - cli: codex
+    version: "1.0.0"
+    file: model_adapters/codex_adapter.yaml
+    sha256: 8919346cb7b1f183c9901a95af4db48570839bd5bb532aeaf5196605481b1b56
