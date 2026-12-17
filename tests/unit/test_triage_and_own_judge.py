@@ -1025,3 +1025,172 @@ def test_deferred_and_rejected_create_no_preservation_queue(
     for module in (DeterministicTriageEngine, OwnStage0To3Judge):
         public = {name.lower() for name in dir(module) if not name.startswith("_")}
         assert not any("queue" in name or "reactivat" in name for name in public)
+
+
+# ============================================================================ 7. attempt 2 regressions
+@pytest.mark.parametrize("claim", ["UNRESOLVED", "SPECIFIC"])
+def test_card_validator_rejects_empty_auxiliary_predictions(claim: str) -> None:
+    """MAJOR-1: every Card must declare at least one auxiliary prediction with a status."""
+    overrides: dict[str, Any] = {"auxiliary_predictions": []}
+    if claim == "SPECIFIC":
+        overrides.update(
+            mechanism_claim="SPECIFIC",
+            mechanism={"actor": ["liquidated longs"]},
+            competing_explanations=[
+                {"id": "CE1", "text": "data artifact", "kind": "NON_MECHANISM"},
+                {"id": "CE2", "text": "plain mean reversion", "kind": "MECHANISM"},
+            ],
+        )
+    built = make_card(f"aux_{claim.lower()}", **overrides)
+    copied = make_card(f"aux_copy_{claim.lower()}").model_copy(
+        update={k: v for k, v in overrides.items() if k == "auxiliary_predictions"}
+    )
+    for card in (built, copied):
+        assert card.auxiliary_predictions == []
+        ok, reasons = validate_hypothesis_card(card)
+        assert not ok
+        assert any(reason.startswith("INVALID_CARD:AUXILIARY_STATUS") for reason in reasons)
+
+
+def _calmar_only_nav(strong_nav: NAVMetrics) -> NAVMetrics:
+    return dataclasses.replace(strong_nav, calmar=2.0, sharpe_annualized=0.7, max_drawdown=-0.25)
+
+
+def test_stage3_calmar_advance_does_not_carry_refutation_fields(
+    factsheet: dict[str, Any],
+    mandate: ResearchMandate,
+    ledger: AppendOnlyLedger,
+    strong_nav: NAVMetrics,
+) -> None:
+    """MAJOR-3: a SUPPORTED_IN_SCOPE + ADVANCE verdict never carries refutation proof fields."""
+    card = make_card("calmar")
+    cost = _cost(factsheet, 0.002, 0.1)
+    nav = _calmar_only_nav(strong_nav)
+    refutation = {
+        "metric": "net_sharpe_annualized",
+        "ci_upper": 0.6,
+        "confidence_level": 0.95,
+        "evidence_ref": "boot:1",
+    }
+    verdict = _evaluate(
+        card, mandate, cost=cost, nav=nav, mvs=_mvs(3, cost, nav, refutation=refutation)
+    )
+    assert (verdict.execution_status, verdict.evidence_status, verdict.decision) == (
+        ExecutionStatus.VALID,
+        EvidenceStatus.SUPPORTED_IN_SCOPE,
+        VerdictDecision.ADVANCE,
+    )
+    assert verdict.refutation_ci_upper is None
+    assert verdict.refutation_evidence_ref is None
+    assert verdict.uncertainty["refutation"]["ci_upper"] == 0.6
+    assert verdict.uncertainty["refutation"]["evidence_ref"] == "boot:1"
+    record_verdict(ledger, verdict, card=card, stage=3)
+    [row] = ledger.query_events(table="verdicts")
+    assert row["refutation_ci_upper"] is None and row["refutation_evidence_ref"] is None
+
+
+def test_record_verdict_enforces_zone_and_card_lineage(
+    tmp_path: Path,
+    factsheet: dict[str, Any],
+    mandate: ResearchMandate,
+    ledger: AppendOnlyLedger,
+    strong_nav: NAVMetrics,
+) -> None:
+    """MAJOR-2: verdicts carry no zone column, so record_verdict enforces zone and lineage."""
+    card = make_card("lineage")
+    verdict = _evaluate(card, mandate, cost=_cost(factsheet, 0.002, 0.1), nav=strong_nav)
+    assert verdict.evidence_scope["zone"] == ZoneId.ZONE_A.value
+
+    zone_b = AppendOnlyLedger(tmp_path / "zone_b_ledger.sqlite", ZoneId.ZONE_B)
+    zone_b.initialize()
+    with pytest.raises(PolicyViolationError):
+        record_verdict(zone_b, verdict, card=card, stage=3)
+    assert zone_b.query_events(table="verdicts") == []
+
+    no_zone = verdict.model_copy(
+        update={"evidence_scope": {k: v for k, v in verdict.evidence_scope.items() if k != "zone"}}
+    )
+    with pytest.raises(PolicyViolationError):
+        record_verdict(ledger, no_zone, card=card, stage=3)
+
+    with pytest.raises(TypeError):
+        record_verdict(object(), verdict, card=card, stage=3)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        record_verdict(ledger, verdict, card=card.model_copy(update={"version": 2}), stage=3)
+    with pytest.raises(ValueError):
+        record_verdict(
+            ledger, verdict, card=card.model_copy(update={"root_id": "root_other"}), stage=3
+        )
+    assert ledger.query_events(table="verdicts") == []
+
+    record_verdict(ledger, verdict, card=card, stage=3)
+    [row] = ledger.query_events(table="verdicts")
+    assert (row["card_version"], row["root_id"]) == (card.version, card.root_id)
+
+
+def test_own_judge_rejects_inverted_nav_period(
+    factsheet: dict[str, Any], mandate: ResearchMandate, strong_nav: NAVMetrics
+) -> None:
+    """MINOR-1: period_end before period_start is an accounting error."""
+    cost = _cost(factsheet, 0.002, 0.1)
+    inverted = dataclasses.replace(strong_nav, period_start="2024-06-01", period_end="2022-01-01")
+    verdict = _evaluate(make_card("inverted"), mandate, cost=cost, nav=inverted)
+    assert verdict.execution_status is ExecutionStatus.INVALID
+    assert "ACCOUNTING" in verdict.failure_tags
+    assert any("precedes" in detail for detail in verdict.uncertainty["invalid_details"])
+
+
+@pytest.mark.parametrize("stage", [0, 3])
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_own_judge_blank_blocked_reason_is_invalid_and_recordable(
+    stage: int,
+    blank: str,
+    factsheet: dict[str, Any],
+    mandate: ResearchMandate,
+    ledger: AppendOnlyLedger,
+    strong_nav: NAVMetrics,
+) -> None:
+    """MINOR-2: a blank blocked_reason never becomes a blank failure tag."""
+    card = make_card("blank_block")
+    cost = dataclasses.replace(_cost(factsheet, 0.002, 0.1), blocked_reason=blank)
+    verdict = _evaluate(card, mandate, stage=stage, cost=cost, nav=strong_nav)
+    assert verdict.execution_status is ExecutionStatus.INVALID
+    assert "ACCOUNTING" in verdict.failure_tags
+    assert all(isinstance(tag, str) and tag.strip() for tag in verdict.failure_tags)
+    record_verdict(ledger, verdict, card=card, stage=stage)
+    assert len(ledger.query_events(table="verdicts")) == 1
+
+
+def test_triage_logs_batch_with_non_finite_floats_in_cards(
+    factsheet: dict[str, Any],
+    engine: DeterministicTriageEngine,
+    mandate: ResearchMandate,
+    ledger: AppendOnlyLedger,
+) -> None:
+    """MINOR-3: NaN/Inf inside a malformed Card never aborts TRIAGE_BATCH logging."""
+    nan_invalid = make_card("nan_invalid").model_copy(
+        update={"falsification": "", "budget_estimate": {"compute": float("nan")}}
+    )
+    inf_invalid = make_card("inf_invalid").model_copy(
+        update={"falsification": "", "budget_estimate": {"compute": float("-inf")}}
+    )
+    good = make_card("good")
+    decisions = by_id(engine.triage_batch([nan_invalid, inf_invalid, good], mandate=mandate))
+    for card_id in ("nan_invalid", "inf_invalid"):
+        assert decisions[card_id].triage_class is TriageClass.HARD_BLOCK
+        assert decisions[card_id].next_lifecycle_state is OwnLifecycleState.INVALID
+    assert decisions["good"].triage_class is TriageClass.READY
+    [payload] = _triage_events(ledger)
+    assert {d["card_id"] for d in payload["decisions"]} == {"nan_invalid", "inf_invalid", "good"}
+
+    # The batch hash still distinguishes NaN from +/-Inf and is deterministic.
+    other = AppendOnlyLedger(ledger.db_path.parent / "other_zone_a.sqlite", ZoneId.ZONE_A)
+    other.initialize()
+    swapped = make_card("nan_invalid").model_copy(
+        update={"falsification": "", "budget_estimate": {"compute": float("inf")}}
+    )
+    DeterministicTriageEngine(factsheet, other).triage_batch(
+        [swapped, inf_invalid, good], mandate=mandate
+    )
+    [other_payload] = _triage_events(other)
+    assert other_payload["batch_hash"] != payload["batch_hash"]

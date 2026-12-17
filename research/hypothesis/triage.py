@@ -679,8 +679,12 @@ class DeterministicTriageEngine:
         random_audit: dict[str, Any] | None,
         disagreement: dict[str, Any] | None,
     ) -> None:
-        cards_json = [item.card.model_dump(mode="json", exclude_none=False) for item in items]
-        batch_hash = canonical_json_hash({"cards": cards_json, **context})
+        # A malformed (INVALID) Card may hold NaN/Inf; the canonical hash forbids them, so they
+        # are replaced by explicit markers rather than aborting the batch log.
+        cards_json = [
+            _json_safe(item.card.model_dump(mode="json", exclude_none=False)) for item in items
+        ]
+        batch_hash = canonical_json_hash({"cards": cards_json, **_json_safe(context)})
         records: list[dict[str, Any]] = []
         for item, decision in zip(items, decisions, strict=True):
             diagnosis = None if item.diagnosis is None else asdict(item.diagnosis)
@@ -728,6 +732,18 @@ class DeterministicTriageEngine:
                 payload=payload,
             )
         )
+
+
+def _json_safe(value: Any) -> Any:
+    """Copy ``value`` with every non-finite float replaced by a ``{"__non_finite__": ...}``
+    marker (``"nan"``, ``"inf"`` or ``"-inf"``) so it can be canonically hashed."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return {"__non_finite__": "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")}
+    if isinstance(value, Mapping):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_json_safe(item) for item in value]
+    return value
 
 
 def _json_object(value: object) -> dict[str, Any]:

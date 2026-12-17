@@ -72,6 +72,10 @@ def _is_finite_real(value: object) -> bool:
     return _finite_or_none(value) is not None
 
 
+def _blank(value: object) -> bool:
+    return not isinstance(value, str) or not value.strip()
+
+
 def _accounting_errors(nav: NAVMetrics, cost: CostFeasibilityResult) -> list[str]:
     errors: list[str] = []
     for name in _NAV_REQUIRED_FLOATS:
@@ -101,6 +105,8 @@ def _accounting_errors(nav: NAVMetrics, cost: CostFeasibilityResult) -> list[str
         errors.append("cost.feasible_under_pessimistic must be a bool or None")
     if cost.capital_base != nav.capital_base:
         errors.append("cost and NAV use different capital bases")
+    if cost.blocked_reason is not None and _blank(cost.blocked_reason):
+        errors.append("cost.blocked_reason must be None or a non-blank string")
     return errors
 
 
@@ -342,7 +348,9 @@ class OwnStage0To3Judge:
             status,
             decision,
             tags,
-            refuted=refuted,
+            # Refutation proof columns only on a REFUTED_IN_SCOPE verdict; the raw CI stays
+            # in ``uncertainty["refutation"]`` as a diagnostic either way.
+            refuted=status is EvidenceStatus.REFUTED_IN_SCOPE,
         )
 
     @staticmethod
@@ -353,6 +361,8 @@ class OwnStage0To3Judge:
         except (TypeError, ValueError):
             inputs.invalid("ACCOUNTING", "NAV period dates are not ISO dates")
             return
+        if end < start:
+            inputs.invalid("ACCOUNTING", "NAV period_end precedes period_start")
         low, high = policy.window_bounds()
         if start < low.date() or end > high.date():
             raise PolicyViolationError(
@@ -366,8 +376,9 @@ class OwnStage0To3Judge:
     ) -> None:
         primary = policy.cost.stage_3_primary_cost_model
         if cost.blocked_reason is not None:
-            inputs.invalid("COST", f"Stage 3 cost is blocked ({cost.blocked_reason})")
-            inputs.invalid(cost.blocked_reason, "no executable pessimistic cost")
+            inputs.invalid("COST", f"Stage 3 cost is blocked ({cost.blocked_reason!r})")
+            if not _blank(cost.blocked_reason):
+                inputs.invalid(cost.blocked_reason, "no executable pessimistic cost")
         if cost.method != primary:
             inputs.invalid("COST", f"Stage 3 cost model {cost.method!r} is not {primary!r}")
             inputs.invalid("NON_PESSIMISTIC_COST", "primary pessimistic cost missing")
@@ -503,14 +514,31 @@ def lifecycle_after_verdict(verdict: VerdictRecord, *, stage: int) -> OwnLifecyc
 def record_verdict(
     ledger: AppendOnlyLedger, verdict: VerdictRecord, *, card: HypothesisCard, stage: int
 ) -> int:
-    """Append ``verdict`` to the ledger's ``verdicts`` table; a retry returns the same row."""
+    """Append ``verdict`` to the ledger's ``verdicts`` table; a retry returns the same row.
+
+    The ``verdicts`` table has no zone column, so the zone named in the verdict scope must
+    equal the ledger's zone here (UD-02), and the scope's card lineage must equal ``card``.
+    """
+    if not isinstance(ledger, AppendOnlyLedger):
+        raise TypeError(f"ledger must be an AppendOnlyLedger, got {type(ledger).__name__}")
     if not isinstance(verdict, VerdictRecord) or not verdict.verdict_id:
         raise ValueError("verdict must be a VerdictRecord with a verdict_id")
+    if not isinstance(card, HypothesisCard):
+        raise TypeError(f"card must be a HypothesisCard, got {type(card).__name__}")
     if isinstance(stage, bool) or not isinstance(stage, int) or stage not in (0, 1, 2, 3):
         raise ValueError(f"stage must be 0..3, got {stage!r}")
     scope = verdict.evidence_scope or {}
+    zone = scope.get("zone")
+    if zone is None:
+        raise PolicyViolationError("verdict scope names no zone; refusing to record it")
+    if zone != ledger.zone.value:
+        raise PolicyViolationError(
+            f"verdict zone {zone!r} differs from the ledger zone {ledger.zone.value!r}"
+        )
     if scope.get("card_id") != card.card_id or scope.get("stage") != stage:
         raise ValueError("verdict scope does not match the card and stage being recorded")
+    if scope.get("card_version") != card.version or scope.get("root_id") != card.root_id:
+        raise ValueError("verdict scope card_version/root_id do not match the card")
     row: dict[str, Any] = {
         "verdict_id": verdict.verdict_id,
         "run_id": verdict.run_id,

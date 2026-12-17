@@ -104,6 +104,13 @@ def _cost_reasons(card: HypothesisCard) -> list[str]:
 
 
 def _auxiliary_reasons(card: HypothesisCard, explanation_ids: set[str]) -> list[str]:
+    if not card.auxiliary_predictions:
+        return [
+            _reason(
+                "AUXILIARY_STATUS",
+                "auxiliary_predictions must declare at least one entry with an explicit status",
+            )
+        ]
     reasons: list[str] = []
     for index, prediction in enumerate(card.auxiliary_predictions):
         where = f"auxiliary_predictions[{index}]"
@@ -155,7 +162,7 @@ def validate_hypothesis_card(card: HypothesisCard) -> tuple[bool, list[str]]:
     """Apply the 09 §3.2 Card rules; return ``(True, [])`` or ``(False, INVALID_CARD reasons)``.
 
     Required: ``minimal_trade_representation``, ``falsification``, ``cost_feasibility``
-    (basis and provenance), ``auxiliary_predictions`` status/basis and a complete
+    (basis and provenance), at least one ``auxiliary_predictions`` entry with status/basis and a complete
     ``primary_estimand``. ``UNRESOLVED`` mechanisms pass with an empty mechanism when at least
     one NON_MECHANISM competing explanation exists; ``SPECIFIC`` needs a non-empty mechanism
     and >= 2 competing explanations including a NON_MECHANISM one.
