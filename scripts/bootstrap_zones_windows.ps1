@@ -3,9 +3,11 @@
   Create Zone A/B/C local accounts, directories and NTFS ACLs (run once, as Administrator).
 .DESCRIPTION
   Idempotent. Accounts: quant_dev (Zone A), quant_eval (Zone B), wq_user (Zone C).
-  Each zone directory has inheritance removed and grants only SYSTEM, Administrators and
-  its own account. -ApplyDeny additionally writes explicit Deny ACEs for the other zones'
-  accounts. Passwords are read interactively (Read-Host -AsSecureString) unless
+  Each zone directory (and the Zone B sealed vault, which is REQUIRED) is reset with
+  icacls /reset /T so pre-existing explicit grants and protected child ACLs are dropped,
+  then inheritance is removed and only SYSTEM, Administrators and its own account are
+  granted. -ApplyDeny additionally writes explicit Deny ACEs for the other zones'
+  accounts. The run ends with verify_zone_acl.ps1 -Recurse and exits 1 on any leftover. Passwords are read interactively (Read-Host -AsSecureString) unless
   -GeneratePassword is given (random, discarded after account creation).
 #>
 [CmdletBinding()]
@@ -58,49 +60,83 @@ function Ensure-ZoneAccount {
     Write-Host "account created: $Account"
 }
 
+function Assert-ZoneDirectory {
+    param([string]$Dir)
+    if (Test-Path -LiteralPath $Dir) {
+        if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
+            throw "zone path exists but is not a directory: $Dir"
+        }
+        return
+    }
+    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
+        throw "failed to create zone directory: $Dir"
+    }
+}
+
+function Assert-RequiredVault {
+    param([string]$Vault)
+    $driveRoot = [System.IO.Path]::GetPathRoot($Vault)
+    if ([string]::IsNullOrEmpty($driveRoot) -or
+        -not (Test-Path -LiteralPath $driveRoot -PathType Container)) {
+        throw "required Zone B sealed vault drive is not present: $Vault"
+    }
+    Assert-ZoneDirectory -Dir $Vault
+}
+
+function Invoke-Icacls {
+    param([string[]]$IcaclsArgs)
+    & icacls @IcaclsArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls $($IcaclsArgs -join ' ') failed" }
+}
+
 function Set-ZoneAcl {
     param([string]$Dir, [string]$Account, [string[]]$OtherAccounts)
-    if (-not (Test-Path -LiteralPath $Dir)) {
-        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
-    }
-    & icacls $Dir /inheritance:r | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls /inheritance:r failed for $Dir" }
-    & icacls $Dir /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "${Account}:(OI)(CI)M" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls grant failed for $Dir" }
+    Assert-ZoneDirectory -Dir $Dir
+    # /reset /T drops every explicit ACE (for example a pre-existing Everyone grant) on the
+    # directory and on all descendants, including children with protected ACLs; only then is
+    # inheritance cut and the exclusive allowlist written.
+    Invoke-Icacls @($Dir, "/reset", "/T", "/C", "/Q")
+    Invoke-Icacls @($Dir, "/inheritance:r")
+    Invoke-Icacls @($Dir, "/grant:r", "SYSTEM:(OI)(CI)F", "Administrators:(OI)(CI)F", "${Account}:(OI)(CI)M")
     if ($ApplyDeny) {
         foreach ($other in $OtherAccounts) {
-            & icacls $Dir /deny "${other}:(OI)(CI)F" | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "icacls deny failed for $Dir ($other)" }
+            Invoke-Icacls @($Dir, "/deny", "${other}:(OI)(CI)F")
         }
     }
     Write-Host "acl applied: $Dir -> $Account"
 }
 
-foreach ($z in $zones) { Ensure-ZoneAccount -Account $z.Account }
+function Invoke-ZoneBootstrap {
+    Assert-RequiredVault -Vault $VaultRoot
+    foreach ($z in $zones) { Ensure-ZoneAccount -Account $z.Account }
 
-if (-not (Test-Path -LiteralPath $BaseRoot)) {
-    New-Item -ItemType Directory -Path $BaseRoot -Force | Out-Null
-}
+    Assert-ZoneDirectory -Dir $BaseRoot
 
-foreach ($z in $zones) {
-    $others = @($zones | Where-Object { $_.Account -ne $z.Account } | ForEach-Object { $_.Account })
-    $zoneDir = Join-Path $BaseRoot $z.Name
-    Set-ZoneAcl -Dir $zoneDir -Account $z.Account -OtherAccounts $others
-    foreach ($sub in $z.Extra) {
-        $subDir = Join-Path $zoneDir $sub
-        if (-not (Test-Path -LiteralPath $subDir)) {
-            New-Item -ItemType Directory -Path $subDir -Force | Out-Null
+    foreach ($z in $zones) {
+        $others = @($zones | Where-Object { $_.Account -ne $z.Account } | ForEach-Object { $_.Account })
+        $zoneDir = Join-Path $BaseRoot $z.Name
+        Set-ZoneAcl -Dir $zoneDir -Account $z.Account -OtherAccounts $others
+        foreach ($sub in $z.Extra) {
+            Assert-ZoneDirectory -Dir (Join-Path $zoneDir $sub)
         }
     }
-}
 
-$vaultDrive = Split-Path -Qualifier $VaultRoot
-if (Test-Path -LiteralPath ($vaultDrive + "\")) {
     $zoneB = $zones | Where-Object { $_.Name -eq "zone_b" }
     $others = @($zones | Where-Object { $_.Account -ne $zoneB.Account } | ForEach-Object { $_.Account })
     Set-ZoneAcl -Dir $VaultRoot -Account $zoneB.Account -OtherAccounts $others
-} else {
-    Write-Warning "Vault drive $vaultDrive not present; Zone B sealed vault ACL skipped."
+
+    # Fail closed: re-read every ACL (including child directories) and reject leftovers.
+    $verify = Join-Path $PSScriptRoot "verify_zone_acl.ps1"
+    & $verify -BaseRoot $BaseRoot -VaultRoot $VaultRoot -Recurse
+    if ($LASTEXITCODE -ne 0) { throw "post-bootstrap ACL verification failed" }
+}
+
+try {
+    Invoke-ZoneBootstrap
+} catch {
+    Write-Host "FAIL: $($_.Exception.Message)"
+    exit 1
 }
 
 Write-Host "Zone bootstrap complete."
