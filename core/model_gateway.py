@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -17,6 +16,7 @@ from pydantic import ValidationError
 from core.cli_adapters import (
     CliInvocationResult,
     CliRunner,
+    detect_quota_exhaustion,
     extract_json_text,
     sha256_hex,
 )
@@ -27,12 +27,11 @@ from core.contracts import (
     SiloId,
     canonical_json_hash,
 )
-from core.exceptions import BudgetExceededError, CliQuotaExhaustedError
-from core.schemas import BudgetDelta, JobResult, LedgerEvent, PromptJob
+from core.exceptions import CliQuotaExhaustedError
+from core.schemas import BudgetDelta, BudgetRequest, JobResult, LedgerEvent, PromptJob
 
 __all__ = ["ModelGateway"]
 
-_LOG = logging.getLogger(__name__)
 _FAMILY = {
     CliProvider.AGY: "google",
     CliProvider.CLAUDE: "anthropic",
@@ -44,10 +43,14 @@ _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
 
 
 @dataclass
-class _Usage:
-    calls: int = 0
+class _Lease:
+    """One budget reservation backing exactly one CLI invocation."""
+
+    reservation_id: str | None
+    provider: CliProvider | None
+    reserved_wall: float | None = None
+    used: bool = False
     wall: float = 0.0
-    provider: CliProvider | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +100,7 @@ class ModelGateway:
         breaker = config["circuit_breaker"]
         self._cooldown = timedelta(minutes=float(breaker["quota_cooldown_minutes"]))
         self._default_timeout = float(breaker["default_timeout_sec"])
+        self._patterns = tuple(str(p) for p in config["quota_error_patterns"])
         self._runner = runner
         self._budget = budget_mgr
         self._ledger = ledger
@@ -110,7 +114,7 @@ class ModelGateway:
         return [
             route
             for route in self._routes[task_role]
-            if _FAMILY[route.provider] != exclude_family
+            if _FAMILY[route.provider] != (exclude_family or "").lower()
             and self._budget.is_cli_available(route.provider)
         ]
 
@@ -126,32 +130,50 @@ class ModelGateway:
         return route.provider, route.model, route.effort
 
     # --------------------------------------------------------------- settlement
-    def _settle(
-        self,
-        job: PromptJob,
-        status: str,
-        provider: CliProvider | None,
-        calls: int,
-        wall: float,
-    ) -> None:
+    def _lease_for(
+        self, job: PromptJob, leases: list[_Lease], route: _Route, timeout: float
+    ) -> _Lease:
+        """Back one invocation with the job reservation, else a fresh incremental one.
+
+        The job's reservation is assumed to be for the first eligible route's provider.
+        Over-budget or limit errors from reserve() propagate (fail closed).
+        """
+        first = leases[0]
+        if not first.used and first.provider is route.provider:
+            first.used = True
+            return first
+        reserve = getattr(self._budget, "reserve", None)
+        reservation_id: str | None = None
+        if reserve is not None:
+            request = BudgetRequest(
+                request_id=f"{job.job_id}:{route.provider.value}:{len(leases)}",
+                cli_provider=route.provider,
+                calls=1,
+                session_wall_sec=timeout,
+            )
+            reservation_id = reserve(request).reservation_id
+        lease = _Lease(reservation_id, route.provider, timeout, used=True)
+        leases.append(lease)
+        return lease
+
+    def _close(self, leases: list[_Lease], *, aborted: bool) -> None:
+        """Settle every open reservation with its true usage (never a silent zero)."""
         settle = getattr(self._budget, "settle", None)
         if settle is None:
             return
-        attempts: list[BudgetDelta] = []
-        if provider is not None and calls > 0:
-            attempts.append(
-                BudgetDelta(cli_provider=provider, calls=calls, session_wall_sec=max(wall, 0.0))
-            )
-        attempts.append(BudgetDelta())
-        for actual in attempts:
-            try:
-                settle(job.budget_reservation_id, actual=actual, status=status)
-                return
-            except (ValueError, BudgetExceededError) as exc:
-                # Provider mismatch / over-reserve / untracked reservation: try the next form.
-                _LOG.warning(
-                    "reservation %s settle attempt failed: %s", job.budget_reservation_id, exc
-                )
+        last_used = max((i for i, lease in enumerate(leases) if lease.used), default=-1)
+        for index, lease in enumerate(leases):
+            if lease.reservation_id is None:
+                continue
+            if not lease.used or lease.provider is None:
+                settle(lease.reservation_id, actual=BudgetDelta(), status="CANCELLED")
+                continue
+            wall = lease.wall
+            if lease.reserved_wall is not None:
+                wall = min(wall, lease.reserved_wall)
+            status = "ABORTED_LIMIT" if aborted and index == last_used else "SETTLED"
+            actual = BudgetDelta(cli_provider=lease.provider, calls=1, session_wall_sec=wall)
+            settle(lease.reservation_id, actual=actual, status=status)
 
     # -------------------------------------------------------------- transcripts
     def _record(
@@ -174,6 +196,7 @@ class ModelGateway:
             "card_id": job.card_id,
             "model_manifest_id": job.model_manifest_id,
             "budget_reservation_id": job.budget_reservation_id,
+            "adapter_version": job.adapter_version,
             "seq": seq,
             "cli_provider": result.cli_provider.value,
             "model_name": result.model_name,
@@ -238,6 +261,10 @@ class ModelGateway:
         data = json.loads(text)
         if not isinstance(data, dict):
             return None, "response JSON must be an object"
+        declared = output_schema.get("properties", {})
+        for key in _SPOOFABLE:
+            if key not in declared:
+                data.pop(key, None)
         errors = sorted(
             Draft202012Validator(output_schema).iter_errors(data),
             key=lambda err: list(err.absolute_path),
@@ -282,17 +309,15 @@ class ModelGateway:
         work_dir: Path,
         exclude_family: str | None = None,
     ) -> JobResult:
-        state = _Usage()
+        leases: list[_Lease] = []
         try:
-            result = self._run(job, compiled_prompt, output_schema, work_dir, exclude_family, state)
-        except CliQuotaExhaustedError:
-            self._settle(job, "CANCELLED", None, 0, 0.0)
-            raise
+            result = self._run(
+                job, compiled_prompt, output_schema, work_dir, exclude_family, leases
+            )
         except BaseException:
-            self._settle(job, "ABORTED_LIMIT", state.provider, state.calls, state.wall)
+            self._close(leases, aborted=True)
             raise
-        status = "SETTLED" if result.status is JobStatus.OK else "ABORTED_LIMIT"
-        self._settle(job, status, state.provider, state.calls, state.wall)
+        self._close(leases, aborted=result.status is not JobStatus.OK)
         return result
 
     def _run(
@@ -302,9 +327,11 @@ class ModelGateway:
         output_schema: dict[str, Any],
         work_dir: Path,
         exclude_family: str | None,
-        state: _Usage,
+        leases: list[_Lease],
     ) -> JobResult:
         original_sha = sha256_hex(compiled_prompt)
+        initial = self._eligible(job.role, exclude_family)
+        leases.append(_Lease(job.budget_reservation_id, initial[0].provider if initial else None))
         prompt = compiled_prompt
         repairs = 0
         seq = 0
@@ -325,25 +352,34 @@ class ModelGateway:
                     "all", last_cooldown, f"no eligible CLI left for role {job.role}"
                 )
             route = routes[0]
+            timeout = min(self._default_timeout, remaining)
+            try:
+                lease = self._lease_for(job, leases, route, timeout)
+            except CliQuotaExhaustedError as exc:
+                exhausted.add(route.provider)
+                last_cooldown = exc.cooldown_until_utc
+                continue
             seq += 1
             result = self._runner.invoke(
                 route.provider,
                 route.model,
                 prompt,
-                timeout_sec=min(self._default_timeout, remaining),
+                timeout_sec=timeout,
                 work_dir=work_dir,
                 effort=route.effort,
             )
+            quota = result.quota_exhausted or detect_quota_exhaustion(
+                result.raw_stdout, result.raw_stderr, result.exit_code, self._patterns
+            )
             self._record(job, seq, prompt, result, route.effort)
-            if result.quota_exhausted:
+            if quota:
+                lease.used = False
                 cooldown = _utc_stamp(datetime.now(UTC) + self._cooldown)
                 self._budget.mark_cli_quota_exhausted(route.provider, cooldown)
                 exhausted.add(route.provider)
                 last_cooldown = cooldown
                 continue
-            state.calls += 1
-            state.wall += result.wall_time_sec
-            state.provider = route.provider
+            lease.wall = result.wall_time_sec
             if result.exit_code != 0:
                 tail = result.raw_stderr[-_STDERR_TAIL:]
                 return self._failure(f"CLI exit code {result.exit_code}: {tail}")

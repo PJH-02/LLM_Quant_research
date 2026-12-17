@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Protocol
 
 from core.contracts import CliProvider
+from core.exceptions import PolicyViolationError
 
 __all__ = [
     "DEFAULT_QUOTA_PATTERNS",
@@ -26,6 +28,7 @@ __all__ = [
     "detect_quota_exhaustion",
     "extract_json_text",
     "sha256_hex",
+    "validate_cli_value",
 ]
 
 DEFAULT_QUOTA_PATTERNS: tuple[str, ...] = (
@@ -53,7 +56,12 @@ _PAID_KEY_VARS = (
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
 )
-_FENCE = re.compile(r"```(?:json|JSON)?\s*\n(.*?)\n\s*```", re.DOTALL)
+_FENCE = re.compile(
+    r"^[ \t]*```[ \t]*[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)\r?\n[ \t]*```[ \t]*$",
+    re.DOTALL | re.MULTILINE,
+)
+_SAFE_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/+@-]*$")
+_CMD_UNSAFE = re.compile(r"[&|<>^%!\r\n\x00]")
 TIMEOUT_EXIT_CODE = 124
 BINARY_NOT_FOUND_EXIT_CODE = 127
 
@@ -89,17 +97,18 @@ class CliRunner(Protocol):
 
 
 def extract_json_text(stdout: str) -> str | None:
-    """Return the JSON object text in stdout (plain or fenced), or None if there is none."""
+    """Return the JSON *object* text in stdout (plain or fenced), or None if there is none."""
     stripped = stdout.strip()
     candidates = [stripped, *(match.strip() for match in _FENCE.findall(stdout))]
     for candidate in candidates:
         if not candidate:
             continue
         try:
-            json.loads(candidate)
+            parsed = json.loads(candidate)
         except ValueError:
             continue
-        return candidate
+        if isinstance(parsed, dict):
+            return candidate
     return None
 
 
@@ -112,21 +121,36 @@ def detect_quota_exhaustion(
     stdout: str, stderr: str, exit_code: int, patterns: Sequence[str]
 ) -> bool:
     """Detect quota errors without flagging a healthy structured JSON answer."""
-    if exit_code == 0:
-        if extract_json_text(stdout) is not None:
-            return False
-        haystack = stderr
-    else:
-        haystack = f"{stderr}\n{stdout}"
+    if exit_code == 0 and extract_json_text(stdout) is not None:
+        return False
+    haystack = f"{stderr}\n{stdout}"
     return any(_pattern_regex(pattern).search(haystack) for pattern in patterns)
 
 
-def build_command(binary: str, args: Sequence[str], platform: str = sys.platform) -> list[str]:
-    """Wrap Windows script launchers so CreateProcess never hits WinError 193."""
+def validate_cli_value(label: str, value: str) -> str:
+    """Reject model/effort strings that could be interpreted by cmd.exe or a shell."""
+    if not _SAFE_VALUE.fullmatch(value):
+        raise PolicyViolationError(f"unsafe {label} for CLI invocation: {value!r}")
+    return value
+
+
+def build_command(
+    binary: str, args: Sequence[str], platform: str = sys.platform
+) -> list[str] | str:
+    """Wrap Windows script launchers so CreateProcess never hits WinError 193.
+
+    .cmd/.bat launchers return one literal command-line string for
+    ``cmd /d /s /c "<line>"``: /s strips exactly the outer quotes, so a spaced binary path
+    and quoted arguments survive. Every metacharacter is rejected beforehand.
+    """
     suffix = Path(binary).suffix.lower()
     if platform == "win32":
         if suffix in {".cmd", ".bat"}:
-            return ["cmd", "/c", binary, *args]
+            pieces = [binary, *args]
+            if any(_CMD_UNSAFE.search(piece) for piece in pieces) or '"' in binary:
+                raise PolicyViolationError("cmd.exe metacharacter in launcher command line")
+            line = " ".join([f'"{binary}"', *(subprocess.list2cmdline([a]) for a in args)])
+            return f'cmd /d /s /c "{line}"'
         if suffix == ".ps1":
             return [
                 "powershell",
@@ -147,6 +171,28 @@ def _cli_args(provider: CliProvider, model_name: str, effort: str) -> list[str]:
     if provider is CliProvider.CODEX:
         return ["exec", "--model", model_name, "-c", f'model_reasoning_effort="{effort}"', "-"]
     return ["--model", model_name, "-p", "Follow the instructions provided on stdin."]
+
+
+def _env_get(env: Mapping[str, str], key: str) -> str | None:
+    if key in env:
+        return env[key]
+    lowered = key.lower()
+    return next((value for name, value in env.items() if name.lower() == lowered), None)
+
+
+def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True,
+            check=False,
+        )
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    proc.kill()
 
 
 def _decode(data: bytes | str | None) -> str:
@@ -170,8 +216,8 @@ class SubprocessCliRunner:
 
     def resolve_binary(self, provider: CliProvider) -> str | None:
         env = os.environ if self._env is None else self._env
-        search_path = env.get("PATH")
-        override = env.get(_ENV_BIN[provider])
+        search_path = _env_get(env, "PATH")
+        override = _env_get(env, _ENV_BIN[provider])
         if override:
             if Path(override).is_file():
                 return override
@@ -222,6 +268,8 @@ class SubprocessCliRunner:
         effort: str = "medium",
     ) -> CliInvocationResult:
         provider = CliProvider(provider)
+        validate_cli_value("model_name", model_name)
+        validate_cli_value("effort", effort)
         prompt_sha = sha256_hex(prompt_text)
         binary = self.resolve_binary(provider)
         if binary is None:
@@ -242,22 +290,31 @@ class SubprocessCliRunner:
         stdout: str
         stderr: str
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 command,
-                input=prompt_text.encode("utf-8"),
-                capture_output=True,
-                timeout=timeout_sec,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 cwd=work_dir,
                 env=self._child_env(),
                 shell=False,
-                check=False,
+                start_new_session=sys.platform != "win32",
             )
-            stdout, stderr, code = _decode(proc.stdout), _decode(proc.stderr), proc.returncode
-        except subprocess.TimeoutExpired as exc:
-            stdout = _decode(exc.stdout)
-            stderr = _decode(exc.stderr) + f"\nCLI_TIMEOUT: exceeded {timeout_sec}s"
-            code = TIMEOUT_EXIT_CODE
         except OSError as exc:
             stdout, stderr, code = "", f"CLI_LAUNCH_FAILED: {exc}", BINARY_NOT_FOUND_EXIT_CODE
+            wall = time.monotonic() - started
+            return self._result(provider, model_name, stdout, stderr, code, wall, prompt_sha)
+        try:
+            out, err = proc.communicate(prompt_text.encode("utf-8"), timeout=timeout_sec)
+            stdout, stderr, code = _decode(out), _decode(err), proc.returncode
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            try:
+                out, err = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                out, err = b"", b""
+            stdout = _decode(out)
+            stderr = _decode(err) + f"\nCLI_TIMEOUT: exceeded {timeout_sec}s"
+            code = TIMEOUT_EXIT_CODE
         wall = time.monotonic() - started
         return self._result(provider, model_name, stdout, stderr, code, wall, prompt_sha)
