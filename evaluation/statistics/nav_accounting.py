@@ -142,5 +142,5 @@ def compute_nav_metrics(
         var_95=var,
         max_recovery_bars=longest,
         unrecovered_at_end=unrecovered,
-        short_sample_warning=duration.days < 30,
+        short_sample_warning=duration.days < 30 or (returns.size / frequency) * 365.0 < 30.0,
     )

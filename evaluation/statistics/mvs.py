@@ -163,7 +163,7 @@ def run_mvs_bundle(
             _check("DESCRIPTIVE", yearly) if yearly else _check("UNAVAILABLE")
         )
         checks["stress_episodes"] = (
-            _check("DESCRIPTIVE", stress) if stress else _check("UNAVAILABLE")
+            _check("DESCRIPTIVE", stress) if bars and stress else _check("UNAVAILABLE")
         )
         checks["nav_metrics"] = (
             _check("RECORDED", asdict(nav_metrics)) if nav_metrics else _check("UNAVAILABLE")

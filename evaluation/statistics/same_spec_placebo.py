@@ -53,9 +53,9 @@ def run_same_spec_placebo(
 
     Panel inputs have shape (dates, assets). Labels are permuted within each
     date and weighted asset returns are summed before computing bar Sharpe.
-    Short time series use nonzero shifts when the requested exclusion would
-    eliminate every shift. A zero-variance Sharpe or incomplete draw distribution
-    leaves the corresponding statistic undefined.
+    The diagnostic is not applicable when the time-series exclusion band
+    eliminates every shift. A zero-variance Sharpe or incomplete draw
+    distribution leaves the corresponding statistic undefined.
     """
     for name, value, minimum in (
         ("draws", draws, 1),
@@ -88,11 +88,13 @@ def run_same_spec_placebo(
         reason = "At least two dates and, for a panel, two assets are required"
         return PlaceboDiagnosticResult("NOT_APPLICABLE", reason, None, None, None, None, 0)
 
+    min_shift = max(1, int(lookback_bars) + int(horizon_bars))
+    if not is_cross_sectional and min_shift >= count:
+        reason = "No circular shifts remain when lookback_bars + horizon_bars >= series length"
+        return PlaceboDiagnosticResult("NOT_APPLICABLE", reason, None, None, None, None, 0)
+
     real_sharpe = _sharpe(weights, returns)
     rng = np.random.default_rng(seed)
-    min_shift = max(1, lookback_bars + horizon_bars)
-    if min_shift >= count:
-        min_shift = 1
     distribution: list[float] = []
     for _ in range(draws):
         if is_cross_sectional:

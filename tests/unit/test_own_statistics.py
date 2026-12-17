@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -80,6 +80,17 @@ def test_zero_drawdown_returns_none_calmar() -> None:
     assert result.calmar is None
     assert result.sharpe_annualized is None
     assert result.sortino_annualized is None
+    assert result.short_sample_warning
+
+
+def test_nav_metrics_warn_for_sparse_daily_bars() -> None:
+    result = compute_nav_metrics(
+        np.array([100.0, 104.0, 102.0, 105.0]),
+        np.zeros(4),
+        periods_per_year=365,
+        period_start="2022-01-01",
+        period_end="2022-06-01",
+    )
     assert result.short_sample_warning
 
 
@@ -180,6 +191,7 @@ def test_cost_models_use_execution_specific_costs(factsheet: dict[str, Any]) -> 
 def test_maker_requires_pricing_for_pessimistic_feasibility(factsheet: dict[str, Any]) -> None:
     gross = np.array([0.0002])
     turnover = np.array([1.0])
+    factsheet["cost_models"]["maker"]["capability_available"] = True
     blocked = compute_pessimistic_cost_and_c_star(
         gross,
         turnover,
@@ -205,6 +217,24 @@ def test_maker_requires_pricing_for_pessimistic_feasibility(factsheet: dict[str,
     assert priced.blocked_reason is None
     assert priced.pessimistic_cost_ratio == pytest.approx(0.0003)
     assert priced.feasible_under_pessimistic is False
+
+
+def test_maker_is_blocked_when_factsheet_disables_capability(factsheet: dict[str, Any]) -> None:
+    factsheet["cost_models"]["maker"] = {
+        "capability_available": False,
+        "one_way_fee_bp": -1.0,
+        "one_way_slippage_ticks": 2.0,
+    }
+    result = compute_pessimistic_cost_and_c_star(
+        np.array([0.0004]),
+        np.array([1.0]),
+        order_type="MAKER",
+        factsheet=factsheet,
+        tick_bp=2,
+        maker_capability=True,
+    )
+    assert result.blocked_reason == "BLOCKED_CAPABILITY"
+    assert result.feasible_under_pessimistic is None
 
 
 def test_cost_model_zero_turnover_and_invalid_inputs(factsheet: dict[str, Any]) -> None:
@@ -276,6 +306,27 @@ def test_placebo_returns_not_applicable_for_endogenous_stops() -> None:
         assert result.empirical_p_descriptive is None
 
 
+@pytest.mark.parametrize(("count", "lookback_bars", "horizon_bars"), [(10, 8, 4), (4, 3, 1)])
+def test_time_series_placebo_is_unavailable_when_all_shifts_are_excluded(
+    count: int, lookback_bars: int, horizon_bars: int
+) -> None:
+    result = run_same_spec_placebo(
+        np.ones(count),
+        np.linspace(-0.01, 0.02, count),
+        endogenous_position=False,
+        unsynced_multileg=False,
+        lookback_bars=lookback_bars,
+        horizon_bars=horizon_bars,
+    )
+    assert result.status == "NOT_APPLICABLE"
+    assert result.not_applicable_reason and result.not_applicable_reason.strip()
+    assert result.draws == 0
+    assert result.real_sharpe is None
+    assert result.placebo_mean is None
+    assert result.placebo_p95 is None
+    assert result.empirical_p_descriptive is None
+
+
 def test_time_series_placebo_is_reproducible_with_nontrivial_shifts() -> None:
     positions = np.array([1.0, 0.5, -1.0, 1.5])
     returns = np.array([0.02, 0.01, -0.04, 0.015])
@@ -318,6 +369,7 @@ def test_cross_section_placebo_keeps_dates_and_uses_the_seed() -> None:
         endogenous_position=False,
         unsynced_multileg=False,
         is_cross_sectional=True,
+        lookback_bars=3,
         seed=10,
     )
     assert result.status == "APPLICABLE"
@@ -372,6 +424,15 @@ def test_mvs_reports_triggers_periods_and_missing_data(factsheet: dict[str, Any]
     assert episodes["2020-03"]["pnl_ratio"] is None
 
 
+@pytest.mark.parametrize("stage", [2, 3])
+def test_mvs_breakdowns_are_unavailable_without_bars(
+    stage: Literal[2, 3], factsheet: dict[str, Any]
+) -> None:
+    checks = run_mvs_bundle(stage=stage, factsheet=factsheet, bars=())["checks"]
+    assert checks["yearly_breakdown"] == {"status": "UNAVAILABLE", "result": None}
+    assert checks["stress_episodes"] == {"status": "UNAVAILABLE", "result": None}
+
+
 def _batch_sum(bars: Sequence[float]) -> NDArray[np.float64]:
     result = np.cumsum(np.asarray(bars, dtype=np.float64))
     result[0] = np.nan
@@ -390,6 +451,18 @@ def test_batch_vs_streaming_parity() -> None:
     assert result["passed"]
     assert result["restart_match"]
     assert result["compared_bars"] == 3
+
+
+def test_batch_vs_streaming_rejects_single_bar() -> None:
+    with pytest.raises(ValueError, match="at least two bars"):
+        check_batch_vs_streaming_parity(_batch_sum, _step_sum, [1.0], warmup_bars=0)
+
+
+def test_batch_vs_streaming_restarts_after_first_of_two_bars() -> None:
+    result = check_batch_vs_streaming_parity(_batch_sum, _step_sum, [1.0, 2.0], warmup_bars=0)
+    assert result["restart_bar"] == 1
+    assert result["restart_match"] is True
+    assert result["passed"] is True
 
 
 def test_batch_vs_streaming_detects_nan_mask_mismatch() -> None:

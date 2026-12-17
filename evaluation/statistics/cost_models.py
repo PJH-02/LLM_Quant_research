@@ -117,7 +117,13 @@ def compute_pessimistic_cost_and_c_star(
     if execution == "MAKER":
         primary_key = "maker"
         maker = _profile(models, primary_key)
-        if "one_way_fee_bp" not in maker or "one_way_slippage_ticks" not in maker:
+        if maker.get("capability_available") is False:
+            blocked_reason = "BLOCKED_CAPABILITY"
+        elif "one_way_fee_bp" not in maker or "one_way_slippage_ticks" not in maker:
+            blocked_reason = "BLOCKED_COST_MODEL"
+        else:
+            blocked_reason = None
+        if blocked_reason is not None:
             return CostFeasibilityResult(
                 "maker",
                 execution,
@@ -129,7 +135,7 @@ def compute_pessimistic_cost_and_c_star(
                 None,
                 c_star,
                 None,
-                "BLOCKED_COST_MODEL",
+                blocked_reason,
             )
     elif execution == "MULTI_LEG":
         multi_leg = _profile(models, "multi_leg")

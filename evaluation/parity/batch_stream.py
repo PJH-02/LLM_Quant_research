@@ -34,8 +34,11 @@ def check_batch_vs_streaming_parity[Bar, State](
     Each step returns (next state, output), beginning with state=None. State
     must support deepcopy to represent an independent in-memory checkpoint.
     Each callback produces one output per bar with a consistent trailing shape.
+    At least two bars are required to verify restarting from a checkpoint.
     """
     count = len(bars)
+    if count < 2:
+        raise ValueError("Restart parity requires at least two bars")
     if (
         isinstance(warmup_bars, bool)
         or not isinstance(warmup_bars, Integral)
@@ -67,25 +70,23 @@ def check_batch_vs_streaming_parity[Bar, State](
         raise ValueError("Parity outputs must be finite or NaN")
     batch_match, nan_mask_match = _compare(batch, streaming, atol)
 
-    restart_match = restart_nan_mask_match = None
-    if restart_bar > 0:
-        resumed_outputs: list[NDArray[np.float64]] = []
-        for row in bars[restart_bar:]:
-            checkpoint, output = step_fn(checkpoint, row)
-            resumed_outputs.append(np.array(output, dtype=np.float64))
-        resumed = np.stack(resumed_outputs)
-        if np.any(np.isinf(resumed)):
-            raise ValueError("Parity outputs must be finite or NaN")
-        restart_match, restart_nan_mask_match = _compare(
-            streaming[restart_bar - warmup_bars :], resumed, atol
-        )
+    resumed_outputs: list[NDArray[np.float64]] = []
+    for row in bars[restart_bar:]:
+        checkpoint, output = step_fn(checkpoint, row)
+        resumed_outputs.append(np.array(output, dtype=np.float64))
+    resumed = np.stack(resumed_outputs)
+    if np.any(np.isinf(resumed)):
+        raise ValueError("Parity outputs must be finite or NaN")
+    restart_match, restart_nan_mask_match = _compare(
+        streaming[restart_bar - warmup_bars :], resumed, atol
+    )
 
     return {
-        "passed": batch_match and restart_match is True,
+        "passed": batch_match and restart_match,
         "batch_stream_match": batch_match,
         "nan_mask_match": nan_mask_match,
         "restart_match": restart_match,
         "restart_nan_mask_match": restart_nan_mask_match,
-        "restart_bar": restart_bar if restart_match is not None else None,
+        "restart_bar": restart_bar,
         "compared_bars": count - warmup_bars,
     }
