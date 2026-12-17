@@ -1,0 +1,597 @@
+"""Verify subscription-CLI routing, repair, quota breaker, and transcript auditing."""
+
+import json
+import os
+import sqlite3
+import sys
+import time
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from core import cli_adapters
+from core.budget import BudgetManager
+from core.cli_adapters import (
+    CliInvocationResult,
+    SubprocessCliRunner,
+    build_command,
+    detect_quota_exhaustion,
+    extract_json_text,
+    sha256_hex,
+)
+from core.contracts import CliProvider, JobStatus, ZoneId
+from core.exceptions import BudgetExceededError, CliQuotaExhaustedError, PolicyViolationError
+from core.model_gateway import ModelGateway
+from core.schemas import BudgetDelta, BudgetRequest, LedgerEvent, PromptJob
+
+ROOT = Path(__file__).resolve().parents[2]
+ROUTING = ROOT / "policies" / "model_routing.yaml"
+DEFAULTS = ROOT / "policies" / "budget_defaults.yaml"
+SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["status"],
+    "properties": {"status": {"enum": ["OK", "BLOCKED"]}},
+}
+OK_BODY = json.dumps({"status": "OK", "artifact_type": "note", "artifact": {"x": 1}})
+QUOTA_STDERR = "Error 429: Rate limit reached"
+
+
+def make_job(reservation_id: str = "res-1", role: str = "DIRECTOR") -> PromptJob:
+    deadline = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return PromptJob(
+        job_id="job-real",
+        zone=ZoneId.ZONE_A,
+        role=role,  # type: ignore[arg-type]
+        task_id="task",
+        mandate_id="mandate",
+        card_id="card-real",
+        policy_hash="ph",
+        role_version="1",
+        skill_version="1",
+        adapter_version="1",
+        model_manifest_id="manifest-real",
+        context_snapshot_id="ctx",
+        context_mode="full",
+        allowed_tools=[],
+        allowed_dataset_ids=[],
+        allowed_windows=[],
+        budget_reservation_id=reservation_id,
+        max_tool_calls=0,
+        max_output_tokens=1000,
+        deadline=deadline,
+        output_schema_version="1",
+    )
+
+
+def reply(
+    provider: CliProvider, prompt: str, stdout: str = "", stderr: str = "", code: int = 0
+) -> CliInvocationResult:
+    return CliInvocationResult(
+        cli_provider=provider,
+        model_name="m",
+        raw_stdout=stdout,
+        raw_stderr=stderr,
+        exit_code=code,
+        wall_time_sec=1.5,
+        prompt_sha256=sha256_hex(prompt),
+        output_sha256=sha256_hex(stdout),
+        quota_exhausted=detect_quota_exhaustion(stdout, stderr, code, ["rate limit", "429"]),
+    )
+
+
+Script = Callable[[CliProvider, str], CliInvocationResult]
+
+
+class FakeRunner:
+    def __init__(self, script: Script) -> None:
+        self.script = script
+        self.calls: list[tuple[CliProvider, str]] = []
+
+    def invoke(
+        self,
+        provider: CliProvider,
+        model_name: str,
+        prompt_text: str,
+        *,
+        timeout_sec: float,
+        work_dir: Path,
+        effort: str = "medium",
+    ) -> CliInvocationResult:
+        self.calls.append((provider, prompt_text))
+        return self.script(provider, prompt_text)
+
+
+class MockBudget:
+    def __init__(self) -> None:
+        self.exhausted: dict[CliProvider, str] = {}
+
+    def is_cli_available(self, provider: CliProvider) -> bool:
+        return provider not in self.exhausted
+
+    def mark_cli_quota_exhausted(self, provider: CliProvider, cooldown_until_utc: str) -> None:
+        self.exhausted[provider] = cooldown_until_utc
+
+
+class Ledger:
+    def __init__(self) -> None:
+        self.events: list[LedgerEvent] = []
+
+    def append_event(self, event: LedgerEvent) -> str:
+        self.events.append(event)
+        return event.event_id
+
+    def query_events(
+        self, *, table: str, filters: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        return []
+
+
+def gateway(
+    tmp_path: Path, runner: FakeRunner, budget: Any, ledger: Ledger | None = None
+) -> ModelGateway:
+    return ModelGateway(ROUTING, runner, budget, ledger, transcript_dir=tmp_path / "tx")
+
+
+def transcripts(tmp_path: Path) -> list[dict[str, Any]]:
+    files = sorted((tmp_path / "tx").glob("*.json"))
+    return [json.loads(f.read_text(encoding="utf-8")) for f in files]
+
+
+def test_execute_job_records_transcript_and_overwrites_untrusted_ids(tmp_path: Path) -> None:
+    spoof = {
+        "status": "OK",
+        "job_id": "evil",
+        "card_id": "evil",
+        "model_manifest_id": "evil",
+        "prompt_sha256": "evil",
+        "artifact": {"job_id": "evil", "card_id": "evil", "keep": "한글"},
+    }
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout="```json\n" + json.dumps(spoof) + "\n```"))
+    ledger = Ledger()
+    result = gateway(tmp_path, runner, MockBudget(), ledger).execute_job(
+        make_job(), "prompt 한글", SCHEMA, work_dir=tmp_path
+    )
+    assert result.status is JobStatus.OK
+    assert result.artifact == {
+        "job_id": "job-real",
+        "card_id": "card-real",
+        "keep": "한글",
+    }
+    (record,) = transcripts(tmp_path)
+    assert record["job_id"] == "job-real" and record["card_id"] == "card-real"
+    assert record["model_manifest_id"] == "manifest-real"
+    assert record["prompt_text"] == "prompt 한글"
+    assert record["prompt_sha256"] == sha256_hex("prompt 한글")
+    assert record["output_sha256"] == sha256_hex(record["raw_stdout"])
+    assert {"raw_stderr", "wall_time_sec", "cli_provider", "model_name", "exit_code"} <= set(record)
+    (event,) = ledger.events
+    assert event.payload["job_id"] == "job-real"
+
+
+def test_artifact_ids_overwritten_with_prompt_hash(tmp_path: Path) -> None:
+    body = json.dumps(
+        {"status": "OK", "artifact": {"prompt_sha256": "x", "model_manifest_id": "x"}}
+    )
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout=body))
+    result = gateway(tmp_path, runner, MockBudget()).execute_job(
+        make_job(), "p", SCHEMA, work_dir=tmp_path
+    )
+    assert result.artifact == {
+        "prompt_sha256": sha256_hex("p"),
+        "model_manifest_id": "manifest-real",
+    }
+
+
+def test_schema_repair_once_preserves_original_attempt(tmp_path: Path) -> None:
+    outputs = iter(["{not json", OK_BODY])
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout=next(outputs)))
+    result = gateway(tmp_path, runner, MockBudget()).execute_job(
+        make_job(), "ORIGINAL PROMPT", SCHEMA, work_dir=tmp_path
+    )
+    assert result.status is JobStatus.OK
+    first, second = transcripts(tmp_path)
+    assert first["raw_stdout"] == "{not json" and first["prompt_text"] == "ORIGINAL PROMPT"
+    assert "ORIGINAL PROMPT" not in runner.calls[1][1]
+    assert "validation error" in runner.calls[1][1].lower()
+    assert second["raw_stdout"] == OK_BODY
+
+
+def test_two_consecutive_schema_failures_are_technical_failure(tmp_path: Path) -> None:
+    bad = json.dumps({"status": "NOPE"})
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout=bad))
+    result = gateway(tmp_path, runner, MockBudget()).execute_job(
+        make_job(), "p", SCHEMA, work_dir=tmp_path
+    )
+    assert result.status is JobStatus.TECHNICAL_FAILURE
+    assert len(runner.calls) == 2 and len(transcripts(tmp_path)) == 2
+
+
+def test_quota_exhausted_triggers_circuit_breaker_and_fallback(tmp_path: Path) -> None:
+    def script(provider: CliProvider, prompt: str) -> CliInvocationResult:
+        if provider is CliProvider.CLAUDE:
+            return reply(provider, prompt, stderr=QUOTA_STDERR, code=1)
+        return reply(provider, prompt, stdout=OK_BODY)
+
+    budget = MockBudget()
+    runner = FakeRunner(script)
+    result = gateway(tmp_path, runner, budget).execute_job(
+        make_job(), "p", SCHEMA, work_dir=tmp_path
+    )
+    assert result.status is JobStatus.OK
+    assert [c[0] for c in runner.calls] == [CliProvider.CLAUDE, CliProvider.AGY]
+    assert set(budget.exhausted) == {CliProvider.CLAUDE}
+    assert budget.exhausted[CliProvider.CLAUDE].endswith("Z")
+
+
+def test_all_clis_exhausted_raises_cli_quota_error(tmp_path: Path) -> None:
+    runner = FakeRunner(lambda p, t: reply(p, t, stderr=QUOTA_STDERR, code=1))
+    budget = MockBudget()
+    with pytest.raises(CliQuotaExhaustedError):
+        gateway(tmp_path, runner, budget).execute_job(make_job(), "p", SCHEMA, work_dir=tmp_path)
+    assert set(budget.exhausted) == {CliProvider.CLAUDE, CliProvider.AGY}
+    with pytest.raises(CliQuotaExhaustedError):
+        gateway(tmp_path, runner, budget).select_route("DIRECTOR")
+
+
+def test_real_budget_manager_opens_breaker_and_releases_reservation(tmp_path: Path) -> None:
+    db = tmp_path / "budget.sqlite"
+    manager = BudgetManager(db, DEFAULTS)
+    reservation = manager.reserve(
+        BudgetRequest(
+            request_id="r1", cli_provider=CliProvider.CLAUDE, calls=1, session_wall_sec=60
+        )
+    )
+    runner = FakeRunner(lambda p, t: reply(p, t, stderr=QUOTA_STDERR, code=1))
+    with pytest.raises(CliQuotaExhaustedError):
+        gateway(tmp_path, runner, manager).execute_job(
+            make_job(reservation.reservation_id), "p", SCHEMA, work_dir=tmp_path
+        )
+    assert not manager.is_cli_available(CliProvider.CLAUDE)
+    assert not manager.is_cli_available(CliProvider.AGY)
+    with closing(sqlite3.connect(db)) as conn:
+        row = conn.execute(
+            "SELECT status FROM reservation_ledger WHERE reservation_id = ?",
+            (reservation.reservation_id,),
+        ).fetchone()
+    assert row == ("CANCELLED",)
+
+
+def test_real_budget_manager_settles_successful_job(tmp_path: Path) -> None:
+    db = tmp_path / "budget.sqlite"
+    manager = BudgetManager(db, DEFAULTS)
+    reservation = manager.reserve(
+        BudgetRequest(
+            request_id="r2", cli_provider=CliProvider.CLAUDE, calls=1, session_wall_sec=60
+        )
+    )
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout=OK_BODY))
+    gateway(tmp_path, runner, manager).execute_job(
+        make_job(reservation.reservation_id), "p", SCHEMA, work_dir=tmp_path
+    )
+    with closing(sqlite3.connect(db)) as conn:
+        row = conn.execute(
+            "SELECT status, calls FROM reservation_ledger WHERE reservation_id = ?",
+            (reservation.reservation_id,),
+        ).fetchone()
+    assert row == ("SETTLED", 1)
+
+
+def test_cross_family_route_selection_excludes_implementer_family(tmp_path: Path) -> None:
+    gw = gateway(tmp_path, FakeRunner(lambda p, t: reply(p, t)), MockBudget())
+    for attempt in (1, 2, 3):
+        provider, _, _ = gw.select_route("REVIEWER", exclude_family="anthropic", attempt=attempt)
+        assert provider in {CliProvider.CODEX, CliProvider.AGY}
+    assert gw.select_route("REVIEWER")[0] is CliProvider.CODEX
+
+
+def test_routing_policy_has_no_opencode_or_usd() -> None:
+    text = ROUTING.read_text(encoding="utf-8").lower()
+    assert "opencode" not in text and "usd" not in text and "api_key" not in text
+
+
+def test_missing_binary_returns_127_without_crash(tmp_path: Path) -> None:
+    runner = SubprocessCliRunner(env={"PATH": str(tmp_path)})
+    result = runner.invoke(CliProvider.CODEX, "m", "hi", timeout_sec=5, work_dir=tmp_path)
+    assert result.exit_code == 127 and not result.quota_exhausted
+    assert result.raw_stderr.startswith("CLI_BINARY_NOT_FOUND")
+    assert result.prompt_sha256 == sha256_hex("hi")
+
+
+def test_windows_script_wrappers() -> None:
+    line = build_command("C:/x y/claude.cmd", ["-p", "--model", "Gemini Neon"], "win32")
+    assert line == 'cmd /d /s /c ""C:/x y/claude.cmd" -p --model "Gemini Neon""'
+    assert isinstance(build_command("C:/x/a.BAT", [], "win32"), str)
+    ps = build_command("C:/x/codex.ps1", ["exec"], "win32")
+    assert isinstance(ps, list) and ps[:5] == [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ]
+    assert build_command("/usr/bin/claude", ["-p"], "linux") == ["/usr/bin/claude", "-p"]
+    assert build_command("C:/x/claude.cmd", [], "linux") == ["C:/x/claude.cmd"]
+    with pytest.raises(PolicyViolationError):
+        build_command("C:/x/claude.cmd", ["a&b"], "win32")
+
+
+def make_cli(directory: Path, script_body: str, name: str = "fake_cli") -> Path:
+    """Create a launcher (.cmd on Windows) around a Python script; interpreter via PYEXE."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "cli_script.py").write_text(script_body, encoding="utf-8")
+    if sys.platform == "win32":
+        wrapper = directory / f"{name}.cmd"
+        wrapper.write_text('@echo off\r\n"%PYEXE%" "%~dp0cli_script.py" %*\r\n', encoding="utf-8")
+    else:
+        wrapper = directory / name
+        wrapper.write_text(
+            '#!/bin/sh\n"$PYEXE" "$(dirname "$0")/cli_script.py" "$@"\n', encoding="utf-8"
+        )
+        wrapper.chmod(0o755)
+    return wrapper
+
+
+def cli_env(**extra: str) -> dict[str, str]:
+    return dict(os.environ) | {"PYEXE": sys.executable} | extra
+
+
+ECHO_SCRIPT = (
+    "import json,os,sys\n"
+    "data=sys.stdin.buffer.read().decode('utf-8')\n"
+    "out=json.dumps({'stdin':data,'argv':sys.argv[1:],'utf8':os.environ.get('PYTHONUTF8'),"
+    "'key':'OPENAI_API_KEY' in os.environ},ensure_ascii=False)\n"
+    "sys.stdout.buffer.write(out.encode('utf-8'))\n"
+)
+
+
+def test_subprocess_runner_pipes_utf8_stdin_and_sets_pythonutf8(tmp_path: Path) -> None:
+    wrapper = make_cli(tmp_path / "bin", ECHO_SCRIPT)
+    env = cli_env(CODEX_CLI_BIN=str(wrapper), OPENAI_API_KEY="secret")
+    result = SubprocessCliRunner(env=env).invoke(
+        CliProvider.CODEX, "m", "안녕 prompt", timeout_sec=30, work_dir=tmp_path
+    )
+    assert result.exit_code == 0
+    payload = json.loads(result.raw_stdout)
+    assert payload["stdin"] == "안녕 prompt" and payload["utf8"] == "1" and not payload["key"]
+    assert result.output_sha256 == sha256_hex(result.raw_stdout)
+    assert not result.quota_exhausted
+
+
+def test_spaced_launcher_path_with_quoted_args_for_codex_and_agy(tmp_path: Path) -> None:
+    wrapper = make_cli(tmp_path / "dir with space", ECHO_SCRIPT, "w3")
+    runner = SubprocessCliRunner(env=cli_env(CODEX_CLI_BIN=str(wrapper), AGY_CLI_BIN=str(wrapper)))
+    codex = runner.invoke(
+        CliProvider.CODEX, "Opus 5.5", "p", timeout_sec=30, work_dir=tmp_path, effort="medium"
+    )
+    assert codex.exit_code == 0, codex.raw_stderr
+    assert json.loads(codex.raw_stdout)["argv"] == [
+        "exec",
+        "--model",
+        "Opus 5.5",
+        "-c",
+        'model_reasoning_effort="medium"',
+        "-",
+    ]
+    agy = runner.invoke(CliProvider.AGY, "Gemini Neon", "p", timeout_sec=30, work_dir=tmp_path)
+    assert agy.exit_code == 0, agy.raw_stderr
+    assert json.loads(agy.raw_stdout)["argv"] == [
+        "--model",
+        "Gemini Neon",
+        "-p",
+        "Follow the instructions provided on stdin.",
+    ]
+
+
+def test_metacharacters_in_model_or_effort_are_rejected_before_spawn(tmp_path: Path) -> None:
+    wrapper = make_cli(tmp_path / "bin", ECHO_SCRIPT)
+    runner = SubprocessCliRunner(
+        env=cli_env(CLAUDE_CLI_BIN=str(wrapper), CODEX_CLI_BIN=str(wrapper))
+    )
+    with pytest.raises(PolicyViolationError):
+        runner.invoke(
+            CliProvider.CLAUDE, "m&type>pwned.txt", "p", timeout_sec=10, work_dir=tmp_path
+        )
+    with pytest.raises(PolicyViolationError):
+        runner.invoke(
+            CliProvider.CODEX,
+            "m",
+            "p",
+            timeout_sec=10,
+            work_dir=tmp_path,
+            effort="low&echo INJECTED",
+        )
+    for bad in ('a"b', "a'b", "a|b", "a%b", "a!b", "a^b", "a;b", "a`b", "a$b", "a\nb", "a\0b"):
+        with pytest.raises(PolicyViolationError):
+            runner.invoke(CliProvider.CLAUDE, bad, "p", timeout_sec=10, work_dir=tmp_path)
+    assert not (tmp_path / "pwned.txt").exists() and not Path("pwned.txt").exists()
+
+
+def test_timeout_kills_whole_process_tree(tmp_path: Path) -> None:
+    survivor = tmp_path / "survived.txt"
+    script = f"import time,sys\ntime.sleep(2.0)\nopen({str(survivor)!r},'w').write('alive')\n"
+    wrapper = make_cli(tmp_path / "bin", script)
+    runner = SubprocessCliRunner(env=cli_env(CLAUDE_CLI_BIN=str(wrapper)))
+    started = time.monotonic()
+    result = runner.invoke(CliProvider.CLAUDE, "m", "p", timeout_sec=0.5, work_dir=tmp_path)
+    elapsed = time.monotonic() - started
+    assert result.exit_code == 124 and "CLI_TIMEOUT" in result.raw_stderr
+    assert elapsed < 1.8
+    time.sleep(3.0)
+    assert not survivor.exists()
+
+
+def test_path_lookup_is_case_insensitive_for_plain_env_dict(tmp_path: Path) -> None:
+    make_cli(tmp_path / "bin", ECHO_SCRIPT, "codex")
+    runner = SubprocessCliRunner(env={"Path": str(tmp_path / "bin"), "PATHEXT": ".CMD;.EXE"})
+    assert runner.resolve_binary(CliProvider.CODEX) is not None
+
+
+def test_extract_json_text_handles_multi_fence_and_scalars() -> None:
+    mixed = 'Code:\n```python\n123\n```\nResult:\n```json\n{"status": "OK"}\n```'
+    assert extract_json_text(mixed) == '{"status": "OK"}'
+    assert extract_json_text("429") is None
+    assert extract_json_text("```\n[1,2]\n```") is None
+
+
+def test_exit_zero_non_object_output_scans_stdout_for_quota() -> None:
+    patterns = list(cli_adapters.DEFAULT_QUOTA_PATTERNS)
+    assert detect_quota_exhaustion("429", "", 0, patterns)
+    assert detect_quota_exhaustion(
+        "Error: 429 Too Many Requests - rate limit exceeded", "", 0, patterns
+    )
+    assert not detect_quota_exhaustion('{"status": "OK"}', "429 rate limit", 0, patterns)
+
+
+def test_gateway_uses_quota_patterns_from_routing_yaml(tmp_path: Path) -> None:
+    custom = tmp_path / "routing.yaml"
+    custom.write_text(
+        ROUTING.read_text(encoding="utf-8").replace('  - "429"', '  - "frobnicated"'),
+        encoding="utf-8",
+    )
+
+    def script(provider: CliProvider, prompt: str) -> CliInvocationResult:
+        if provider is CliProvider.CLAUDE:
+            return replace(
+                reply(provider, prompt, stderr="account frobnicated", code=1),
+                quota_exhausted=False,
+            )
+        return reply(provider, prompt, stdout=OK_BODY)
+
+    budget = MockBudget()
+    gw = ModelGateway(custom, FakeRunner(script), budget, None, transcript_dir=tmp_path / "tx")
+    assert gw.execute_job(make_job(), "p", SCHEMA, work_dir=tmp_path).status is JobStatus.OK
+    assert set(budget.exhausted) == {CliProvider.CLAUDE}
+
+
+def test_strict_schema_accepts_spoofed_ids_that_are_stripped(tmp_path: Path) -> None:
+    strict = {**SCHEMA, "additionalProperties": False}
+    body = json.dumps({"status": "OK", "job_id": "evil", "prompt_sha256": "evil"})
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout=body))
+    result = gateway(tmp_path, runner, MockBudget()).execute_job(
+        make_job(), "p", strict, work_dir=tmp_path
+    )
+    assert result.status is JobStatus.OK and len(runner.calls) == 1
+
+
+def test_exclude_family_is_case_insensitive_and_transcript_has_adapter_version(
+    tmp_path: Path,
+) -> None:
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout=OK_BODY))
+    gw = gateway(tmp_path, runner, MockBudget())
+    assert gw.select_route("REVIEWER", exclude_family="OpenAI")[0] is CliProvider.CLAUDE
+    gw.execute_job(make_job(), "p", SCHEMA, work_dir=tmp_path)
+    assert transcripts(tmp_path)[0]["adapter_version"] == "1"
+
+
+def settle_rows(db: Path) -> list[tuple[str, str, str | None, int, float]]:
+    with closing(sqlite3.connect(db)) as conn:
+        return conn.execute(
+            "SELECT reservation_id, status, cli_provider, calls, session_wall_sec "
+            "FROM budget_reservations WHERE event_type = 'SETTLE' ORDER BY seq_id"
+        ).fetchall()
+
+
+def reserve_claude(manager: BudgetManager, request_id: str) -> str:
+    return manager.reserve(
+        BudgetRequest(
+            request_id=request_id, cli_provider=CliProvider.CLAUDE, calls=1, session_wall_sec=60
+        )
+    ).reservation_id
+
+
+def test_real_budget_quota_fallback_reserves_and_bills_fallback_provider(tmp_path: Path) -> None:
+    db = tmp_path / "budget.sqlite"
+    manager = BudgetManager(db, DEFAULTS)
+    reservation_id = reserve_claude(manager, "r-fb")
+
+    def script(provider: CliProvider, prompt: str) -> CliInvocationResult:
+        if provider is CliProvider.CLAUDE:
+            return reply(provider, prompt, stderr=QUOTA_STDERR, code=1)
+        return reply(provider, prompt, stdout=OK_BODY)
+
+    result = gateway(tmp_path, FakeRunner(script), manager).execute_job(
+        make_job(reservation_id), "p", SCHEMA, work_dir=tmp_path
+    )
+    assert result.status is JobStatus.OK
+    rows = settle_rows(db)
+    assert rows[0] == (reservation_id, "CANCELLED", None, 0, 0.0)
+    (_, status, provider, calls, wall) = rows[1]
+    assert (status, provider, calls, wall) == ("SETTLED", "agy", 1, 1.5)
+    assert len(rows) == 2
+
+
+def test_real_budget_schema_repair_bills_two_calls(tmp_path: Path) -> None:
+    db = tmp_path / "budget.sqlite"
+    manager = BudgetManager(db, DEFAULTS)
+    reservation_id = reserve_claude(manager, "r-rep")
+    outputs = iter(["{bad", OK_BODY])
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout=next(outputs)))
+    result = gateway(tmp_path, runner, manager).execute_job(
+        make_job(reservation_id), "p", SCHEMA, work_dir=tmp_path
+    )
+    assert result.status is JobStatus.OK
+    rows = settle_rows(db)
+    assert [(r[1], r[2], r[3], r[4]) for r in rows] == [
+        ("SETTLED", "claude", 1, 1.5),
+        ("SETTLED", "claude", 1, 1.5),
+    ]
+    assert rows[0][0] == reservation_id
+
+
+def test_real_budget_exhaustion_after_first_attempt_keeps_consumed_call(tmp_path: Path) -> None:
+    db = tmp_path / "budget.sqlite"
+    manager = BudgetManager(db, DEFAULTS)
+    reservation_id = reserve_claude(manager, "r-ex")
+    claude_outputs = iter([reply(CliProvider.CLAUDE, "p", stdout="{bad")])
+
+    def script(provider: CliProvider, prompt: str) -> CliInvocationResult:
+        if provider is CliProvider.CLAUDE:
+            first = next(claude_outputs, None)
+            if first is not None:
+                return first
+        return reply(provider, prompt, stderr=QUOTA_STDERR, code=1)
+
+    with pytest.raises(CliQuotaExhaustedError):
+        gateway(tmp_path, FakeRunner(script), manager).execute_job(
+            make_job(reservation_id), "p", SCHEMA, work_dir=tmp_path
+        )
+    rows = settle_rows(db)
+    assert rows[0] == (reservation_id, "ABORTED_LIMIT", "claude", 1, 1.5)
+    assert [r[1] for r in rows[1:]] == ["CANCELLED"] * (len(rows) - 1)
+    assert len(rows) == 3
+    assert manager.all_clis_exhausted() or not manager.is_cli_available(CliProvider.CLAUDE)
+
+
+def test_incremental_reserve_over_budget_fails_closed_and_settles_first(tmp_path: Path) -> None:
+    class Budget(MockBudget):
+        def __init__(self) -> None:
+            super().__init__()
+            self.settled: list[tuple[str, int, str]] = []
+
+        def reserve(self, req: BudgetRequest) -> Any:
+            raise BudgetExceededError("MODEL_CLI would exceed the limit for calls")
+
+        def settle(self, reservation_id: str, actual: BudgetDelta, status: str) -> None:
+            self.settled.append((reservation_id, actual.calls, status))
+
+    budget = Budget()
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout="{bad"))
+    with pytest.raises(BudgetExceededError):
+        gateway(tmp_path, runner, budget).execute_job(make_job(), "p", SCHEMA, work_dir=tmp_path)
+    assert len(runner.calls) == 1
+    assert budget.settled == [("res-1", 1, "ABORTED_LIMIT")]
+
+
+def test_quota_detection_never_flags_healthy_json() -> None:
+    patterns = list(cli_adapters.DEFAULT_QUOTA_PATTERNS)
+    healthy = json.dumps({"status": "OK", "artifact": "mentions rate limit and 429"})
+    assert not detect_quota_exhaustion(healthy, "", 0, patterns)
+    assert not detect_quota_exhaustion("```json\n" + healthy + "\n```", "", 0, patterns)
+    assert detect_quota_exhaustion("", "Usage Limit reached", 1, patterns)
+    assert detect_quota_exhaustion("not json", "Too Many Requests", 0, patterns)
+    assert not detect_quota_exhaustion("", "pid 14290 failed", 1, patterns)
