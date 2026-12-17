@@ -84,7 +84,13 @@ def _open_lock_file(path: Path) -> int:
         # the same byte at offset 0, so the file always ends up exactly one byte long.
         if os.fstat(fd).st_size < _LOCK_BYTES:
             os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, b"\x00")
+            try:
+                os.write(fd, b"\x00")
+            except PermissionError:
+                # Windows: a concurrent opener wrote the byte first and already holds the
+                # mandatory lock on it. Only that verified state is acceptable.
+                if os.fstat(fd).st_size < _LOCK_BYTES:
+                    raise
     except BaseException:
         os.close(fd)
         raise
