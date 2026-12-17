@@ -1,0 +1,17 @@
+# Model adapter for the agy subscription CLI (11 §9, 07 §1).
+# Context limits are unmeasured initial assumptions (limits_provenance: ASSUMPTION).
+adapter_id: agy_adapter
+version: "1.0.0"
+cli: agy
+family: google
+instruction_placement: stdin_single_message
+reasoning_effort: medium
+max_context_tokens: 1000000
+json_schema_mode: prompt_embedded_gateway_validated
+limits_provenance: ASSUMPTION
+guidance:
+  - "The controller sends this whole prompt as one message on stdin; argv carries no prompt text."
+  - "Return exactly one JSON object matching LAYER 6; the gateway validates it and allows at most one schema repair."
+  - "Do not emit private chain-of-thought; record only observations, hypotheses, evidence IDs, tests and conclusions."
+  - "IDs, hashes, timestamps, model names and success states you write are ignored by the ledger."
+  - "Place the requested JSON object last in the reply; keep any preamble out of the object."
