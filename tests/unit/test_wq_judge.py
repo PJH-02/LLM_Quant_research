@@ -443,3 +443,204 @@ def test_manual_submit_cli_help_has_zero_runtime_warnings() -> None:
     )
     assert proc.returncode == 0
     assert "RuntimeWarning" not in proc.stderr
+
+
+def test_duplicate_check_names_fail_closed_to_check_unverified() -> None:
+    for dup_result in ("FAIL", "PENDING", "UNVERIFIED"):
+        resp = {
+            "checks": [
+                {"name": "A", "result": "PASS"},
+                {"name": "B", "result": dup_result},
+                {"name": "B", "result": "PASS"},
+            ],
+            "required_checks": ["A", "B"],
+        }
+        res = evaluate_tier2_submission_checks(
+            f"alpha_dup_{dup_result.lower()}",
+            "wq_rc_main",
+            "research_consultant",
+            resp,
+        )
+        assert res.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+        assert res.check_snapshot.status is WQLifecycleState.CHECK_UNVERIFIED
+
+
+def test_submit_only_and_requires_submit_only_check_flags() -> None:
+    # Non-boolean submit_only must fail closed (CHECK_UNVERIFIED, never SUBMITTABLE).
+    for bad_flag in ("true", 1, "yes", "false"):
+        resp_bad = {
+            "checks": [
+                {"name": "A", "result": "PASS"},
+                {"name": "B", "result": "PASS", "submit_only": bad_flag},
+            ],
+            "required_checks": ["A", "B"],
+        }
+        res_bad = evaluate_tier2_submission_checks(
+            "alpha_bad_submit_only",
+            "wq_rc_main",
+            "research_consultant",
+            resp_bad,
+        )
+        assert res_bad.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+
+    # Top-level requires_submit_only_check=True -> UNVERIFIABLE_WITHOUT_SUBMIT.
+    resp_top = {
+        "checks": [
+            {"name": "A", "result": "PASS"},
+            {"name": "B", "result": "PASS"},
+        ],
+        "required_checks": ["A", "B"],
+        "requires_submit_only_check": True,
+    }
+    res_top = evaluate_tier2_submission_checks(
+        "alpha_top_req_submit",
+        "wq_rc_main",
+        "research_consultant",
+        resp_top,
+    )
+    assert res_top.lifecycle_state is WQLifecycleState.UNVERIFIABLE_WITHOUT_SUBMIT
+
+    # Per-check requires_submit_only_check=True -> UNVERIFIABLE_WITHOUT_SUBMIT.
+    resp_item = {
+        "checks": [
+            {"name": "A", "result": "PASS"},
+            {"name": "B", "result": "PASS", "requires_submit_only_check": True},
+        ],
+        "required_checks": ["A", "B"],
+    }
+    res_item = evaluate_tier2_submission_checks(
+        "alpha_item_req_submit",
+        "wq_rc_main",
+        "research_consultant",
+        resp_item,
+    )
+    assert res_item.lifecycle_state is WQLifecycleState.UNVERIFIABLE_WITHOUT_SUBMIT
+
+
+def test_nonfinite_check_value_limit_and_none_corr_are_sanitized_and_persistable(
+    tmp_path: Path,
+) -> None:
+    zone_c_ledger, _ = _make_zone_c_ledger(tmp_path)
+    mirror = WQZoneCLedgerMirror(zone_c_ledger)
+
+    resp_nan = {
+        "checks": [
+            {"name": "A", "result": "PASS", "value": float("nan"), "limit": 1.0},
+            {"name": "B", "result": "PASS", "value": 0.5, "limit": float("inf")},
+        ],
+        "required_checks": ["A", "B"],
+    }
+    res_nan = evaluate_tier2_submission_checks(
+        "alpha_nan_val",
+        "wq_rc_main",
+        "research_consultant",
+        resp_nan,
+    )
+    assert res_nan.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+    assert mirror.record_evaluation(res_nan, cost_calls=1, sim_slots_used=0)
+
+    res_none = evaluate_tier2_submission_checks(
+        "alpha_none_nan_corr",
+        "wq_rc_main",
+        "research_consultant",
+        None,
+        self_corr=float("nan"),
+        prod_corr=float("inf"),
+    )
+    assert res_none.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+    assert mirror.record_evaluation(res_none, cost_calls=1, sim_slots_used=0)
+
+
+def test_ledger_mirror_rejects_inconsistent_evaluation_result(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    zone_c_ledger, _ = _make_zone_c_ledger(tmp_path)
+    mirror = WQZoneCLedgerMirror(zone_c_ledger)
+    res = evaluate_tier2_submission_checks(
+        "alpha_consistent",
+        "wq_rc_main",
+        "research_consultant",
+        {
+            "checks": [
+                {"name": "IS_SHARPE", "result": "PASS"},
+                {"name": "SELF_CORRELATION", "result": "PENDING"},
+            ],
+            "required_checks": ["IS_SHARPE", "SELF_CORRELATION"],
+        },
+    )
+    tampered = replace(res, lifecycle_state=WQLifecycleState.SUBMITTABLE)
+    with pytest.raises(ValueError):
+        mirror.record_evaluation(tampered, cost_calls=1, sim_slots_used=0)
+
+
+def test_corr_too_high_result_and_contradictory_corr_blocked_ids() -> None:
+    resp_corr_res = {
+        "checks": [
+            {"name": "IS_SHARPE", "result": "PASS"},
+            {"name": "SELF_CORRELATION", "result": "CORR_TOO_HIGH", "blocked_ids": ["p1"]},
+        ],
+        "required_checks": ["IS_SHARPE", "SELF_CORRELATION"],
+    }
+    res_corr = evaluate_tier2_submission_checks(
+        "alpha_corr_too_high",
+        "wq_rc_main",
+        "research_consultant",
+        resp_corr_res,
+    )
+    assert res_corr.lifecycle_state is WQLifecycleState.CORR_BLOCKED
+    assert res_corr.corr_blocked_ids == ("p1",)
+
+    resp_contradictory = {
+        "checks": [
+            {"name": "IS_SHARPE", "result": "PASS"},
+            {"name": "SELF_CORRELATION", "result": "PASS"},
+        ],
+        "required_checks": ["IS_SHARPE", "SELF_CORRELATION"],
+        "corr_blocked_ids": ["zz"],
+    }
+    res_contradictory = evaluate_tier2_submission_checks(
+        "alpha_contradictory_corr",
+        "wq_rc_main",
+        "research_consultant",
+        resp_contradictory,
+    )
+    assert res_contradictory.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+    assert res_contradictory.corr_blocked_ids == ()
+
+
+def test_tier1_non_pass_checks_fail_closed_and_no_hardcoded_zero_cutoff() -> None:
+    for bad_status in ("PENDING", "WARNING", "ERROR", "UNKNOWN"):
+        state, _ = evaluate_tier1_metrics(
+            "alpha_t1_nonpass",
+            "wq_std_worker_1",
+            {
+                "Sharpe": 1.85,
+                "Turnover": 0.22,
+                "Return": 0.14,
+                "Fitness": 1.15,
+                "Drawdown": 0.06,
+                "checks": [{"name": "IS_SHARPE", "result": bad_status}],
+            },
+        )
+        assert state is WQLifecycleState.CHECKS_FAIL
+
+    state_zero, _ = evaluate_tier1_metrics(
+        "alpha_t1_no_cutoff",
+        "wq_std_worker_1",
+        {
+            "Sharpe": 0.0,
+            "Turnover": 0.22,
+            "Return": 0.0,
+            "Fitness": 0.0,
+            "Drawdown": 0.06,
+            "checks": [{"name": "IS_SHARPE", "result": "PASS"}],
+        },
+    )
+    assert state_zero is WQLifecycleState.METRIC_CHECKED
+
+
+def test_manual_submit_cli_default_zones_config_works_outside_repo_root(tmp_path: Path) -> None:
+    from silos.worldquant.manual_submit_cli import _DEFAULT_ZONES_CONFIG
+
+    assert _DEFAULT_ZONES_CONFIG.is_absolute()
+    assert _DEFAULT_ZONES_CONFIG.exists()

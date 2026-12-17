@@ -15,7 +15,7 @@ from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 
 __all__ = ["build_parser", "main"]
 
-_DEFAULT_ZONES_CONFIG = Path("policies/zones.yaml")
+_DEFAULT_ZONES_CONFIG = Path(__file__).resolve().parents[2] / "policies" / "zones.yaml"
 
 
 def build_parser() -> argparse.ArgumentParser:

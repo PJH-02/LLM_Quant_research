@@ -55,6 +55,22 @@ class WQZoneCLedgerMirror:
         _require_nonneg_int(sim_slots_used, "sim_slots_used")
 
         snap = result.check_snapshot
+        if result.lifecycle_state is not snap.status:
+            raise ValueError(
+                f"WQEvaluationResult lifecycle_state {result.lifecycle_state!r} != snapshot status {snap.status!r}"
+            )
+        if result.account_alias != snap.account:
+            raise ValueError(
+                f"WQEvaluationResult account_alias {result.account_alias!r} != snapshot account {snap.account!r}"
+            )
+        if result.checked_at_utc != snap.checked_at:
+            raise ValueError(
+                f"WQEvaluationResult checked_at_utc {result.checked_at_utc!r} != snapshot checked_at {snap.checked_at!r}"
+            )
+        if result.alpha_id != snap.alpha_id:
+            raise ValueError(
+                f"WQEvaluationResult alpha_id {result.alpha_id!r} != snapshot alpha_id {snap.alpha_id!r}"
+            )
         extra_payload: dict[str, JsonValue] = {
             "alpha_type": snap.alpha_type,
             "settings": snap.settings,

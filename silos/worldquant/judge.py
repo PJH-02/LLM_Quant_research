@@ -63,6 +63,26 @@ def _finite_float_or_none(value: Any) -> float | None:
     return val if math.isfinite(val) else None
 
 
+def _parse_optional_bool_flag(value: Any) -> tuple[bool, bool]:
+    """Return (is_true, is_malformed) for optional boolean flags."""
+    if value is None or value is False:
+        return False, False
+    if value is True:
+        return True, False
+    return False, True
+
+
+def _sanitize_check_numeric(value: Any) -> tuple[Any, bool]:
+    """Return (sanitized_value, is_nonfinite) so NaN/Inf never reaches JSON."""
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and not math.isfinite(float(value))
+    ):
+        return None, True
+    return value, False
+
+
 def evaluate_tier1_metrics(
     alpha_id: str, account_alias: str, raw_sim_payload: dict[str, Any]
 ) -> tuple[WQLifecycleState, dict[str, Any]]:
@@ -87,31 +107,21 @@ def evaluate_tier1_metrics(
             continue
         extracted[canonical] = parsed
 
-    explicit_fail = raw_sim_payload.get("passed") is False
+    passed_raw = raw_sim_payload.get("passed")
+    explicit_fail = passed_raw is not None and passed_raw is not True
     raw_checks = raw_sim_payload.get("checks")
     if isinstance(raw_checks, list):
         for item in raw_checks:
-            if isinstance(item, dict) and str(item.get("result", "")).upper() in {"FAIL", "ERROR"}:
+            if not isinstance(item, dict) or str(item.get("result", "")).strip().upper() != "PASS":
                 explicit_fail = True
     elif isinstance(raw_checks, dict):
         for val in raw_checks.values():
-            if str(val).upper() in {"FAIL", "ERROR"}:
+            if str(val).strip().upper() != "PASS":
                 explicit_fail = True
+    elif raw_checks is not None:
+        explicit_fail = True
 
-    metric_threshold_fail = False
-    if (
-        not missing_metrics
-        and not invalid_metrics
-        and (extracted["Sharpe"] <= 0 or extracted["Fitness"] <= 0)
-    ):
-        metric_threshold_fail = True
-
-    passed = (
-        not missing_metrics
-        and not invalid_metrics
-        and not explicit_fail
-        and not metric_threshold_fail
-    )
+    passed = not missing_metrics and not invalid_metrics and not explicit_fail
     state = WQLifecycleState.METRIC_CHECKED if passed else WQLifecycleState.CHECKS_FAIL
     report: dict[str, Any] = {
         "alpha_id": alpha_id,
@@ -121,7 +131,7 @@ def evaluate_tier1_metrics(
         "missing_metrics": missing_metrics,
         "invalid_metrics": invalid_metrics,
         "explicit_fail": explicit_fail,
-        "metric_threshold_fail": metric_threshold_fail,
+        "metric_threshold_fail": False,
     }
     return state, report
 
@@ -141,6 +151,14 @@ def _extract_checks(
     corr_failed = False
     check_details: list[dict[str, Any]] = []
 
+    top_req_submit, top_req_malformed = _parse_optional_bool_flag(
+        check_response.get("requires_submit_only_check")
+    )
+    if top_req_submit:
+        has_submit_only = True
+    if top_req_malformed:
+        has_unrecognized_or_error = True
+
     if isinstance(raw_checks, list):
         for item in raw_checks:
             if not isinstance(item, dict):
@@ -150,8 +168,18 @@ def _extract_checks(
             if not isinstance(name, str) or not name.strip():
                 has_unrecognized_or_error = True
                 continue
+            if name in parsed_checks:
+                has_unrecognized_or_error = True
+
             raw_res = str(item.get("result", "")).strip().upper()
-            submit_only = bool(item.get("submit_only") is True)
+            so_true, so_bad = _parse_optional_bool_flag(item.get("submit_only"))
+            req_so_true, req_so_bad = _parse_optional_bool_flag(
+                item.get("requires_submit_only_check")
+            )
+            if so_bad or req_so_bad:
+                has_unrecognized_or_error = True
+            submit_only = so_true or req_so_true
+
             if (
                 submit_only
                 or raw_res == "UNVERIFIABLE_WITHOUT_SUBMIT"
@@ -161,6 +189,8 @@ def _extract_checks(
                 norm_res: _CheckResultLiteral = (
                     raw_res if raw_res in _VALID_CHECK_RESULTS else "UNVERIFIED"  # type: ignore[assignment]
                 )
+            elif raw_res == "CORR_TOO_HIGH":
+                norm_res = "FAIL"
             elif raw_res in _VALID_CHECK_RESULTS:
                 norm_res = raw_res  # type: ignore[assignment]
             else:
@@ -170,21 +200,27 @@ def _extract_checks(
             if norm_res == "ERROR":
                 has_unrecognized_or_error = True
 
-            parsed_checks[name] = norm_res
+            if name not in parsed_checks:
+                parsed_checks[name] = norm_res
             detail: dict[str, Any] = {"name": name, "result": norm_res}
-            if "value" in item:
-                detail["value"] = item["value"]
-            if "limit" in item:
-                detail["limit"] = item["limit"]
+            for num_key in ("value", "limit"):
+                if num_key in item:
+                    sanitized, is_nonfinite = _sanitize_check_numeric(item[num_key])
+                    if is_nonfinite:
+                        has_unrecognized_or_error = True
+                    detail[num_key] = sanitized
             if submit_only:
                 detail["submit_only"] = True
             check_details.append(detail)
 
             upper_name = name.upper()
-            if norm_res == "FAIL" and (
-                upper_name in _CORR_CHECK_NAMES
-                or "CORR" in upper_name
-                or "CORRELATION" in upper_name
+            if raw_res == "CORR_TOO_HIGH" or (
+                norm_res == "FAIL"
+                and (
+                    upper_name in _CORR_CHECK_NAMES
+                    or "CORR" in upper_name
+                    or "CORRELATION" in upper_name
+                )
             ):
                 corr_failed = True
                 for id_key in ("blocked_ids", "corr_blocked_ids", "alpha_ids", "related_alphas"):
@@ -206,6 +242,8 @@ def _extract_checks(
             if raw_res == "UNVERIFIABLE_WITHOUT_SUBMIT" or name == "UNVERIFIABLE_WITHOUT_SUBMIT":
                 has_submit_only = True
                 norm_res = "UNVERIFIED"
+            elif raw_res == "CORR_TOO_HIGH":
+                norm_res = "FAIL"
             elif raw_res in _VALID_CHECK_RESULTS:
                 norm_res = raw_res  # type: ignore[assignment]
             else:
@@ -216,10 +254,13 @@ def _extract_checks(
             parsed_checks[name] = norm_res
             check_details.append({"name": name, "result": norm_res})
             upper_name = name.upper()
-            if norm_res == "FAIL" and (
-                upper_name in _CORR_CHECK_NAMES
-                or "CORR" in upper_name
-                or "CORRELATION" in upper_name
+            if raw_res == "CORR_TOO_HIGH" or (
+                norm_res == "FAIL"
+                and (
+                    upper_name in _CORR_CHECK_NAMES
+                    or "CORR" in upper_name
+                    or "CORRELATION" in upper_name
+                )
             ):
                 corr_failed = True
     else:
@@ -227,13 +268,17 @@ def _extract_checks(
 
     top_blocked = check_response.get("corr_blocked_ids")
     if isinstance(top_blocked, list):
-        for alpha_ref in top_blocked:
-            if (
-                isinstance(alpha_ref, str)
-                and alpha_ref.strip()
-                and alpha_ref not in corr_blocked_ids
-            ):
-                corr_blocked_ids.append(alpha_ref)
+        extracted_top_blocked = [
+            alpha_ref
+            for alpha_ref in top_blocked
+            if isinstance(alpha_ref, str) and alpha_ref.strip()
+        ]
+        if extracted_top_blocked and not corr_failed:
+            has_unrecognized_or_error = True
+        elif corr_failed:
+            for alpha_ref in extracted_top_blocked:
+                if alpha_ref not in corr_blocked_ids:
+                    corr_blocked_ids.append(alpha_ref)
 
     return (
         parsed_checks,
@@ -288,8 +333,8 @@ def evaluate_tier2_submission_checks(
             corr_blocked_ids=(),
             report_summary={
                 "reason": "missing_check_response",
-                "self_corr": self_corr,
-                "prod_corr": prod_corr,
+                "self_corr": _finite_float_or_none(self_corr),
+                "prod_corr": _finite_float_or_none(prod_corr),
             },
         )
 
