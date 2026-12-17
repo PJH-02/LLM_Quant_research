@@ -1,0 +1,784 @@
+"""T0_03: append-only SQLite ledger and cross-platform file lock (real SQLite, real locks)."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from core.contracts import LedgerProtocol, SiloId, ZoneId
+from core.exceptions import AppendOnlyViolationError, PolicyViolationError, ZoneAccessDeniedError
+from core.file_lock import exclusive_file_lock
+from core.schemas import LedgerEvent, WQManualSubmitRecord
+from registry.ledger import (
+    ALLOWED_TABLES,
+    APPEND_ONLY_MESSAGE,
+    APPEND_ONLY_TABLES,
+    AppendOnlyLedger,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TS = "2026-01-02T03:04:05Z"
+
+BUDGET_RESERVATIONS_CONTRACT = [
+    ("seq_id", "INTEGER", 0, None, 1),
+    ("reservation_id", "TEXT", 1, None, 0),
+    ("request_id", "TEXT", 1, None, 0),
+    ("campaign_id", "TEXT", 1, "'default'", 0),
+    ("event_type", "TEXT", 1, None, 0),
+    ("status", "TEXT", 1, None, 0),
+    ("cpu_sec", "REAL", 1, "0.0", 0),
+    ("wall_sec", "REAL", 1, "0.0", 0),
+    ("rss_mb", "REAL", 1, "0.0", 0),
+    ("cli_provider", "TEXT", 0, None, 0),
+    ("calls", "INTEGER", 1, "0", 0),
+    ("session_wall_sec", "REAL", 1, "0.0", 0),
+    ("eda_cells", "INTEGER", 1, "0", 0),
+    ("cohort_queries", "INTEGER", 1, "0", 0),
+    ("wq_sim_slots", "INTEGER", 1, "0", 0),
+    ("partial_commit_forbidden", "INTEGER", 1, "0", 0),
+    ("cooldown_until_utc", "TEXT", 0, None, 0),
+    ("created_at_utc", "TEXT", 1, None, 0),
+    ("payload_json", "TEXT", 1, "'{}'", 0),
+]
+
+# Minimal valid rows for the append-only tables written through insert_record.
+MINIMAL_RECORDS: dict[str, dict[str, Any]] = {
+    "runs": {"run_id": "run-1", "attempt": 1, "spec_hash": "spec-1"},
+    "trials": {"trial_id": "trial-1", "N_raw": 3, "N_unique": 2, "N_hypothesis": 1},
+    "verdicts": {"verdict_id": "verdict-1", "execution_status": "VALID"},
+    "scope_verdicts": {
+        "hypothesis_version": "hyp-1@1",
+        "scope_json": {"universe": "BTCUSDT", "horizon": "1d"},
+        "outcome": "SUPPORTED",
+        "verdict_id": "verdict-1",
+    },
+    "exposures": {"exposure_id": "exposure-1", "evidence_scope_json": {"window": "IS"}},
+    "lessons": {
+        "lesson_id": "lesson-1",
+        "learning_kind": "MARKET",
+        "lesson_type": "DATA_GAP",
+        "hypothesis_version": "hyp-1@1",
+        "scope_json": {"universe": "BTCUSDT"},
+        "status": "ACTIVE",
+    },
+    "map_cells_history": {
+        "silo": "CR",
+        "mechanism_family": "carry",
+        "data_category": "funding",
+        "horizon_bucket": "1d",
+        "representation": "TargetPositionPolicy",
+        "label": "OPEN",
+    },
+    "budget_reservations": {
+        "reservation_id": "res-1",
+        "request_id": "req-1",
+        "event_type": "RESERVE",
+        "status": "RESERVED",
+        "cpu_sec": 1.5,
+    },
+    "wq_checks": {
+        "alpha_id": "alpha-1",
+        "account": "pool-1",
+        "source": "UNVERIFIED",
+        "status": "CHECK_UNVERIFIED",
+        "checked_at_utc": TS,
+    },
+    "prompt_jobs": {"job_id": "job-1", "zone": "ZONE_A"},
+}
+
+
+def _event(n: int, **overrides: Any) -> LedgerEvent:
+    data: dict[str, Any] = {
+        "event_id": f"evt-{n}",
+        "event_type": "CARD_PROPOSED",
+        "timestamp": TS,
+        "actor": "researcher",
+        "node_id": "node-1",
+        "campaign_id": "campaign-1",
+        "silo": SiloId.CR,
+        "spec_hash": "spec-1",
+        "policy_version": "policy-1",
+        "visibility": "LOCAL",
+        "idempotency_key": f"idem-{n}",
+        "payload": {"n": n, "missing": None, "zero": 0},
+    }
+    data.update(overrides)
+    return LedgerEvent(**data)
+
+
+def _manual_submit(**overrides: Any) -> WQManualSubmitRecord:
+    data: dict[str, Any] = {
+        "alpha_id": "alpha-1",
+        "account": "research_consultant",
+        "submission_method": "MANUAL",
+        "recorded_by": "HUMAN",
+        "submission_verification": "USER_REPORTED",
+        "recorded_at": TS,
+    }
+    data.update(overrides)
+    return WQManualSubmitRecord(**data)
+
+
+def _count(db_path: Path, table: str) -> int:
+    with sqlite3.connect(db_path) as conn:
+        return int(conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
+
+
+def _raw(db_path: Path) -> sqlite3.Connection:
+    """A plain connection that bypasses the ledger (no lock, no recursive_triggers)."""
+    return sqlite3.connect(db_path, isolation_level=None)
+
+
+@pytest.fixture
+def ledger(tmp_path: Path) -> AppendOnlyLedger:
+    instance = AppendOnlyLedger(tmp_path / "zone_a_ledger.sqlite", ZoneId.ZONE_A)
+    instance.initialize()
+    return instance
+
+
+@pytest.fixture
+def populated(ledger: AppendOnlyLedger) -> Iterator[AppendOnlyLedger]:
+    ledger.append_event(_event(1))
+    ledger.append_wq_manual_submit(_manual_submit())
+    for table, record in MINIMAL_RECORDS.items():
+        ledger.insert_record(table, record)
+    yield ledger
+
+
+# --------------------------------------------------------------------------- §7.1 schema
+def test_schema_initializes_all_tables_and_views(ledger: AppendOnlyLedger) -> None:
+    ledger.initialize()  # idempotent re-run
+    with sqlite3.connect(ledger.db_path) as conn:
+        objects = {
+            (row[0], row[1])
+            for row in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+            )
+        }
+        tables = {name for kind, name in objects if kind == "table"}
+        triggers = {name for kind, name in objects if kind == "trigger"}
+        assert ALLOWED_TABLES <= tables
+        assert {"schema_migrations", "ledger_identity", "record_idempotency"} <= tables
+        assert len(ALLOWED_TABLES) == 25
+        assert ("view", "process_stats_view") in objects
+        for table in APPEND_ONLY_TABLES:
+            assert f"trg_{table}_no_update" in triggers
+            assert f"trg_{table}_no_delete" in triggers
+            assert f"trg_{table}_no_replace" in triggers
+        assert conn.execute("SELECT version, name FROM schema_migrations").fetchall() == [
+            (1, "001_init")
+        ]
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert conn.execute("SELECT zone FROM ledger_identity").fetchall() == [("ZONE_A",)]
+        budget = [
+            (r[1], r[2], r[3], r[4], r[5])
+            for r in conn.execute("PRAGMA table_info(budget_reservations)")
+        ]
+        assert budget == BUDGET_RESERVATIONS_CONTRACT
+        view_columns = [r[1] for r in conn.execute("PRAGMA table_info(process_stats_view)")]
+    assert view_columns[:6] == [
+        "campaign_id",
+        "route",
+        "operator",
+        "model_manifest",
+        "skill_version",
+        "context_mode",
+    ]
+    assert len(APPEND_ONLY_TABLES) == 12
+
+
+def test_uninitialized_ledger_refuses_io(tmp_path: Path) -> None:
+    fresh = AppendOnlyLedger(tmp_path / "zone_a_ledger.sqlite", ZoneId.ZONE_A)
+    with pytest.raises(RuntimeError, match="not initialized"):
+        fresh.append_event(_event(1))
+    with pytest.raises(RuntimeError, match="not initialized"):
+        fresh.query_events()
+    assert not (tmp_path / "zone_a_ledger.sqlite").exists()
+
+
+def test_ledger_conforms_to_ledger_protocol(ledger: AppendOnlyLedger) -> None:
+    protocol_view: LedgerProtocol = ledger
+    assert protocol_view.append_event(_event(1)) == "evt-1"
+    rows = protocol_view.query_events(table="events", filters={"event_id": "evt-1"})
+    assert [r["event_id"] for r in rows] == ["evt-1"]
+
+
+# --------------------------------------------------------------------------- §7.2 triggers
+@pytest.mark.parametrize("table", sorted(APPEND_ONLY_TABLES))
+def test_append_only_triggers_block_update_and_delete(
+    populated: AppendOnlyLedger, table: str
+) -> None:
+    db = populated.db_path
+    before = _count(db, table)
+    assert before == 1
+    conn = _raw(db)
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match=APPEND_ONLY_MESSAGE):
+            conn.execute(f'UPDATE "{table}" SET created_at_utc = ?', ("tampered",))
+        with pytest.raises(sqlite3.DatabaseError, match=APPEND_ONLY_MESSAGE):
+            conn.execute(f'DELETE FROM "{table}"')
+        # INSERT OR REPLACE would delete the old row without firing the delete trigger.
+        with pytest.raises(sqlite3.DatabaseError, match=APPEND_ONLY_MESSAGE):
+            conn.execute(f'INSERT OR REPLACE INTO "{table}" SELECT * FROM "{table}"')
+        stamps = conn.execute(f'SELECT created_at_utc FROM "{table}"').fetchall()
+    finally:
+        conn.close()
+    assert _count(db, table) == before
+    assert stamps != [("tampered",)]
+
+
+@pytest.mark.parametrize("table", ["schema_migrations", "ledger_identity", "record_idempotency"])
+def test_bookkeeping_tables_are_append_only(ledger: AppendOnlyLedger, table: str) -> None:
+    ledger.insert_record("runs", MINIMAL_RECORDS["runs"], idempotency_key="k-1")
+    conn = _raw(ledger.db_path)
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match=APPEND_ONLY_MESSAGE):
+            conn.execute(f'DELETE FROM "{table}"')
+        with pytest.raises(sqlite3.DatabaseError, match=APPEND_ONLY_MESSAGE):
+            conn.execute(f'INSERT OR REPLACE INTO "{table}" SELECT * FROM "{table}"')
+    finally:
+        conn.close()
+    assert _count(ledger.db_path, table) == 1
+
+
+def test_ledger_duplicate_append_only_key_raises_domain_error(ledger: AppendOnlyLedger) -> None:
+    ledger.insert_record("runs", MINIMAL_RECORDS["runs"])
+    with pytest.raises(AppendOnlyViolationError, match=APPEND_ONLY_MESSAGE):
+        ledger.insert_record("runs", {**MINIMAL_RECORDS["runs"], "spec_hash": "spec-2"})
+    with pytest.raises(AppendOnlyViolationError, match=APPEND_ONLY_MESSAGE):
+        ledger.append_event(_event(1, event_id="evt-1"))
+        ledger.append_event(_event(2, event_id="evt-1"))
+    assert _count(ledger.db_path, "runs") == 1
+    assert _count(ledger.db_path, "events") == 1
+
+
+def test_cards_identity_frozen_but_lifecycle_can_advance(ledger: AppendOnlyLedger) -> None:
+    ledger.insert_record(
+        "cards",
+        {
+            "card_id": "card-1",
+            "version": 1,
+            "root_id": "root-1",
+            "campaign_id": "campaign-1",
+            "lifecycle_state": "PROPOSED",
+            "spec_hash": "spec-1",
+        },
+    )
+    conn = _raw(ledger.db_path)
+    try:
+        conn.execute("UPDATE cards SET lifecycle_state = 'TRIAGED' WHERE card_id = 'card-1'")
+        for statement in (
+            "UPDATE cards SET version = 2",
+            "UPDATE cards SET root_id = 'root-2'",
+            "UPDATE cards SET is_refinement = 1",
+            "DELETE FROM cards",
+        ):
+            with pytest.raises(sqlite3.DatabaseError, match=APPEND_ONLY_MESSAGE):
+                conn.execute(statement)
+    finally:
+        conn.close()
+    rows = ledger.query_events(table="cards")
+    assert [(r["lifecycle_state"], r["version"]) for r in rows] == [("TRIAGED", 1)]
+
+
+# --------------------------------------------------------------------------- §7.3 idempotency
+def test_idempotent_append_event_ignores_duplicate_key(ledger: AppendOnlyLedger) -> None:
+    first = ledger.append_event(_event(1))
+    again = ledger.append_event(_event(1))
+    # A retry may mint a new event_id/timestamp/attempt; the key still maps to the original.
+    retry = ledger.append_event(_event(1, event_id="evt-retry", attempt=2, timestamp=TS))
+    assert first == again == retry == "evt-1"
+    assert _count(ledger.db_path, "events") == 1
+    with pytest.raises(AppendOnlyViolationError, match="idempotency_key"):
+        ledger.append_event(_event(1, payload={"n": 99}))
+    assert _count(ledger.db_path, "events") == 1
+
+
+def test_idempotent_insert_record(ledger: AppendOnlyLedger) -> None:
+    record = MINIMAL_RECORDS["budget_reservations"]
+    first = ledger.insert_record("budget_reservations", record, idempotency_key="reserve-1")
+    second = ledger.insert_record("budget_reservations", record, idempotency_key="reserve-1")
+    assert first == second
+    assert _count(ledger.db_path, "budget_reservations") == 1
+    with pytest.raises(AppendOnlyViolationError, match="reserve-1"):
+        ledger.insert_record(
+            "budget_reservations", {**record, "cpu_sec": 9.0}, idempotency_key="reserve-1"
+        )
+    other = ledger.insert_record("budget_reservations", record, idempotency_key="reserve-2")
+    assert other == first + 1
+    assert _count(ledger.db_path, "budget_reservations") == 2
+    with pytest.raises(ValueError, match="idempotency_key"):
+        ledger.insert_record("budget_reservations", record, idempotency_key="  ")
+
+
+def test_event_round_trip_preserves_null_vs_zero(ledger: AppendOnlyLedger) -> None:
+    ledger.append_event(_event(1, causation_id=None, correlation_id="corr-1"))
+    (row,) = ledger.query_events(filters={"event_id": "evt-1"})
+    assert row["causation_id"] is None
+    assert row["correlation_id"] == "corr-1"
+    assert row["zone"] == "ZONE_A"
+    assert row["payload_json"] == '{"missing":null,"n":1,"zero":0}'
+    restored = LedgerEvent.model_validate_json(row["event_json"])
+    assert restored == _event(1, causation_id=None, correlation_id="corr-1")
+    assert '"causation_id":null' in row["event_json"]
+
+    ledger.insert_record("runs", {"run_id": "r-null", "attempt": 1, "spec_hash": "s", "seed": None})
+    ledger.insert_record("runs", {"run_id": "r-zero", "attempt": 1, "spec_hash": "s", "seed": 0})
+    assert [r["run_id"] for r in ledger.query_events(table="runs", filters={"seed": None})] == [
+        "r-null"
+    ]
+    assert [r["run_id"] for r in ledger.query_events(table="runs", filters={"seed": 0})] == [
+        "r-zero"
+    ]
+
+
+def test_corrections_are_new_rows_referencing_superseded_event(ledger: AppendOnlyLedger) -> None:
+    ledger.append_event(_event(1))
+    ledger.append_event(_event(2, payload={"supersedes_event_id": "evt-1", "fixed": True}))
+    rows = ledger.query_events()
+    assert [(r["event_id"], r["supersedes_event_id"], r["seq_id"]) for r in rows] == [
+        ("evt-1", None, 1),
+        ("evt-2", "evt-1", 2),
+    ]
+    with pytest.raises(ValueError, match="does not exist"):
+        ledger.append_event(_event(3, payload={"supersedes_event_id": "evt-missing"}))
+    assert _count(ledger.db_path, "events") == 2
+
+
+def test_append_event_revalidates_unvalidated_models(ledger: AppendOnlyLedger) -> None:
+    forged = LedgerEvent.model_construct(**{**_event(1).model_dump(), "event_id": "  "})
+    with pytest.raises(ValidationError):
+        ledger.append_event(forged)
+    with pytest.raises(TypeError):
+        ledger.append_event({"event_id": "evt-1"})  # type: ignore[arg-type]
+    assert _count(ledger.db_path, "events") == 0
+
+
+# --------------------------------------------------------------------------- §7.4 concurrency
+def test_concurrent_thread_writes_with_file_lock(ledger: AppendOnlyLedger) -> None:
+    second = AppendOnlyLedger(ledger.db_path, ZoneId.ZONE_A)
+    second.initialize()
+    workers = 50
+    barrier = threading.Barrier(workers)
+
+    def write(n: int) -> str:
+        barrier.wait(timeout=30)
+        return (ledger if n % 2 else second).append_event(_event(n))
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(write, n) for n in range(workers)]
+        # result() re-raises any lock timeout or SQLite error from the worker thread.
+        results = [future.result(timeout=120) for future in futures]
+    assert sorted(results) == sorted(f"evt-{n}" for n in range(workers))
+    rows = ledger.query_events(limit=1000)
+    assert len(rows) == workers
+    assert [r["seq_id"] for r in rows] == list(range(1, workers + 1))
+
+
+def test_file_lock_serializes_threads(tmp_path: Path) -> None:
+    lock_path = tmp_path / "serial.lock"
+    active = 0
+    peak = 0
+    guard = threading.Lock()
+
+    def critical() -> None:
+        nonlocal active, peak
+        for _ in range(5):
+            with exclusive_file_lock(lock_path, timeout_sec=30, poll_interval=0.001):
+                with guard:
+                    active += 1
+                    peak = max(peak, active)
+                time.sleep(0.002)
+                with guard:
+                    active -= 1
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(critical) for _ in range(8)]
+        for future in futures:
+            future.result(timeout=120)
+    assert peak == 1
+    assert lock_path.stat().st_size == 1
+
+
+def test_file_lock_times_out_while_held(tmp_path: Path) -> None:
+    lock_path = tmp_path / "held.lock"
+    with exclusive_file_lock(lock_path):
+        started = time.monotonic()
+        with (
+            pytest.raises(TimeoutError, match="held.lock"),
+            exclusive_file_lock(lock_path, timeout_sec=0.2, poll_interval=0.01),
+        ):
+            pytest.fail("second handle acquired a held lock")
+        assert time.monotonic() - started >= 0.2
+    with exclusive_file_lock(lock_path, timeout_sec=0):
+        pass
+
+
+def test_file_lock_excludes_other_process(tmp_path: Path) -> None:
+    lock_path = tmp_path / "process.lock"
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from core.file_lock import exclusive_file_lock\n"
+        "with exclusive_file_lock(Path(sys.argv[1])):\n"
+        "    print('LOCKED', flush=True)\n"
+        "    sys.stdin.readline()\n"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", code, str(lock_path)],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHONUTF8": "1"},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    assert child.stdin is not None and child.stdout is not None
+    try:
+        assert child.stdout.readline().strip() == "LOCKED"
+        with (
+            pytest.raises(TimeoutError),
+            exclusive_file_lock(lock_path, timeout_sec=0.3, poll_interval=0.01),
+        ):
+            pytest.fail("acquired a lock held by another process")
+        child.stdin.write("\n")
+        child.stdin.flush()
+        assert child.wait(timeout=30) == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=30)
+    with exclusive_file_lock(lock_path, timeout_sec=5):
+        pass
+
+
+def test_writer_lock_is_sidecar_and_does_not_block_readers(ledger: AppendOnlyLedger) -> None:
+    ledger.append_event(_event(1))
+    assert ledger.lock_path == ledger.db_path.with_suffix(".lock")
+    assert ledger.lock_path != ledger.db_path
+    writer = AppendOnlyLedger(ledger.db_path, ZoneId.ZONE_A, lock_timeout_sec=0.2)
+    writer.initialize()
+    with exclusive_file_lock(ledger.lock_path):
+        # The SQLite file itself is never byte-range locked, so reads proceed.
+        assert [r["event_id"] for r in ledger.query_events()] == ["evt-1"]
+        with sqlite3.connect(ledger.db_path) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+        # Writers, in contrast, wait for the sidecar lock and time out.
+        with pytest.raises(TimeoutError):
+            writer.append_event(_event(2))
+        with pytest.raises(TimeoutError):
+            writer.initialize()
+    assert [r["event_id"] for r in ledger.query_events()] == ["evt-1"]
+    assert ledger.lock_path.stat().st_size == 1
+
+
+@pytest.mark.parametrize(
+    ("timeout_sec", "poll_interval"),
+    [(-1.0, 0.05), (1.0, 0.0), (float("nan"), 0.05), (1.0, float("inf"))],
+)
+def test_file_lock_rejects_invalid_timing(
+    tmp_path: Path, timeout_sec: float, poll_interval: float
+) -> None:
+    with (
+        pytest.raises(ValueError),
+        exclusive_file_lock(tmp_path / "x.lock", timeout_sec, poll_interval),
+    ):
+        pass
+
+
+# --------------------------------------------------------------------------- §7.5 whitelists
+def test_sql_injection_table_name_rejected(ledger: AppendOnlyLedger) -> None:
+    for table in ("events; DROP TABLE events", "sqlite_master", "unknown_table", "Events", ""):
+        with pytest.raises(ValueError, match="not an allowed ledger table"):
+            ledger.insert_record(table, {"run_id": "x"})
+        with pytest.raises(ValueError, match="not an allowed ledger table"):
+            ledger.query_events(table=table)
+    # events / wq_submission_history accept validated models only.
+    for table in ("events", "wq_submission_history"):
+        with pytest.raises(ValueError, match="not an allowed ledger table"):
+            ledger.insert_record(table, {"alpha_id": "a"})
+    with pytest.raises(ValueError, match="unknown column"):
+        ledger.insert_record("runs", {"run_id": "r", "attempt": 1, "spec_hash": "s", "x; --": 1})
+    with pytest.raises(ValueError, match="unknown column"):
+        ledger.query_events(filters={"event_id = '' OR 1=1 --": 1})
+    with pytest.raises(ValueError, match="assigned by the ledger"):
+        ledger.insert_record("runs", {"seq_id": 7, "run_id": "r", "attempt": 1, "spec_hash": "s"})
+    with pytest.raises(ValueError, match="JSON"):
+        ledger.insert_record("runs", {"run_id": "r", "attempt": 1, "spec_hash": {"a": 1}})
+    with pytest.raises(ValueError, match="finite"):
+        ledger.insert_record(
+            "budget_reservations",
+            {**MINIMAL_RECORDS["budget_reservations"], "cpu_sec": float("nan")},
+        )
+    with pytest.raises(ValueError, match="limit"):
+        ledger.query_events(limit=0)
+    assert {"events", "runs"} <= {
+        row[0] for row in sqlite3.connect(ledger.db_path).execute("SELECT name FROM sqlite_master")
+    }
+    assert _count(ledger.db_path, "runs") == 0
+
+
+# --------------------------------------------------------------------------- §7.6 paths/zones
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        r"\\fileserver\research\zone_a_ledger.sqlite",
+        "//fileserver/research/zone_a_ledger.sqlite",
+        r"\\?\UNC\fileserver\research\zone_a_ledger.sqlite",
+        r"G:\My Drive\research\zone_a_ledger.sqlite",
+        r"G:\내 드라이브\research\zone_a_ledger.sqlite",
+        "gdrive:research/zone_a_ledger.sqlite",
+        "file:///C:/research/zone_a_ledger.sqlite",
+    ],
+)
+def test_remote_drive_path_rejected_for_sqlite(raw_path: str) -> None:
+    with pytest.raises(PolicyViolationError):
+        AppendOnlyLedger(Path(raw_path), ZoneId.ZONE_A)
+
+
+@pytest.mark.parametrize(
+    "folder",
+    ["Google Drive", "GoogleDrive", "OneDrive - Org", "Dropbox", "SharePoint", "iCloudDrive"],
+)
+def test_sync_folder_rejected_for_sqlite(tmp_path: Path, folder: str) -> None:
+    target = tmp_path / folder
+    target.mkdir()
+    with pytest.raises(PolicyViolationError):
+        AppendOnlyLedger(target / "zone_a_ledger.sqlite", ZoneId.ZONE_A)
+    assert list(target.iterdir()) == []
+
+
+def test_zone_mismatch_in_path_rejected(tmp_path: Path) -> None:
+    other_dir = tmp_path / "zone_b"
+    other_dir.mkdir()
+    with pytest.raises(ZoneAccessDeniedError, match="zone_mismatch"):
+        AppendOnlyLedger(other_dir / "zone_a_ledger.sqlite", ZoneId.ZONE_A)
+    with pytest.raises(ZoneAccessDeniedError, match="zone_mismatch"):
+        AppendOnlyLedger(tmp_path / "zone_c_ledger.sqlite", ZoneId.ZONE_A)
+    with pytest.raises(ZoneAccessDeniedError, match="zone_mismatch"):
+        AppendOnlyLedger(tmp_path / "Zone-A" / "zone_b_ledger.sqlite", ZoneId.ZONE_A)
+    own = AppendOnlyLedger(other_dir / "zone_b_ledger.sqlite", ZoneId.ZONE_B)
+    own.initialize()
+    assert own.query_events(table="process_stats_view") == []
+
+
+def test_reopening_ledger_under_other_zone_rejected(tmp_path: Path) -> None:
+    db = tmp_path / "researcher_ledger.sqlite"
+    first = AppendOnlyLedger(db, ZoneId.ZONE_A)
+    first.initialize()
+    first.append_event(_event(1))
+    with pytest.raises(ZoneAccessDeniedError, match="zone_mismatch"):
+        AppendOnlyLedger(db, ZoneId.ZONE_C).initialize()
+    reopened = AppendOnlyLedger(db, ZoneId.ZONE_A)
+    reopened.initialize()
+    assert [r["event_id"] for r in reopened.query_events()] == ["evt-1"]
+
+
+def test_constructor_rejects_bad_arguments(tmp_path: Path) -> None:
+    with pytest.raises(TypeError):
+        AppendOnlyLedger(tmp_path / "zone_a_ledger.sqlite", "ZONE_A")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        AppendOnlyLedger(str(tmp_path / "zone_a_ledger.sqlite"), ZoneId.ZONE_A)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="must end with"):
+        AppendOnlyLedger(tmp_path / "zone_a_ledger.lock", ZoneId.ZONE_A)
+    with pytest.raises(FileNotFoundError):
+        AppendOnlyLedger(tmp_path / "missing" / "zone_a_ledger.sqlite", ZoneId.ZONE_A).initialize()
+
+
+# --------------------------------------------------------------------------- WQ (UD-04)
+def test_append_wq_manual_submit_records_human_history(ledger: AppendOnlyLedger) -> None:
+    submission_id = ledger.append_wq_manual_submit(_manual_submit())
+    assert submission_id.startswith("wqsub_")
+    assert ledger.append_wq_manual_submit(_manual_submit()) == submission_id
+    (row,) = ledger.query_events(table="wq_submission_history")
+    assert row["submission_id"] == submission_id
+    assert (row["submission_status"], row["submission_method"], row["recorded_by"]) == (
+        "SUBMITTED",
+        "MANUAL",
+        "HUMAN",
+    )
+    second = ledger.append_wq_manual_submit(_manual_submit(alpha_id="alpha-2", account=None))
+    assert second != submission_id
+    rows = ledger.query_events(table="wq_submission_history", filters={"account": None})
+    assert [r["alpha_id"] for r in rows] == ["alpha-2"]
+
+
+def test_wq_manual_submit_rejects_automated_records(ledger: AppendOnlyLedger) -> None:
+    forged = WQManualSubmitRecord.model_construct(
+        **{**_manual_submit().model_dump(), "submission_method": "AUTOMATED"}
+    )
+    with pytest.raises(ValidationError):
+        ledger.append_wq_manual_submit(forged)
+    conn = _raw(ledger.db_path)
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO wq_submission_history (submission_id, alpha_id, submission_status, "
+                "submission_method, recorded_by, submission_verification, schema_version, "
+                "record_json, created_at_utc) VALUES ('s', 'a', 'SUBMITTED', 'API', 'LLM', "
+                "'USER_REPORTED', '1.0', '{}', 'now')"
+            )
+    finally:
+        conn.close()
+    assert _count(ledger.db_path, "wq_submission_history") == 0
+
+
+def test_wq_checks_never_record_unofficial_submittable(ledger: AppendOnlyLedger) -> None:
+    official = {
+        "alpha_id": "alpha-1",
+        "account": "consultant-1",
+        "account_role": "research_consultant",
+        "source": "OFFICIAL",
+        "status": "SUBMITTABLE",
+        "checks_json": {"LOW_SHARPE": "PASS", "SELF_CORRELATION": "PASS"},
+        "required_checks_json": ["LOW_SHARPE", "SELF_CORRELATION"],
+        "checked_at_utc": TS,
+    }
+    ledger.insert_record("wq_checks", official)
+    rejected = [
+        {"checks_json": {"LOW_SHARPE": "PASS", "SELF_CORRELATION": "PENDING"}},
+        {"checks_json": {"LOW_SHARPE": "PASS", "SELF_CORRELATION": "ERROR"}},
+        {"checks_json": {"LOW_SHARPE": "PASS"}},
+        {"required_checks_json": []},
+        {"source": "FALLBACK"},
+        {"account_role": "pool"},
+    ]
+    for override in rejected:
+        with pytest.raises(sqlite3.IntegrityError):
+            ledger.insert_record("wq_checks", {**official, **override})
+    assert _count(ledger.db_path, "wq_checks") == 1
+
+
+# --------------------------------------------------------------------------- domain rules
+def test_verdict_rules_enforced_in_schema(ledger: AppendOnlyLedger) -> None:
+    base = {"execution_status": "VALID", "evidence_status": "INCONCLUSIVE", "decision": "REJECT"}
+    with pytest.raises(sqlite3.IntegrityError):
+        ledger.insert_record("verdicts", {**base, "verdict_id": "v-1"})
+    ledger.insert_record(
+        "verdicts",
+        {**base, "verdict_id": "v-2", "failure_tags_json": ["ECONOMIC_THRESHOLD_NOT_MET"]},
+    )
+    refuted = {"execution_status": "VALID", "evidence_status": "REFUTED_IN_SCOPE"}
+    with pytest.raises(sqlite3.IntegrityError):
+        ledger.insert_record("verdicts", {**refuted, "verdict_id": "v-3"})
+    ledger.insert_record("verdicts", {**refuted, "verdict_id": "v-4", "refutation_ci_upper": -0.1})
+    with pytest.raises(sqlite3.IntegrityError):
+        ledger.insert_record(
+            "trials", {"trial_id": "t", "N_raw": 1, "N_unique": 2, "N_hypothesis": 1}
+        )
+    assert [r["verdict_id"] for r in ledger.query_events(table="verdicts")] == ["v-2", "v-4"]
+
+
+def test_get_card_refinement_count_counts_root_within_campaign(ledger: AppendOnlyLedger) -> None:
+    def card(card_id: str, version: int, root: str, campaign: str, refinement: int = 0) -> None:
+        ledger.insert_record(
+            "cards",
+            {
+                "card_id": card_id,
+                "version": version,
+                "root_id": root,
+                "campaign_id": campaign,
+                "lifecycle_state": "PROPOSED",
+                "spec_hash": f"{card_id}@{version}",
+                "is_refinement": refinement,
+            },
+        )
+
+    card("card-1", 1, "root-1", "campaign-1")
+    assert ledger.get_card_refinement_count("root-1", "campaign-1") == 0
+    card("card-1", 2, "root-1", "campaign-1")  # regenerated version counts (09 §3.6)
+    card("card-2", 1, "root-1", "campaign-1", refinement=1)
+    card("card-3", 1, "root-1", "campaign-2", refinement=1)
+    card("card-4", 1, "root-2", "campaign-1", refinement=1)
+    assert ledger.get_card_refinement_count("root-1", "campaign-1") == 2
+    assert ledger.get_card_refinement_count("root-1", "campaign-2") == 1
+    assert ledger.get_card_refinement_count("root-9", "campaign-1") == 0
+    with pytest.raises(ValueError):
+        ledger.get_card_refinement_count(" ", "campaign-1")
+
+
+def test_process_stats_view_aggregates_by_process_arm(ledger: AppendOnlyLedger) -> None:
+    arm = {
+        "campaign_id": "campaign-1",
+        "route": "R05",
+        "operator": "op-a",
+        "model_manifest": "mm-1",
+        "skill_version": "sk-1",
+        "context_mode": "FRESH",
+        "root_id": "root-1",
+        "spec_hash": "s",
+    }
+    ledger.insert_record(
+        "cards",
+        {
+            **arm,
+            "card_id": "c-1",
+            "version": 1,
+            "lifecycle_state": "TRIAGED",
+            "triage_class": "READY",
+        },
+    )
+    ledger.insert_record(
+        "cards", {**arm, "card_id": "c-2", "version": 1, "lifecycle_state": "EXACT_DUPLICATE"}
+    )
+    ledger.insert_record(
+        "cards",
+        {**arm, "operator": "op-b", "card_id": "c-3", "version": 1, "lifecycle_state": "PROPOSED"},
+    )
+    for verdict_id, stage, decision in (
+        ("v-1", 2, "ADVANCE"),
+        ("v-2", 4, "ADVANCE"),
+        ("v-3", 1, "REJECT"),
+    ):
+        ledger.insert_record(
+            "verdicts",
+            {
+                "verdict_id": verdict_id,
+                "card_id": "c-1",
+                "card_version": 1,
+                "stage": stage,
+                "execution_status": "VALID",
+                "decision": decision,
+                "evidence_status": "SUPPORTED_IN_SCOPE",
+            },
+        )
+    ledger.insert_record(
+        "trials",
+        {
+            "trial_id": "t-1",
+            "card_id": "c-1",
+            "card_version": 1,
+            "N_raw": 5,
+            "N_unique": 3,
+            "N_hypothesis": 1,
+        },
+    )
+    rows = ledger.query_events(table="process_stats_view")
+    assert [r["operator"] for r in rows] == ["op-a", "op-b"]
+    stats = rows[0]
+    assert stats["cards_generated"] == 2
+    assert stats["valid_cards"] == 1
+    assert stats["exact_duplicate_cards"] == 1
+    assert stats["triage_passed_cards"] == 1
+    assert stats["verdicts_total"] == 2  # Stage 4 verdict excluded (P18)
+    assert stats["verdicts_advance"] == 1
+    assert stats["verdicts_reject"] == 1
+    assert (stats["trials_n_raw"], stats["trials_n_unique"]) == (5, 3)
+    assert stats["sample_status"] == "INSUFFICIENT"
+    assert (
+        ledger.query_events(table="process_stats_view", filters={"operator": "op-b"})[0][
+            "cards_generated"
+        ]
+        == 1
+    )
