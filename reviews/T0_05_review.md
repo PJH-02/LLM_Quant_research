@@ -5,93 +5,125 @@ reviewer_family: openai
 reviewer_agent: codex
 reviewer_model: gpt-6.3-astra
 verdict: FAIL
-blocker_count: 5
+blocker_count: 3
 major_count: 1
 ---
 
-# T0_05 Windows zone isolation, attempt 1
+# T0_05 Windows zone isolation, attempt 2
 
-Reviewed `a7006731ba4ffd03eeeaaa238aa21296a4a513a1` on `PJH/t0-05-zones`. The automated gate passed. The following failures prevent attestation.
+Reviewed `45f7864f4ff7d9cbe7396f8fc07fdf49c29261d9` on `PJH/t0-05-zones` against `main` at `8aac883dbfd42b7bff3a682700e4541500b04108`. The required gate passed. Three isolation and credential checks still fail on independent fixtures. Attestation withheld.
 
 ## Findings
 
-### BLOCKER 1 — Bootstrap preserves unexpected explicit grants
+### BLOCKER 2 — The verifier accepts an unrelated account as the local owner
 
-`scripts/bootstrap_zones_windows.ps1:61-76,85-94` promises an exclusive ACL even when a directory already exists. With an existing directory and default switches, the isolated `Set-ZoneAcl` function issued just these two calls to an in-memory command recorder.
+`scripts/verify_zone_acl.ps1:54-69,93-132` matches the last component of the owner name in any domain except BUILTIN and NT AUTHORITY. A domain principal with the same short name can replace or supplement the required local user and pass the check. These accounts can have different SIDs.
 
-```text
-synthetic icacls arguments: C:\ReviewFixture\zone_a /inheritance:r
-synthetic icacls arguments: C:\ReviewFixture\zone_a /grant:r SYSTEM:(OI)(CI)F Administrators:(OI)(CI)F quant_dev:(OI)(CI)M
-acl applied: C:\ReviewFixture\zone_a -> quant_dev
-```
-
-Removing inherited entries and replacing grants for these three principals leaves unrelated explicit grants intact. For example, an existing explicit Everyone Modify grant survives. Existing protected subdirectories are also skipped. The optional denies cover only the named accounts. Enforce the exclusive matrix from §4.3 or fail on unexpected entries, including protected children. Add a rerun test with a pre-existing explicit grant.
-
-### BLOCKER 2 — ACL verification accepts unverified or overbroad permissions
-
-`scripts/verify_zone_acl.ps1:17-22,36-56` checks for a short list of account names and treats no match as success. A synthetic successful command returning only `unexpected output` passed. So did adding `Everyone:(OI)(CI)(M)` on A or `HOST\quant_eval:(OI)(CI)(M)` on C. The latter violates the B→C boundary in §5 even though §4.3 singles out quant_dev for C. The script never establishes the expected grants or checks inheritance. This also lets the bootstrap defect pass verification.
-
-Require a readable, complete ACL with the expected principal identities, rights, inheritance and propagation flags. Reject unexpected allows and unverifiable results. Distinguish deny entries from allows. Exercise the checker with the positive and negative fixtures below.
-
-### BLOCKER 3 — Missing sealed vault reports success
-
-`scripts/verify_zone_acl.ps1:21,28-34` explicitly marks the vault optional. With all three local directories present and only the configured vault absent, the verifier warned and exited 0. `scripts/bootstrap_zones_windows.ps1:97-107` also reports completion when the vault drive is missing. Zone B can therefore appear ready without any evidence that the configured vault is isolated. Return a failing or incomplete result for an unavailable required vault. Check that each target is a directory, since plain `Test-Path` also accepts files.
-
-### BLOCKER 4 — A configured child path can escape its zone and the test override
-
-`core/zones.py:109-115,140-175,197-203` preserves parent segments during lexical remapping, validates only root overlap and ledger uniqueness for paths, and then authorizes every listed path independently. In an in-memory copy of the policy with temporary roots, set A's `cache_dir` to `<A root>/../../outside`. Load with `override_root=<fixture>` and check A against the resulting cache child. The resolved target falls outside the fixture and the guard returns normally. Without an override, a cache directory alongside the three roots also becomes an allowed location.
+I ran the verifier with process-local command fixtures for four existing directories and `-Recurse`. In the passing control each root had SYSTEM and Administrators full control and the machine-qualified local user Modify, all with OI and CI. Replacing only the A user with `OTHERDOMAIN\quant_dev:(OI)(CI)(M)` produced the first result below. Appending that ACE alongside the local user produced the second.
 
 ```text
-cache_dir normal ACCEPT under base True actor A ALLOW
-cache_dir override ACCEPT under base False actor A ALLOW
+foreignOnly exit=0 Zone ACL verification passed.
+foreignExtra exit=0 Zone ACL verification passed.
 ```
 
-Validate normalized containment of each child in its own root, including after remapping. Confine the independent external grant to the designated B vault in real configuration. Under override, require the vault to remain within the remapped B root too. Test both malformed configurations and ordinary path traversal.
-
-### BLOCKER 5 — The order-key scan misses a first-line key in a Windows text file
-
-`core/zones.py:206-224` reads UTF-8 with the leading byte order mark preserved. The anchored expression misses the first assignment in that case. In-memory file fixtures supplied the same lowercase assignment with a nonempty dummy value to `assert_no_order_keys({}, scan_dir=...)`. The plain `.env` raised `PolicyViolationError`. Adding only U+FEFF at the beginning returned normally. A plain `keys.yaml` containing the equivalent mapping was also ignored by the extension filter.
+The parser also treats any token list containing DENY or N as a deny and joins sorted tokens with commas before comparing rights (lines 37–46, 101–120). Appending `Everyone:(DENY)(junk)` or replacing the owner flags with one malformed group `(CI,M,OI)` passed. An explicit Everyone deny of Full Control also passed despite covering the required users. With recursion, lines 114 and 151–155 skip rights and completeness checks on child directories and enumerate directories only. A cache with only SYSTEM or with Full Control for the zone user passed. A fixture exposing a ledger with Everyone Modify to file enumeration was never queried.
 
 ```text
-live_order_key.txt plain REJECT
-.env plain REJECT
-.env BOM ACCEPT
-keys.yaml plain ACCEPT
-wq.ini plain ACCEPT
+malformed exit=0 Zone ACL verification passed.
+malformed2 exit=0 Zone ACL verification passed.
+denyEveryone exit=0 Zone ACL verification passed.
+childFull exit=0 Zone ACL verification passed.
+childOnlySys exit=0 Zone ACL verification passed.
+fileAllow exit=0 Zone ACL verification passed.
 ```
 
-Handle the UTF-8 signature, define coverage for credential-bearing configuration formats, and add positive and negative file fixtures. Retain the checks for comments and ordinary WQ metadata.
+Compare exact identities against the local account and well-known SIDs. Reject unrecognized ACE syntax and denies that defeat the required grants. Check files and directories with rights appropriate for each, allowing expected inheritance on descendants. Add same-name foreign account, malformed ACE and protected descendant fixtures.
 
-### MAJOR 1 — Unit tests resolve real host paths
+### BLOCKER 4 — Remapped vault and other configured paths can authorize an external directory
 
-`tests/unit/test_zone_isolation.py:56-59,72-79` calls the loader without an override. `core/zones.py:82-84,159-160` invokes filesystem-aware `Path.resolve(strict=False)` for roots and ledgers. Intercepting those calls for the two default resolutions in the first test produced the following result.
+`core/zones.py:138-186,225-245,255-273` applies the external B vault exception when validating the remapped result. It also checks the three roots against each other without checking their resolved locations under the override. At access time every configured child is an independent grant.
+
+I used Windows directory junctions entirely inside a temporary directory. Using the test helper's normal temporary policy, I created sibling directories `override` and `outside`, then used `_winapi.CreateJunction` to point `override/zone_b/sealed_vault` at `outside`. I confirmed the junction resolved to that sibling, loaded the policy with `override_root=override` and called `assert_zone_boundary(ZONE_B, outside / "probe", zmap)`. Both calls returned normally. Each case below used a separate junction. The ordinary A cache before loading was the negative control.
 
 ```text
-intercepted default Path.resolve calls: 12 distinct: 6 drives: ['C:']
+zone_b\sealed_vault junction= True resolved outside= True
+  loaded, outside ALLOWED
+zone_a\cache junction= True resolved outside= True
+  pre-load: rejected
+zone_a junction= True resolved outside= True
+  loaded, outside ALLOWED
+post-load cache outside ALLOWED
 ```
 
-These were metadata lookups under the configured C: base. No G: resolution was observed in this probe. Check literal production defaults directly in the YAML and use temporary roots and ledger paths for resolution and overlap tests. No unit test executed account creation or changed host ACLs.
+For the last case I loaded a clean map first, then created the A cache junction and checked A against the outside path. No concurrent change was necessary. Require every resolved override root to stay under the resolved override directory and every remapped child to stay in its own root. Bind access to validated roots and the original non-override B vault only. Reject redirected grants at use time. Include junction tests that run without symlink privileges.
+
+### BLOCKER 5 — Valid multiline credentials pass the file scan
+
+`core/zones.py:296-326` reads UTF-8 with BOM support, then matches each physical line independently. A legal line break between key and value leaves the match with an empty value. Both examples below parsed as mappings with a nonempty value using `json.loads` and `yaml.safe_load` respectively. Each was the sole file in a temporary scan directory, written with `encoding="utf-8-sig"`. Both calls to `assert_no_order_keys({}, scan_dir)` returned normally.
+
+```json
+{"BINANCE_API_KEY":
+ "fixture"}
+```
+
+```yaml
+BINANCE_API_KEY:
+  fixture
+```
+
+The reverse also occurs. The benign YAML line `WQB_REGION: KR # BINANCE_API_KEY=example` raised `PolicyViolationError`. The scanner ignores full-line comments but matches assignments inside inline comments.
+
+```text
+.env rejected
+a.yaml rejected
+a.toml rejected
+a.ps1 rejected
+a.ini rejected
+flat.json rejected
+split.json accepted
+split.yaml accepted
+inline.yaml rejected
+comment.env accepted
+meta.yaml accepted
+```
+
+Scan structured formats with format-aware parsing, including nested mappings and sequences. Preserve detection of simple assignments in scripts and environment files. Test both multiline values and inline comments, and define how unreadable or malformed inputs fail closed.
+
+### MAJOR 1 — A non-privilege symlink failure still skips the test
+
+`tests/unit/test_zone_isolation.py:260-267` now propagates unexpected OS errors but separately skips `NotImplementedError`. The requested skip condition is limited to Windows error 1314 or EPERM. A focused run traced the real exception and then varied only `Path.symlink_to` in process. The real skip is justified on this machine.
+
+```text
+observed actual 1314 22
+actual SKIP
+observed EPERM None 1
+EPERM SKIP
+observed EIO None 5
+EIO raised
+NotImplementedError SKIP
+```
+
+Remove the extra skip. The production-path lookup part of this finding is resolved. An instrumented full rerun that raised on any `Path.resolve` under the configured C: base or on G: recorded zero attempts.
 
 ## Verification Summary
 
-Windows PowerShell 5.1.26100.10248 with `PYTHONUTF8=1`, `POLARS_MAX_THREADS=4`, `OMP_NUM_THREADS=2`. Initial `git status --short --branch` showed only `## PJH/t0-05-zones`. `git diff --check main...HEAD` produced no diagnostics and exited 0. `git diff --name-only main...HEAD` returned exactly the five owned paths.
+Windows PowerShell 5.1.26100.10248 with `PYTHONUTF8=1`, `POLARS_MAX_THREADS=4` and `OMP_NUM_THREADS=2`. Before editing, `git status --short --branch` showed only `## PJH/t0-05-zones` and HEAD matched the assigned commit. Baseline `git diff --check main...HEAD` exited 0 with no diagnostics. `git diff --name-status main...HEAD` returned the five owned paths and the previous review.
 
 ```text
-core/zones.py
-policies/zones.yaml
-scripts/bootstrap_zones_windows.ps1
-scripts/verify_zone_acl.ps1
-tests/unit/test_zone_isolation.py
+A	core/zones.py
+A	policies/zones.yaml
+A	reviews/T0_05_review.md
+A	scripts/bootstrap_zones_windows.ps1
+A	scripts/verify_zone_acl.ps1
+A	tests/unit/test_zone_isolation.py
 ```
 
 `uv run pytest tests/unit/test_zone_isolation.py -q` exited 0.
 
 ```text
-......s......                                                            [100%]
-12 passed, 1 skipped in 2.04s
+..............s...............................................           [100%]
+61 passed, 1 skipped in 27.42s
 ```
-
-A focused rerun with Python exception tracing observed `OSError` with `winerror 1314` at symlink creation before the skip at line 141. The missing privilege justifies this skip. The guard assertion is outside the exception handler, and the symlink case remains unverified here. Limit the skip to expected capability errors so unrelated filesystem failures surface.
 
 `uv run python tools/dev_gate.py --task T0_05` exited 0.
 
@@ -107,19 +139,44 @@ A focused rerun with Python exception tracing observed `OSError` with `winerror 
 GATE PASSED
 ```
 
-The shipped YAML matches §4.1. The three imported types are identical to the canonical definitions. With the supplied policy all 11 paths remapped inside their respective roots, and all 22 other-actor checks denied access across all six directions. Traversal into B, a prefix sibling, an unrelated directory and a mixed-case path were denied. Different-drive containment returned false. A's own child and B's vault child were accepted. Non-null A secrets, duplicate roots and duplicate ledgers raised policy errors. All 13 lowercase forbidden environment names were rejected, and WQ metadata was accepted.
-
-PowerShell AST checks and read-only verifier runs used process-local `Test-Path` and `icacls` functions. The baseline returned SYSTEM and Administrators full control plus each owner Modify, all with object and container inheritance. Each case varied one input. No production bootstrap or native ACL mutation was run. The bootstrap checks the current Windows principal for Administrator before account operations and uses secure input or random initialization.
+The additional instrumented pytest run exited 0.
 
 ```text
-scripts/bootstrap_zones_windows.ps1 parse_errors=0 prohibited_tokens=0
-scripts/verify_zone_acl.ps1 parse_errors=0 prohibited_tokens=0
-expected exit=0 Zone ACL verification passed.
-explicit exit=1 FAIL: C:\ReviewFixture\zone_a grants access to quant_eval: HOST\quant_eval:(OI)(CI)(M)
-deny exit=0 Zone ACL verification passed.
-missingA exit=1 FAIL: missing directory: C:\ReviewFixture\zone_a
-missingVault exit=0 optional directory not present, skipped: C:\ReviewFixture\vault Zone ACL verification passed.
-broad exit=0 Zone ACL verification passed.
-extraC exit=0 Zone ACL verification passed.
-unrecognized exit=0 Zone ACL verification passed.
+SKIPPED [1] tests\unit\test_zone_isolation.py:266: symlink creation requires a privilege this account lacks
+61 passed, 1 skipped in 52.18s
+production resolve attempts 0
+```
+
+### Prior findings and positive controls
+
+- **BLOCKER 1 resolved in the rerun fixture.** `scripts/bootstrap_zones_windows.ps1:99-104,130-132` resets recursively, removes inheritance, writes the three grants and invokes recursive verification. I repeated the A action twice with stale Everyone and Users grants on the protected root, child and grandchild. The fixture reported the following final state. No native ACL changes, account operations or production bootstrap were performed.
+- **BLOCKER 3 resolved.** Both scripts require containers. The bootstrap tests rejected a missing vault drive, a vault file and a zone file, and created the missing vault directory on an available fixture drive. The verifier failed a missing vault and a file in place of C.
+- **BLOCKER 2 partially resolved.** The original unparseable output, broad and cross-zone allows, inherited root and missing principal cases failed as expected. Explicit cross-zone deny forms passed.
+- **BLOCKER 4 partially resolved.** With and without override, the temporary policy denied 22 of 22 other-actor checks each and allowed all own paths. Both modes rejected parent traversal, a sibling cache, an outside ledger and an external A vault.
+- **BLOCKER 5 partially resolved.** All six single-line BOM fixtures above were detected. Full-line comments and ordinary WQ metadata passed.
+
+```text
+two runs + recursive verify exit 0
+ACE|C:\FxZones\zone_a|NT AUTHORITY\SYSTEM:(OI)(CI)(F)
+ACE|C:\FxZones\zone_a|BUILTIN\Administrators:(OI)(CI)(F)
+ACE|C:\FxZones\zone_a|HOST\quant_dev:(OI)(CI)(M)
+stray explicit ACEs 0
+```
+
+Independent verifier control exit codes with process-local `Test-Path`, `Get-ChildItem` and `icacls` fixtures follow.
+
+```text
+baseline exit=0
+unparsed exit=1
+everyone exit=1
+evalOnC exit=1
+inherited exit=1
+missingSys exit=1
+missingAdmin exit=1
+missingOwner exit=1
+deny exit=0
+denyN exit=0
+missingVault exit=1
+fileC exit=1
+childExtra exit=1
 ```
