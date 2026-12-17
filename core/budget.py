@@ -139,7 +139,7 @@ def _identifier(value: str) -> str:
 def _validate_limits(limits: dict[str, Any]) -> dict[str, int | float]:
     validated: dict[str, int | float] = {}
     for field, value in limits.items():
-        if field not in _AMOUNT_FIELDS:
+        if field not in _AMOUNT_FIELDS and field != "max_docker_memory_mb":
             raise ValueError(f"unknown budget limit {field!r}")
         if type(value) not in (int, float) or value < 0 or not math.isfinite(value):
             raise ValueError(f"{field} requires a finite nonnegative limit")
@@ -156,9 +156,11 @@ def _row_amounts(row: sqlite3.Row) -> dict[str, Any]:
 class BudgetManager:
     """Account for open reservations and terminal usage in a local SQLite database.
 
-    Campaign overrides use budget amount field names. CLI and WQ daily limits also
-    apply across campaigns sharing the database. Outstanding work holds capacity
-    across midnight, and terminal usage is charged on its UTC settlement date.
+    The campaign's max_docker_memory_mb limits each job. The live RSS pool defaults
+    to that ceiling times max_concurrent_workers, with rss_mb overriding the pool.
+    CLI and WQ daily limits also apply across campaigns sharing the database.
+    Outstanding work holds capacity across midnight, and terminal usage is charged
+    on its UTC settlement date.
     """
 
     def __init__(
@@ -172,11 +174,16 @@ class BudgetManager:
         self._hard_stop = float(defaults["hard_stop_threshold_pct"])
         if not 0 < self._warn < self._hard_stop <= 100:
             raise ValueError("invalid budget throttle thresholds")
+        compute = defaults["compute"]
+        max_concurrent_workers = compute["max_concurrent_workers"]
+        if type(max_concurrent_workers) is not int or max_concurrent_workers < 0:
+            raise ValueError("max_concurrent_workers requires a nonnegative integer")
+        self._max_concurrent_workers = max_concurrent_workers
         self._campaign_defaults = _validate_limits(
             {
-                "cpu_sec": defaults["compute"]["default_campaign_cpu_sec"],
-                "wall_sec": defaults["compute"]["default_campaign_wall_sec"],
-                "rss_mb": defaults["compute"]["max_docker_memory_mb"],
+                "cpu_sec": compute["default_campaign_cpu_sec"],
+                "wall_sec": compute["default_campaign_wall_sec"],
+                "max_docker_memory_mb": compute["max_docker_memory_mb"],
                 "eda_cells": defaults["search"]["default_campaign_eda_cells"],
                 "cohort_queries": defaults["evidence"]["default_cohort_queries"],
             }
@@ -342,8 +349,11 @@ class BudgetManager:
 
     def _capacities(
         self, conn: sqlite3.Connection, campaign_id: str, now: datetime
-    ) -> tuple[dict[str, list[_Capacity]], dict[CliProvider, list[_Capacity]]]:
+    ) -> tuple[dict[str, list[_Capacity]], dict[CliProvider, list[_Capacity]], int | float]:
         overrides = self._campaign_overrides(conn, campaign_id) or {}
+        campaign_limits = self._campaign_defaults | overrides
+        job_rss_limit = campaign_limits["max_docker_memory_mb"]
+        campaign_limits.setdefault("rss_mb", self._max_concurrent_workers * job_rss_limit)
         campaign_totals = conn.execute(
             """SELECT COALESCE(SUM(cpu_sec), 0) AS cpu_sec,
                       COALESCE(SUM(wall_sec), 0) AS wall_sec,
@@ -366,12 +376,7 @@ class BudgetManager:
         ).fetchall()
         resources = {
             kind: [
-                _Capacity(
-                    field,
-                    campaign_totals[field],
-                    overrides.get(field, self._campaign_defaults[field]),
-                )
-                for field in fields
+                _Capacity(field, campaign_totals[field], campaign_limits[field]) for field in fields
             ]
             for kind, fields, _ in _RESOURCES
             if kind in {"COMPUTE", "SEARCH", "EVIDENCE"}
@@ -407,7 +412,7 @@ class BudgetManager:
         resources["MODEL_CLI"] = [
             capacity for capacities in cli.values() for capacity in capacities
         ]
-        return resources, cli
+        return resources, cli, job_rss_limit
 
     def _throttle(self, kind: str, action: str, capacities: list[_Capacity]) -> ThrottleStatus:
         usage = max(capacity.percentage() for capacity in capacities)
@@ -419,14 +424,18 @@ class BudgetManager:
     def get_throttle_status(self, campaign_id: str = "default") -> list[ThrottleStatus]:
         campaign_id = _identifier(campaign_id)
         with self._transaction(write=False) as conn:
-            resources, _ = self._capacities(conn, campaign_id, _now())
+            resources, _, _ = self._capacities(conn, campaign_id, _now())
         return [self._throttle(kind, action, resources[kind]) for kind, _, action in _RESOURCES]
 
     def _check_capacity(
         self, conn: sqlite3.Connection, req: BudgetRequest, campaign_id: str, now: datetime
     ) -> None:
         provider = req.cli_provider
-        resources, cli = self._capacities(conn, campaign_id, now)
+        resources, cli, job_rss_limit = self._capacities(conn, campaign_id, now)
+        if req.rss_mb > job_rss_limit:
+            raise BudgetExceededError(
+                "COMPUTE rss_mb would exceed the per-job max_docker_memory_mb"
+            )
         for kind, fields, action in _RESOURCES:
             if kind == "MODEL_CLI":
                 if provider is None:
@@ -436,7 +445,7 @@ class BudgetManager:
                 if not any(getattr(req, field) > 0 for field in fields):
                     continue
                 projected = resources[kind]
-            if self._throttle(kind, action, resources[kind]).blocked_actions:
+            if self._throttle(kind, action, projected).blocked_actions:
                 raise BudgetExceededError(f"{kind} is at its hard-throttle threshold")
             for capacity in projected:
                 extra = getattr(req, capacity.field)

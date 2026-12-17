@@ -9,6 +9,7 @@ from threading import Barrier
 from typing import Any
 
 import pytest
+import yaml
 
 from core import budget
 from core.budget import BudgetManager, ThrottleStatus
@@ -67,6 +68,60 @@ def test_throttle_80_warns_and_95_blocks_specific_resource(manager: BudgetManage
     with pytest.raises(BudgetExceededError, match="MODEL_CLI"):
         manager.reserve(BudgetRequest(request_id="provider-only", cli_provider=CliProvider.AGY))
     manager.reserve(BudgetRequest(request_id="deterministic", cpu_sec=1, eda_cells=5))
+
+
+def test_cli_hard_throttle_allows_failover(manager: BudgetManager) -> None:
+    manager.reserve(BudgetRequest(request_id="agy-at-95", cli_provider=CliProvider.AGY, calls=190))
+    with pytest.raises(BudgetExceededError, match="MODEL_CLI"):
+        manager.reserve(
+            BudgetRequest(request_id="agy-blocked", cli_provider=CliProvider.AGY, calls=1)
+        )
+    for provider in (CliProvider.CLAUDE, CliProvider.CODEX):
+        reservation = manager.reserve(
+            BudgetRequest(request_id=provider.value, cli_provider=provider, calls=1)
+        )
+        assert reservation.cli_provider == provider
+
+
+def test_zero_cli_limit_allows_failover(tmp_path: Path) -> None:
+    policy = yaml.safe_load(DEFAULTS.read_text(encoding="utf-8"))
+    policy["subscription_cli"]["agy"]["daily_call_limit"] = 0
+    defaults = tmp_path / "budget_defaults.yaml"
+    defaults.write_text(yaml.safe_dump(policy), encoding="utf-8")
+    manager = BudgetManager(tmp_path / "budget.sqlite", defaults)
+
+    with pytest.raises(BudgetExceededError, match="MODEL_CLI"):
+        manager.reserve(
+            BudgetRequest(request_id="agy-disabled", cli_provider=CliProvider.AGY, calls=1)
+        )
+    for provider in (CliProvider.CLAUDE, CliProvider.CODEX):
+        assert (
+            manager.reserve(
+                BudgetRequest(request_id=provider.value, cli_provider=provider, calls=1)
+            ).calls
+            == 1
+        )
+
+
+def test_evidence_hard_throttle_is_isolated(manager: BudgetManager) -> None:
+    manager.reserve(BudgetRequest(request_id="evidence-at-95", cohort_queries=19))
+    status = throttle(manager, "EVIDENCE")
+    assert status.usage_pct == 95
+    assert status.blocked_actions == ("NEW_COHORT_QUERY",)
+    with pytest.raises(BudgetExceededError, match="EVIDENCE"):
+        manager.reserve(BudgetRequest(request_id="blocked", cohort_queries=1))
+
+    manager.reserve(
+        BudgetRequest(
+            request_id="other-resources",
+            cpu_sec=1,
+            cli_provider=CliProvider.AGY,
+            calls=1,
+            eda_cells=1,
+            wq_sim_slots=1,
+        )
+    )
+    manager.reserve(BudgetRequest(request_id="other-campaign", cohort_queries=1), campaign_id="b")
 
 
 def test_cli_circuit_breaker_and_all_exhausted(manager: BudgetManager) -> None:
@@ -226,6 +281,76 @@ def test_rss_is_a_live_capacity_and_campaign_search_is_isolated(manager: BudgetM
         manager.reserve(BudgetRequest(request_id="third", eda_cells=1), campaign_id="a")
 
 
+def test_rss_enforces_per_job_ceiling(manager: BudgetManager) -> None:
+    with pytest.raises(BudgetExceededError, match="max_docker_memory_mb"):
+        manager.reserve(BudgetRequest(request_id="oversized", rss_mb=3073))
+    reservation = manager.reserve(BudgetRequest(request_id="tier-a", rss_mb=3072))
+    assert reservation.rss_mb == 3072
+    assert throttle(manager, "COMPUTE").usage_pct == 50
+
+
+def test_rss_enforces_concurrent_pool_capacity(manager: BudgetManager) -> None:
+    first = manager.reserve(BudgetRequest(request_id="first", rss_mb=2048))
+    manager.reserve(BudgetRequest(request_id="second", rss_mb=2048))
+    for request_id, rss_mb in (("above-95-percent", 1800), ("above-pool-limit", 2049)):
+        with pytest.raises(BudgetExceededError, match="limit for rss_mb"):
+            manager.reserve(BudgetRequest(request_id=request_id, rss_mb=rss_mb))
+
+    manager.settle(first.reservation_id, BudgetDelta(rss_mb=2048))
+    assert manager.reserve(BudgetRequest(request_id="above-pool-limit", rss_mb=2049)).rss_mb == 2049
+
+
+@pytest.mark.parametrize(
+    ("limits", "expected_job_limit", "expected_pool"),
+    [
+        ({"rss_mb": 8192}, 3072, 8192),
+        ({"max_docker_memory_mb": 2048}, 2048, 4096),
+        ({"max_docker_memory_mb": 4096, "rss_mb": 6000}, 4096, 6000),
+    ],
+)
+def test_rss_limit_overrides(
+    manager: BudgetManager, limits: dict[str, int], expected_job_limit: int, expected_pool: int
+) -> None:
+    manager.init_campaign_limits("default", limits)
+    with pytest.raises(BudgetExceededError, match="max_docker_memory_mb"):
+        manager.reserve(BudgetRequest(request_id="oversized", rss_mb=expected_job_limit + 1))
+    manager.reserve(BudgetRequest(request_id="within-job-limit", rss_mb=expected_job_limit))
+    assert throttle(manager, "COMPUTE").usage_pct == expected_job_limit / expected_pool * 100
+
+
+@pytest.mark.parametrize(
+    ("campaign_id", "limits", "message"),
+    [
+        (" ", {}, "campaign_id must be nonblank"),
+        ("a", {"unknown": 10}, "unknown budget limit"),
+        ("a", {"rss_mb": -1}, "finite nonnegative limit"),
+        ("a", {"cpu_sec": float("inf")}, "finite nonnegative limit"),
+        ("a", {"calls": True}, "finite nonnegative limit"),
+        ("a", {"cohort_queries": 1.5}, "SQLite integer limit"),
+        (
+            "a",
+            {"max_docker_memory_mb": -1},
+            "max_docker_memory_mb requires a finite nonnegative limit",
+        ),
+    ],
+)
+def test_init_campaign_limits_validates_inputs(
+    manager: BudgetManager, campaign_id: str, limits: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        manager.init_campaign_limits(campaign_id, limits)
+    manager.init_campaign_limits("a", {"eda_cells": 10})
+
+
+def test_init_campaign_limits_rejects_conflicting_overrides(manager: BudgetManager) -> None:
+    manager.init_campaign_limits("default", {"eda_cells": 10})
+    manager.init_campaign_limits("default", {"eda_cells": 10})
+    with pytest.raises(ValueError, match="already initialized"):
+        manager.init_campaign_limits("default", {"eda_cells": 100})
+    with pytest.raises(BudgetExceededError, match="SEARCH"):
+        manager.reserve(BudgetRequest(request_id="above-original-limit", eda_cells=10))
+
+
 class RecordingLedger:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -274,3 +399,18 @@ def test_ledger_delivery_replays_with_stable_key_and_reuses_open_reservation(
         "RESERVED",
         "ABORTED_ORPHAN",
     ]
+
+
+def test_no_update_delete_on_budget_ledger_delivery(tmp_path: Path) -> None:
+    path = tmp_path / "budget.sqlite"
+    manager = BudgetManager(path, DEFAULTS, RecordingLedger(path))
+    manager.reserve(BudgetRequest(request_id="delivered", eda_cells=1))
+
+    with closing(connect(path)) as conn:
+        delivered = conn.execute("SELECT seq_id FROM budget_ledger_delivery").fetchall()
+        assert len(delivered) == 1
+        with pytest.raises(IntegrityError, match="append_only_table_mutation_forbidden"):
+            conn.execute("UPDATE budget_ledger_delivery SET seq_id = seq_id + 1")
+        with pytest.raises(IntegrityError, match="append_only_table_mutation_forbidden"):
+            conn.execute("DELETE FROM budget_ledger_delivery")
+        assert conn.execute("SELECT seq_id FROM budget_ledger_delivery").fetchall() == delivered

@@ -4,8 +4,8 @@ warn_threshold_pct: 80.0
 hard_stop_threshold_pct: 95.0
 compute:
   host_ram_gb: 15.7
-  max_concurrent_workers: 2
-  max_docker_memory_mb: 3072
+  max_concurrent_workers: 2  # Multiplier for the default campaign live RSS pool
+  max_docker_memory_mb: 3072  # Per-job RSS ceiling in MB
   polars_max_threads: 4
   omp_num_threads: 2
   default_campaign_cpu_sec: 14400
