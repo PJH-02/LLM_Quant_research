@@ -270,3 +270,105 @@ def test_loader_rejects_missing_claim_type_and_blank_fields(tmp_path: Path) -> N
         load_atoms_from_yaml(notlist)
     with pytest.raises(SchemaValidationError):
         load_atoms_from_yaml(tmp_path / "does_not_exist.yaml")
+
+
+def _own_atom(atom_id: str, scope: dict[str, Any], payload: dict[str, Any]) -> KnowledgeAtom:
+    return KnowledgeAtom.model_validate(
+        {
+            **_valid_atom(),
+            "atom_id": atom_id,
+            "body_text": "wqprobe text",
+            "evidence_scope": scope,
+            "raw_payload": payload,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("atom_id", "scope"),
+    [
+        ("A-SCOPE-OWN", {"market": "x", "own_run_id": "r1", "own_sharpe": 2.1}),
+        ("A-EXACT-OWN", {"own": {"sharpe": 1.9}}),
+        ("A-EXACT-PRIVATE", {"private": True}),
+        ("A-SUFFIX-OWN", {"nested": [{"run_own": 1}]}),
+        ("A-SUFFIX-PRIVATE", {"pnl_private": 1}),
+        ("A-MID-OWN", {"x_own_y": 1}),
+    ],
+)
+def test_wq_filter_blocks_own_keys_in_evidence_scope(
+    store: FTSKnowledgeStore, atom_id: str, scope: dict[str, Any]
+) -> None:
+    clean = _own_atom("A-CLEAN-WQ", {"market": "x"}, {})
+    leaky = _own_atom(atom_id, scope, {})
+    store.index_atoms([clean, leaky], source_path=Path("knowledge/atoms/wq_probe.yaml"))
+    wq = {h["atom_id"] for h in store.search("wqprobe", public_only_for_wq=True, limit=50)}
+    assert wq == {"A-CLEAN-WQ"}
+    assert atom_id in {h["atom_id"] for h in store.search("wqprobe", limit=50)}
+
+
+def test_wq_filter_blocks_exact_keys_in_raw_payload(store: FTSKnowledgeStore) -> None:
+    a = _own_atom("A-P-OWN", {"market": "x"}, {"own": {"sharpe": 1.9}})
+    b = _own_atom("A-P-PRIV", {"market": "x"}, {"private": True})
+    store.index_atoms([a, b], source_path=Path("knowledge/atoms/wq_probe2.yaml"))
+    assert not store.search("wqprobe", public_only_for_wq=True, limit=50)
+
+
+def test_wq_filter_does_not_flag_public_fields(store: FTSKnowledgeStore) -> None:
+    hits = store.search("funding carry", public_only_for_wq=True, limit=50)
+    assert hits
+
+
+def test_custom_manifest_zero_depth_glob_deny(tmp_path: Path) -> None:
+    manifest = tmp_path / "policies" / "doc_manifest.yaml"
+    manifest.parent.mkdir()
+    manifest.write_text(
+        yaml.safe_dump(
+            {
+                "entries": [
+                    {
+                        "path": "custom_allowed/",
+                        "doc_type": "KNOWLEDGE",
+                        "researcher_indexable": True,
+                    },
+                    {
+                        "path": "custom_allowed/**/*.md",
+                        "doc_type": "PROMPT",
+                        "researcher_indexable": False,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    s = FTSKnowledgeStore(tmp_path / "c.db", manifest)
+    s.initialize()
+    atoms = [_own_atom("C-1", {"market": "x"}, {})]
+    for rel in ("custom_allowed/x.md", "custom_allowed/sub/x.md"):
+        with pytest.raises(ArchiveIndexingForbiddenError):
+            s.index_atoms(atoms, source_path=Path(rel))
+    assert s.index_atoms(atoms, source_path=Path("custom_allowed/x.yaml")) == 1
+
+
+def test_atoms_meta_has_explicit_integer_primary_key(store: FTSKnowledgeStore) -> None:
+    import sqlite3
+
+    with sqlite3.connect(str(store._db_path)) as conn:
+        cols = {r[1]: (r[2], r[5]) for r in conn.execute("PRAGMA table_info(atoms_meta)")}
+    assert cols["id"] == ("INTEGER", 1)
+
+
+def test_legacy_atoms_meta_migrates_preserving_search(tmp_path: Path) -> None:
+    import sqlite3
+
+    s = FTSKnowledgeStore(tmp_path / "legacy.db", MANIFEST)
+    s.initialize()
+    s.index_atoms(
+        [_own_atom("L-1", {"market": "x"}, {})], source_path=Path("knowledge/atoms/l.yaml")
+    )
+    with sqlite3.connect(str(tmp_path / "legacy.db")) as conn:
+        conn.execute("ALTER TABLE atoms_meta RENAME TO atoms_old")
+        conn.execute("CREATE TABLE atoms_meta AS SELECT * FROM atoms_old")
+        conn.execute("DROP TABLE atoms_old")
+        conn.commit()
+    s.initialize()
+    assert [h["atom_id"] for h in s.search("wqprobe")] == ["L-1"]

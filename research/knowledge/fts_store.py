@@ -17,7 +17,7 @@ from research.knowledge.atom_loader import KnowledgeAtom
 
 # doc_type values that can never be indexed, regardless of the researcher_indexable flag.
 _BLOCKED_DOC_TYPES = frozenset({"ARCHIVE", "ACTIVE_SPEC", "RUNTIME_POLICY", "PROMPT"})
-_OWN_PRIVATE_KEY_PREFIXES = ("own_", "private_")
+_OWN_PRIVATE_SEGMENTS = frozenset({"own", "private"})
 _VALID_POOLS = frozenset({"A", "B", "C"})
 
 
@@ -35,8 +35,17 @@ class _ManifestEntry:
         if self.pattern.endswith("/"):
             return rel == self.pattern.rstrip("/") or rel.startswith(self.pattern)
         if any(ch in self.pattern for ch in "*?["):
-            return fnmatch.fnmatchcase(rel, self.pattern)
+            return any(fnmatch.fnmatchcase(rel, variant) for variant in self._glob_variants())
         return rel == self.pattern
+
+    def _glob_variants(self) -> set[str]:
+        """Expand each POSIX ``/**/`` into 'one or more dirs' and 'zero dirs' forms."""
+        variants = {self.pattern}
+        while True:
+            expanded = {v.replace("/**/", "/", 1) for v in variants if "/**/" in v}
+            if expanded <= variants:
+                return variants
+            variants |= expanded
 
     @property
     def blocks(self) -> bool:
@@ -52,7 +61,7 @@ def _sanitize_fts_query(query: str) -> str:
 def _has_private_own_field(value: Any) -> bool:
     if isinstance(value, dict):
         for key, inner in value.items():
-            if str(key).casefold().startswith(_OWN_PRIVATE_KEY_PREFIXES):
+            if _OWN_PRIVATE_SEGMENTS.intersection(str(key).casefold().split("_")):
                 return True
             if _has_private_own_field(inner):
                 return True
@@ -138,6 +147,7 @@ class FTSKnowledgeStore:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS atoms_meta (
+                    id INTEGER PRIMARY KEY,
                     atom_id TEXT NOT NULL UNIQUE,
                     pool TEXT NOT NULL,
                     name TEXT NOT NULL,
@@ -161,6 +171,27 @@ class FTSKnowledgeStore:
                 );
                 """
             )
+            self._migrate_atoms_meta_id(conn)
+
+    @staticmethod
+    def _migrate_atoms_meta_id(conn: sqlite3.Connection) -> None:
+        """Rebuild a legacy atoms_meta (implicit rowid) with explicit id, preserving rowids."""
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(atoms_meta)")]
+        if "id" in columns:
+            return
+        cols = ", ".join(columns)
+        create_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='atoms_meta'"
+        ).fetchone()["sql"]
+        new_sql = create_sql.replace("atoms_meta", "atoms_meta_new", 1).replace(
+            "(", "(id INTEGER PRIMARY KEY, ", 1
+        )
+        conn.execute(new_sql)
+        conn.execute(
+            f"INSERT INTO atoms_meta_new (id, {cols}) SELECT rowid, {cols} FROM atoms_meta"
+        )
+        conn.execute("DROP TABLE atoms_meta")
+        conn.execute("ALTER TABLE atoms_meta_new RENAME TO atoms_meta")
 
     def index_atoms(self, atoms: list[KnowledgeAtom], *, source_path: Path) -> int:
         self._check_source_path(source_path)
@@ -222,7 +253,7 @@ class FTSKnowledgeStore:
             return []
         sql = (
             "SELECT m.*, bm25(atoms_fts) AS score FROM atoms_fts"
-            " JOIN atoms_meta m ON m.rowid = atoms_fts.rowid WHERE atoms_fts MATCH ?"
+            " JOIN atoms_meta m ON m.id = atoms_fts.rowid WHERE atoms_fts MATCH ?"
         )
         params: list[Any] = [match]
         if pool is not None:
@@ -235,7 +266,10 @@ class FTSKnowledgeStore:
         with closing(self._connect()) as conn:
             for row in conn.execute(sql, params):
                 payload = json.loads(row["raw_payload_json"])
-                if public_only_for_wq and _has_private_own_field(payload):
+                evidence_scope = json.loads(row["evidence_scope_json"])
+                if public_only_for_wq and (
+                    _has_private_own_field(payload) or _has_private_own_field(evidence_scope)
+                ):
                     continue
                 results.append(
                     {
@@ -245,7 +279,7 @@ class FTSKnowledgeStore:
                         "claim_type": row["claim_type"],
                         "source_locator": row["source_locator"],
                         "source_family": row["source_family"],
-                        "evidence_scope": json.loads(row["evidence_scope_json"]),
+                        "evidence_scope": evidence_scope,
                         "transfer_status": row["transfer_status"],
                         "contradictory_evidence": json.loads(row["contradictory_evidence_json"]),
                         "is_public_literature": bool(row["is_public_literature"]),
