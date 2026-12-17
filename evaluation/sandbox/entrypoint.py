@@ -8,7 +8,8 @@ Runs inside the sandbox image only. Inputs are read-only mounts:
   passed as a second positional argument when non-empty)
 
 Outputs, written only under ``/output``: ``signals.parquet`` (atomically renamed into place)
-followed by ``run_meta.json``. Any failure raises, so the process exits non-zero and the
+followed by ``run_meta.json``. The returned frame must carry a non-null ``ts`` column of
+Datetime or integer epoch-ms dtype (booleans rejected). Any failure raises, so the process exits non-zero and the
 host runner discards whatever was written. Network, read-only filesystem and capability
 restrictions are enforced by the container runtime, not by this script.
 """
@@ -97,6 +98,21 @@ def _load_entry(entry_name: str | None) -> tuple[str, Callable[..., object]]:
     raise AttributeError(f"strategy defines no callable {' or '.join(names)}")
 
 
+def _validated_signals(entry_name: str, signals: object) -> pl.DataFrame:
+    """Reject outputs whose timestamps would silently vanish from downstream ts filters."""
+    if not isinstance(signals, pl.DataFrame):
+        raise TypeError(f"{entry_name} must return a polars DataFrame, got {type(signals)}")
+    if "ts" not in signals.columns:
+        raise ValueError(f"{entry_name} output must include a 'ts' column")
+    dtype = signals.schema["ts"]
+    if not (isinstance(dtype, pl.Datetime) or dtype.is_integer()):
+        raise TypeError(f"{entry_name} output 'ts' must be Datetime or integer ms, got {dtype}")
+    nulls = signals["ts"].null_count()
+    if nulls:
+        raise ValueError(f"{entry_name} output 'ts' contains {nulls} null timestamps")
+    return signals
+
+
 def main() -> int:
     started = time.monotonic()
     sys.dont_write_bytecode = True
@@ -108,11 +124,7 @@ def main() -> int:
     random.seed(0)
     entry_name, fn = _load_entry(spec.get("entry_fn"))
     params: dict[str, Any] = spec.get("params", {})
-    signals = fn(bars, params) if params else fn(bars)
-    if not isinstance(signals, pl.DataFrame):
-        raise TypeError(f"{entry_name} must return a polars DataFrame, got {type(signals)}")
-    if "ts" not in signals.columns:
-        raise ValueError(f"{entry_name} output must include a 'ts' column")
+    signals = _validated_signals(entry_name, fn(bars, params) if params else fn(bars))
 
     partial = OUTPUT_DIR / ".signals.parquet.partial"
     signals.write_parquet(partial)

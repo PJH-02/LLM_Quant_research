@@ -5,9 +5,16 @@ compares the outputs at timestamps ``<= t_cut``. They detect only the leaks the 
 of cuts exercises; a pass is evidence, not proof (05 §5).
 
 Signal functions take a bars frame with a ``ts`` column (``Datetime`` or integer epoch ms)
-and return a frame that also carries ``ts``. Rows are aligned on ``ts`` (and ``symbol``
-when present); every other column must agree exactly in its null/NaN mask and, for numeric
-columns, within ``atol`` (absolute, no relative tolerance).
+and return a frame that also carries a non-null ``ts`` (Datetime or integer, never
+boolean); outputs are validated before any ``ts`` filter so invalid rows cannot vanish.
+Rows are aligned on ``ts`` (and ``symbol`` when present); every other column must agree
+exactly in its null/NaN mask and, for numeric columns, within ``atol`` (absolute, no
+relative tolerance). Integer and decimal columns are compared as exact rationals; only
+float columns go through Float64.
+
+Future perturbation replaces only rows after the cut, keeps every dtype, keeps integer and
+decimal values representable, and moves open/high/low/close of a bar together through one
+monotone map so their ordering is preserved.
 """
 
 from __future__ import annotations
@@ -15,6 +22,8 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from decimal import Context, Decimal
+from fractions import Fraction
 
 import numpy as np
 import numpy.typing as npt
@@ -39,6 +48,19 @@ _VOLUME_COLUMN = "volume"
 _CLOCK_FIELDS = ("event_ms", "available_ms", "decision_ms", "execution_ms")
 _CLOCK_PREFIXES = ("", "entry_", "exit_")
 _MAX_REPORTED = 3
+_MAX_DECIMAL_PRECISION = 38
+_EXACT = Context(prec=200, Emax=999_999, Emin=-999_999)  # wide enough for any Decimal(38, s)
+_INT_BOUNDS: tuple[tuple[pl.DataType, tuple[int, int]], ...] = (
+    (pl.Int8(), (-(2**7), 2**7 - 1)),
+    (pl.Int16(), (-(2**15), 2**15 - 1)),
+    (pl.Int32(), (-(2**31), 2**31 - 1)),
+    (pl.Int64(), (-(2**63), 2**63 - 1)),
+    (pl.Int128(), (-(2**127), 2**127 - 1)),
+    (pl.UInt8(), (0, 2**8 - 1)),
+    (pl.UInt16(), (0, 2**16 - 1)),
+    (pl.UInt32(), (0, 2**32 - 1)),
+    (pl.UInt64(), (0, 2**64 - 1)),
+)
 
 
 @dataclass(frozen=True)
@@ -102,11 +124,18 @@ def _check_cuts(cut_timestamps_ms: Sequence[int], ts_ms: npt.NDArray[np.int64]) 
 
 
 def _call(signal_fn: SignalFn, bars: pl.DataFrame) -> pl.DataFrame:
+    """Run the strategy and validate its timestamps before any ``ts`` filter can hide rows."""
     out = signal_fn(bars)
     if not isinstance(out, pl.DataFrame):
         raise TypeError(f"signal_fn must return a polars DataFrame, got {type(out).__name__}")
     if _TS not in out.columns:
         raise TypeError(f"signal_fn output must carry a '{_TS}' column")
+    dtype = out.schema[_TS]
+    if not (isinstance(dtype, pl.Datetime) or dtype.is_integer()):
+        raise TypeError(f"signal_fn output '{_TS}' must be Datetime or integer ms, got {dtype}")
+    nulls = out[_TS].null_count()
+    if nulls:
+        raise ValueError(f"signal_fn output '{_TS}' contains {nulls} null timestamps")
     return out
 
 
@@ -141,18 +170,42 @@ def _compare_frames(left: pl.DataFrame, right: pl.DataFrame, atol: float) -> lis
     return diffs
 
 
+def _format_gap(gap: Fraction) -> str:
+    return str(gap.numerator) if gap.denominator == 1 else f"{float(gap):.3e}"
+
+
+def _compare_exact(a: pl.Series, b: pl.Series, atol: float) -> str | None:
+    """Integers and decimals: exact rational differences, never rounded through Float64."""
+    differs = (a != b).fill_null(False)  # same dtype and null mask: exact elementwise test
+    if not differs.any():
+        return None
+    limit = Fraction(atol)  # exact value of the float tolerance
+    gaps = [
+        abs(Fraction(x) - Fraction(y))
+        for x, y in zip(a.filter(differs).to_list(), b.filter(differs).to_list(), strict=True)
+    ]
+    bad = [g for g in gaps if g > limit]
+    if not bad:
+        return None
+    return (
+        f"numeric mismatch at {len(bad)} rows (max |diff|={_format_gap(max(bad))} > atol={atol:g})"
+    )
+
+
 def _compare_series(a: pl.Series, b: pl.Series, atol: float) -> str | None:
     if a.dtype != b.dtype:
         return f"dtype differs ({a.dtype} vs {b.dtype})"
     null_a, null_b = a.is_null().to_numpy(), b.is_null().to_numpy()
     if not np.array_equal(null_a, null_b):
         return f"null mask differs at {int((null_a != null_b).sum())} rows"
-    if not a.dtype.is_numeric():
+    if a.dtype.is_integer() or a.dtype.is_decimal():
+        return _compare_exact(a, b, atol)
+    if not a.dtype.is_float():
         if a.equals(b, check_dtypes=True, null_equal=True):
             return None
         return f"values differ at {int((a != b).fill_null(False).sum())} rows"
 
-    valid = ~null_a
+    valid = ~null_a  # Float32/Float64: widening to Float64 is exact
     x = a.cast(pl.Float64).to_numpy()[valid]
     y = b.cast(pl.Float64).to_numpy()[valid]
     nan_x, nan_y = np.isnan(x), np.isnan(y)
@@ -190,7 +243,11 @@ def run_prefix_truncation_test(
     *,
     atol: float = 1e-12,
 ) -> tuple[bool, str]:
-    """``signal_fn(bars[ts <= cut])`` must equal ``signal_fn(bars)[ts <= cut]`` for each cut."""
+    """``signal_fn(bars[ts <= cut])`` must equal ``signal_fn(bars)[ts <= cut]`` for each cut.
+
+    The truncated run is compared whole: a row it emits after the cut (which the full run
+    would not place there) is a mismatch, not something to filter away.
+    """
     _check_atol(atol)
     ts_ms = _ts_ms(bars, "bars")
     cuts = _check_cuts(cut_timestamps_ms, ts_ms)
@@ -198,7 +255,7 @@ def run_prefix_truncation_test(
     failures: list[str] = []
     for cut in cuts:
         truncated = _call(signal_fn, bars.filter(pl.Series(ts_ms <= cut)))
-        diffs = _compare_frames(_upto(truncated, cut, "signals"), _upto(full, cut, "signals"), atol)
+        diffs = _compare_frames(truncated, _upto(full, cut, "signals"), atol)
         failures.extend(f"cut={cut}: {d}" for d in diffs)
     return _summarise("prefix_truncation", failures, len(cuts))
 
@@ -208,39 +265,122 @@ def run_prefix_truncation_test(
 # --------------------------------------------------------------------------------------
 
 
+def _integer_bounds(dtype: pl.DataType) -> tuple[int, int]:
+    """Representable range of an integer dtype, or of a decimal in units of its scale."""
+    if dtype.is_decimal():
+        precision = getattr(dtype, "precision", None) or _MAX_DECIMAL_PRECISION
+        top = 10 ** int(precision) - 1
+        return -top, top
+    for candidate, (lo, hi) in _INT_BOUNDS:
+        if dtype == candidate:
+            return lo, hi
+    raise ValueError(f"unsupported integer dtype for perturbation: {dtype}")
+
+
+def _decimal_scale(dtype: pl.DataType) -> int:
+    return int(getattr(dtype, "scale", 0) or 0)
+
+
+def _to_units(value: object, scale: int) -> int:
+    """Exact integer representation (value * 10**scale) of an int or Decimal cell."""
+    if isinstance(value, Decimal):
+        units = value.scaleb(scale, context=_EXACT)
+        if units != units.to_integral_value(context=_EXACT):
+            raise ValueError(f"decimal {value} has more than {scale} fractional digits")
+        return int(units)
+    if isinstance(value, int):
+        return value
+    raise TypeError(f"expected int or Decimal, got {type(value).__name__}")
+
+
+def _row_bump(row: list[int], lo_bound: int, hi_bound: int, size: float, sign: int) -> int:
+    """Non-zero shift, shared by every column of the row, that keeps the row in range.
+
+    Rows that start non-negative stay non-negative; the magnitude is ``size`` (5-25%) of
+    the row's smallest absolute value, at least one unit, clipped to the available room.
+    """
+    lo, hi = min(row), max(row)
+    floor = 0 if lo >= 0 else lo_bound
+    room_down, room_up = lo - floor, hi_bound - hi
+    want = max(1, int(min(abs(v) for v in row) * size))
+    if sign > 0:
+        bump = min(want, room_up) if room_up > 0 else -min(want, room_down)
+    else:
+        bump = -min(want, room_down) if room_down > 0 else min(want, room_up)
+    if bump == 0:
+        raise ValueError(f"cannot perturb a row spanning the whole range [{lo_bound}, {hi_bound}]")
+    return bump
+
+
+def _perturb_group(
+    bars: pl.DataFrame,
+    cols: list[str],
+    future: npt.NDArray[np.bool_],
+    rng: np.random.Generator,
+) -> dict[str, pl.Series]:
+    """Perturb the future rows of ``cols`` with one shared monotone map per row.
+
+    A monotone map applied to every column of a row keeps any ordering among them, so
+    ``low <= min(open, close) <= max(open, close) <= high`` survives. Floats share a
+    positive factor ``1 ± [5%, 25%]``; integers and decimals share a non-zero additive
+    shift in exact units of the dtype that never leaves its representable range. Only
+    future cells are replaced; the past keeps its original dtype and values.
+    """
+    n = bars.height
+    sizes = rng.uniform(0.05, 0.25, n)
+    signs = rng.choice(np.array([-1, 1]), n)
+    dtype = bars.schema[cols[0]]
+    if dtype.is_float():
+        factor = pl.Series(np.where(future, 1.0 + sizes * signs, 1.0))
+        return {c: (bars[c].cast(pl.Float64) * factor).cast(dtype).alias(c) for c in cols}
+    if not (dtype.is_integer() or dtype.is_decimal()):
+        raise ValueError(f"bars.{cols[0]} must be numeric to perturb, got {dtype}")
+
+    scale = _decimal_scale(dtype) if dtype.is_decimal() else 0
+    lo_bound, hi_bound = _integer_bounds(dtype)
+    values = {c: bars[c].to_list() for c in cols}
+    shifted: dict[str, list[object]] = {c: list(v) for c, v in values.items()}
+    for i in np.flatnonzero(future):
+        units = {c: _to_units(values[c][i], scale) for c in cols if values[c][i] is not None}
+        if not units:
+            continue
+        bump = _row_bump(list(units.values()), lo_bound, hi_bound, float(sizes[i]), int(signs[i]))
+        for c, u in units.items():
+            new = u + bump
+            shifted[c][i] = (
+                Decimal(new).scaleb(-scale, context=_EXACT) if dtype.is_decimal() else new
+            )
+    return {c: pl.Series(c, shifted[c], dtype=dtype) for c in cols}
+
+
 def _perturb_future(
     bars: pl.DataFrame, future: npt.NDArray[np.bool_], rng: np.random.Generator
 ) -> pl.DataFrame:
-    """Scale every bar after the cut by a non-trivial random factor.
+    """Perturb every OHLCV value after the cut; rows at or before it stay bit-identical.
 
-    Prices share one positive factor per bar, so ``low <= open/close <= high`` survives;
-    volume gets its own. Factors lie in ``±[5%, 25%]`` so the change is never negligible.
-    Rows at or before the cut are left bit-identical.
+    Prices (which must share one dtype) move together per bar, volume independently.
     """
-    n = bars.height
-
-    def factors() -> npt.NDArray[np.float64]:
-        size = rng.uniform(0.05, 0.25, n) * rng.choice(np.array([-1.0, 1.0]), n)
-        return np.where(future, 1.0 + size, 1.0)
-
-    price_f, volume_f = factors(), factors()
-    exprs: list[pl.Expr] = []
-    for col, f in [*((c, price_f) for c in _PRICE_COLUMNS), (_VOLUME_COLUMN, volume_f)]:
-        if col not in bars.columns:
-            continue
-        dtype = bars.schema[col]
-        if dtype.is_float():
-            exprs.append((pl.col(col) * pl.Series(f)).cast(dtype).alias(col))
-        elif dtype.is_integer():
-            bump = np.where(future, rng.integers(1, 1_000, n), 0)
-            exprs.append((pl.col(col) + pl.Series(bump)).cast(dtype).alias(col))
-        elif dtype.is_decimal():
-            exprs.append((pl.col(col).cast(pl.Float64) * pl.Series(f)).cast(dtype).alias(col))
-        else:
-            raise ValueError(f"bars.{col} must be numeric to perturb, got {dtype}")
-    if not exprs:
+    prices = [c for c in _PRICE_COLUMNS if c in bars.columns]
+    has_volume = _VOLUME_COLUMN in bars.columns
+    if not prices and not has_volume:
         raise ValueError("bars must contain at least one of open/high/low/close/volume")
-    return bars.with_columns(exprs)
+    price_dtypes = {str(bars.schema[c]) for c in prices}
+    if len(price_dtypes) > 1:
+        raise ValueError(f"open/high/low/close must share one dtype, got {sorted(price_dtypes)}")
+    replaced: dict[str, pl.Series] = {}
+    if prices:
+        replaced.update(_perturb_group(bars, prices, future, rng))
+    if has_volume:
+        replaced.update(_perturb_group(bars, [_VOLUME_COLUMN], future, rng))
+    mask = pl.Series(future)
+    perturbed = bars.with_columns(
+        pl.when(mask).then(series).otherwise(pl.col(name)).alias(name)
+        for name, series in replaced.items()
+    )
+    past = ~mask
+    if perturbed.schema != bars.schema or not perturbed.filter(past).equals(bars.filter(past)):
+        raise RuntimeError("future perturbation altered the dtype or a row at/before the cut")
+    return perturbed
 
 
 def run_future_perturbation_test(
