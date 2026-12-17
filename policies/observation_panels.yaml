@@ -1,0 +1,64 @@
+dataset: bars_1m
+venue: perp
+panels:
+  - name: P1_session_clock
+    instruments: ALL
+    transform: session_returns
+    window: [utc_hour, weekday, funding_settlement]
+    statistic: mean_return_and_volatility
+    notable_rule: {top_k_abs_z: 3}
+  - name: P2_cross_sectional_dispersion
+    instruments: ALTS
+    transform: major_beta_residual
+    window: [60, 240]
+    statistic: residual_dispersion_and_rank_change
+    notable_rule: {top_k_abs_z: 3}
+  - name: P3_corr_beta_break
+    instruments: ALTS
+    transform: rolling_relationship_break
+    window: [60, 240]
+    statistic: correlation_and_beta_change
+    notable_rule: {top_k_abs_z: 3}
+  - name: P4_missing_response
+    instruments: ALTS
+    transform: large_btc_moves
+    window: [60, 240]
+    statistic: beta_response_shortfall
+    notable_rule: {top_k_abs_z: 3}
+  - name: P5_funding_oi_extreme
+    instruments: ALL
+    transform: funding_basis_and_oi
+    window: [60, 240]
+    statistic: peak_absolute_z
+    notable_rule: {top_k_abs_z: 3}
+  - name: P6_liquidation_proxy
+    instruments: ALL
+    transform: range_volume_reversal
+    window: [60, 240]
+    statistic: mean_reversal_after_spike
+    notable_rule: {top_k_abs_z: 3}
+  - name: P7_vol_regime_transition
+    instruments: ALL
+    transform: realized_volatility
+    window: [60, 240]
+    statistic: quartile_transitions
+    notable_rule: {top_k_abs_z: 3}
+  - name: P8_unconditional_cost_to_move
+    instruments: ALL
+    transform: absolute_period_return
+    window: [5m, 15m, 1h, 4h, 1d]
+    statistic: median_and_p75_over_cost
+    notable_rule: {top_k_abs_z: 3}
+    soft_diagnostic_only: true
+  - name: P9_lead_lag
+    instruments: ALTS
+    transform: past_major_returns
+    window: ["BTC:0", "BTC:1", "BTC:2", "BTC:3", "ETH:0", "ETH:1", "ETH:2", "ETH:3"]
+    statistic: cross_correlation
+    notable_rule: {top_k_abs_z: 3}
+  - name: P10_listing_delisting
+    instruments: ALL
+    transform: point_in_time_listing_events
+    window: [events]
+    statistic: event_count
+    notable_rule: {top_k_abs_z: 3}
