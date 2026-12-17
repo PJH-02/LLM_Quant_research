@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import re
 import socket
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
@@ -18,18 +21,25 @@ import yaml
 
 from core.contracts import LedgerProtocol, SiloId, ZoneId, canonical_json_hash
 from core.schemas import LedgerEvent
-from core.zones import ZonePaths, assert_zone_boundary
+from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from evaluation.prospective.vault_storage import (
+    _MANIFEST_FILENAME,
     append_manifest_entry,
     append_prospective_manifest,
     atomic_write_parquet_to_vault,
     check_vault_capacity,
     utc_now_iso,
 )
+from registry.ledger import AppendOnlyLedger
 
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _ENDPOINTS = ("klines_1m", "funding_rate", "open_interest_hist")
+_EVENT_TIME_KEYS: dict[str, str] = {
+    "klines_1m": "open_time",
+    "funding_rate": "fundingTime",
+    "open_interest_hist": "timestamp",
+}
 
 
 class BinancePublicFetcher(Protocol):
@@ -70,23 +80,72 @@ def _validate_date_utc(date_utc: str) -> datetime:
         raise ValueError(f"Invalid calendar date_utc: {date_utc!r}") from exc
 
 
+def _validate_manifest_file(manifest_file: str) -> str:
+    if (
+        not isinstance(manifest_file, str)
+        or not manifest_file
+        or manifest_file.strip() != manifest_file
+        or ".." in manifest_file
+        or "/" in manifest_file
+        or "\\" in manifest_file
+        or ":" in manifest_file
+        or "\x00" in manifest_file
+    ):
+        raise ValueError(f"Unsafe manifest_file: {manifest_file!r}")
+    return manifest_file
+
+
+def _validate_endpoints(endpoints: Sequence[str] | None) -> tuple[str, ...]:
+    if endpoints is None:
+        return _ENDPOINTS
+    if isinstance(endpoints, (str, bytes)) or not endpoints:
+        raise ValueError(
+            f"endpoints must be a non-empty sequence of endpoint names, got {endpoints!r}"
+        )
+    validated: list[str] = []
+    for ep in endpoints:
+        if ep not in _ENDPOINTS:
+            raise ValueError(f"Unsupported endpoint: {ep!r}")
+        if ep not in validated:
+            validated.append(ep)
+    return tuple(validated)
+
+
 def _safe_partition_path(vault_root: Path, endpoint: str, symbol: str, date_utc: str) -> Path:
     clean_endpoint = _validate_segment(endpoint, "endpoint")
     clean_symbol = _validate_segment(symbol, "symbol")
     _validate_date_utc(date_utc)
 
     resolved_root = vault_root.resolve(strict=False)
-    target = (
-        resolved_root
-        / clean_endpoint
-        / f"symbol={clean_symbol}"
-        / f"date={date_utc}"
-        / "part-000.parquet"
-    )
-    resolved_target = target.resolve(strict=False)
-    if not resolved_target.is_relative_to(resolved_root):
-        raise ValueError(f"Partition path escapes vault_root: {resolved_target}")
-    return target
+    partition_dir = resolved_root / clean_endpoint / f"symbol={clean_symbol}" / f"date={date_utc}"
+    idx = 0
+    while True:
+        target = partition_dir / f"part-{idx:03d}.parquet"
+        resolved_target = target.resolve(strict=False)
+        if not resolved_target.is_relative_to(resolved_root):
+            raise ValueError(f"Partition path escapes vault_root: {resolved_target}")
+        if not target.exists():
+            return target
+        idx += 1
+
+
+def _validate_and_dedupe_rows(
+    rows: list[dict[str, Any]], endpoint: str, start_ms: int, end_ms: int
+) -> list[dict[str, Any]]:
+    key = _EVENT_TIME_KEYS.get(endpoint)
+    if key is None:
+        raise ValueError(f"Unsupported endpoint: {endpoint}")
+
+    seen_keys: set[int] = set()
+    deduped: list[dict[str, Any]] = []
+    for row in rows:
+        ts = int(row[key])
+        if ts < start_ms or ts > end_ms:
+            raise ValueError(f"Out-of-window {key}={ts} for {endpoint} [{start_ms}, {end_ms}]")
+        if ts not in seen_keys:
+            seen_keys.add(ts)
+            deduped.append(row)
+    return deduped
 
 
 def _extract_event_time_bounds(rows: list[dict[str, Any]], endpoint: str) -> tuple[int, int]:
@@ -121,12 +180,19 @@ class HttpBinanceFetcher:
             or parsed.password is not None
         ):
             raise ValueError(f"base_url must be a clean https:// URL, got {base_url!r}")
-        if isinstance(timeout_sec, bool) or timeout_sec <= 0.0:
-            raise ValueError(f"timeout_sec must be > 0, got {timeout_sec!r}")
+        if (
+            isinstance(timeout_sec, bool)
+            or not isinstance(timeout_sec, (int, float))
+            or not math.isfinite(timeout_sec)
+            or timeout_sec <= 0.0
+        ):
+            raise ValueError(f"timeout_sec must be a finite number > 0, got {timeout_sec!r}")
 
         self.base_url = base_url.rstrip("/")
         self.timeout_sec = float(timeout_sec)
         self.session = session if session is not None else requests.Session()
+        self.session.trust_env = False
+        self.session.auth = None
         for forbidden in ("X-MBX-APIKEY", "Authorization"):
             self.session.headers.pop(forbidden, None)
 
@@ -264,6 +330,8 @@ class ProspectiveIngestor:
         offload_callback: Callable[[Path], None] | None = None,
         zone_map: dict[ZoneId, ZonePaths] | None = None,
         nul_threshold: int = 512,
+        endpoints: Sequence[str] | None = None,
+        manifest_file: str = _MANIFEST_FILENAME,
     ) -> None:
         self.vault_root = Path(vault_root)
         self.fetcher = fetcher
@@ -273,6 +341,8 @@ class ProspectiveIngestor:
         self.offload_callback = offload_callback
         self.zone_map = zone_map
         self.nul_threshold = nul_threshold
+        self.endpoints = _validate_endpoints(endpoints)
+        self.manifest_file = _validate_manifest_file(manifest_file)
 
     def _assert_zone_b(self, path: Path) -> None:
         if self.zone_map is not None:
@@ -285,15 +355,15 @@ class ProspectiveIngestor:
             max_used_pct=self.max_used_pct,
         )
         if status.alert_triggered:
+            payload: dict[str, Any] = {
+                "total_gb": round(status.total_gb, 4),
+                "free_gb": round(status.free_gb, 4),
+                "used_pct": round(status.used_pct, 4),
+                "vault_root": str(self.vault_root),
+                "date_utc": date_utc,
+                "message": status.message,
+            }
             if self.ledger is not None:
-                payload: dict[str, Any] = {
-                    "total_gb": round(status.total_gb, 4),
-                    "free_gb": round(status.free_gb, 4),
-                    "used_pct": round(status.used_pct, 4),
-                    "vault_root": str(self.vault_root),
-                    "date_utc": date_utc,
-                    "message": status.message,
-                }
                 event = LedgerEvent(
                     event_id=f"vault-cap-{date_utc}-{uuid4().hex[:12]}",
                     event_type="VAULT_CAPACITY_ALERT",
@@ -311,6 +381,18 @@ class ProspectiveIngestor:
                     payload=payload,
                 )
                 self.ledger.append_event(event)
+            else:
+                alert_record = {
+                    "event_type": "VAULT_CAPACITY_ALERT",
+                    "timestamp": utc_now_iso(),
+                    "silo": SiloId.CR.value,
+                    "visibility": ZoneId.ZONE_B.value,
+                    "payload": payload,
+                }
+                print(
+                    json.dumps(alert_record, sort_keys=True, ensure_ascii=False, allow_nan=False),
+                    file=sys.stderr,
+                )
             if self.offload_callback is not None:
                 self.offload_callback(self.vault_root)
 
@@ -334,7 +416,7 @@ class ProspectiveIngestor:
         clean_symbols = [_validate_segment(sym, "symbol") for sym in symbols]
 
         self._assert_zone_b(self.vault_root)
-        self._assert_zone_b(self.vault_root / "prospective_manifest.jsonl")
+        self._assert_zone_b(self.vault_root / self.manifest_file)
         self._handle_capacity_check(date_utc)
 
         start_ms = int(day_start.timestamp() * 1000)
@@ -344,8 +426,9 @@ class ProspectiveIngestor:
         missing_remote_data = 0
 
         for symbol in clean_symbols:
-            for endpoint in _ENDPOINTS:
-                rows = self._fetch_endpoint(endpoint, symbol, start_ms, end_ms)
+            for endpoint in self.endpoints:
+                raw_rows = self._fetch_endpoint(endpoint, symbol, start_ms, end_ms)
+                rows = _validate_and_dedupe_rows(raw_rows, endpoint, start_ms, end_ms)
                 if not rows:
                     append_manifest_entry(
                         self.vault_root,
@@ -358,6 +441,7 @@ class ProspectiveIngestor:
                             "row_count": 0,
                             "captured_at_utc": utc_now_iso(),
                         },
+                        manifest_file=self.manifest_file,
                     )
                     missing_remote_data += 1
                     continue
@@ -381,6 +465,7 @@ class ProspectiveIngestor:
                         "data_min_event_time_ms": min_ms,
                         "data_max_event_time_ms": max_ms,
                     },
+                    manifest_file=self.manifest_file,
                 )
                 partitions_written += 1
 
@@ -416,12 +501,54 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to prospective_vault.yaml",
     )
     parser.add_argument(
+        "--zones-config",
+        type=Path,
+        default=Path("policies/zones.yaml"),
+        help="Path to zones.yaml",
+    )
+    parser.add_argument(
+        "--override-root",
+        type=Path,
+        default=None,
+        help="Optional isolated zone root override for local/test runs",
+    )
+    parser.add_argument(
         "--vault-root", type=Path, default=None, help="Optional vault root override"
     )
     args = parser.parse_args(argv)
 
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-    vault_root = args.vault_root if args.vault_root is not None else Path(cfg["vault_root"])
+    if not isinstance(cfg, dict):
+        raise TypeError(f"Invalid prospective_vault config in {args.config}")
+    if str(cfg.get("schema_version")) != "1.0":
+        raise ValueError(f"Unsupported schema_version: {cfg.get('schema_version')!r}")
+    if cfg.get("zone") != "ZONE_B":
+        raise ValueError(f"Prospective vault config must target ZONE_B, got {cfg.get('zone')!r}")
+
+    endpoints = _validate_endpoints(cfg.get("endpoints"))
+    manifest_file = _validate_manifest_file(str(cfg.get("manifest_file", _MANIFEST_FILENAME)))
+
+    zone_map = load_zone_config(args.zones_config, override_root=args.override_root)
+    if args.vault_root is not None:
+        vault_root = args.vault_root
+    elif args.override_root is not None:
+        zone_b_vault = zone_map[ZoneId.ZONE_B].sealed_vault
+        vault_root = (
+            zone_b_vault
+            if zone_b_vault is not None
+            else zone_map[ZoneId.ZONE_B].root / "sealed_vault"
+        )
+    else:
+        vault_root = Path(cfg["vault_root"])
+
+    assert_zone_boundary(ZoneId.ZONE_B, vault_root, zone_map)
+
+    ledger_db = zone_map[ZoneId.ZONE_B].ledger_db
+    assert_zone_boundary(ZoneId.ZONE_B, ledger_db, zone_map)
+    ledger_db.parent.mkdir(parents=True, exist_ok=True)
+    ledger = AppendOnlyLedger(ledger_db, ZoneId.ZONE_B)
+    ledger.initialize()
+
     disk_cfg = cfg.get("disk_alert", {})
     nul_cfg = cfg.get("nul_guard", {})
 
@@ -429,9 +556,13 @@ def main(argv: list[str] | None = None) -> int:
     ingestor = ProspectiveIngestor(
         vault_root=vault_root,
         fetcher=fetcher,
+        ledger=ledger,
         min_free_gb=float(disk_cfg.get("min_free_gb", 20.0)),
         max_used_pct=float(disk_cfg.get("max_used_pct", 85.0)),
+        zone_map=zone_map,
         nul_threshold=int(nul_cfg.get("contiguous_nul_threshold_bytes", 512)),
+        endpoints=endpoints,
+        manifest_file=manifest_file,
     )
     target_date = _resolve_cli_date(args.date)
     ingestor.ingest_date(args.symbols, target_date)

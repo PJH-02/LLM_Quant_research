@@ -5,15 +5,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from collections import namedtuple
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
+import requests
 
 from core.contracts import SiloId, ZoneId
 from core.exceptions import ZoneAccessDeniedError
@@ -22,6 +25,7 @@ from core.zones import ZonePaths, load_zone_config
 from evaluation.prospective.binance_ingestor import (
     HttpBinanceFetcher,
     ProspectiveIngestor,
+    main,
 )
 from evaluation.prospective.vault_storage import (
     DiskCapacityStatus,
@@ -30,6 +34,7 @@ from evaluation.prospective.vault_storage import (
     check_vault_capacity,
     scan_for_nul_corruption,
 )
+from registry.ledger import AppendOnlyLedger
 
 
 class _StubFetcher:
@@ -398,3 +403,336 @@ def test_register_prospective_task_ps1_parses_cleanly_in_powershell_5_1() -> Non
         check=False,
     )
     assert proc.returncode == 0, f"PowerShell parse errors: {proc.stderr}"
+
+
+def test_register_prospective_task_ps1_file_dryrun_and_wrapped_cmd(tmp_path: Path) -> None:
+    """M1 + m3 + B1 + n1: -File DryRun works on PS 5.1, computes 00:15 UTC, and cmd.exe runs cleanly."""
+    ps1_path = Path("scripts/register_prospective_task.ps1").resolve()
+    proc = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(ps1_path),
+            "-DryRun",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"DryRun -File failed: {proc.stderr}\n{proc.stdout}"
+    stdout = proc.stdout.strip()
+    assert "DryRun:" in stdout
+
+    # m3: verify Time= matches UTC 00:15 converted to local time
+    utc_0015 = datetime.now(UTC).replace(hour=0, minute=15, second=0, microsecond=0)
+    expected_local_hhmm = utc_0015.astimezone().strftime("%H:%M")
+    assert f"Time={expected_local_hhmm} (00:15 UTC)" in stdout
+
+    # B1 + n1: extract wrapped command, replace --date yesterday with --help, run via cmd.exe /c
+    match = re.search(r"Command=(.+)$", stdout)
+    assert match is not None, f"Command= missing from DryRun output: {stdout}"
+    wrapped_cmd = match.group(1).strip().replace("--date yesterday", "--help")
+    cmd_proc = subprocess.run(
+        ["cmd.exe", "/c", wrapped_cmd],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert cmd_proc.returncode == 0, f"cmd.exe failed: {cmd_proc.stderr}\n{cmd_proc.stdout}"
+    assert "Fatal Python error" not in cmd_proc.stderr
+    assert "RuntimeWarning" not in cmd_proc.stderr
+
+
+def test_http_fetcher_rejects_non_finite_timeout_and_disables_netrc_auth() -> None:
+    """m1 + n3: reject NaN/Inf timeout_sec and enforce trust_env=False and auth=None."""
+    with pytest.raises(ValueError):
+        HttpBinanceFetcher(timeout_sec=float("nan"))
+    with pytest.raises(ValueError):
+        HttpBinanceFetcher(timeout_sec=float("inf"))
+
+    custom_session = requests.Session()
+    custom_session.trust_env = True
+    custom_session.auth = ("user", "secret")
+    custom_session.headers["X-MBX-APIKEY"] = "leak"
+    custom_session.headers["Authorization"] = "Bearer leak"
+
+    fetcher = HttpBinanceFetcher(session=custom_session)
+    assert fetcher.session.trust_env is False
+    assert fetcher.session.auth is None
+    assert "X-MBX-APIKEY" not in fetcher.session.headers
+    assert "Authorization" not in fetcher.session.headers
+
+
+def test_ingestor_rejects_out_of_window_rows_and_dedupes_overlapping_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m2: reject out-of-window rows and deduplicate overlapping paginated responses."""
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    gib = 1024**3
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _path: DiskUsage(total=200 * gib, used=50 * gib, free=150 * gib),
+    )
+
+    # Out-of-window row must be rejected
+    bad_fetcher = _StubFetcher(
+        klines=[
+            {
+                "open_time": 1600000000000,  # 2020-09-13, outside 2025-01-01
+                "open": 10000.0,
+                "high": 10100.0,
+                "low": 9900.0,
+                "close": 10050.0,
+                "volume": 1.0,
+                "close_time": 1600000059999,
+            }
+        ]
+    )
+    bad_ingestor = ProspectiveIngestor(vault_root=tmp_path / "bad", fetcher=bad_fetcher)
+    with pytest.raises(ValueError, match="Out-of-window"):
+        bad_ingestor.ingest_date(["BTCUSDT"], "2025-01-01")
+
+    # Duplicate overlapping rows across pages must be deduplicated
+    dup_kline_1 = {
+        "open_time": 1735689600000,
+        "open": 95000.0,
+        "high": 95100.0,
+        "low": 94900.0,
+        "close": 95050.0,
+        "volume": 10.0,
+        "close_time": 1735689659999,
+    }
+    dup_kline_2 = {
+        "open_time": 1735689660000,
+        "open": 95050.0,
+        "high": 95200.0,
+        "low": 95000.0,
+        "close": 95150.0,
+        "volume": 15.0,
+        "close_time": 1735689719999,
+    }
+    dup_fetcher = _StubFetcher(
+        klines=[dup_kline_1, dup_kline_2, dup_kline_1, dup_kline_2],
+        funding=[
+            {"symbol": "BTCUSDT", "fundingTime": 1735689600000, "fundingRate": "0.0001"},
+            {"symbol": "BTCUSDT", "fundingTime": 1735689600000, "fundingRate": "0.0001"},
+        ],
+        oi=[],
+    )
+    vault = tmp_path / "dedupe"
+    ingestor = ProspectiveIngestor(vault_root=vault, fetcher=dup_fetcher)
+    ingestor.ingest_date(["BTCUSDT"], "2025-01-01")
+
+    manifest_entries = [
+        json.loads(line)
+        for line in (vault / "prospective_manifest.jsonl").read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    by_ep = {e["endpoint"]: e for e in manifest_entries}
+    assert by_ep["klines_1m"]["row_count"] == 2
+    assert by_ep["funding_rate"]["row_count"] == 1
+    assert pl.read_parquet(Path(by_ep["klines_1m"]["target_path"])).height == 2
+
+
+def test_rerun_same_date_preserves_prior_partition_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m4: rerunning same date writes part-001.parquet without overwriting part-000.parquet."""
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    gib = 1024**3
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _path: DiskUsage(total=200 * gib, used=50 * gib, free=150 * gib),
+    )
+
+    fetcher1 = _StubFetcher(
+        klines=[
+            {
+                "open_time": 1735689600000,
+                "open": 95000.0,
+                "high": 95100.0,
+                "low": 94900.0,
+                "close": 95050.0,
+                "volume": 10.0,
+                "close_time": 1735689659999,
+            }
+        ],
+    )
+    fetcher2 = _StubFetcher(
+        klines=[
+            {
+                "open_time": 1735689660000,
+                "open": 95050.0,
+                "high": 95200.0,
+                "low": 95000.0,
+                "close": 95150.0,
+                "volume": 15.0,
+                "close_time": 1735689719999,
+            }
+        ],
+    )
+
+    ingestor1 = ProspectiveIngestor(vault_root=tmp_path, fetcher=fetcher1)
+    ingestor1.ingest_date(["BTCUSDT"], "2025-01-01")
+
+    part0 = tmp_path / "klines_1m" / "symbol=BTCUSDT" / "date=2025-01-01" / "part-000.parquet"
+    assert part0.exists()
+    part0_bytes = part0.read_bytes()
+    part0_sha = hashlib.sha256(part0_bytes).hexdigest()
+
+    ingestor2 = ProspectiveIngestor(vault_root=tmp_path, fetcher=fetcher2)
+    ingestor2.ingest_date(["BTCUSDT"], "2025-01-01")
+
+    part1 = tmp_path / "klines_1m" / "symbol=BTCUSDT" / "date=2025-01-01" / "part-001.parquet"
+    assert part1.exists()
+    assert part0.read_bytes() == part0_bytes
+
+    manifest_entries = [
+        json.loads(line)
+        for line in (tmp_path / "prospective_manifest.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line
+    ]
+    kline_entries = [e for e in manifest_entries if e["endpoint"] == "klines_1m"]
+    assert len(kline_entries) == 2
+    assert Path(kline_entries[0]["target_path"]) == part0
+    assert kline_entries[0]["sha256"] == part0_sha
+    assert Path(kline_entries[1]["target_path"]) == part1
+
+
+def test_atomic_write_cleans_tmp_on_keyboard_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """n4: BaseException (KeyboardInterrupt) also cleans up <target>.tmp.<pid>."""
+    df = pl.DataFrame({"a": [1, 2]})
+    target = tmp_path / "interrupt.parquet"
+    expected_tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}")
+
+    def _interrupt(file_path: Path, threshold_bytes: int = 512) -> None:
+        raise KeyboardInterrupt("simulated ctrl-c")
+
+    monkeypatch.setattr("evaluation.prospective.vault_storage.scan_for_nul_corruption", _interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        atomic_write_parquet_to_vault(df, target)
+
+    assert not expected_tmp.exists()
+    assert not target.exists()
+
+
+def test_cli_main_enforces_zone_b_and_wires_ledger_capacity_alert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """M2 + M3 + n2: main() enforces Zone B, wires AppendOnlyLedger, and never drops alerts."""
+    override_root = tmp_path / "zones"
+    zone_map = load_zone_config(Path("policies/zones.yaml"), override_root=override_root)
+
+    # M2: Zone A vault-root via CLI main() must raise ZoneAccessDeniedError
+    with pytest.raises(ZoneAccessDeniedError):
+        main(
+            [
+                "--date",
+                "2025-01-01",
+                "--symbols",
+                "BTCUSDT",
+                "--override-root",
+                str(override_root),
+                "--vault-root",
+                str(zone_map[ZoneId.ZONE_A].root / "illegal"),
+            ]
+        )
+
+    # n2: unknown endpoint in policy config must be rejected
+    bad_cfg_path = tmp_path / "bad_policy.yaml"
+    bad_cfg_path.write_text(
+        'schema_version: "1.0"\n'
+        'vault_root: "G:/QuantResearch_ZoneB_Vault"\n'
+        'zone: "ZONE_B"\n'
+        'binance_fapi_base: "https://fapi.binance.com"\n'
+        "endpoints: [klines_1m, unknown_endpoint]\n"
+        'manifest_file: "prospective_manifest.jsonl"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsupported endpoint"):
+        main(
+            [
+                "--date",
+                "2025-01-01",
+                "--config",
+                str(bad_cfg_path),
+                "--override-root",
+                str(override_root),
+            ]
+        )
+
+    # M3: main() with low disk space persists VAULT_CAPACITY_ALERT into real Zone B AppendOnlyLedger
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    gib = 1024**3
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda _path: DiskUsage(total=100 * gib, used=90 * gib, free=10 * gib),
+    )
+
+    class _MockHttpFetcher(_StubFetcher):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(
+                klines=[
+                    {
+                        "open_time": 1735689600000,
+                        "open": 95000.0,
+                        "high": 95100.0,
+                        "low": 94900.0,
+                        "close": 95050.0,
+                        "volume": 10.0,
+                        "close_time": 1735689659999,
+                    }
+                ],
+                funding=[],
+                oi=[],
+            )
+
+    monkeypatch.setattr(
+        "evaluation.prospective.binance_ingestor.HttpBinanceFetcher",
+        _MockHttpFetcher,
+    )
+
+    rc = main(
+        [
+            "--date",
+            "2025-01-01",
+            "--symbols",
+            "BTCUSDT",
+            "--override-root",
+            str(override_root),
+        ]
+    )
+    assert rc == 0
+
+    ledger = AppendOnlyLedger(zone_map[ZoneId.ZONE_B].ledger_db, ZoneId.ZONE_B)
+    ledger.initialize()
+    events = ledger.query_events(table="events", filters={"event_type": "VAULT_CAPACITY_ALERT"})
+    assert len(events) == 1
+    assert events[0]["silo"] == "CR"
+    assert events[0]["visibility"] == "ZONE_B"
+
+    # M3: direct library caller with ledger=None emits structured JSON alert to stderr
+    direct_vault = tmp_path / "direct_no_ledger"
+    direct_ingestor = ProspectiveIngestor(
+        vault_root=direct_vault,
+        fetcher=_StubFetcher(),
+        ledger=None,
+        min_free_gb=20.0,
+        max_used_pct=85.0,
+    )
+    direct_ingestor.ingest_date(["BTCUSDT"], "2025-01-01")
+    captured = capsys.readouterr()
+    assert "VAULT_CAPACITY_ALERT" in captured.err

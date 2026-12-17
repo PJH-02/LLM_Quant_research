@@ -2,7 +2,7 @@
 param(
     [string]$TaskName = "QuantResearchOS_ProspectiveVault_Daily",
     [string]$Account = "quant_eval",
-    [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$RepoRoot = "",
     [string]$UvPath = "uv",
     [switch]$DryRun
 )
@@ -10,10 +10,16 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-# 00:15 UTC corresponds to 09:15 KST (UTC+9, no DST).
-$TriggerTimeLocal = "09:15"
+if (-not $RepoRoot) {
+    $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $RepoRoot = Split-Path -Parent $ScriptDir
+}
+
+# Derive local trigger time from 00:15 UTC (09:15 KST on UTC+9 hosts).
+$TriggerDateTimeLocal = [DateTime]::SpecifyKind([DateTime]::UtcNow.Date.AddMinutes(15), 'Utc').ToLocalTime()
+$TriggerTimeLocal = $TriggerDateTimeLocal.ToString("HH:mm")
 $CommandArgs = "run python -m evaluation.prospective.binance_ingestor --date yesterday"
-$WrappedCommand = "set PYTHONUTF8=1 && $UvPath $CommandArgs"
+$WrappedCommand = "set `"PYTHONUTF8=1`" && $UvPath $CommandArgs"
 
 $Action = New-ScheduledTaskAction `
     -Execute "cmd.exe" `
@@ -32,7 +38,7 @@ $Settings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit (New-TimeSpan -Hours 2)
 
 if ($DryRun) {
-    Write-Output "DryRun: TaskName=$TaskName Account=$Account Time=$TriggerTimeLocal (00:15 UTC) Dir=$RepoRoot"
+    Write-Output "DryRun: TaskName=$TaskName Account=$Account Time=$TriggerTimeLocal (00:15 UTC) Dir=$RepoRoot Command=$WrappedCommand"
     return
 }
 

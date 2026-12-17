@@ -144,7 +144,7 @@ def atomic_write_parquet_to_vault(
         bytes_written = tmp_path.stat().st_size
         captured_at = utc_now_iso()
         os.replace(tmp_path, target_path)
-    except Exception:
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -210,9 +210,13 @@ def append_manifest_entry(
 
 
 def append_prospective_manifest(
-    vault_root: Path, receipt: VaultWriteReceipt, metadata: dict[str, Any]
+    vault_root: Path,
+    receipt: VaultWriteReceipt,
+    metadata: dict[str, Any],
+    *,
+    manifest_file: str = _MANIFEST_FILENAME,
 ) -> None:
-    """Append a verified partition write receipt and metadata to prospective_manifest.jsonl."""
+    """Append a verified partition write receipt and metadata to the prospective manifest."""
     entry: dict[str, Any] = {
         **metadata,
         "target_path": str(receipt.target_path),
@@ -221,4 +225,4 @@ def append_prospective_manifest(
         "bytes_written": receipt.bytes_written,
         "captured_at_utc": receipt.captured_at_utc,
     }
-    append_manifest_entry(vault_root, entry)
+    append_manifest_entry(vault_root, entry, manifest_file=manifest_file)
