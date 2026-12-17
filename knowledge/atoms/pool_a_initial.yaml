@@ -1,0 +1,199 @@
+schema_version: "1.0"
+pool: "A"
+atoms:
+  - atom_id: M-FORCED-FLOW-001
+    pool: "A"
+    name: constrained_intermediation
+    mechanism_family: forced_flow_reversal
+    claim_type: empirical_finding
+    source_locator: "Haddad, Moreira & Muir (2021), constrained intermediation / liquidity-seeking investors and dealer capacity (section reference to be verified against the original text)"
+    source_family: haddad_moreira_muir_2021
+    evidence_scope: {market: us_bond_market, sample_period: "unverified_pending_source_check", identification: observational}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: true
+    actor: [liquidity_seeking_investors, constrained_dealers]
+    constraint: [limited_intermediation_capacity, balance_sheet_cap]
+    trigger: [urgent_cash_demand, volatility_spike]
+    behavior: [persistent_asset_sales, limited_absorption]
+    transmission: [selling_pressure, liquidity_deterioration, dislocation]
+    failure_conditions: [abundant_dealer_liquidity, central_bank_backstop]
+    return_source:
+      type: constrained_flow_and_liquidity_provision
+      plausible_participants: [liquidity_seeking_investors, constrained_dealers]
+      evidence_strength: indirect
+      compensation_for: [liquidity_risk, inventory_risk]
+      why_edge_may_persist: [recurring_position_adjustment, limited_intermediation_capacity]
+      alternative_explanations: [common_risk_premium, measurement_artifact]
+    observable_proxy_candidates:
+      crypto: [forced_liquidation_vol, perp_basis_dislocation, bid_ask_proxy]
+    not_established: [universal_price_reversal, crypto_profitability, optimal_horizon]
+    body_text: "Constrained intermediaries cannot absorb persistent selling by liquidity-seeking investors, so forced selling and forced liquidation pressure deteriorates liquidity and creates dislocation that may later reverse. Transfer to crypto perpetuals is untested."
+  - atom_id: M-LIQ-PROV-002
+    pool: "A"
+    name: liquidity_provision_returns_and_stress
+    mechanism_family: liquidity_absorption
+    claim_type: empirical_finding
+    source_locator: "Nagel (2012), 'Evaporating Liquidity', Review of Financial Studies (section reference to be verified against the original text)"
+    source_family: nagel_2012
+    evidence_scope: {market: us_equities, sample_period: "unverified_pending_source_check", identification: observational}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: true
+    actor: [liquidity_providers, market_makers]
+    constraint: [funding_constraint, risk_limit]
+    trigger: [volatility_spike, funding_stress]
+    behavior: [reduced_liquidity_supply, wider_spreads]
+    transmission: [price_pressure, short_term_reversal_premium]
+    failure_conditions: [abundant_market_maker_capital, low_volatility]
+    return_source:
+      type: liquidity_provision_compensation
+      plausible_participants: [market_makers, liquidity_providers]
+      evidence_strength: indirect
+      compensation_for: [inventory_risk, adverse_selection]
+      why_edge_may_persist: [risk_bearing_capacity_limits]
+      alternative_explanations: [volatility_risk_premium]
+    observable_proxy_candidates:
+      crypto: [bid_ask_proxy, depth_imbalance, realized_vol_spike]
+    not_established: [crypto_profitability, optimal_horizon]
+    body_text: "Short-term reversal returns, a proxy for the compensation for liquidity provision, rise when volatility is high and market makers withdraw liquidity. Liquidity absorption during stress is rewarded."
+  - atom_id: M-VOL-MANAGED-003
+    pool: "A"
+    name: volatility_managed_exposure
+    mechanism_family: volatility_regime_shift
+    claim_type: empirical_finding
+    source_locator: "Moreira & Muir (2017), 'Volatility-Managed Portfolios', Journal of Finance (section reference to be verified against the original text)"
+    source_family: moreira_muir_2017
+    evidence_scope: {market: us_equity_factors, sample_period: "unverified_pending_source_check", identification: observational}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: true
+    actor: [factor_investors]
+    constraint: [leverage_constraint]
+    trigger: [realized_volatility_change]
+    behavior: [exposure_not_reduced_in_high_volatility]
+    transmission: [volatility_does_not_scale_expected_return_proportionally]
+    failure_conditions: [transaction_cost_dominates, volatility_forecast_unstable]
+    return_source:
+      type: risk_premium_timing
+      plausible_participants: [unconstrained_factor_investors]
+      evidence_strength: indirect
+      compensation_for: [volatility_risk]
+      why_edge_may_persist: [behavioral_and_constraint_frictions]
+      alternative_explanations: [look_ahead_in_scaling, cost_ignored]
+    observable_proxy_candidates:
+      crypto: [realized_vol_regime, regime_sizing_ladder]
+    not_established: [crypto_profitability, net_of_cost_benefit]
+    body_text: "Scaling exposure inversely to the previous period's realized volatility (volatility managed) can improve risk-adjusted returns because expected returns do not rise proportionally with volatility. Requires t-1 volatility estimates and pessimistic costs."
+  - atom_id: M-CARRY-004
+    pool: "A"
+    name: carry_as_expected_return_predictor
+    mechanism_family: funding_carry_dislocation
+    claim_type: empirical_finding
+    source_locator: "Koijen, Moskowitz, Pedersen & Vrugt (2018), 'Carry', Journal of Financial Economics (section reference to be verified against the original text)"
+    source_family: koijen_et_al_2018
+    evidence_scope: {market: multi_asset_classes, sample_period: "unverified_pending_source_check", identification: observational}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: true
+    actor: [carry_investors, hedgers]
+    constraint: [hedging_demand, balance_sheet_cap]
+    trigger: [carry_spread_widening, funding_rate_dislocation]
+    behavior: [persistent_positioning_against_carry_payers]
+    transmission: [carry_compensates_for_crash_risk]
+    failure_conditions: [crowded_carry_unwind, funding_squeeze]
+    return_source:
+      type: carry_risk_premium
+      plausible_participants: [hedgers, leveraged_speculators]
+      evidence_strength: indirect
+      compensation_for: [crash_risk, liquidity_risk]
+      why_edge_may_persist: [hedging_demand, limited_arbitrage_capital]
+      alternative_explanations: [tail_risk_compensation, data_snooping]
+    observable_proxy_candidates:
+      crypto: [perp_funding_rate, perp_basis, funding_settlement_clock]
+    not_established: [crypto_perp_funding_profitability, optimal_horizon]
+    body_text: "Carry, the return an asset earns if market conditions do not change, predicts returns across asset classes; for crypto perpetuals the funding rate and basis are carry proxies subject to crash and unwind risk."
+  - atom_id: M-LEV-ETF-005
+    pool: "A"
+    name: leveraged_etf_rebalancing_flow
+    mechanism_family: forced_flow_reversal
+    claim_type: theoretical
+    source_locator: "Cheng & Madhavan (2009), 'The Dynamics of Leveraged and Inverse Exchange-Traded Funds', Journal of Investment Management (section reference to be verified against the original text)"
+    source_family: cheng_madhavan_2009
+    evidence_scope: {market: us_leveraged_etf, sample_period: "unverified_pending_source_check", identification: analytical_model}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: true
+    actor: [leveraged_etf_issuers, authorized_participants]
+    constraint: [daily_leverage_target]
+    trigger: [large_daily_index_move]
+    behavior: [same_direction_end_of_day_rebalancing]
+    transmission: [closing_auction_flow, intraday_momentum_into_close]
+    failure_conditions: [small_aum_relative_to_volume, rebalancing_spread_over_time]
+    return_source:
+      type: constrained_flow_and_liquidity_provision
+      plausible_participants: [leveraged_etf_issuers]
+      evidence_strength: indirect
+      compensation_for: [inventory_risk]
+      why_edge_may_persist: [mechanical_rebalancing_rule]
+      alternative_explanations: [generic_intraday_momentum]
+    observable_proxy_candidates:
+      crypto: [leveraged_token_rebalance_flow]
+    not_established: [crypto_applicability, aum_threshold]
+    body_text: "Leveraged and inverse ETFs must rebalance toward the close in the direction of the day's move, producing price-insensitive forced flow that can be anticipated; magnitude depends on AUM relative to volume."
+  - atom_id: M-CSMOM-006
+    pool: "A"
+    name: value_and_momentum_everywhere
+    mechanism_family: cross_sectional_momentum_reversal
+    claim_type: empirical_finding
+    source_locator: "Asness, Moskowitz & Pedersen (2013), 'Value and Momentum Everywhere', Journal of Finance (section reference to be verified against the original text)"
+    source_family: asness_moskowitz_pedersen_2013
+    evidence_scope: {market: multi_asset_classes, sample_period: "unverified_pending_source_check", identification: observational}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: true
+    actor: [momentum_traders, value_investors]
+    constraint: [slow_information_diffusion, funding_liquidity_risk]
+    trigger: [persistent_relative_performance]
+    behavior: [underreaction_then_continuation]
+    transmission: [cross_sectional_return_continuation]
+    failure_conditions: [momentum_crash, high_turnover_cost]
+    return_source:
+      type: risk_premium_and_behavioral
+      plausible_participants: [slow_moving_capital]
+      evidence_strength: indirect
+      compensation_for: [crash_risk, funding_liquidity_risk]
+      why_edge_may_persist: [limits_to_arbitrage]
+      alternative_explanations: [common_factor_exposure, data_snooping]
+    observable_proxy_candidates:
+      crypto: [cross_sectional_rank_return, reversal_after_extreme_move]
+    not_established: [crypto_profitability, net_of_cost_benefit]
+    body_text: "Cross-sectional momentum and value premia exist across asset classes and share common factor structure; transfer to crypto requires pessimistic cost testing."
+  - atom_id: M-INTRADAY-007
+    pool: "A"
+    name: overnight_versus_intraday_tug_of_war
+    mechanism_family: session_clock_transition
+    claim_type: empirical_finding
+    source_locator: "Lou, Polk & Skouras (2019), 'A tug of war: Overnight versus intraday expected returns', Journal of Financial Economics (section reference to be verified against the original text)"
+    source_family: lou_polk_skouras_2019
+    evidence_scope: {market: us_equities, sample_period: "unverified_pending_source_check", identification: observational}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: true
+    actor: [retail_traders, institutional_traders]
+    constraint: [session_hours]
+    trigger: [session_open, session_close]
+    behavior: [heterogeneous_investor_clienteles_by_session]
+    transmission: [persistent_overnight_vs_intraday_return_patterns]
+    failure_conditions: [round_the_clock_trading, regime_change]
+    return_source:
+      type: clientele_and_session_effects
+      plausible_participants: [session_specific_clienteles]
+      evidence_strength: indirect
+      compensation_for: [overnight_risk]
+      why_edge_may_persist: [investor_heterogeneity]
+      alternative_explanations: [microstructure_noise]
+    observable_proxy_candidates:
+      crypto: [utc_session_return_split, funding_settlement_window_return]
+    not_established: [crypto_24h_market_applicability]
+    body_text: "Returns accrue differently overnight versus intraday and persist by session, tied to heterogeneous investor clienteles; relevant to session clock transition hypotheses and time-cut candidates."

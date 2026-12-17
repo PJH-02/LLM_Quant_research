@@ -1,0 +1,171 @@
+schema_version: "1.0"
+pool: "B"
+atoms:
+  - atom_id: B01
+    pool: "B"
+    name: multi_asset_ols_fair_value
+    mechanism_family: cross_asset_lead_lag
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/퀀트선만(임진철_선배님) / 퀀트팀선만 Q&A 답변 정리 / 임진철 선배님(한화투자증권 MM) (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: imjincheol_session_2026_11_23
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Multi-Asset OLS Fair-Value: 현물 단독이 아닌 연동 자산 전체(지수·ETF·레버리지 ETF 헤지 물량·선물·옵션·미장)를 롤링 OLS로 프라이싱해 이론가 괴리를 추출. 롤링 추정은 t-1 시점 엄수, OLS 적합값이 참 가격이라는 보장이 없으므로 잔차 안정성 검정 필요."
+  - atom_id: B02
+    pool: "B"
+    name: regime_as_sizing
+    mechanism_family: volatility_regime_shift
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/퀀트선만(임진철_선배님) / 퀀트팀선만 Q&A 답변 정리 / 임진철 선배님(한화투자증권 MM) (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: imjincheol_session_2026_11_23
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Regime-as-Sizing: 레짐 자체로 매매하지 않고 유효 원형 전략을 Finite Regime Bank 국면으로 분할해 0x/0.5x/1.0x/1.5x 단계 사이징 적용. C0 통과 후 C2에서 t-1 Walk-Forward 증분 효용 및 Avoided Loss > Missed Profit일 때만 채택."
+  - atom_id: B03
+    pool: "B"
+    name: clock_anchored_time_cut
+    mechanism_family: session_clock_transition
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/퀀트선만(임진철_선배님) / 퀀트팀선만 Q&A 답변 정리 / 임진철 선배님(한화투자증권 MM) (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: imjincheol_session_2026_11_23
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Clock-Anchored Time-Cut: 타시장 개폐장·동시호가·펀딩 정산 시각 등 유동성 경계에서 기계적 청산. 강제 규칙이 아닌 세션 전이 가설의 표준 C0 후보이며 사전 인과 손절은 최대 1~2개."
+  - atom_id: B04
+    pool: "B"
+    name: correlation_break_detector
+    mechanism_family: correlation_breakdown
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/퀀트선만(임진철_선배님) / 퀀트팀선만 Q&A 답변 정리 / 임진철 선배님(한화투자증권 MM) (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: imjincheol_session_2026_11_23
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Correlation-Break Detector: KTB-코스피-달러 등 기존 상관관계 붕괴 시 평균회귀를 중단하고 붕괴 방향·변동성 레짐으로 전환. 상관 붕괴 자체는 매매 방향을 주지 않으므로 방향 규칙을 별도 명시."
+  - atom_id: B05
+    pool: "B"
+    name: forced_institutional_flow
+    mechanism_family: forced_flow_reversal
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/퀀트선만(임진철_선배님) / 퀀트팀선만 Q&A 답변 정리 / 임진철 선배님(한화투자증권 MM) (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: imjincheol_session_2026_11_23
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Forced Institutional Flow: 국내·홍콩 레버리지 ETF 종가 TWAP 리밸런싱·자사주 매입 등 기관의 가격 불문 강제 물량(forced flow) 선취매. 단순 장중 모멘텀 대비 AUM/수급 비중 반증 실험 필수."
+  - atom_id: B06
+    pool: "B"
+    name: capacity_saturation_scanner
+    mechanism_family: liquidity_absorption
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/퀀트선만(임진철_선배님) / 퀀트팀선만 Q&A 답변 정리 / 임진철 선배님(한화투자증권 MM) (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: imjincheol_session_2026_11_23
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Capacity-Saturation Scanner: 증권사 북 한도 포화 등으로 평소 불가능한 차익 괴리가 벌어지는 예외 마비 구간 포착. 실제 북 한도 직접 관측 불가 시 스프레드·거래대금 극단 프록시로 명시."
+  - atom_id: B07
+    pool: "B"
+    name: tick_size_regime_filter
+    mechanism_family: structural_tick_regime
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/퀀트선만(임진철_선배님) / 퀀트팀선만 Q&A 답변 정리 / 임진철 선배님(한화투자증권 MM) (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: imjincheol_session_2026_11_23
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Tick-Size Regime Filter: KRX 주가 구간별 호가 단위 변경(예: 20만 원 경계 500원 25bp 대 100원)에 따른 경쟁 밀도·예측 난이도 변화 분리. KRX 공식 호가 단위표 Factsheet 연동."
+  - atom_id: B08
+    pool: "B"
+    name: parameter_plateau_selector
+    mechanism_family: volatility_regime_shift
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/다양한 알파 팁.md (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: alpha_tips_note
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Parameter Plateau Selector: 파라미터 공간의 뾰족한 피크 대신 인접 파라미터 변화에 둔감한 등고선 고원(Plateau) 정중앙 선택. 고원도 표본 내 과적합 가능하므로 Walk-Forward 확인."
+  - atom_id: B09
+    pool: "B"
+    name: scale_normalized_concave_transform
+    mechanism_family: missing_response_lag
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/다양한 알파 팁.md (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: alpha_tips_note
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Scale-Normalized Concave Transform: 호가·수급 불균형의 체감 반응을 반영하되 과거 정보만으로 추정한 스케일 s_t>0로 무차원화 f(x)=sign(x)log(1+|x|/s_t). 선형·로그·Binning 우월성은 실험으로 비교."
+  - atom_id: B10
+    pool: "B"
+    name: coordinate_switching
+    mechanism_family: session_clock_transition
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/다양한 알파 팁.md (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: alpha_tips_note
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Coordinate Switching: 고정 시간봉 대신 거래량/달러 시계(Volume Clock), 시간대별 Z-Score, 장중 경로 요약량(CLV/반분산/왜도), 횡단면 분산으로 좌표계 치환. 좌표계 변환도 1개 탐색 시행으로 기록."
+  - atom_id: B11
+    pool: "B"
+    name: pessimistic_cost_backtest
+    mechanism_family: structural_tick_regime
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/퀀트선만(임진철_선배님) / 퀀트팀선만 Q&A 답변 정리 / 임진철 선배님(한화투자증권 MM) (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: imjincheol_session_2026_11_23
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Pessimistic Cost Backtest: 백테스트 비용을 실제 스프레드보다 크게 가정해 라이브 괴리를 흡수(예: 코스닥 선물 3-4틱 스프레드를 왕복 12틱, 달러 선물 3.2틱; 퀀트선만 크립토 Q1). 시장별 비관치는 Factsheet에 사전 지정, 일률 배수 금지."
+  - atom_id: B12
+    pool: "B"
+    name: recent_performance_sizing_overlay
+    mechanism_family: volatility_regime_shift
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/퀀트선만(임진철_선배님) / 퀀트팀선만 Q&A 답변 정리 / 임진철 선배님(한화투자증권 MM) (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: imjincheol_session_2026_11_23
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Recent-Performance Sizing Overlay: 최근 n개월 승률·레짐별 Sharpe로 비중 조절(승률 40%대 0.7·50%대 1.0·60%대 1.5; Q&A Q1·Q10). 사전등록 C1 가설, t-1 정보, walk-forward, trials 계수 적용."
+  - atom_id: B13
+    pool: "B"
+    name: year_and_stress_episode_consistency_table
+    mechanism_family: volatility_regime_shift
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/퀀트선만(임진철_선배님) / 퀀트팀선만 Q&A 답변 정리 / 임진철 선배님(한화투자증권 MM) (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: imjincheol_session_2026_11_23
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Year & Stress-Episode Consistency Table: 연도별 수익·손실·거래 수·회전율이 일정한지, 2020-03 팬데믹 급락·2022 러시아-우크라이나 개전기 등 충격장에서 생존하는지 확인(퀀트선만 Q6, MM 노트). Stage 2 산출물이며 Stress Episode 목록은 사전 등록."
+  - atom_id: B14
+    pool: "B"
+    name: session_clock_map_kst
+    mechanism_family: session_clock_transition
+    claim_type: practitioner_heuristic
+    source_locator: "crypto_research/docs/legacy_tips/퀀트선만(임진철_선배님) / 퀀트팀선만 Q&A 답변 정리 / 임진철 선배님(한화투자증권 MM) (practitioner heuristic; exact page/question to be verified against the original)"
+    source_family: imjincheol_session_2026_11_23
+    evidence_scope: {market: practitioner_interview, sample_period: "not_applicable", identification: practitioner_claim}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Session Clock Map (KST): 한국장과 연동 시장의 개장·점심·마감 시각에 괴리·반등이 생긴다는 관찰(퀀트선만 Q5, 알파 팁 g): 대만 개장, 중국·홍콩 개장, 일본 점심 11:30-12:30, 대만 마감. 자료 간 시각 불일치는 거래소 공식 시간표로 Factsheet 확정 후 사용."
