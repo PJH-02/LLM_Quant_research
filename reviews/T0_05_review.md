@@ -1,182 +1,89 @@
 ---
 task_id: T0_05
-implementer_family: anthropic
-reviewer_family: openai
-reviewer_agent: codex
-reviewer_model: gpt-6.3-astra
-verdict: FAIL
-blocker_count: 3
-major_count: 1
+implementer_family: openai
+reviewer_family: google
+reviewer_agent: antigravity
+reviewer_model: gemini-4-neon
+verdict: PASS
+blocker_count: 0
+major_count: 0
 ---
 
-# T0_05 Windows zone isolation, attempt 2
+# T0_05 Windows Zone A/B/C Isolation & NTFS ACL — Attempt 3 Third-Family Review
 
-Reviewed `45f7864f4ff7d9cbe7396f8fc07fdf49c29261d9` on `PJH/t0-05-zones` against `main` at `8aac883dbfd42b7bff3a682700e4541500b04108`. The required gate passed. Three isolation and credential checks still fail on independent fixtures. Attestation withheld.
+Audited Attempt 3 commit `cd84384b6fb9ece4afe2598665226b4e27cb96b7` (`openai` / `codex`) on branch `PJH/t0-05-zones` against `main` (`7e07c5d0d08f9e5dae45f1511a6c51fa937fd129`) as independent third-family reviewer (`google` / `antigravity` / `gemini-4-neon`).
 
 ## Findings
 
-### BLOCKER 2 — The verifier accepts an unrelated account as the local owner
+No BLOCKER or MAJOR findings. All three BLOCKERs and one MAJOR from Attempt 2 review are resolved and independently verified:
 
-`scripts/verify_zone_acl.ps1:54-69,93-132` matches the last component of the owner name in any domain except BUILTIN and NT AUTHORITY. A domain principal with the same short name can replace or supplement the required local user and pass the check. These accounts can have different SIDs.
+1. **BLOCKER 2 Resolved (`scripts/verify_zone_acl.ps1`)**:
+   - Enforces exact local principal identity (`$ComputerName\$Owner`) plus `NT AUTHORITY\SYSTEM` (`SYSTEM`) and `BUILTIN\Administrators` (`Administrators`), rejecting foreign-domain same-name principals (`OTHERDOMAIN\quant_dev` both solo and extra) and unqualified local owner names (`quant_dev`).
+   - Uses strict ACE syntax matching (`^(?<id>[^:]+):(?<flags>(?:\((?:OI|CI|I|DENY)\))*)\((?<right>F|M|N)\)$`) with duplicate-flag rejection, blocking malformed tokens (`Everyone:(DENY)(junk)`, `(CI,M,OI)`, `(OI)(OI)(CI)(M)`, `(DENY)(N)`, `(DENY)` without right).
+   - Permits explicit denies only for the two other local zone accounts (`$ComputerName\$account`), rejecting grant-defeating denies (`Everyone`, `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators`, `<owner>`, `BUILTIN\Users`, `NT AUTHORITY\Authenticated Users`, foreign accounts).
+   - Under `-Recurse`, checks both child directories and child files (`Get-ChildItem -LiteralPath $dir -Recurse -Force`), verifying complete required grants, exact rights (`M` for owner, `F` for SYSTEM/Administrators), zero extra allow principals, rejection of `(OI)`/`(CI)` on files, rejection of `(I)` on roots, and clean handling of empty directories.
+2. **BLOCKER 4 Resolved (`core/zones.py`)**:
+   - `load_zone_config` resolves `override_root` to `override_anchor = _norm(override_root)` and validates all resolved zone roots and resolved children (including remapped `ZONE_B.sealed_vault`) stay strictly within `override_anchor` and their own resolved zone root (`external_vault_anchor=None` under override).
+   - `assert_zone_boundary` binds access strictly to immutable load-time `_root_anchor` (and `_external_vault_anchor` exclusively for non-override `ZONE_B.sealed_vault`), rejecting both pre-load and post-load Windows Directory Junction redirections (verified with `_winapi.CreateJunction` without admin privileges).
+3. **BLOCKER 5 Resolved (`core/zones.py`)**:
+   - Implements `utf-8-sig` format-aware parsing for JSON (`json.loads`), YAML (`yaml.safe_load`), TOML (`tomllib.loads`), INI/CFG/CONF (`configparser.ConfigParser` with sectionless fallback and `inline_comment_prefixes=("#", ";")`), and text/script/env files with quote-aware inline `#` stripping.
+   - Detects split multiline JSON/YAML/TOML/INI credentials, YAML block scalars, YAML anchors, nested mappings/sequences, and BOM-prefixed files; accepts benign inline comments (`WQB_REGION: KR # BINANCE_API_KEY=example`); fails closed with `PolicyViolationError` on malformed syntax, non-UTF-8/UTF-16 files, unreadable files, non-regular files, and unreadable/missing `scan_dir`.
+4. **MAJOR 1 Resolved (`tests/unit/test_zone_isolation.py`)**:
+   - `test_assert_zone_boundary_blocks_symlink_escape` skips only on `OSError` with `winerror == 1314` or `errno.EPERM` (verified `NotImplementedError` and `OSError(EIO)` propagate).
+   - Zero `Path.resolve()` calls against host `C:/QuantResearchOS/` or `G:/` paths.
+5. **Baseline Invariants Verified**:
+   - Canonical imports (`core.contracts.ZoneId`, `core.exceptions.ZoneAccessDeniedError`, `core.exceptions.PolicyViolationError`).
+   - `policies/zones.yaml` matches `T0_05` §4.1 schema and defaults.
+   - `scripts/bootstrap_zones_windows.ps1` enforces Administrator check (`exit 1`), container checks (`-PathType Container`), required Zone B `sealed_vault`, recursive `/reset /T /C /Q`, `/inheritance:r`, exclusive allowlist grants, optional `-ApplyDeny`, post-bootstrap `verify_zone_acl.ps1 -Recurse`, zero PowerShell AST parse errors, and no `<<`, `&&`, or `||`.
 
-I ran the verifier with process-local command fixtures for four existing directories and `-Recurse`. In the passing control each root had SYSTEM and Administrators full control and the machine-qualified local user Modify, all with OI and CI. Replacing only the A user with `OTHERDOMAIN\quant_dev:(OI)(CI)(M)` produced the first result below. Appending that ACE alongside the local user produced the second.
-
-```text
-foreignOnly exit=0 Zone ACL verification passed.
-foreignExtra exit=0 Zone ACL verification passed.
-```
-
-The parser also treats any token list containing DENY or N as a deny and joins sorted tokens with commas before comparing rights (lines 37–46, 101–120). Appending `Everyone:(DENY)(junk)` or replacing the owner flags with one malformed group `(CI,M,OI)` passed. An explicit Everyone deny of Full Control also passed despite covering the required users. With recursion, lines 114 and 151–155 skip rights and completeness checks on child directories and enumerate directories only. A cache with only SYSTEM or with Full Control for the zone user passed. A fixture exposing a ledger with Everyone Modify to file enumeration was never queried.
-
-```text
-malformed exit=0 Zone ACL verification passed.
-malformed2 exit=0 Zone ACL verification passed.
-denyEveryone exit=0 Zone ACL verification passed.
-childFull exit=0 Zone ACL verification passed.
-childOnlySys exit=0 Zone ACL verification passed.
-fileAllow exit=0 Zone ACL verification passed.
-```
-
-Compare exact identities against the local account and well-known SIDs. Reject unrecognized ACE syntax and denies that defeat the required grants. Check files and directories with rights appropriate for each, allowing expected inheritance on descendants. Add same-name foreign account, malformed ACE and protected descendant fixtures.
-
-### BLOCKER 4 — Remapped vault and other configured paths can authorize an external directory
-
-`core/zones.py:138-186,225-245,255-273` applies the external B vault exception when validating the remapped result. It also checks the three roots against each other without checking their resolved locations under the override. At access time every configured child is an independent grant.
-
-I used Windows directory junctions entirely inside a temporary directory. Using the test helper's normal temporary policy, I created sibling directories `override` and `outside`, then used `_winapi.CreateJunction` to point `override/zone_b/sealed_vault` at `outside`. I confirmed the junction resolved to that sibling, loaded the policy with `override_root=override` and called `assert_zone_boundary(ZONE_B, outside / "probe", zmap)`. Both calls returned normally. Each case below used a separate junction. The ordinary A cache before loading was the negative control.
-
-```text
-zone_b\sealed_vault junction= True resolved outside= True
-  loaded, outside ALLOWED
-zone_a\cache junction= True resolved outside= True
-  pre-load: rejected
-zone_a junction= True resolved outside= True
-  loaded, outside ALLOWED
-post-load cache outside ALLOWED
-```
-
-For the last case I loaded a clean map first, then created the A cache junction and checked A against the outside path. No concurrent change was necessary. Require every resolved override root to stay under the resolved override directory and every remapped child to stay in its own root. Bind access to validated roots and the original non-override B vault only. Reject redirected grants at use time. Include junction tests that run without symlink privileges.
-
-### BLOCKER 5 — Valid multiline credentials pass the file scan
-
-`core/zones.py:296-326` reads UTF-8 with BOM support, then matches each physical line independently. A legal line break between key and value leaves the match with an empty value. Both examples below parsed as mappings with a nonempty value using `json.loads` and `yaml.safe_load` respectively. Each was the sole file in a temporary scan directory, written with `encoding="utf-8-sig"`. Both calls to `assert_no_order_keys({}, scan_dir)` returned normally.
-
-```json
-{"BINANCE_API_KEY":
- "fixture"}
-```
-
-```yaml
-BINANCE_API_KEY:
-  fixture
-```
-
-The reverse also occurs. The benign YAML line `WQB_REGION: KR # BINANCE_API_KEY=example` raised `PolicyViolationError`. The scanner ignores full-line comments but matches assignments inside inline comments.
-
-```text
-.env rejected
-a.yaml rejected
-a.toml rejected
-a.ps1 rejected
-a.ini rejected
-flat.json rejected
-split.json accepted
-split.yaml accepted
-inline.yaml rejected
-comment.env accepted
-meta.yaml accepted
-```
-
-Scan structured formats with format-aware parsing, including nested mappings and sequences. Preserve detection of simple assignments in scripts and environment files. Test both multiline values and inline comments, and define how unreadable or malformed inputs fail closed.
-
-### MAJOR 1 — A non-privilege symlink failure still skips the test
-
-`tests/unit/test_zone_isolation.py:260-267` now propagates unexpected OS errors but separately skips `NotImplementedError`. The requested skip condition is limited to Windows error 1314 or EPERM. A focused run traced the real exception and then varied only `Path.symlink_to` in process. The real skip is justified on this machine.
-
-```text
-observed actual 1314 22
-actual SKIP
-observed EPERM None 1
-EPERM SKIP
-observed EIO None 5
-EIO raised
-NotImplementedError SKIP
-```
-
-Remove the extra skip. The production-path lookup part of this finding is resolved. An instrumented full rerun that raised on any `Path.resolve` under the configured C: base or on G: recorded zero attempts.
+### Minor / Informational Notes (Non-Blocking)
+- Under `-Recurse`, `scripts/verify_zone_acl.ps1` requires `(OI)(CI)` propagation flags on zone roots (`-Root`) but does not require `(OI)(CI)` on child directories; this cannot grant unauthorized access because all three required principals, exact rights, and zero extra allow principals are still verified on every child directory and file.
 
 ## Verification Summary
 
-Windows PowerShell 5.1.26100.10248 with `PYTHONUTF8=1`, `POLARS_MAX_THREADS=4` and `OMP_NUM_THREADS=2`. Before editing, `git status --short --branch` showed only `## PJH/t0-05-zones` and HEAD matched the assigned commit. Baseline `git diff --check main...HEAD` exited 0 with no diagnostics. `git diff --name-status main...HEAD` returned the five owned paths and the previous review.
+### 1. Git Baseline & Scope Boundary
+- Clean worktree before editing `reviews/` at `HEAD = cd84384b6fb9ece4afe2598665226b4e27cb96b7` (`main = 7e07c5d0d08f9e5dae45f1511a6c51fa937fd129`).
+- `git diff --check main...HEAD`: exited `0` (no diagnostics).
+- `git diff --name-status main...HEAD`: only the 5 `owned_paths` plus prior `reviews/T0_05_review.md`:
+  ```text
+  A	core/zones.py
+  A	policies/zones.yaml
+  A	reviews/T0_05_review.md
+  A	scripts/bootstrap_zones_windows.ps1
+  A	scripts/verify_zone_acl.ps1
+  A	tests/unit/test_zone_isolation.py
+  ```
 
-```text
-A	core/zones.py
-A	policies/zones.yaml
-A	reviews/T0_05_review.md
-A	scripts/bootstrap_zones_windows.ps1
-A	scripts/verify_zone_acl.ps1
-A	tests/unit/test_zone_isolation.py
-```
+### 2. Required Verification Commands (PowerShell 5.1, `PYTHONUTF8=1`)
+- `uv run pytest tests/unit/test_zone_isolation.py -q` (exit `0`):
+  ```text
+  ..............s......................................................... [ 72%]
+  ............................                                             [100%]
+  99 passed, 1 skipped in 92.75s (0:01:32)
+  ```
+  (The single skip is `test_assert_zone_boundary_blocks_symlink_escape` on non-elevated Windows `winerror=1314`; all Windows Directory Junction tests ran and passed.)
+- `uv run mypy --strict core/zones.py tests/unit/test_zone_isolation.py` (exit `0`):
+  ```text
+  Success: no issues found in 2 source files
+  ```
+- `uv run python tools/dev_gate.py --task T0_05` (exit `0`):
+  ```text
+  [ OK ] 1. validate_dag
+  [ OK ] 2. owned_paths boundary
+  [ OK ] 3a. ruff check
+  [ OK ] 3b. ruff format --check
+  [ OK ] 4. mypy
+  [ OK ] 5. forbidden path/import AST audit
+  [ OK ] 6. external repos clean
+  [ OK ] 7. acceptance / invariant tests
+  GATE PASSED
+  ```
 
-`uv run pytest tests/unit/test_zone_isolation.py -q` exited 0.
-
-```text
-..............s...............................................           [100%]
-61 passed, 1 skipped in 27.42s
-```
-
-`uv run python tools/dev_gate.py --task T0_05` exited 0.
-
-```text
-[ OK ] 1. validate_dag
-[ OK ] 2. owned_paths boundary
-[ OK ] 3a. ruff check
-[ OK ] 3b. ruff format --check
-[ OK ] 4. mypy
-[ OK ] 5. forbidden path/import AST audit
-[ OK ] 6. external repos clean
-[ OK ] 7. acceptance / invariant tests
-GATE PASSED
-```
-
-The additional instrumented pytest run exited 0.
-
-```text
-SKIPPED [1] tests\unit\test_zone_isolation.py:266: symlink creation requires a privilege this account lacks
-61 passed, 1 skipped in 52.18s
-production resolve attempts 0
-```
-
-### Prior findings and positive controls
-
-- **BLOCKER 1 resolved in the rerun fixture.** `scripts/bootstrap_zones_windows.ps1:99-104,130-132` resets recursively, removes inheritance, writes the three grants and invokes recursive verification. I repeated the A action twice with stale Everyone and Users grants on the protected root, child and grandchild. The fixture reported the following final state. No native ACL changes, account operations or production bootstrap were performed.
-- **BLOCKER 3 resolved.** Both scripts require containers. The bootstrap tests rejected a missing vault drive, a vault file and a zone file, and created the missing vault directory on an available fixture drive. The verifier failed a missing vault and a file in place of C.
-- **BLOCKER 2 partially resolved.** The original unparseable output, broad and cross-zone allows, inherited root and missing principal cases failed as expected. Explicit cross-zone deny forms passed.
-- **BLOCKER 4 partially resolved.** With and without override, the temporary policy denied 22 of 22 other-actor checks each and allowed all own paths. Both modes rejected parent traversal, a sibling cache, an outside ledger and an external A vault.
-- **BLOCKER 5 partially resolved.** All six single-line BOM fixtures above were detected. Full-line comments and ordinary WQ metadata passed.
-
-```text
-two runs + recursive verify exit 0
-ACE|C:\FxZones\zone_a|NT AUTHORITY\SYSTEM:(OI)(CI)(F)
-ACE|C:\FxZones\zone_a|BUILTIN\Administrators:(OI)(CI)(F)
-ACE|C:\FxZones\zone_a|HOST\quant_dev:(OI)(CI)(M)
-stray explicit ACEs 0
-```
-
-Independent verifier control exit codes with process-local `Test-Path`, `Get-ChildItem` and `icacls` fixtures follow.
-
-```text
-baseline exit=0
-unparsed exit=1
-everyone exit=1
-evalOnC exit=1
-inherited exit=1
-missingSys exit=1
-missingAdmin exit=1
-missingOwner exit=1
-deny exit=0
-denyN exit=0
-missingVault exit=1
-fileC exit=1
-childExtra exit=1
-```
+### 3. Independent Adversarial Probes
+- **Python probes (`core/zones.py` & `tests/unit/test_zone_isolation.py`)**: 13/13 passed:
+  - `preload_vault_junction`, `preload_root_junction`, `postload_vault_junction` (both outside and junction paths) rejected.
+  - `yaml_block`, `yaml_anchor`, `yaml_multidoc`, `missing_scan_dir`, `utf16_fail_closed`, `scan_dir_junction_caught` rejected with `PolicyViolationError`; `inline_yaml_benign` accepted.
+  - `NotImplementedError` and `OSError(EIO)` propagated by `test_assert_zone_boundary_blocks_symlink_escape`.
+- **PowerShell ACL verifier probes (`scripts/verify_zone_acl.ps1`, host UI culture `en-US`)**:
+  - Rejected (`exit=1`): `denySystem`, `denyAdmin`, `denyAuthUsers`, `dupFlag`, `fileWithOI`, `denyNWithDenyFlag`, `unqualifiedOwner`.
+  - Passed (`exit=0`): `emptyRecurse`, `denyOtherOnFile`.
