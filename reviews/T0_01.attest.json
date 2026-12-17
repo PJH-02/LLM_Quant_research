@@ -1,0 +1,13 @@
+{
+  "blocker_count": 0,
+  "created_at_utc": "2026-12-17T16:29:56Z",
+  "diff_sha256": "7b883436baa7bef4f86913faffccf27755416784720daeac34ddc4c13ee0e79d",
+  "git_head_sha": "f1eac7436b4f302cb6d0cb385113f2c091b00cbb",
+  "implementer_family": "openai",
+  "review_sha256": "fd525770b040b6d39b93aa0b3656f8035d6f028063ce7fba8b99ecd377a92442",
+  "reviewer_agent": "antigravity",
+  "reviewer_family": "google",
+  "reviewer_model": "gemini-4-neon",
+  "task_id": "T0_01",
+  "verdict": "PASS"
+}
