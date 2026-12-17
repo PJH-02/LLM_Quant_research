@@ -1,0 +1,23 @@
+schema_version: "1.0"
+model_mode: "subscription_cli_only"   # 월간 USD API 비용 추적 없음
+warn_threshold_pct: 80.0
+hard_stop_threshold_pct: 95.0
+compute:
+  host_ram_gb: 15.7
+  max_concurrent_workers: 2
+  max_docker_memory_mb: 3072
+  polars_max_threads: 4
+  omp_num_threads: 2
+  default_campaign_cpu_sec: 14400
+  default_campaign_wall_sec: 28800
+subscription_cli:
+  agy:   { daily_call_limit: 200, daily_session_wall_sec: 14400, default_cooldown_sec: 3600 }
+  claude: { daily_call_limit: 200, daily_session_wall_sec: 14400, default_cooldown_sec: 3600 }
+  codex: { daily_call_limit: 200, daily_session_wall_sec: 14400, default_cooldown_sec: 3600 }
+search:
+  default_campaign_eda_cells: 5000
+  default_campaign_hypotheses: 60
+evidence:
+  default_cohort_queries: 20
+wq_sim:
+  daily_sim_slots: 400
