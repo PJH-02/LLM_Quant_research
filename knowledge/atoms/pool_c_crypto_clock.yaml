@@ -1,0 +1,63 @@
+schema_version: "1.0"
+pool: "C"
+atoms:
+  - atom_id: C-FUNDING-8H-001
+    pool: "C"
+    name: binance_perp_funding_settlement_clock
+    mechanism_family: funding_carry_dislocation
+    claim_type: documented_fact
+    source_locator: "Binance USDT-M Futures documentation, Funding Rate (exchange official documentation; verify against the live page before use)"
+    source_family: binance_futures_docs
+    evidence_scope: {market: binance_usdm_perpetual, sample_period: "rule_in_force", identification: exchange_rule}
+    transfer_status: untested
+    contradictory_evidence: ["Funding interval can differ per symbol; check the symbol's funding info before assuming 8h."]
+    is_public_literature: false
+    body_text: "Binance perpetual funding settles every 8 hours at 00:00, 08:00 and 16:00 UTC by default. Positions held at the settlement timestamp pay or receive funding. Funding settlement clock is a session clock boundary for time-cut and carry dislocation hypotheses."
+  - atom_id: C-DELIST-002
+    pool: "C"
+    name: binance_futures_delisting_and_settlement
+    mechanism_family: forced_flow_reversal
+    claim_type: documented_fact
+    source_locator: "Binance Futures delisting announcements and contract rules (exchange official documentation; verify against the live page before use)"
+    source_family: binance_futures_docs
+    evidence_scope: {market: binance_usdm_perpetual, sample_period: "rule_in_force", identification: exchange_rule}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Delisting of a perpetual contract settles open positions at a settlement price on a pre-announced date, producing forced position closure and forced liquidation style flow. Delisted symbols create survivorship bias if omitted from histories."
+  - atom_id: C-MAINT-MARGIN-003
+    pool: "C"
+    name: binance_maintenance_margin_tiers
+    mechanism_family: forced_flow_reversal
+    claim_type: documented_fact
+    source_locator: "Binance Futures leverage and margin tier tables (exchange official documentation; verify against the live page before use)"
+    source_family: binance_futures_docs
+    evidence_scope: {market: binance_usdm_perpetual, sample_period: "rule_in_force", identification: exchange_rule}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Maintenance margin rate rises with position notional tier. When margin falls below the maintenance requirement, the position is subject to forced liquidation, a price-insensitive forced flow; tier tables are per symbol and change over time."
+  - atom_id: C-TICK-SIZE-004
+    pool: "C"
+    name: binance_tick_size_price_filter
+    mechanism_family: structural_tick_regime
+    claim_type: documented_fact
+    source_locator: "Binance Futures exchangeInfo symbol filters, PRICE_FILTER tickSize (exchange official documentation; verify against the live endpoint before use)"
+    source_family: binance_futures_docs
+    evidence_scope: {market: binance_usdm_perpetual, sample_period: "rule_in_force", identification: exchange_rule}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "Each symbol has a minimum price increment tick size (호가 단위) that can be wide in relative terms for low-priced assets; relative tick size in bp defines microstructure competition density and slippage in tick units."
+  - atom_id: C-KRX-TICK-005
+    pool: "C"
+    name: krx_tick_size_table
+    mechanism_family: structural_tick_regime
+    claim_type: documented_fact
+    source_locator: "KRX trading rules, equity price-band tick size table (exchange official documentation; verify against the official table before use)"
+    source_family: krx_rules
+    evidence_scope: {market: krx_equities, sample_period: "rule_in_force", identification: exchange_rule}
+    transfer_status: untested
+    contradictory_evidence: []
+    is_public_literature: false
+    body_text: "KRX 호가 단위 changes by price band; the tick size in bp jumps at band boundaries, changing competition density and prediction difficulty. Use the official 호가 단위 table as a Factsheet."

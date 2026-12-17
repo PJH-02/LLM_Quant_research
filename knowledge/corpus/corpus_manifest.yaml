@@ -1,0 +1,27 @@
+schema_version: "1.0"
+description: "Corpus registry (D-09). Files sharing a source_family are one evidence family and must not be double counted."
+practitioner_corpora:
+  - corpus_id: legacy_tips_alpha_tips
+    path: "crypto_research/docs/legacy_tips/다양한 알파 팁.md"
+    source_family: alpha_tips_note
+    kind: practitioner_note
+  - corpus_id: legacy_tips_imjincheol_mm
+    path: "crypto_research/docs/legacy_tips/임진철 선배님(한화투자증권 MM).pdf"
+    source_family: imjincheol_session_2026_11_23
+    kind: interview_note
+  - corpus_id: legacy_tips_quantsunman
+    path: "crypto_research/docs/legacy_tips/퀀트선만(임진철_선배님).pdf"
+    source_family: imjincheol_session_2026_11_23
+    kind: interview_transcript
+  - corpus_id: legacy_tips_quantteam_qa
+    path: "crypto_research/docs/legacy_tips/퀀트팀선만 Q&A 답변 정리.pdf"
+    source_family: imjincheol_session_2026_11_23
+    kind: interview_qa
+academic_papers:
+  - {paper_id: haddad_moreira_muir_2021, citation: "Haddad, Moreira & Muir (2021)", source_family: haddad_moreira_muir_2021}
+  - {paper_id: nagel_2012, citation: "Nagel (2012), Evaporating Liquidity", source_family: nagel_2012}
+  - {paper_id: moreira_muir_2017, citation: "Moreira & Muir (2017), Volatility-Managed Portfolios", source_family: moreira_muir_2017}
+  - {paper_id: koijen_et_al_2018, citation: "Koijen, Moskowitz, Pedersen & Vrugt (2018), Carry", source_family: koijen_et_al_2018}
+  - {paper_id: cheng_madhavan_2009, citation: "Cheng & Madhavan (2009), Leveraged and Inverse ETFs", source_family: cheng_madhavan_2009}
+  - {paper_id: asness_moskowitz_pedersen_2013, citation: "Asness, Moskowitz & Pedersen (2013), Value and Momentum Everywhere", source_family: asness_moskowitz_pedersen_2013}
+  - {paper_id: lou_polk_skouras_2019, citation: "Lou, Polk & Skouras (2019), A tug of war", source_family: lou_polk_skouras_2019}

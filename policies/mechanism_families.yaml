@@ -1,0 +1,40 @@
+schema_version: "1.0"
+description: "Mechanism family controlled vocabulary (T1B_02). New families enter only through the proposed_new approval workflow."
+families:
+  - id: forced_flow_reversal
+    description: "Price-insensitive forced flow (liquidations, index/ETF rebalancing, hedging) followed by reversal."
+    status: approved
+  - id: funding_carry_dislocation
+    description: "Perp funding / basis / carry dislocations around settlement times."
+    status: approved
+  - id: cross_asset_lead_lag
+    description: "Information or flow transmitted with delay between linked assets or markets."
+    status: approved
+  - id: liquidity_absorption
+    description: "Liquidity provision compensation when intermediaries absorb or fail to absorb order flow."
+    status: approved
+  - id: session_clock_transition
+    description: "Effects tied to session open/close, auction, or settlement clock boundaries."
+    status: approved
+  - id: volatility_regime_shift
+    description: "Behavior changes across volatility regimes; volatility-managed exposure."
+    status: approved
+  - id: correlation_breakdown
+    description: "Breakdown of established cross-asset correlations."
+    status: approved
+  - id: cross_sectional_momentum_reversal
+    description: "Cross-sectional momentum and short-horizon reversal premia."
+    status: approved
+  - id: missing_response_lag
+    description: "Expected market response to an event that is absent or delayed."
+    status: approved
+  - id: structural_tick_regime
+    description: "Tick-size / price-grid regimes that change competition density and predictability."
+    status: approved
+proposed_new:
+  workflow:
+    states: [proposed, approved, rejected]
+    rule: "A proposed family is usable in atoms only after status == approved with a non-blank approved_by."
+  required_fields: [status, proposer, evidence_ref, approved_by, created_at_utc]
+  status_enum: [proposed, approved, rejected]
+  entries: []
