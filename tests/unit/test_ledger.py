@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -635,7 +635,7 @@ def test_wq_manual_submit_rejects_automated_records(ledger: AppendOnlyLedger) ->
 
 
 def test_wq_checks_never_record_unofficial_submittable(ledger: AppendOnlyLedger) -> None:
-    official = {
+    official: dict[str, Any] = {
         "alpha_id": "alpha-1",
         "account": "consultant-1",
         "account_role": "research_consultant",
@@ -646,38 +646,183 @@ def test_wq_checks_never_record_unofficial_submittable(ledger: AppendOnlyLedger)
         "checked_at_utc": TS,
     }
     ledger.insert_record("wq_checks", official)
-    rejected = [
+    ledger.insert_record("wq_checks", {**official, "status": "SUBMISSION_CHECKED"})
+    without_role = {k: v for k, v in official.items() if k != "account_role"}
+    rejected: list[dict[str, Any]] = [
         {"checks_json": {"LOW_SHARPE": "PASS", "SELF_CORRELATION": "PENDING"}},
         {"checks_json": {"LOW_SHARPE": "PASS", "SELF_CORRELATION": "ERROR"}},
         {"checks_json": {"LOW_SHARPE": "PASS"}},
+        {"checks_json": {"LOW_SHARPE": "PASS", "SELF_CORRELATION": None}},
+        {"checks_json": {"LOW_SHARPE": "PASS", "SELF_CORRELATION": "PASS", " ": "PASS"}},
         {"required_checks_json": []},
+        {"required_checks_json": [None]},
+        {"required_checks_json": ["LOW_SHARPE", " "]},
+        {"required_checks_json": ["LOW_SHARPE", "\t"]},
         {"source": "FALLBACK"},
         {"account_role": "pool"},
+        {"account_role": None},
+        {"account_role": None, "status": "SUBMISSION_CHECKED"},
+        {"required_checks_json": [], "status": "SUBMISSION_CHECKED"},
     ]
     for override in rejected:
-        with pytest.raises(sqlite3.IntegrityError):
+        with pytest.raises(ValueError):
             ledger.insert_record("wq_checks", {**official, **override})
+    for status in ("SUBMITTABLE", "SUBMISSION_CHECKED"):
+        with pytest.raises(ValueError):
+            ledger.insert_record("wq_checks", {**without_role, "status": status})
+    assert _count(ledger.db_path, "wq_checks") == 2
+
+
+def _raw_wq_check(conn: sqlite3.Connection, **overrides: Any) -> None:
+    row: dict[str, Any] = {
+        "alpha_id": "alpha-raw",
+        "account": "consultant-1",
+        "account_role": "research_consultant",
+        "source": "OFFICIAL",
+        "status": "SUBMITTABLE",
+        "checks_json": '{"A":"PASS"}',
+        "required_checks_json": '["A"]',
+        "checked_at_utc": TS,
+        "created_at_utc": TS,
+    }
+    row.update(overrides)
+    columns = ", ".join(row)
+    marks = ", ".join("?" for _ in row)
+    conn.execute(f"INSERT INTO wq_checks ({columns}) VALUES ({marks})", list(row.values()))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"account_role": None},
+        {"account_role": None, "status": "SUBMISSION_CHECKED"},
+        {"account_role": "pool", "status": "SUBMISSION_CHECKED"},
+        {"source": "FALLBACK"},
+        {"required_checks_json": "[null]"},
+        {"required_checks_json": '[" "]'},
+        {"required_checks_json": '["\\t"]'},  # JSON-escaped tab
+        {"required_checks_json": "[1]"},
+        {"required_checks_json": "[]"},
+        {"required_checks_json": "[]", "status": "SUBMISSION_CHECKED"},
+        {"checks_json": '{"A":"PASS"," ":"PASS"}'},
+        {"checks_json": '{"A":null}'},
+        {"checks_json": '{"A":"MAYBE"}'},
+        {"checks_json": '{"A":"PENDING"}'},
+        {"checks_json": '{"A":"PASS"}', "required_checks_json": '["A","B"]'},
+        {"checks_json": "{}"},
+    ],
+)
+def test_wq_checks_schema_rejects_direct_sql_bypass(
+    ledger: AppendOnlyLedger, overrides: dict[str, Any]
+) -> None:
+    conn = _raw(ledger.db_path)
+    try:
+        _raw_wq_check(conn)  # positive control: an all-PASS official row is accepted
+        with pytest.raises(sqlite3.IntegrityError):
+            _raw_wq_check(conn, **overrides)
+    finally:
+        conn.close()
     assert _count(ledger.db_path, "wq_checks") == 1
 
 
 # --------------------------------------------------------------------------- domain rules
 def test_verdict_rules_enforced_in_schema(ledger: AppendOnlyLedger) -> None:
     base = {"execution_status": "VALID", "evidence_status": "INCONCLUSIVE", "decision": "REJECT"}
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(ValueError):
         ledger.insert_record("verdicts", {**base, "verdict_id": "v-1"})
     ledger.insert_record(
         "verdicts",
         {**base, "verdict_id": "v-2", "failure_tags_json": ["ECONOMIC_THRESHOLD_NOT_MET"]},
     )
     refuted = {"execution_status": "VALID", "evidence_status": "REFUTED_IN_SCOPE"}
-    with pytest.raises(sqlite3.IntegrityError):
+    with pytest.raises(ValueError):
         ledger.insert_record("verdicts", {**refuted, "verdict_id": "v-3"})
     ledger.insert_record("verdicts", {**refuted, "verdict_id": "v-4", "refutation_ci_upper": -0.1})
+    ledger.insert_record("verdicts", {**refuted, "verdict_id": "v-5", "refutation_ci_upper": 0})
+    ledger.insert_record(
+        "verdicts", {**refuted, "verdict_id": "v-6", "refutation_evidence_ref": "report#7"}
+    )
     with pytest.raises(sqlite3.IntegrityError):
         ledger.insert_record(
             "trials", {"trial_id": "t", "N_raw": 1, "N_unique": 2, "N_hypothesis": 1}
         )
-    assert [r["verdict_id"] for r in ledger.query_events(table="verdicts")] == ["v-2", "v-4"]
+    assert [r["verdict_id"] for r in ledger.query_events(table="verdicts")] == [
+        "v-2",
+        "v-4",
+        "v-5",
+        "v-6",
+    ]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {
+            "evidence_status": "INCONCLUSIVE",
+            "decision": "REJECT",
+            "failure_tags_json": [{"INSUFFICIENT_EVIDENCE": False}],
+        },
+        {
+            "evidence_status": "INCONCLUSIVE",
+            "decision": "REJECT",
+            "failure_tags_json": ["NOT_INSUFFICIENT_EVIDENCE"],
+        },
+        {
+            "evidence_status": "INCONCLUSIVE",
+            "decision": "REJECT",
+            "failure_tags_json": [["INSUFFICIENT_EVIDENCE"]],
+        },
+        {"evidence_status": "REFUTED_IN_SCOPE", "refutation_ci_upper": "unknown"},
+        {"evidence_status": "REFUTED_IN_SCOPE", "refutation_ci_upper": False},
+        {"evidence_status": "REFUTED_IN_SCOPE", "refutation_ci_upper": float("inf")},
+        {"evidence_status": "REFUTED_IN_SCOPE", "refutation_evidence_ref": "\t"},
+        {"evidence_status": "REFUTED_IN_SCOPE", "refutation_evidence_ref": "\u3000 \n"},
+    ],
+)
+def test_verdict_malformed_evidence_rejected(
+    ledger: AppendOnlyLedger, overrides: dict[str, Any]
+) -> None:
+    with pytest.raises(ValueError):
+        ledger.insert_record(
+            "verdicts", {"verdict_id": "v-bad", "execution_status": "VALID", **overrides}
+        )
+    assert _count(ledger.db_path, "verdicts") == 0
+
+
+@pytest.mark.parametrize(
+    ("evidence_status", "decision", "tags", "ci_upper", "evidence_ref"),
+    [
+        ("INCONCLUSIVE", "REJECT", '[{"INSUFFICIENT_EVIDENCE":false}]', None, None),
+        ("INCONCLUSIVE", "REJECT", '["NOT_INSUFFICIENT_EVIDENCE"]', None, None),
+        ("INCONCLUSIVE", "REJECT", '"INSUFFICIENT_EVIDENCE"', None, None),
+        ("INCONCLUSIVE", "REJECT", "[null]", None, None),
+        ("REFUTED_IN_SCOPE", None, "[]", "unknown", None),
+        ("REFUTED_IN_SCOPE", None, "[]", 9e999, None),
+        ("REFUTED_IN_SCOPE", None, "[]", None, "\t"),
+        ("REFUTED_IN_SCOPE", None, "[]", None, "\u3000\u00a0"),
+        ("REFUTED_IN_SCOPE", None, "[]", None, None),
+    ],
+)
+def test_verdict_schema_rejects_direct_sql_bypass(
+    ledger: AppendOnlyLedger,
+    evidence_status: str,
+    decision: str | None,
+    tags: str,
+    ci_upper: object,
+    evidence_ref: str | None,
+) -> None:
+    conn = _raw(ledger.db_path)
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO verdicts (verdict_id, execution_status, evidence_status, decision, "
+                "failure_tags_json, refutation_ci_upper, refutation_evidence_ref, created_at_utc) "
+                "VALUES ('v-raw', 'VALID', ?, ?, ?, ?, ?, ?)",
+                (evidence_status, decision, tags, ci_upper, evidence_ref, TS),
+            )
+    finally:
+        conn.close()
+    assert _count(ledger.db_path, "verdicts") == 0
 
 
 def test_get_card_refinement_count_counts_root_within_campaign(ledger: AppendOnlyLedger) -> None:
@@ -782,3 +927,221 @@ def test_process_stats_view_aggregates_by_process_arm(ledger: AppendOnlyLedger) 
         ]
         == 1
     )
+
+
+# --------------------------------------------------------------------------- review 1 regressions
+def test_events_hidden_rowid_cannot_replace_existing_event(ledger: AppendOnlyLedger) -> None:
+    ledger.append_event(_event(1))
+    conn = _raw(ledger.db_path)  # fresh connection, default recursive_triggers=0
+    try:
+        assert conn.execute("PRAGMA recursive_triggers").fetchone()[0] == 0
+        with pytest.raises(sqlite3.DatabaseError):
+            conn.execute(
+                "INSERT OR REPLACE INTO events (rowid, event_id, seq_id, idempotency_key, zone, "
+                "event_type, event_timestamp_utc, actor, node_id, campaign_id, silo, spec_hash, "
+                "policy_version, visibility, attempt, schema_version, payload_json, event_json, "
+                "created_at_utc) "
+                "SELECT rowid, 'evt-2', 2, 'idem-2', zone, event_type, event_timestamp_utc, "
+                "actor, node_id, campaign_id, silo, spec_hash, policy_version, visibility, "
+                "attempt, schema_version, payload_json, event_json, created_at_utc FROM events"
+            )
+        rows = conn.execute("SELECT event_id, seq_id, idempotency_key FROM events").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("evt-1", 1, "idem-1")]
+
+
+def _unique_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    columns: set[str] = set()
+    for index in conn.execute('SELECT name, "unique" FROM pragma_index_list(?)', (table,)):
+        if index[1]:
+            columns.update(
+                r[0] for r in conn.execute("SELECT name FROM pragma_index_info(?)", (index[0],))
+            )
+    return columns
+
+
+@pytest.mark.parametrize(
+    "table",
+    sorted(
+        APPEND_ONLY_TABLES | {"cards", "schema_migrations", "ledger_identity", "record_idempotency"}
+    ),
+)
+@pytest.mark.parametrize("alias", ["rowid", "_rowid_", "oid"])
+def test_rowid_alias_replace_with_fresh_keys_is_rejected(
+    populated: AppendOnlyLedger, table: str, alias: str
+) -> None:
+    populated.insert_record(
+        "cards",
+        {
+            "card_id": "c",
+            "version": 1,
+            "root_id": "r",
+            "campaign_id": "p",
+            "lifecycle_state": "PROPOSED",
+            "spec_hash": "s",
+        },
+        idempotency_key="card-1",
+    )
+    conn = _raw(populated.db_path)
+    try:
+        info = [
+            (r[1], str(r[2]).upper(), r[5]) for r in conn.execute(f'PRAGMA table_info("{table}")')
+        ]
+        pk = [name for name, _, flag in info if flag]
+        types = {name: kind for name, kind, _ in info}
+        rowid_alias = pk[0] if len(pk) == 1 and types[pk[0]] == "INTEGER" else None
+        unique = _unique_columns(conn, table)
+        before = conn.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall()
+        source = dict(zip([name for name, _, _ in info], before[0], strict=True))
+        columns = [name for name, _, _ in info if name != rowid_alias]
+        values: list[Any] = []
+        for name in columns:
+            value = source[name]
+            if name in unique and isinstance(value, str):
+                value = f"{value}-fresh"
+            elif name in unique and isinstance(value, int):
+                value = value + 1000
+            values.append(value)
+        statement = (
+            f'INSERT OR REPLACE INTO "{table}" ({alias}, {", ".join(columns)}) '
+            f"VALUES (?, {', '.join('?' for _ in columns)})"
+        )
+        expected = APPEND_ONLY_MESSAGE if rowid_alias else "no column named"
+        with pytest.raises(sqlite3.DatabaseError, match=expected):
+            conn.execute(statement, [1, *values])
+        after = conn.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall()
+    finally:
+        conn.close()
+    assert after == before
+    assert table == "events" or rowid_alias is not None  # only events lacks a rowid alias
+
+
+def test_cards_rowid_update_or_replace_rejected(ledger: AppendOnlyLedger) -> None:
+    card = {
+        "card_id": "c",
+        "root_id": "r",
+        "campaign_id": "p",
+        "lifecycle_state": "PROPOSED",
+        "spec_hash": "s",
+    }
+    assert ledger.insert_record("cards", {**card, "version": 1}, idempotency_key="1") == 1
+    assert ledger.insert_record("cards", {**card, "version": 2}, idempotency_key="2") == 2
+    assert ledger.get_card_refinement_count("r", "p") == 1
+    conn = _raw(ledger.db_path)
+    try:
+        for statement in (
+            "UPDATE OR REPLACE cards SET rowid=2 WHERE seq_id=1",
+            "UPDATE OR REPLACE cards SET _rowid_=2 WHERE seq_id=1",
+            "UPDATE OR REPLACE cards SET oid=2 WHERE seq_id=1",
+            "UPDATE OR REPLACE cards SET version=2 WHERE seq_id=1",
+            "UPDATE cards SET campaign_id=NULL WHERE seq_id=2",
+            "UPDATE cards SET spec_hash='other' WHERE seq_id=2",
+            (
+                "INSERT OR REPLACE INTO cards (rowid, card_id, version, root_id, "
+                "lifecycle_state, spec_hash, created_at_utc) "
+                "VALUES (1, 'z', 9, 'r', 'PROPOSED', 's', 'now')"
+            ),
+        ):
+            with pytest.raises(sqlite3.DatabaseError, match=APPEND_ONLY_MESSAGE):
+                conn.execute(statement)
+        conn.execute("UPDATE OR REPLACE cards SET lifecycle_state='TRIAGED' WHERE seq_id=1")
+        rows = conn.execute("SELECT seq_id, version, lifecycle_state FROM cards").fetchall()
+    finally:
+        conn.close()
+    assert rows == [(1, 1, "TRIAGED"), (2, 2, "PROPOSED")]
+    assert ledger.get_card_refinement_count("r", "p") == 1
+    assert ledger.insert_record("cards", {**card, "version": 2}, idempotency_key="2") == 2
+    assert ledger.query_events(table="cards", filters={"seq_id": 2})[0]["version"] == 2
+
+
+def test_swapped_database_file_is_detected_on_every_operation(tmp_path: Path) -> None:
+    a = AppendOnlyLedger(tmp_path / "local.sqlite", ZoneId.ZONE_A)
+    a.initialize()
+    b = AppendOnlyLedger(tmp_path / "other.sqlite", ZoneId.ZONE_B)
+    b.initialize()
+    b.append_event(_event(5))
+    b.db_path.replace(a.db_path)
+    snapshot = a.db_path.read_bytes()
+    operations: list[Callable[[], object]] = [
+        lambda: a.query_events(),
+        lambda: a.query_events(table="process_stats_view"),
+        lambda: a.get_card_refinement_count("root-1", "campaign-1"),
+        lambda: a.append_event(_event(6)),
+        lambda: a.insert_record("runs", MINIMAL_RECORDS["runs"]),
+        lambda: a.append_wq_manual_submit(_manual_submit()),
+    ]
+    for operation in operations:
+        with pytest.raises(ZoneAccessDeniedError, match="zone_mismatch"):
+            operation()
+    with pytest.raises(ZoneAccessDeniedError, match="zone_mismatch"):
+        a.initialize()  # refused before any migration statement runs
+    assert a.db_path.read_bytes() == snapshot
+    with pytest.raises(RuntimeError, match="not initialized"):
+        a.query_events()  # stale initialization state was cleared
+    with sqlite3.connect(a.db_path) as conn:
+        assert conn.execute("SELECT zone, event_id FROM events").fetchall() == [("ZONE_B", "evt-5")]
+        assert conn.execute("SELECT zone FROM ledger_identity").fetchall() == [("ZONE_B",)]
+
+
+def test_foreign_sqlite_file_is_not_adopted(tmp_path: Path) -> None:
+    db = tmp_path / "foreign.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE notes (body TEXT)")
+    snapshot = db.read_bytes()
+    with pytest.raises(PolicyViolationError, match="no ledger zone identity"):
+        AppendOnlyLedger(db, ZoneId.ZONE_A).initialize()
+    assert db.read_bytes() == snapshot
+
+
+def test_row_zone_must_match_ledger_zone(ledger: AppendOnlyLedger) -> None:
+    with pytest.raises(ZoneAccessDeniedError, match="zone_mismatch"):
+        ledger.insert_record("mandates", {"mandate_id": "m", "campaign_id": "c", "zone": "ZONE_B"})
+    with pytest.raises(ZoneAccessDeniedError, match="zone_mismatch"):
+        ledger.insert_record("prompt_jobs", {"job_id": "j", "zone": ZoneId.ZONE_C})
+    ledger.insert_record("mandates", {"mandate_id": "m-own", "campaign_id": "c", "zone": "ZONE_A"})
+    ledger.insert_record("mandates", {"mandate_id": "m-unset", "campaign_id": "c", "zone": None})
+    ledger.insert_record("prompt_jobs", {"job_id": "j-default"})
+    assert [(r["mandate_id"], r["zone"]) for r in ledger.query_events(table="mandates")] == [
+        ("m-own", "ZONE_A"),
+        ("m-unset", None),
+    ]
+    assert ledger.query_events(table="prompt_jobs")[0]["zone"] == "ZONE_A"
+    conn = _raw(ledger.db_path)
+    try:
+        for statement in (
+            (
+                "INSERT INTO mandates (mandate_id, campaign_id, zone, created_at_utc) "
+                "VALUES ('m2', 'c', 'ZONE_B', 'now')"
+            ),
+            "INSERT INTO prompt_jobs (job_id, zone, created_at_utc) VALUES ('j2', 'ZONE_C', 'now')",
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="zone_mismatch"):
+                conn.execute(statement)
+    finally:
+        conn.close()
+    assert _count(ledger.db_path, "mandates") == 2
+    assert _count(ledger.db_path, "prompt_jobs") == 1
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        r"\\fileserver\research\zone_a_ledger.sqlite",
+        "//fileserver/research/zone_a_ledger.sqlite",
+        r"\\?\UNC\fileserver\research\zone_a_ledger.sqlite",
+        r"\\?\C:\research\zone_a_ledger.sqlite",
+        r"\\.\pipe\zone_a_ledger.sqlite",
+        r"C:\Users\someone\OneDrive\zone_a_ledger.sqlite",
+        r"C:\research\zone_b\zone_a_ledger.sqlite",
+    ],
+)
+def test_lexical_rejection_happens_before_path_resolution(
+    monkeypatch: pytest.MonkeyPatch, raw_path: str
+) -> None:
+    def no_resolve(self: Path, strict: bool = False) -> Path:
+        raise AssertionError(f"Path.resolve reached for {self}")
+
+    monkeypatch.setattr(Path, "resolve", no_resolve)
+    with pytest.raises((PolicyViolationError, ZoneAccessDeniedError)):
+        AppendOnlyLedger(Path(raw_path), ZoneId.ZONE_A)

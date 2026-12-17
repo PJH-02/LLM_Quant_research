@@ -5,6 +5,10 @@
 -- delete the conflicting row): corrections are new rows that reference the row they
 -- supersede (events.supersedes_event_id, verdicts.supersedes_verdict_id,
 -- lessons.supersedes_seq_id).
+-- Every append-only table either aliases rowid with its INTEGER PRIMARY KEY (so the
+-- *_no_replace guard sees any explicit rowid/_rowid_/oid) or is WITHOUT ROWID (events),
+-- so no hidden rowid can be used to REPLACE an existing row.
+-- Whitespace for "blank" checks is Python's str.isspace() set, spelled with char().
 
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -62,7 +66,7 @@ CREATE TABLE IF NOT EXISTS events (
     event_json TEXT NOT NULL CHECK (json_valid(event_json)),
     created_at_utc TEXT NOT NULL,
     CHECK (supersedes_event_id IS NULL OR supersedes_event_id <> event_id)
-);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_events_type ON events (event_type);
 CREATE INDEX IF NOT EXISTS idx_events_campaign ON events (campaign_id);
 
@@ -265,21 +269,28 @@ CREATE TABLE IF NOT EXISTS verdicts (
     failure_tags_json TEXT NOT NULL DEFAULT '[]' CHECK (
         json_valid(failure_tags_json) AND json_type(failure_tags_json) = 'array'
     ),
-    refutation_ci_upper REAL,
-    refutation_evidence_ref TEXT,
+    refutation_ci_upper REAL CHECK (
+        refutation_ci_upper IS NULL
+        OR (
+            typeof(refutation_ci_upper) IN ('integer', 'real')
+            AND abs(refutation_ci_upper) <= 1.7976931348623157e308
+        )
+    ),
+    refutation_evidence_ref TEXT CHECK (
+        refutation_evidence_ref IS NULL OR typeof(refutation_evidence_ref) = 'text'
+    ),
     decided_at_utc TEXT,
     payload_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(payload_json)),
     created_at_utc TEXT NOT NULL,
     CHECK (supersedes_verdict_id IS NULL OR supersedes_verdict_id <> verdict_id),
-    CHECK (
-        NOT (decision = 'REJECT' AND evidence_status = 'INCONCLUSIVE')
-        OR instr(json(failure_tags_json), '"ECONOMIC_THRESHOLD_NOT_MET"') > 0
-        OR instr(json(failure_tags_json), '"INSUFFICIENT_EVIDENCE"') > 0
-    ),
+    -- INCONCLUSIVE + REJECT tag rule: trg_verdicts_evidence_guard (needs json_each).
     CHECK (
         evidence_status IS NOT 'REFUTED_IN_SCOPE'
-        OR refutation_ci_upper IS NOT NULL
-        OR length(trim(coalesce(refutation_evidence_ref, ''))) > 0
+        OR typeof(refutation_ci_upper) IN ('integer', 'real')
+        OR (
+            typeof(refutation_evidence_ref) = 'text'
+            AND length(trim(refutation_evidence_ref, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) > 0
+        )
     )
 );
 
@@ -496,7 +507,12 @@ CREATE TABLE IF NOT EXISTS wq_checks (
     created_at_utc TEXT NOT NULL,
     CHECK (
         status NOT IN ('SUBMISSION_CHECKED', 'SUBMITTABLE')
-        OR (account_role = 'research_consultant' AND source = 'OFFICIAL')
+        OR (
+            account_role IS NOT NULL
+            AND account_role IS 'research_consultant'
+            AND source IS 'OFFICIAL'
+            AND json_array_length(required_checks_json) > 0
+        )
     )
 );
 
@@ -633,15 +649,33 @@ BEGIN SELECT RAISE(ABORT, 'append_only_table_mutation_forbidden'); END;
 CREATE TRIGGER IF NOT EXISTS trg_wq_checks_no_replace BEFORE INSERT ON wq_checks
 WHEN EXISTS (SELECT 1 FROM wq_checks WHERE seq_id = NEW.seq_id)
 BEGIN SELECT RAISE(ABORT, 'append_only_table_mutation_forbidden'); END;
+-- Check names are non-blank text and recorded results use the WQCheckSnapshot vocabulary.
+CREATE TRIGGER IF NOT EXISTS trg_wq_checks_names_guard BEFORE INSERT ON wq_checks
+WHEN EXISTS (
+    SELECT 1 FROM json_each(NEW.required_checks_json) AS required
+    WHERE required.type IS NOT 'text'
+        OR length(trim(required.value, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0
+)
+OR EXISTS (
+    SELECT 1 FROM json_each(NEW.checks_json) AS recorded
+    WHERE recorded.key IS NULL
+        OR length(trim(recorded.key, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0
+        OR recorded.type IS NOT 'text'
+        OR recorded.value NOT IN ('PASS', 'FAIL', 'PENDING', 'ERROR', 'UNVERIFIED')
+)
+BEGIN SELECT RAISE(ABORT, 'wq_check_names_or_results_invalid'); END;
 -- UD-04: PENDING / ERROR / FAIL / UNVERIFIED / fallback results never become SUBMITTABLE.
 CREATE TRIGGER IF NOT EXISTS trg_wq_checks_submittable_guard BEFORE INSERT ON wq_checks
-WHEN NEW.status = 'SUBMITTABLE' AND (
+WHEN NEW.status IS 'SUBMITTABLE' AND (
     json_array_length(NEW.required_checks_json) = 0
     OR NOT EXISTS (SELECT 1 FROM json_each(NEW.checks_json))
-    OR EXISTS (SELECT 1 FROM json_each(NEW.checks_json) WHERE value IS NOT 'PASS')
+    OR EXISTS (SELECT 1 FROM json_each(NEW.checks_json) AS recorded WHERE recorded.value IS NOT 'PASS')
     OR EXISTS (
         SELECT 1 FROM json_each(NEW.required_checks_json) AS required
-        WHERE required.value NOT IN (SELECT key FROM json_each(NEW.checks_json))
+        WHERE NOT EXISTS (
+            SELECT 1 FROM json_each(NEW.checks_json) AS recorded
+            WHERE recorded.key IS required.value AND recorded.value IS 'PASS'
+        )
     )
 )
 BEGIN SELECT RAISE(ABORT, 'wq_submittable_requires_all_official_checks_pass'); END;
@@ -696,10 +730,49 @@ WHEN EXISTS (
 )
 BEGIN SELECT RAISE(ABORT, 'append_only_table_mutation_forbidden'); END;
 
+-- UD-01: INCONCLUSIVE + REJECT must carry an exact top-level text tag naming the reason;
+-- every failure tag is non-blank text.
+CREATE TRIGGER IF NOT EXISTS trg_verdicts_evidence_guard BEFORE INSERT ON verdicts
+WHEN EXISTS (
+    SELECT 1 FROM json_each(NEW.failure_tags_json) AS tag
+    WHERE tag.type IS NOT 'text' OR length(trim(tag.value, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0
+)
+OR (
+    NEW.decision IS 'REJECT'
+    AND NEW.evidence_status IS 'INCONCLUSIVE'
+    AND NOT EXISTS (
+        SELECT 1 FROM json_each(NEW.failure_tags_json) AS tag
+        WHERE tag.type = 'text'
+            AND tag.value IN ('ECONOMIC_THRESHOLD_NOT_MET', 'INSUFFICIENT_EVIDENCE')
+    )
+)
+BEGIN SELECT RAISE(ABORT, 'verdict_evidence_tags_invalid'); END;
+
+-- Rows that name a zone must name this ledger's zone (UD-02 physical separation).
+CREATE TRIGGER IF NOT EXISTS trg_events_zone_guard BEFORE INSERT ON events
+WHEN NEW.zone IS NOT (SELECT zone FROM ledger_identity WHERE singleton = 1)
+BEGIN SELECT RAISE(ABORT, 'zone_mismatch'); END;
+CREATE TRIGGER IF NOT EXISTS trg_mandates_zone_guard BEFORE INSERT ON mandates
+WHEN NEW.zone IS NOT NULL
+    AND NEW.zone IS NOT (SELECT zone FROM ledger_identity WHERE singleton = 1)
+BEGIN SELECT RAISE(ABORT, 'zone_mismatch'); END;
+CREATE TRIGGER IF NOT EXISTS trg_prompt_jobs_zone_guard BEFORE INSERT ON prompt_jobs
+WHEN NEW.zone IS NOT (SELECT zone FROM ledger_identity WHERE singleton = 1)
+BEGIN SELECT RAISE(ABORT, 'zone_mismatch'); END;
+
 -- cards: lifecycle_state may advance; identity columns and rows are permanent.
-CREATE TRIGGER IF NOT EXISTS trg_cards_identity_immutable
-BEFORE UPDATE OF seq_id, card_id, version, root_id, campaign_id, spec_hash, is_refinement,
-    created_at_utc ON cards
+-- Unqualified BEFORE UPDATE (not "UPDATE OF"), so SET rowid / _rowid_ / oid, which change
+-- the seq_id alias, are caught too. Since no identity or key column can change, an
+-- UPDATE OR REPLACE can never collide with (and delete) another card row.
+CREATE TRIGGER IF NOT EXISTS trg_cards_identity_immutable BEFORE UPDATE ON cards
+WHEN OLD.seq_id IS NOT NEW.seq_id
+    OR OLD.card_id IS NOT NEW.card_id
+    OR OLD.version IS NOT NEW.version
+    OR OLD.root_id IS NOT NEW.root_id
+    OR OLD.campaign_id IS NOT NEW.campaign_id
+    OR OLD.spec_hash IS NOT NEW.spec_hash
+    OR OLD.is_refinement IS NOT NEW.is_refinement
+    OR OLD.created_at_utc IS NOT NEW.created_at_utc
 BEGIN SELECT RAISE(ABORT, 'append_only_table_mutation_forbidden'); END;
 CREATE TRIGGER IF NOT EXISTS trg_cards_no_delete BEFORE DELETE ON cards
 BEGIN SELECT RAISE(ABORT, 'append_only_table_mutation_forbidden'); END;

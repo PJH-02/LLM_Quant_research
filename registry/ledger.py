@@ -14,7 +14,7 @@ import math
 import re
 import sqlite3
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from enum import Enum
@@ -24,7 +24,7 @@ from typing import Any, Final
 from core.contracts import ZoneId, canonical_json_hash
 from core.exceptions import AppendOnlyViolationError, PolicyViolationError, ZoneAccessDeniedError
 from core.file_lock import exclusive_file_lock
-from core.schemas import LedgerEvent, WQManualSubmitRecord
+from core.schemas import LedgerEvent, VerdictRecord, WQCheckSnapshot, WQManualSubmitRecord
 
 __all__ = [
     "ALLOWED_TABLES",
@@ -37,6 +37,7 @@ __all__ = [
 MIGRATION_PATH: Final = Path(__file__).resolve().parent / "migrations" / "001_init.sql"
 SCHEMA_VERSION: Final = 1
 APPEND_ONLY_MESSAGE: Final = "append_only_table_mutation_forbidden"
+ZONE_MISMATCH_MESSAGE: Final = "zone_mismatch"
 
 ALLOWED_TABLES: Final[frozenset[str]] = frozenset(
     {
@@ -174,37 +175,58 @@ def _windows_volume_is_remote(path: Path) -> str | None:
     return None
 
 
-def _reject_remote_path(raw: Path, resolved: Path) -> None:
-    for candidate in (str(raw), str(resolved)):
-        normalized = candidate.replace("/", "\\")
-        if normalized.startswith("\\\\"):
+def _reject_remote_text(candidate: str) -> None:
+    """Purely lexical refusal of UNC, device, URL and sync-drive paths (no filesystem I/O)."""
+    normalized = candidate.replace("/", "\\")
+    if normalized.startswith("\\\\"):
+        raise PolicyViolationError(
+            f"SQLite ledger must be on a local disk; UNC/device path refused: {candidate}"
+        )
+    if "://" in candidate:
+        raise PolicyViolationError(f"SQLite ledger path must not be a URL: {candidate}")
+    compact = _compact(candidate)
+    for marker in _REMOTE_MARKERS:
+        if marker in compact:
             raise PolicyViolationError(
-                f"SQLite ledger must be on a local disk; UNC/device path refused: {candidate}"
+                f"SQLite ledger must not live on a network or cloud-sync drive "
+                f"({marker!r} in {candidate})"
             )
-        if "://" in candidate:
-            raise PolicyViolationError(f"SQLite ledger path must not be a URL: {candidate}")
-        compact = _compact(candidate)
-        for marker in _REMOTE_MARKERS:
-            if marker in compact:
-                raise PolicyViolationError(
-                    f"SQLite ledger must not live on a network or cloud-sync drive "
-                    f"({marker!r} in {candidate})"
-                )
-    reason = _windows_volume_is_remote(resolved)
-    if reason is not None:
-        raise PolicyViolationError(f"SQLite ledger must be on a local disk: {reason}")
 
 
-def _reject_zone_mismatch(raw: Path, resolved: Path, zone: ZoneId) -> None:
+def _reject_zone_mismatch(candidate: Path, zone: ZoneId) -> None:
     own = zone.value[-1].lower()
-    for candidate in (raw, resolved):
-        for part in candidate.parts:
-            for match in _ZONE_TOKEN.finditer(part):
-                if match.group(1).lower() != own:
-                    raise ZoneAccessDeniedError(
-                        f"zone_mismatch: {zone.value} ledger path {candidate} contains "
-                        f"{match.group(0)!r}"
-                    )
+    for part in candidate.parts:
+        for match in _ZONE_TOKEN.finditer(part):
+            if match.group(1).lower() != own:
+                raise ZoneAccessDeniedError(
+                    f"zone_mismatch: {zone.value} ledger path {candidate} contains "
+                    f"{match.group(0)!r}"
+                )
+
+
+def _split_sql(script: str) -> list[str]:
+    """Split a migration into complete statements (trigger bodies stay whole)."""
+    statements: list[str] = []
+    buffer: list[str] = []
+    for line in script.splitlines(keepends=True):
+        buffer.append(line)
+        chunk = "".join(buffer)
+        if sqlite3.complete_statement(chunk):
+            statements.append(chunk.strip())
+            buffer = []
+    leftover = [ln for ln in "".join(buffer).splitlines() if ln.strip()]
+    if any(not ln.strip().startswith("--") for ln in leftover):
+        raise RuntimeError("migration script ends with an incomplete SQL statement")
+    return statements
+
+
+def _sql_keyword(statement: str) -> str:
+    body = " ".join(
+        ln.strip()
+        for ln in statement.splitlines()
+        if ln.strip() and not ln.strip().startswith("--")
+    )
+    return body.rstrip(";").strip().upper()
 
 
 def _sql_value(column: str, value: Any) -> Any:
@@ -227,6 +249,78 @@ def _sql_value(column: str, value: Any) -> Any:
     raise ValueError(f"unsupported value type {type(value).__name__} for column {column!r}")
 
 
+def _json_input(column: str, value: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"column {column!r} must hold valid JSON") from exc
+    return value
+
+
+def _model_input(record: Mapping[str, Any], fields: Mapping[str, str]) -> dict[str, Any]:
+    return {
+        field: _json_input(column, record[column]) if column.endswith("_json") else record[column]
+        for column, field in fields.items()
+        if column in record
+    }
+
+
+_VERDICT_FIELDS: Final = {
+    "verdict_id": "verdict_id",
+    "run_id": "run_id",
+    "execution_status": "execution_status",
+    "evidence_status": "evidence_status",
+    "decision": "decision",
+    "evidence_class": "evidence_class",
+    "cohort_id": "cohort_id",
+    "policy_version": "policy_version",
+    "failure_tags_json": "failure_tags",
+    "refutation_ci_upper": "refutation_ci_upper",
+    "refutation_evidence_ref": "refutation_evidence_ref",
+    "decided_at_utc": "decided_at",
+}
+_WQ_CHECK_FIELDS: Final = {
+    "alpha_id": "alpha_id",
+    "account": "account",
+    "account_role": "account_role",
+    "region": "region",
+    "universe": "universe",
+    "delay": "delay",
+    "source": "source",
+    "status": "status",
+    "checks_json": "checks",
+    "required_checks_json": "required_checks",
+    "sharpe": "sharpe",
+    "fitness": "fitness",
+    "turnover": "turnover",
+    "checked_at_utc": "checked_at",
+    "check_version": "check_version",
+    "policy_version": "policy_version",
+}
+_OFFICIAL_WQ_STATES: Final = frozenset({"SUBMISSION_CHECKED", "SUBMITTABLE"})
+
+
+def _validate_verdict(record: Mapping[str, Any]) -> None:
+    """Apply ``VerdictRecord`` rules (UD-01) to the raw caller values."""
+    VerdictRecord.model_validate(
+        {"evidence_status": None, "decision": None, **_model_input(record, _VERDICT_FIELDS)}
+    )
+
+
+def _validate_wq_check(record: Mapping[str, Any]) -> None:
+    """Apply ``WQCheckSnapshot`` rules (UD-04) to the raw caller values."""
+    snapshot = WQCheckSnapshot.model_validate(_model_input(record, _WQ_CHECK_FIELDS))
+    if snapshot.status.value in _OFFICIAL_WQ_STATES and not snapshot.required_checks:
+        raise ValueError(f"{snapshot.status.value} requires a non-empty required_checks list")
+
+
+_RECORD_VALIDATORS: Final[dict[str, Callable[[Mapping[str, Any]], None]]] = {
+    "verdicts": _validate_verdict,
+    "wq_checks": _validate_wq_check,
+}
+
+
 def _check_filter_value(column: str, value: Any) -> Any:
     if isinstance(value, (dict, list)):
         raise TypeError(f"filter on {column!r} must be a scalar, got {type(value).__name__}")
@@ -241,10 +335,15 @@ class AppendOnlyLedger:
             raise TypeError(f"zone must be a ZoneId, got {zone!r}")
         if not isinstance(db_path, Path):
             raise TypeError(f"db_path must be a pathlib.Path, got {type(db_path).__name__}")
-        raw = db_path
-        resolved = raw.resolve(strict=False)
-        _reject_remote_path(raw, resolved)
-        _reject_zone_mismatch(raw, resolved, zone)
+        # Lexical checks run before Path.resolve(), which may touch a remote share.
+        _reject_remote_text(str(db_path))
+        _reject_zone_mismatch(db_path, zone)
+        resolved = db_path.resolve(strict=False)
+        _reject_remote_text(str(resolved))
+        _reject_zone_mismatch(resolved, zone)
+        reason = _windows_volume_is_remote(resolved)
+        if reason is not None:
+            raise PolicyViolationError(f"SQLite ledger must be on a local disk: {reason}")
         if resolved.suffix.lower() not in _DB_SUFFIXES:
             raise ValueError(
                 f"ledger file must end with one of {sorted(_DB_SUFFIXES)}, got {resolved.name}"
@@ -258,37 +357,66 @@ class AppendOnlyLedger:
         self._columns: dict[str, frozenset[str]] = {}
 
     # ------------------------------------------------------------------ connections
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=self._lock_timeout_sec, isolation_level=None)
+    def _connect(self, *, create: bool = False) -> sqlite3.Connection:
+        # mode=rw never creates a file, so a deleted or moved ledger is an error, not a new DB.
+        uri = f"{self.db_path.as_uri()}?mode={'rwc' if create else 'rw'}"
+        conn = sqlite3.connect(uri, uri=True, timeout=self._lock_timeout_sec, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA recursive_triggers=ON")
         return conn
 
+    @staticmethod
+    def _stored_zone(conn: sqlite3.Connection) -> str | None:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_identity'"
+        ).fetchone()
+        if exists is None:
+            return None
+        row = conn.execute("SELECT zone FROM ledger_identity WHERE singleton = 1").fetchone()
+        return None if row is None else str(row[0])
+
+    def _verify_identity(self, conn: sqlite3.Connection) -> None:
+        stored = self._stored_zone(conn)
+        if stored != self.zone.value:
+            raise ZoneAccessDeniedError(
+                f"zone_mismatch: {self.db_path} is bound to {stored or 'no zone'}, "
+                f"not {self.zone.value}"
+            )
+
     @contextmanager
     def _reader(self) -> Iterator[sqlite3.Connection]:
+        """Read snapshot whose zone identity is checked inside the same transaction."""
         self._require_initialized()
         conn = self._connect()
         try:
             conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            self._verify_identity(conn)
             yield conn
         finally:
+            if conn.in_transaction:
+                conn.rollback()
             conn.close()
 
     @contextmanager
     def _writer(self) -> Iterator[sqlite3.Connection]:
+        """Locked ``BEGIN IMMEDIATE`` transaction that re-checks the zone identity first."""
         self._require_initialized()
         with exclusive_file_lock(self.lock_path, timeout_sec=self._lock_timeout_sec):
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
+                    self._verify_identity(conn)
                     yield conn
                 except sqlite3.DatabaseError as exc:
                     if conn.in_transaction:
                         conn.rollback()
                     if APPEND_ONLY_MESSAGE in str(exc):
                         raise AppendOnlyViolationError(str(exc)) from exc
+                    if ZONE_MISMATCH_MESSAGE in str(exc):
+                        raise ZoneAccessDeniedError(str(exc)) from exc
                     raise
                 except BaseException:
                     if conn.in_transaction:
@@ -304,58 +432,82 @@ class AppendOnlyLedger:
 
     # ------------------------------------------------------------------ schema
     def initialize(self) -> None:
-        """Apply ``001_init.sql`` idempotently and bind the file to this ledger's zone."""
+        """Apply ``001_init.sql`` and bind the file to this zone in the same transaction.
+
+        An existing file that belongs to another zone (or is not a ledger) is refused before
+        any statement of the migration runs. Any failure leaves this handle uninitialized.
+        """
+        self._columns = {}
         if not self.db_path.parent.is_dir():
             raise FileNotFoundError(f"ledger directory does not exist: {self.db_path.parent}")
-        script = MIGRATION_PATH.read_text(encoding="utf-8")
+        statements = _split_sql(MIGRATION_PATH.read_text(encoding="utf-8"))
+        keywords = [_sql_keyword(statement) for statement in statements]
+        if keywords.count("BEGIN IMMEDIATE") != 1 or keywords.count("COMMIT") != 1:
+            raise RuntimeError("migration must contain exactly one BEGIN IMMEDIATE and COMMIT")
         with exclusive_file_lock(self.lock_path, timeout_sec=self._lock_timeout_sec):
-            conn = self._connect()
+            if self.db_path.exists():
+                self._precheck_existing()
+            conn = self._connect(create=True)
             try:
-                try:
-                    conn.executescript(script)
-                except BaseException:
-                    if conn.in_transaction:
-                        conn.rollback()
-                    raise
+                columns: dict[str, frozenset[str]] = {}
+                for statement, keyword in zip(statements, keywords, strict=True):
+                    if keyword == "COMMIT":
+                        columns = self._bind_identity(conn)
+                    conn.execute(statement)
                 mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
                 if str(mode).lower() != "wal":
                     raise RuntimeError(f"ledger journal_mode must be WAL, got {mode!r}")
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    row = conn.execute("SELECT zone FROM ledger_identity").fetchone()
-                    if row is None:
-                        conn.execute(
-                            "INSERT INTO ledger_identity (singleton, zone, created_at_utc) "
-                            "VALUES (1, ?, ?)",
-                            (self.zone.value, _utc_now()),
-                        )
-                    elif row["zone"] != self.zone.value:
-                        raise ZoneAccessDeniedError(
-                            f"zone_mismatch: {self.db_path} belongs to {row['zone']}, "
-                            f"not {self.zone.value}"
-                        )
-                    versions = {
-                        r["version"] for r in conn.execute("SELECT version FROM schema_migrations")
-                    }
-                    if SCHEMA_VERSION not in versions:
-                        raise RuntimeError(f"migration version {SCHEMA_VERSION} was not recorded")
-                    columns = {
-                        name: frozenset(
-                            r["name"]
-                            for r in conn.execute("SELECT name FROM pragma_table_info(?)", (name,))
-                        )
-                        for name in sorted(QUERYABLE_RELATIONS)
-                    }
-                except BaseException:
+            except BaseException:
+                if conn.in_transaction:
                     conn.rollback()
-                    raise
-                conn.commit()
+                raise
             finally:
                 conn.close()
+        self._columns = columns
+
+    def _precheck_existing(self) -> None:
+        conn = self._connect()
+        try:
+            stored = self._stored_zone(conn)
+            tables = conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        if stored is not None and stored != self.zone.value:
+            raise ZoneAccessDeniedError(
+                f"zone_mismatch: {self.db_path} belongs to {stored}, not {self.zone.value}"
+            )
+        if stored is None and tables:
+            raise PolicyViolationError(
+                f"{self.db_path} holds tables but no ledger zone identity; refusing to adopt it"
+            )
+
+    def _bind_identity(self, conn: sqlite3.Connection) -> dict[str, frozenset[str]]:
+        """Inside the migration transaction: claim or verify the zone, then load columns."""
+        stored = self._stored_zone(conn)
+        if stored is None:
+            conn.execute(
+                "INSERT INTO ledger_identity (singleton, zone, created_at_utc) VALUES (1, ?, ?)",
+                (self.zone.value, _utc_now()),
+            )
+        elif stored != self.zone.value:
+            raise ZoneAccessDeniedError(
+                f"zone_mismatch: {self.db_path} belongs to {stored}, not {self.zone.value}"
+            )
+        versions = {r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}
+        if SCHEMA_VERSION not in versions:
+            raise RuntimeError(f"migration version {SCHEMA_VERSION} was not recorded")
+        columns = {
+            name: frozenset(
+                r["name"] for r in conn.execute("SELECT name FROM pragma_table_info(?)", (name,))
+            )
+            for name in sorted(QUERYABLE_RELATIONS)
+        }
         missing = sorted(name for name, cols in columns.items() if not cols)
         if missing:
             raise RuntimeError(f"ledger schema is missing relations: {missing}")
-        self._columns = columns
+        return columns
 
     def _table(self, table: str, allowed: frozenset[str]) -> str:
         if not isinstance(table, str) or table not in allowed:
@@ -454,12 +606,22 @@ class AppendOnlyLedger:
             not isinstance(idempotency_key, str) or not idempotency_key.strip()
         ):
             raise ValueError("idempotency_key must be a non-blank string")
-        row: dict[str, Any] = {}
-        for column, value in record.items():
+        for column in record:
             self._column(table, column)
             if column in _GENERATED_COLUMNS:
                 raise ValueError(f"column {column!r} is assigned by the ledger")
-            row[column] = _sql_value(column, value)
+        validator = _RECORD_VALIDATORS.get(table)
+        if validator is not None:
+            validator(record)
+        row = {column: _sql_value(column, value) for column, value in record.items()}
+        if "zone" in self._columns[table]:
+            if "zone" not in row:
+                row["zone"] = self.zone.value
+            elif row["zone"] is not None and row["zone"] != self.zone.value:
+                raise ZoneAccessDeniedError(
+                    f"zone_mismatch: {table} row names {row['zone']!r} in a "
+                    f"{self.zone.value} ledger"
+                )
         record_hash = canonical_json_hash(row)
         if "created_at_utc" in self._columns[table] and row.get("created_at_utc") is None:
             row["created_at_utc"] = _utc_now()
