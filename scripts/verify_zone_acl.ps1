@@ -1,0 +1,139 @@
+<#
+.SYNOPSIS
+  Verify NTFS ACL isolation between Zone A/B/C (read-only).
+.DESCRIPTION
+  Each root requires inheritable full control for SYSTEM and Administrators and
+  inheritable modify access for its local owner. The two other local zone accounts
+  may have deny entries. All other entries are rejected.
+  With -Recurse, verify the required rights on every child directory and file.
+  Inherited entries are accepted on descendants only.
+#>
+[CmdletBinding()]
+param(
+    [string]$BaseRoot = "C:\QuantResearchOS\zones",
+    [string]$VaultRoot = "G:\QuantResearch_ZoneB_Vault",
+    [string]$ComputerName = $env:COMPUTERNAME,
+    [switch]$Recurse
+)
+
+$ErrorActionPreference = "Stop"
+
+function Test-ZoneAcl {
+    param(
+        [string]$Path,
+        [string]$Owner,
+        [switch]$Root,
+        [switch]$IsFile,
+        [System.Collections.Generic.List[string]]$Failures
+    )
+    $lines = @(& icacls $Path)
+    if ($LASTEXITCODE -ne 0) {
+        $Failures.Add("icacls failed for $Path")
+        return
+    }
+
+    $principalNames = @{
+        "NT AUTHORITY\SYSTEM" = "SYSTEM"
+        "SYSTEM" = "SYSTEM"
+        "BUILTIN\Administrators" = "ADMIN"
+        "Administrators" = "ADMIN"
+        "$ComputerName\$Owner" = "OWNER"
+    }
+    $otherAccounts = @(foreach ($account in @("quant_dev", "quant_eval", "wq_user")) {
+        if ($account -ine $Owner) { "$ComputerName\$account" }
+    })
+    $expected = @{ SYSTEM = "F"; ADMIN = "F"; OWNER = "M" }
+    $seen = @{}
+    foreach ($line in $lines) {
+        $text = ([string]$line).Trim()
+        if ($text.Length -gt $Path.Length -and
+            $text.StartsWith($Path, [System.StringComparison]::OrdinalIgnoreCase) -and
+            [char]::IsWhiteSpace($text[$Path.Length])) {
+            $text = $text.Substring($Path.Length).Trim()
+        }
+        if (-not $text -or $text -match '^Successfully processed 1 files; Failed processing 0 files$') {
+            continue
+        }
+        if ($text -notmatch '^(?<id>[^:]+):(?<flags>(?:\((?:OI|CI|I|DENY)\))*)\((?<right>F|M|N)\)$') {
+            $Failures.Add("$Path has unverifiable icacls output: $text")
+            continue
+        }
+        $identity = $Matches['id']
+        $right = $Matches['right']
+        $flags = @{}
+        foreach ($token in [regex]::Matches($Matches['flags'], '\(([^()]+)\)')) {
+            $flag = $token.Groups[1].Value
+            if ($flags.ContainsKey($flag)) {
+                $Failures.Add("$Path has a repeated ACE flag: $text")
+            }
+            $flags[$flag] = $true
+        }
+        if ($Root -and $flags.ContainsKey("I")) {
+            $Failures.Add("$Path has an inherited entry on a root: $text")
+            continue
+        }
+        if ($IsFile -and ($flags.ContainsKey("OI") -or $flags.ContainsKey("CI"))) {
+            $Failures.Add("$Path has inheritance flags on a file: $text")
+            continue
+        }
+        if ($flags.ContainsKey("DENY") -or $right -eq "N") {
+            if ($identity -notin $otherAccounts -or ($right -eq "N" -and $flags.ContainsKey("DENY"))) {
+                $Failures.Add("$Path has an unexpected deny entry: $text")
+            }
+            continue
+        }
+        $kind = $principalNames[$identity]
+        if (-not $kind) {
+            $Failures.Add("$Path grants access to an unexpected principal: $text")
+        } elseif ($right -ne $expected[$kind] -or
+            ($Root -and (-not $flags.ContainsKey("OI") -or -not $flags.ContainsKey("CI")))) {
+            $Failures.Add("$Path grant for $kind has unexpected rights or flags: $text")
+        } else {
+            $seen[$kind] = $true
+        }
+    }
+    foreach ($kind in $expected.Keys) {
+        if (-not $seen.ContainsKey($kind)) {
+            $Failures.Add("$Path is missing the required $kind grant (owner account: $Owner)")
+        }
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($ComputerName) -or $ComputerName -match '[\\/:]') {
+    Write-Host "FAIL: a valid local computer name is required."
+    exit 1
+}
+
+$targets = @(
+    @{ Path = (Join-Path $BaseRoot "zone_a"); Owner = "quant_dev" },
+    @{ Path = (Join-Path $BaseRoot "zone_b"); Owner = "quant_eval" },
+    @{ Path = (Join-Path $BaseRoot "zone_c"); Owner = "wq_user" },
+    @{ Path = $VaultRoot; Owner = "quant_eval" }
+)
+$failures = New-Object System.Collections.Generic.List[string]
+
+foreach ($target in $targets) {
+    $dir = $target.Path
+    try {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            $failures.Add("missing or not a directory: $dir")
+            continue
+        }
+        Test-ZoneAcl -Path $dir -Owner $target.Owner -Root -Failures $failures
+        if ($Recurse) {
+            foreach ($child in (Get-ChildItem -LiteralPath $dir -Recurse -Force)) {
+                $leaf = -not $child.PSIsContainer
+                Test-ZoneAcl -Path $child.FullName -Owner $target.Owner -IsFile:$leaf -Failures $failures
+            }
+        }
+    } catch {
+        $failures.Add("unable to verify $dir ACLs: $($_.Exception.Message)")
+    }
+}
+
+if ($failures.Count -gt 0) {
+    foreach ($f in $failures) { Write-Host "FAIL: $f" }
+    exit 1
+}
+Write-Host "Zone ACL verification passed."
+exit 0

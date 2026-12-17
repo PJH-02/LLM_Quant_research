@@ -1,0 +1,22 @@
+schema_version: "1.0"
+base_root: "C:/QuantResearchOS/zones"
+prospective_vault_root: "G:/QuantResearch_ZoneB_Vault"
+zones:
+  ZONE_A:
+    os_account: "quant_dev"
+    root: "C:/QuantResearchOS/zones/zone_a"
+    ledger_db: "C:/QuantResearchOS/zones/zone_a/zone_a_ledger.sqlite"
+    cache_dir: "C:/QuantResearchOS/zones/zone_a/cache"
+    secrets_dir: null
+  ZONE_B:
+    os_account: "quant_eval"
+    root: "C:/QuantResearchOS/zones/zone_b"
+    ledger_db: "C:/QuantResearchOS/zones/zone_b/zone_b_ledger.sqlite"
+    sealed_vault: "G:/QuantResearch_ZoneB_Vault"
+    secrets_dir: "C:/QuantResearchOS/zones/zone_b/secrets"
+  ZONE_C:
+    os_account: "wq_user"
+    root: "C:/QuantResearchOS/zones/zone_c"
+    ledger_db: "C:/QuantResearchOS/zones/zone_c/zone_c_ledger.sqlite"
+    vault_dir: "C:/QuantResearchOS/zones/zone_c/vault"
+    sessions_dir: "C:/QuantResearchOS/zones/zone_c/wqb_sessions"

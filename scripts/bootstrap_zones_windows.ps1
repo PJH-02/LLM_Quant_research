@@ -1,0 +1,144 @@
+<#
+.SYNOPSIS
+  Create Zone A/B/C local accounts, directories and NTFS ACLs (run once, as Administrator).
+.DESCRIPTION
+  Idempotent. Accounts: quant_dev (Zone A), quant_eval (Zone B), wq_user (Zone C).
+  Each zone directory (and the Zone B sealed vault, which is REQUIRED) is reset with
+  icacls /reset /T so pre-existing explicit grants and protected child ACLs are dropped,
+  then inheritance is removed and only SYSTEM, Administrators and its own account are
+  granted. -ApplyDeny additionally writes explicit Deny ACEs for the other zones'
+  accounts. The run ends with verify_zone_acl.ps1 -Recurse and exits 1 on any leftover. Passwords are read interactively (Read-Host -AsSecureString) unless
+  -GeneratePassword is given (random, discarded after account creation).
+#>
+[CmdletBinding()]
+param(
+    [string]$BaseRoot = "C:\QuantResearchOS\zones",
+    [string]$VaultRoot = "G:\QuantResearch_ZoneB_Vault",
+    [switch]$ApplyDeny,
+    [switch]$GeneratePassword
+)
+
+$ErrorActionPreference = "Stop"
+$env:PYTHONUTF8 = "1"
+
+$principal = New-Object System.Security.Principal.WindowsPrincipal(
+    [System.Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Error "bootstrap_zones_windows.ps1 must run as Administrator."
+    exit 1
+}
+
+$zones = @(
+    @{ Name = "zone_a"; Account = "quant_dev";  Extra = @("cache") },
+    @{ Name = "zone_b"; Account = "quant_eval"; Extra = @("secrets") },
+    @{ Name = "zone_c"; Account = "wq_user";    Extra = @("vault", "wqb_sessions") }
+)
+
+function New-RandomSecurePassword {
+    $bytes = New-Object byte[] 24
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    $rng.GetBytes($bytes)
+    $rng.Dispose()
+    $plain = "Zq1!" + [Convert]::ToBase64String($bytes)
+    return (ConvertTo-SecureString -String $plain -AsPlainText -Force)
+}
+
+function Ensure-ZoneAccount {
+    param([string]$Account)
+    $existing = Get-LocalUser -Name $Account -ErrorAction SilentlyContinue
+    if ($null -ne $existing) {
+        Write-Host "account exists: $Account"
+        return
+    }
+    if ($GeneratePassword) {
+        $secure = New-RandomSecurePassword
+    } else {
+        $secure = Read-Host -AsSecureString -Prompt "Password for new local account $Account"
+    }
+    New-LocalUser -Name $Account -Password $secure -PasswordNeverExpires `
+        -Description "Quant Research OS zone account" | Out-Null
+    Write-Host "account created: $Account"
+}
+
+function Assert-ZoneDirectory {
+    param([string]$Dir)
+    if (Test-Path -LiteralPath $Dir) {
+        if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
+            throw "zone path exists but is not a directory: $Dir"
+        }
+        return
+    }
+    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
+        throw "failed to create zone directory: $Dir"
+    }
+}
+
+function Assert-RequiredVault {
+    param([string]$Vault)
+    $driveRoot = [System.IO.Path]::GetPathRoot($Vault)
+    if ([string]::IsNullOrEmpty($driveRoot) -or
+        -not (Test-Path -LiteralPath $driveRoot -PathType Container)) {
+        throw "required Zone B sealed vault drive is not present: $Vault"
+    }
+    Assert-ZoneDirectory -Dir $Vault
+}
+
+function Invoke-Icacls {
+    param([string[]]$IcaclsArgs)
+    & icacls @IcaclsArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls $($IcaclsArgs -join ' ') failed" }
+}
+
+function Set-ZoneAcl {
+    param([string]$Dir, [string]$Account, [string[]]$OtherAccounts)
+    Assert-ZoneDirectory -Dir $Dir
+    # /reset /T drops every explicit ACE (for example a pre-existing Everyone grant) on the
+    # directory and on all descendants, including children with protected ACLs; only then is
+    # inheritance cut and the exclusive allowlist written.
+    Invoke-Icacls @($Dir, "/reset", "/T", "/C", "/Q")
+    Invoke-Icacls @($Dir, "/inheritance:r")
+    $owner = "$env:COMPUTERNAME\$Account"
+    Invoke-Icacls @($Dir, "/grant:r", "NT AUTHORITY\SYSTEM:(OI)(CI)F", "BUILTIN\Administrators:(OI)(CI)F", "${owner}:(OI)(CI)M")
+    if ($ApplyDeny) {
+        foreach ($other in $OtherAccounts) {
+            Invoke-Icacls @($Dir, "/deny", "$env:COMPUTERNAME\${other}:(OI)(CI)F")
+        }
+    }
+    Write-Host "acl applied: $Dir -> $Account"
+}
+
+function Invoke-ZoneBootstrap {
+    Assert-RequiredVault -Vault $VaultRoot
+    foreach ($z in $zones) { Ensure-ZoneAccount -Account $z.Account }
+
+    Assert-ZoneDirectory -Dir $BaseRoot
+
+    foreach ($z in $zones) {
+        $others = @($zones | Where-Object { $_.Account -ne $z.Account } | ForEach-Object { $_.Account })
+        $zoneDir = Join-Path $BaseRoot $z.Name
+        Set-ZoneAcl -Dir $zoneDir -Account $z.Account -OtherAccounts $others
+        foreach ($sub in $z.Extra) {
+            Assert-ZoneDirectory -Dir (Join-Path $zoneDir $sub)
+        }
+    }
+
+    $zoneB = $zones | Where-Object { $_.Name -eq "zone_b" }
+    $others = @($zones | Where-Object { $_.Account -ne $zoneB.Account } | ForEach-Object { $_.Account })
+    Set-ZoneAcl -Dir $VaultRoot -Account $zoneB.Account -OtherAccounts $others
+
+    # Fail closed: re-read every ACL, including descendant directories and files.
+    $verify = Join-Path $PSScriptRoot "verify_zone_acl.ps1"
+    & $verify -BaseRoot $BaseRoot -VaultRoot $VaultRoot -Recurse
+    if ($LASTEXITCODE -ne 0) { throw "post-bootstrap ACL verification failed" }
+}
+
+try {
+    Invoke-ZoneBootstrap
+} catch {
+    Write-Host "FAIL: $($_.Exception.Message)"
+    exit 1
+}
+
+Write-Host "Zone bootstrap complete."
+exit 0
