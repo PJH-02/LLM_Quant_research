@@ -1,158 +1,133 @@
 <#
 .SYNOPSIS
-  Verify NTFS ACL isolation between Zone A/B/C (read-only; runs icacls, changes nothing).
+  Verify NTFS ACL isolation between Zone A/B/C (read-only).
 .DESCRIPTION
-  Strict positive allowlist, fail-closed. Exit 0 only when every zone root (zone_a, zone_b,
-  zone_c and the Zone B sealed vault) is an existing directory whose icacls output is fully
-  parseable and consists of:
-    - no inherited entries,
-    - Allow SYSTEM:(OI)(CI)(F), Administrators:(OI)(CI)(F) and <owner>:(OI)(CI)(M), and
-    - no other Allow principal (Everyone, other zone accounts, ...).
-  Explicit Deny entries ((DENY) or (N)) for other principals are accepted.
-  With -Recurse every child directory is also checked: no Allow principal outside the
-  allowlist (inherited entries are accepted there). Any unreadable or unparseable result,
-  a missing or non-directory target (including the sealed vault), exits 1.
+  Each root requires inheritable full control for SYSTEM and Administrators and
+  inheritable modify access for its local owner. The two other local zone accounts
+  may have deny entries. All other entries are rejected.
+  With -Recurse, verify the required rights on every child directory and file.
+  Inherited entries are accepted on descendants only.
 #>
 [CmdletBinding()]
 param(
     [string]$BaseRoot = "C:\QuantResearchOS\zones",
     [string]$VaultRoot = "G:\QuantResearch_ZoneB_Vault",
+    [string]$ComputerName = $env:COMPUTERNAME,
     [switch]$Recurse
 )
 
 $ErrorActionPreference = "Stop"
 
-function ConvertTo-AclEntries {
-    param([string[]]$Lines, [string]$Dir)
-    $entries = New-Object System.Collections.Generic.List[object]
-    $unparsed = New-Object System.Collections.Generic.List[string]
-    foreach ($line in $Lines) {
-        if ($null -eq $line) { continue }
-        $text = $line.Trim()
-        if ($text.Length -eq 0) { continue }
-        if ($text.StartsWith($Dir, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $text = $text.Substring($Dir.Length).Trim()
-        }
-        if ($text -match '^Successfully processed \d+ files; Failed processing 0 files$') { continue }
-        if ($text -match '^(?<id>.+?):(?<flags>(?:\([^()]+\))+)$') {
-            $tokens = @([regex]::Matches($Matches['flags'], '\(([^()]+)\)') |
-                ForEach-Object { $_.Groups[1].Value.ToUpperInvariant() })
-            $entries.Add([pscustomobject]@{
-                Identity  = $Matches['id'].Trim()
-                Tokens    = $tokens
-                IsDeny    = (($tokens -contains "DENY") -or ($tokens -contains "N"))
-                Inherited = ($tokens -contains "I")
-                Raw       = $text
-            })
-        } else {
-            $unparsed.Add($text)
-        }
-    }
-    return [pscustomobject]@{ Entries = $entries; Unparsed = $unparsed }
-}
-
-function Get-PrincipalKind {
-    param([string]$Identity, [string]$Owner)
-    $name = $Identity.Trim()
-    if ($name -ieq "NT AUTHORITY\SYSTEM" -or $name -ieq "SYSTEM") { return "SYSTEM" }
-    if ($name -ieq "BUILTIN\Administrators" -or $name -ieq "Administrators") { return "ADMIN" }
-    $domain = ""
-    $short = $name
-    $idx = $name.LastIndexOf("\")
-    if ($idx -ge 0) {
-        $domain = $name.Substring(0, $idx)
-        $short = $name.Substring($idx + 1)
-    }
-    if ($short -ieq $Owner -and $domain -ine "BUILTIN" -and $domain -ine "NT AUTHORITY") {
-        return "OWNER"
-    }
-    return "OTHER"
-}
-
-function Test-DirectoryAcl {
+function Test-ZoneAcl {
     param(
-        [string]$Dir,
+        [string]$Path,
         [string]$Owner,
-        [bool]$Strict,
+        [switch]$Root,
+        [switch]$IsFile,
         [System.Collections.Generic.List[string]]$Failures
     )
-    $lines = @(& icacls $Dir)
+    $lines = @(& icacls $Path)
     if ($LASTEXITCODE -ne 0) {
-        $Failures.Add("icacls failed for $Dir")
+        $Failures.Add("icacls failed for $Path")
         return
     }
-    $parsed = ConvertTo-AclEntries -Lines $lines -Dir $Dir
-    if ($parsed.Unparsed.Count -gt 0) {
-        foreach ($u in $parsed.Unparsed) { $Failures.Add("$Dir has unverifiable icacls output: $u") }
-        return
+
+    $principalNames = @{
+        "NT AUTHORITY\SYSTEM" = "SYSTEM"
+        "SYSTEM" = "SYSTEM"
+        "BUILTIN\Administrators" = "ADMIN"
+        "Administrators" = "ADMIN"
+        "$ComputerName\$Owner" = "OWNER"
     }
-    if ($parsed.Entries.Count -eq 0) {
-        $Failures.Add("$Dir icacls output contains no ACL entries")
-        return
-    }
-    $expected = @{
-        SYSTEM = "CI,F,OI"
-        ADMIN  = "CI,F,OI"
-        OWNER  = "CI,M,OI"
-    }
+    $otherAccounts = @(foreach ($account in @("quant_dev", "quant_eval", "wq_user")) {
+        if ($account -ine $Owner) { "$ComputerName\$account" }
+    })
+    $expected = @{ SYSTEM = "F"; ADMIN = "F"; OWNER = "M" }
     $seen = @{}
-    foreach ($entry in $parsed.Entries) {
-        $kind = Get-PrincipalKind -Identity $entry.Identity -Owner $Owner
-        if ($entry.IsDeny) {
-            if ($kind -ne "OTHER") {
-                $Failures.Add("$Dir denies a required principal: $($entry.Raw)")
+    foreach ($line in $lines) {
+        $text = ([string]$line).Trim()
+        if ($text.Length -gt $Path.Length -and
+            $text.StartsWith($Path, [System.StringComparison]::OrdinalIgnoreCase) -and
+            [char]::IsWhiteSpace($text[$Path.Length])) {
+            $text = $text.Substring($Path.Length).Trim()
+        }
+        if (-not $text -or $text -match '^Successfully processed 1 files; Failed processing 0 files$') {
+            continue
+        }
+        if ($text -notmatch '^(?<id>[^:]+):(?<flags>(?:\((?:OI|CI|I|DENY)\))*)\((?<right>F|M|N)\)$') {
+            $Failures.Add("$Path has unverifiable icacls output: $text")
+            continue
+        }
+        $identity = $Matches['id']
+        $right = $Matches['right']
+        $flags = @{}
+        foreach ($token in [regex]::Matches($Matches['flags'], '\(([^()]+)\)')) {
+            $flag = $token.Groups[1].Value
+            if ($flags.ContainsKey($flag)) {
+                $Failures.Add("$Path has a repeated ACE flag: $text")
             }
-            if ($Strict -and $entry.Inherited) {
-                $Failures.Add("$Dir has an inherited entry: $($entry.Raw)")
+            $flags[$flag] = $true
+        }
+        if ($Root -and $flags.ContainsKey("I")) {
+            $Failures.Add("$Path has an inherited entry on a root: $text")
+            continue
+        }
+        if ($IsFile -and ($flags.ContainsKey("OI") -or $flags.ContainsKey("CI"))) {
+            $Failures.Add("$Path has inheritance flags on a file: $text")
+            continue
+        }
+        if ($flags.ContainsKey("DENY") -or $right -eq "N") {
+            if ($identity -notin $otherAccounts -or ($right -eq "N" -and $flags.ContainsKey("DENY"))) {
+                $Failures.Add("$Path has an unexpected deny entry: $text")
             }
             continue
         }
-        if ($kind -eq "OTHER") {
-            $Failures.Add("$Dir grants access to unexpected principal: $($entry.Raw)")
-            continue
+        $kind = $principalNames[$identity]
+        if (-not $kind) {
+            $Failures.Add("$Path grants access to an unexpected principal: $text")
+        } elseif ($right -ne $expected[$kind] -or
+            ($Root -and (-not $flags.ContainsKey("OI") -or -not $flags.ContainsKey("CI")))) {
+            $Failures.Add("$Path grant for $kind has unexpected rights or flags: $text")
+        } else {
+            $seen[$kind] = $true
         }
-        if (-not $Strict) { continue }
-        if ($entry.Inherited) {
-            $Failures.Add("$Dir has an inherited entry: $($entry.Raw)")
-            continue
-        }
-        $actual = (@($entry.Tokens | Sort-Object) -join ",")
-        if ($actual -ne $expected[$kind]) {
-            $Failures.Add("$Dir grant for $kind has unexpected rights/flags: $($entry.Raw)")
-            continue
-        }
-        $seen[$kind] = $true
     }
-    if ($Strict) {
-        foreach ($kind in @("SYSTEM", "ADMIN", "OWNER")) {
-            if (-not $seen.ContainsKey($kind)) {
-                $Failures.Add("$Dir is missing the required $kind grant (owner account: $Owner)")
-            }
+    foreach ($kind in $expected.Keys) {
+        if (-not $seen.ContainsKey($kind)) {
+            $Failures.Add("$Path is missing the required $kind grant (owner account: $Owner)")
         }
     }
+}
+
+if ([string]::IsNullOrWhiteSpace($ComputerName) -or $ComputerName -match '[\\/:]') {
+    Write-Host "FAIL: a valid local computer name is required."
+    exit 1
 }
 
 $targets = @(
-    @{ Dir = (Join-Path $BaseRoot "zone_a"); Owner = "quant_dev" },
-    @{ Dir = (Join-Path $BaseRoot "zone_b"); Owner = "quant_eval" },
-    @{ Dir = (Join-Path $BaseRoot "zone_c"); Owner = "wq_user" },
-    @{ Dir = $VaultRoot; Owner = "quant_eval" }
+    @{ Path = (Join-Path $BaseRoot "zone_a"); Owner = "quant_dev" },
+    @{ Path = (Join-Path $BaseRoot "zone_b"); Owner = "quant_eval" },
+    @{ Path = (Join-Path $BaseRoot "zone_c"); Owner = "wq_user" },
+    @{ Path = $VaultRoot; Owner = "quant_eval" }
 )
-
 $failures = New-Object System.Collections.Generic.List[string]
 
 foreach ($target in $targets) {
-    $dir = $target.Dir
-    if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
-        $failures.Add("missing or not a directory: $dir")
-        continue
-    }
-    Test-DirectoryAcl -Dir $dir -Owner $target.Owner -Strict $true -Failures $failures
-    if ($Recurse) {
-        $children = @(Get-ChildItem -LiteralPath $dir -Directory -Recurse -Force)
-        foreach ($child in $children) {
-            Test-DirectoryAcl -Dir $child.FullName -Owner $target.Owner -Strict $false -Failures $failures
+    $dir = $target.Path
+    try {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            $failures.Add("missing or not a directory: $dir")
+            continue
         }
+        Test-ZoneAcl -Path $dir -Owner $target.Owner -Root -Failures $failures
+        if ($Recurse) {
+            foreach ($child in (Get-ChildItem -LiteralPath $dir -Recurse -Force)) {
+                $leaf = -not $child.PSIsContainer
+                Test-ZoneAcl -Path $child.FullName -Owner $target.Owner -IsFile:$leaf -Failures $failures
+            }
+        }
+    } catch {
+        $failures.Add("unable to verify $dir ACLs: $($_.Exception.Message)")
     }
 }
 

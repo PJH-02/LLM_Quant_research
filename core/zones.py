@@ -5,10 +5,14 @@ Pure path logic: nothing here creates directories, accounts or ACLs.
 
 from __future__ import annotations
 
+import configparser
+import json
 import os
 import re
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+import stat
+import tomllib
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +69,11 @@ class ZonePaths:
     sealed_vault: Path | None = None
     vault_dir: Path | None = None
     sessions_dir: Path | None = None
+    # Preserve the validated grants so a later junction cannot move them.
+    _root_anchor: str | None = field(default=None, kw_only=True, repr=False, compare=False)
+    _external_vault_anchor: str | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
     def all_paths(self) -> list[Path]:
         candidates = (
@@ -81,7 +90,10 @@ class ZonePaths:
 
 def _norm(path: Path) -> str:
     """Absolute, symlink-resolved, case-normalised string form of a path."""
-    return os.path.normcase(os.path.abspath(Path(os.path.abspath(path)).resolve(strict=False)))
+    try:
+        return os.path.normcase(str(path.resolve(strict=False)))
+    except (OSError, RuntimeError) as exc:
+        raise PolicyViolationError(f"cannot resolve zone path: {path}") from exc
 
 
 def _lex(path: Path) -> str:
@@ -135,11 +147,21 @@ def _remap(
 _CHILD_FIELDS = ("ledger_db", *_PATH_FIELDS)
 
 
-def _validate_zone_set(zmap: dict[ZoneId, ZonePaths], norm: Callable[[Path], str]) -> None:
+def _validate_zone_set(
+    zmap: dict[ZoneId, ZonePaths],
+    norm: Callable[[Path], str],
+    *,
+    override_anchor: str | None = None,
+    external_vault_anchor: str | None = None,
+) -> dict[ZoneId, str]:
     norm_ledgers = {norm(p.ledger_db) for p in zmap.values()}
     if len(norm_ledgers) != len(zmap):
         raise PolicyViolationError("zone ledger_db paths must be distinct")
     norm_roots = {z: norm(p.root) for z, p in zmap.items()}
+    if override_anchor is not None:
+        for zone, root in norm_roots.items():
+            if root == override_anchor or not _is_within(root, override_anchor):
+                raise PolicyViolationError(f"{zone.value}.root escapes override_root: {root}")
     zones = list(ZoneId)
     for i, first in enumerate(zones):
         for second in zones[i + 1 :]:
@@ -154,17 +176,23 @@ def _validate_zone_set(zmap: dict[ZoneId, ZonePaths], norm: Callable[[Path], str
         raise PolicyViolationError("zone os_account values must be distinct")
 
     for zone, paths in zmap.items():
-        for field in _CHILD_FIELDS:
-            child = getattr(paths, field)
+        for child_field in _CHILD_FIELDS:
+            child = getattr(paths, child_field)
             if child is None:
                 continue
-            inside = _is_within(norm(child), norm_roots[zone])
-            if inside:
+            resolved_child = norm(child)
+            root = norm_roots[zone]
+            if resolved_child != root and _is_within(resolved_child, root):
                 continue
-            if zone is ZoneId.ZONE_B and field == "sealed_vault":
+            if (
+                zone is ZoneId.ZONE_B
+                and child_field == "sealed_vault"
+                and resolved_child == external_vault_anchor
+            ):
                 _validate_external_vault(zmap, child, norm)
                 continue
-            raise PolicyViolationError(f"{zone.value}.{field} escapes its zone root: {child}")
+            raise PolicyViolationError(f"{zone.value}.{child_field} escapes its zone root: {child}")
+    return norm_roots
 
 
 def _validate_external_vault(
@@ -219,15 +247,34 @@ def load_zone_config(
             os_account=_require_str(entry, "os_account", zone.value),
             root=root,
             ledger_db=ledger,
-            **opt,
+            cache_dir=opt["cache_dir"],
+            secrets_dir=opt["secrets_dir"],
+            sealed_vault=opt["sealed_vault"],
+            vault_dir=opt["vault_dir"],
+            sessions_dir=opt["sessions_dir"],
         )
 
+    b = original[ZoneId.ZONE_B]
+    vault = b.sealed_vault
+    external_vault = None
+    if vault is not None and not _is_within(_lex(vault), _lex(b.root)):
+        external_vault = _lex(vault)
+    # Validate the declared layout without resolving any of the configured paths.
+    _validate_zone_set(original, _lex, external_vault_anchor=external_vault)
     if override_root is None:
-        _validate_zone_set(original, _norm)
-        return original
+        if external_vault is not None and vault is not None and _norm(vault) != external_vault:
+            raise PolicyViolationError(f"ZONE_B.sealed_vault redirects outside its anchor: {vault}")
+        roots = _validate_zone_set(original, _norm, external_vault_anchor=external_vault)
+        return {
+            zone: replace(
+                paths,
+                _root_anchor=roots[zone],
+                _external_vault_anchor=external_vault if zone is ZoneId.ZONE_B else None,
+            )
+            for zone, paths in original.items()
+        }
 
-    # Validate the declared layout lexically (no host filesystem lookups), then remap.
-    _validate_zone_set(original, _lex)
+    override_anchor = _norm(override_root)
     result: dict[ZoneId, ZonePaths] = {}
     for zone, paths in original.items():
         new_root = override_root / _OVERRIDE_DIRS[zone]
@@ -239,10 +286,14 @@ def load_zone_config(
             os_account=paths.os_account,
             root=new_root,
             ledger_db=new_root / paths.ledger_db.name,
-            **remapped,
+            cache_dir=remapped["cache_dir"],
+            secrets_dir=remapped["secrets_dir"],
+            sealed_vault=remapped["sealed_vault"],
+            vault_dir=remapped["vault_dir"],
+            sessions_dir=remapped["sessions_dir"],
         )
-    _validate_zone_set(result, _norm)
-    return result
+    roots = _validate_zone_set(result, _norm, override_anchor=override_anchor)
+    return {zone: replace(paths, _root_anchor=roots[zone]) for zone, paths in result.items()}
 
 
 def resolve_zone_paths(
@@ -255,75 +306,150 @@ def resolve_zone_paths(
 def assert_zone_boundary(
     actor_zone: ZoneId, target_path: Path, zone_map: dict[ZoneId, ZonePaths]
 ) -> None:
-    target = _norm(Path(target_path))
-    for zone, paths in zone_map.items():
-        if zone is actor_zone:
-            continue
-        for protected in paths.all_paths():
-            if _is_within(target, _norm(protected)):
-                raise ZoneAccessDeniedError(
-                    f"{actor_zone.value} may not access {zone.value} path: {target_path}"
-                )
+    target_path = Path(target_path)
     own = zone_map.get(actor_zone)
     if own is None:
         raise ZoneAccessDeniedError(f"unknown actor zone: {actor_zone}")
-    if not any(_is_within(target, _norm(p)) for p in own.all_paths()):
-        raise ZoneAccessDeniedError(
-            f"{actor_zone.value} may not access path outside its zone: {target_path}"
-        )
+    try:
+        target = _norm(target_path)
+        root = _norm(own.root)
+        vault_anchor = own._external_vault_anchor if actor_zone is ZoneId.ZONE_B else None
+        if root != (own._root_anchor or _lex(own.root)):
+            raise ZoneAccessDeniedError(f"{actor_zone.value} root has been redirected: {own.root}")
+
+        for zone, paths in zone_map.items():
+            if zone is actor_zone:
+                continue
+            protected_roots = {paths._root_anchor or _lex(paths.root), _norm(paths.root)}
+            if paths._external_vault_anchor is not None:
+                protected_roots.add(paths._external_vault_anchor)
+            if any(_is_within(target, protected) for protected in protected_roots):
+                raise ZoneAccessDeniedError(
+                    f"{actor_zone.value} may not access {zone.value} path: {target_path}"
+                )
+
+        if vault_anchor is not None and (
+            _is_within(target, vault_anchor) or _is_within(_lex(target_path), vault_anchor)
+        ):
+            vault = own.sealed_vault
+            if (
+                vault is None
+                or _norm(vault) != vault_anchor
+                or not _is_within(target, vault_anchor)
+            ):
+                raise ZoneAccessDeniedError(f"target escapes the sealed vault: {target_path}")
+            return
+        if _is_within(target, root):
+            return
+    except PolicyViolationError as exc:
+        raise ZoneAccessDeniedError(f"cannot validate zone boundary: {target_path}") from exc
+    raise ZoneAccessDeniedError(
+        f"{actor_zone.value} may not access path outside its zone: {target_path}"
+    )
 
 
-_SCAN_SUFFIXES = frozenset(
-    {
-        ".env",
-        ".txt",
-        ".yaml",
-        ".yml",
-        ".json",
-        ".toml",
-        ".ini",
-        ".cfg",
-        ".conf",
-        ".properties",
-        ".ps1",
-        ".py",
-        ".sh",
-        ".bat",
-        ".cmd",
-    }
-)
-# KEY=val, KEY: val, "key": "val", export KEY=val, $env:KEY = "val", set KEY=val (any case).
+_TEXT_SUFFIXES = frozenset({".env", ".txt", ".properties", ".ps1", ".py", ".sh", ".bat", ".cmd"})
 _ASSIGN_RE = re.compile(
     r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)[\"']?"
-    r"(?=\s*[=:]\s*(\"[^\"]*\"|'[^']*'|[^\s,;}#]*))"
+    r"""(?=\s*[=:]\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}#]*))"""
 )
 _EMPTY_VALUES = frozenset({"", "null", "~", "none"})
 _COMMENT_PREFIXES = ("#", ";", "//", "rem ", "::")
+_QUOTED_OR_HASH = re.compile(r"""\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#""")
 
 
-def _is_scanned(item: Path) -> bool:
+def _parse_ini(text: str) -> dict[str, dict[str, str]]:
+    parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
+    try:
+        parser.read_string(text)
+    except configparser.MissingSectionHeaderError:
+        # Accept sectionless INI-style files as options in the default section.
+        parser.read_string(f"[DEFAULT]\n{text}")
+    return {section: dict(parser[section]) for section in parser}
+
+
+_STRUCTURED_LOADERS: dict[str, Callable[[str], object]] = {
+    ".json": json.loads,
+    ".yaml": yaml.safe_load,
+    ".yml": yaml.safe_load,
+    ".toml": tomllib.loads,
+    ".ini": _parse_ini,
+    ".cfg": _parse_ini,
+    ".conf": _parse_ini,
+}
+
+
+def _find_structured_assignments(data: object) -> Iterator[tuple[str, object]]:
+    pending = [data]
+    visited: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in visited:
+            continue
+        visited.add(id(node))
+        if isinstance(node, Mapping):
+            for key, value in node.items():
+                if isinstance(key, str):
+                    yield key, value
+                pending.append(value)
+        elif isinstance(node, Sequence) and not isinstance(node, (str, bytes)):
+            pending.extend(node)
+
+
+def _find_text_assignments(text: str) -> Iterator[tuple[str, str]]:
+    for line in text.splitlines():
+        if line.lstrip().lower().startswith(_COMMENT_PREFIXES):
+            continue
+        for token in _QUOTED_OR_HASH.finditer(line):
+            if token.group() == "#":
+                line = line[: token.start()]
+                break
+        for match in _ASSIGN_RE.finditer(line):
+            yield match.group(1), match.group(2).strip().strip("'\"")
+
+
+def _scan_file(item: Path) -> None:
+    if item.name.upper() in FORBIDDEN_ORDER_KEYS or item.stem.upper() in FORBIDDEN_ORDER_KEYS:
+        raise PolicyViolationError(f"live-trading order key file present: {item}")
     name = item.name.lower()
-    return name.startswith(".env") or item.suffix.lower() in _SCAN_SUFFIXES
+    suffix = ".env" if name == ".env" or name.startswith(".env.") else item.suffix.lower()
+    loader = _STRUCTURED_LOADERS.get(suffix)
+    if loader is None and suffix not in _TEXT_SUFFIXES:
+        return
+    try:
+        if not stat.S_ISREG(item.stat().st_mode):
+            raise PolicyViolationError(f"credential scan requires a regular file: {item}")
+        text = item.read_text(encoding="utf-8-sig")
+        assignments = (
+            _find_structured_assignments(loader(text))
+            if loader is not None
+            else _find_text_assignments(text)
+        )
+    except (
+        OSError,
+        ValueError,
+        yaml.YAMLError,
+        configparser.Error,
+        RecursionError,
+    ):
+        # Parser diagnostics can include sensitive source text.
+        raise PolicyViolationError(f"cannot read or parse credential scan file: {item}") from None
+    for key, value in assignments:
+        if (
+            key.upper() in FORBIDDEN_ORDER_KEYS
+            and value is not None
+            and (not isinstance(value, str) or value.strip().lower() not in _EMPTY_VALUES)
+        ):
+            raise PolicyViolationError(f"live-trading order key {key.upper()} assigned in {item}")
 
 
 def _scan_directory(scan_dir: Path) -> None:
-    for item in scan_dir.rglob("*"):
-        if not item.is_file():
-            continue
-        if item.name.upper() in FORBIDDEN_ORDER_KEYS or item.stem.upper() in FORBIDDEN_ORDER_KEYS:
-            raise PolicyViolationError(f"live-trading order key file present: {item}")
-        if not _is_scanned(item):
-            continue
-        # utf-8-sig strips a leading U+FEFF so a first-line assignment is never missed.
-        text = item.read_text(encoding="utf-8-sig", errors="replace")
-        for line in text.splitlines():
-            if line.lstrip().lower().startswith(_COMMENT_PREFIXES):
-                continue
-            for match in _ASSIGN_RE.finditer(line):
-                key = match.group(1).upper()
-                value = match.group(2).strip().strip("'\"").strip()
-                if key in FORBIDDEN_ORDER_KEYS and value.lower() not in _EMPTY_VALUES:
-                    raise PolicyViolationError(f"live-trading order key {key} assigned in {item}")
+    def deny_unreadable(exc: OSError) -> None:
+        raise PolicyViolationError(f"cannot enumerate credential scan directory: {exc.filename}")
+
+    for directory, _, filenames in scan_dir.walk(on_error=deny_unreadable):
+        for name in filenames:
+            _scan_file(directory / name)
 
 
 def assert_no_order_keys(

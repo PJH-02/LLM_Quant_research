@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -259,14 +260,62 @@ def test_assert_zone_boundary_blocks_symlink_escape(
     link = a.root / "link"
     try:
         link.symlink_to(b.root, target_is_directory=True)
-    except NotImplementedError:
-        pytest.skip("symlinks not supported on this platform")
     except OSError as exc:
         if getattr(exc, "winerror", None) == 1314 or exc.errno == errno.EPERM:
             pytest.skip("symlink creation requires a privilege this account lacks")
         raise
     with pytest.raises(ZoneAccessDeniedError):
         assert_zone_boundary(ZoneId.ZONE_A, link / "f", zone_map)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows directory junctions")
+@pytest.mark.parametrize("relative_path", ["zone_b/sealed_vault", "zone_a/cache", "zone_a"])
+def test_override_rejects_junction_outside_root(tmp_path: Path, relative_path: str) -> None:
+    import _winapi
+
+    override = tmp_path / "override"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    junction = override / relative_path
+    junction.parent.mkdir(parents=True)
+    _winapi.CreateJunction(str(outside), str(junction))
+    assert junction.resolve() == outside.resolve()
+    with pytest.raises(PolicyViolationError):
+        load_zone_config(_tmp_config(tmp_path), override_root=override)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows directory junctions")
+@pytest.mark.parametrize("relative_path", ["zone_a/cache", "zone_a"])
+def test_boundary_rejects_post_load_junction(tmp_path: Path, relative_path: str) -> None:
+    import _winapi
+
+    override = tmp_path / "override"
+    zmap = load_zone_config(_tmp_config(tmp_path), override_root=override)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    junction = override / relative_path
+    junction.parent.mkdir(parents=True)
+    _winapi.CreateJunction(str(outside), str(junction))
+    assert junction.resolve() == outside.resolve()
+    for target in (outside / "probe", junction / "probe"):
+        with pytest.raises(ZoneAccessDeniedError):
+            assert_zone_boundary(ZoneId.ZONE_A, target, zmap)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows directory junctions")
+@pytest.mark.parametrize("relative_path", ["outside", "zones/zone_a", "zones/zone_b"])
+def test_boundary_rejects_redirected_external_vault(tmp_path: Path, relative_path: str) -> None:
+    import _winapi
+
+    zmap = load_zone_config(_tmp_config(tmp_path))
+    vault = zmap[ZoneId.ZONE_B].sealed_vault
+    assert vault is not None
+    assert_zone_boundary(ZoneId.ZONE_B, vault / "probe", zmap)
+    destination = tmp_path / relative_path
+    destination.mkdir(parents=True)
+    _winapi.CreateJunction(str(destination), str(vault))
+    with pytest.raises(ZoneAccessDeniedError):
+        assert_zone_boundary(ZoneId.ZONE_B, vault / "probe", zmap)
 
 
 def test_assert_no_order_keys_detects_live_trading_env() -> None:
@@ -312,10 +361,15 @@ def test_assert_no_order_keys_scans_directory(tmp_path: Path) -> None:
         ("keys.yml", "upbit_secret_key: 'abc123'\n", "utf-8-sig"),
         ("keys.json", '{"LIVE_ORDER_KEY": "abc123"}\n', "utf-8-sig"),
         ("keys.json", '{\n  "order_api_secret": "abc123",\n  "a": 1\n}\n', "utf-8"),
+        ("split.json", '[{"credentials": {"BINANCE_API_KEY":\n "fixture"}}]', "utf-8-sig"),
+        ("split.yml", "credentials:\n  - KIS_APP_KEY:\n      fixture\n", "utf-8-sig"),
         ("wq.ini", "[live]\nkis_app_key = abc123\n", "utf-8"),
+        ("wq.cfg", "[DEFAULT]\nUPBIT_ACCESS_KEY =\n    fixture%secret\n", "utf-8"),
         ("cfg.toml", 'ORDER_API_KEY = "abc123"\n', "utf-8-sig"),
+        ("nested.toml", '[[accounts]]\nBINANCE_SECRET = """\nfixture"""\n', "utf-8"),
         ("run.ps1", '$env:BINANCE_API_KEY = "abc123"\n', "utf-8-sig"),
         ("run.sh", "export UPBIT_ACCESS_KEY=abc123\n", "utf-8"),
+        ("cfg.py", 'kis_app_key = "#fixture" # comment\n', "utf-8"),
         ("notes.txt", "LIVE_ORDER_SECRET=abc123\n", "utf-8"),
         ("app.conf", "BINANCE_SECRET_KEY: abc123  # inline\n", "utf-8"),
     ],
@@ -333,9 +387,15 @@ def test_order_key_scan_rejects_credential_formats(
     [
         (".env", "# BINANCE_API_KEY=abc\nFOO=1\n", "utf-8-sig"),
         (".env", "BINANCE_API_KEY=\n", "utf-8-sig"),
+        (".env", "WQB_REGION=KR # BINANCE_API_KEY=example\n", "utf-8"),
+        ("run.sh", 'WQB_REGION="A#B" # UPBIT_ACCESS_KEY=example\n', "utf-8"),
+        ("run.ps1", '$env:WQB_REGION = "A#B" # KIS_APP_KEY=example\n', "utf-8"),
+        ("cfg.py", 'WQB_REGION = "A#B" # KIS_APP_KEY=example\n', "utf-8"),
         ("keys.yaml", "binance_api_secret: null\n# kis_app_key: abc\n", "utf-8"),
+        ("wq.yaml", "WQB_REGION: KR # BINANCE_API_KEY=example\n", "utf-8"),
         ("wq.ini", "; kis_app_key = abc\nWQB_USER = someone\nWQB_REGION = KR\n", "utf-8"),
         ("meta.json", '{"wq_user": "u", "region": "USA", "delay": 1}\n', "utf-8-sig"),
+        ("meta.toml", '[wq]\nregion = "KR" # BINANCE_API_KEY=example\n', "utf-8"),
         ("notes.txt", "BINANCE_API_KEY_DOC=see wiki\nORDER_API_KEYS_COUNT=3\n", "utf-8"),
         ("data.csv", "BINANCE_API_KEY=abc\n", "utf-8"),
     ],
@@ -345,6 +405,41 @@ def test_order_key_scan_accepts_benign_files(
 ) -> None:
     (tmp_path / name).write_text(content, encoding=encoding)
     assert_no_order_keys({}, scan_dir=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("broken.json", b'{"wq_user": '),
+        ("broken.yaml", b"wq_user: ["),
+        ("broken.toml", b'[wq]\nregion = "KR'),
+        ("broken.ini", b"[wq\nregion = KR"),
+        (".env", b"\xff"),
+    ],
+)
+def test_order_key_scan_fails_closed_on_invalid_files(
+    tmp_path: Path, name: str, content: bytes
+) -> None:
+    (tmp_path / name).write_bytes(content)
+    with pytest.raises(PolicyViolationError):
+        assert_no_order_keys({}, scan_dir=tmp_path)
+
+
+def test_order_key_scan_fails_closed_on_unreadable_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = tmp_path / ".env"
+    item.write_text("WQB_REGION=KR\n", encoding="utf-8")
+    read_text = Path.read_text
+
+    def denied_read(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path == item:
+            raise PermissionError(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", denied_read)
+    with pytest.raises(PolicyViolationError):
+        assert_no_order_keys({}, scan_dir=tmp_path)
 
 
 def test_order_key_scan_bom_first_line_is_detected(tmp_path: Path) -> None:
@@ -404,7 +499,16 @@ def test_scripts_contain_required_acl_controls() -> None:
     assert "icacls" in verify and "QuantResearch_ZoneB_Vault" in verify
 
 
-def test_loading_config_does_not_touch_host(tmp_path: Path) -> None:
+def test_loading_config_does_not_touch_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolve = Path.resolve
+
+    def reject_host_resolution(path: Path, strict: bool = False) -> Path:
+        assert not path.as_posix().lower().startswith(("c:/quantresearchos/", "g:/"))
+        return resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", reject_host_resolution)
     override = tmp_path / "root"
     zmap = load_zone_config(CONFIG, override_root=override)
     assert_zone_boundary(ZoneId.ZONE_A, zmap[ZoneId.ZONE_A].root, zmap)
@@ -423,6 +527,7 @@ HARNESS_PS1 = r"""
 # Get-ChildItem / New-Item. It never touches the host filesystem, accounts or ACLs.
 param([string]$Mode, [string]$Script, [string]$Scenario)
 $ErrorActionPreference = "Stop"
+$env:COMPUTERNAME = "HOST"
 $sc = Get-Content -LiteralPath $Scenario -Raw -Encoding UTF8 | ConvertFrom-Json
 
 $global:FxDirs = @{}
@@ -437,7 +542,7 @@ foreach ($p in $sc.dirs.PSObject.Properties) {
     if ($null -ne $d.raw) { $raw = @($d.raw) }
     $global:FxDirs[$p.Name] = @{
         Parent = $d.parent; Protected = [bool]$d.protected; Explicit = $explicit
-        Raw = $raw; Exit = [int]$d.exit
+        Raw = $raw; Exit = [int]$d.exit; IsFile = [bool]$d.is_file
     }
 }
 foreach ($f in @($sc.files)) { if ($f) { $global:FxFiles[[string]$f] = $true } }
@@ -450,11 +555,14 @@ function Get-FxEffective {
     foreach ($a in $state.Explicit) { [void]$out.Add($a) }
     if (-not $state.Protected) {
         if ($state.Parent -and $global:FxDirs.ContainsKey($state.Parent)) {
-            foreach ($a in (Get-FxEffective -Dir $state.Parent)) {
-                [void]$out.Add(($a -replace ':\(', ':(I)('))
-            }
+            $parentAces = Get-FxEffective -Dir $state.Parent
         } else {
-            foreach ($a in $global:FxBaseline) { [void]$out.Add(([string]$a -replace ':\(', ':(I)(')) }
+            $parentAces = $global:FxBaseline
+        }
+        foreach ($a in $parentAces) {
+            $inherited = $a -replace ':(?:\(I\))?', ':(I)'
+            if ($state.IsFile) { $inherited = $inherited -replace '\((?:OI|CI)\)', '' }
+            [void]$out.Add($inherited)
         }
     }
     return ,$out
@@ -475,7 +583,9 @@ function Test-Path {
     $p = $LiteralPath
     if (-not $p) { $p = $Path }
     if ($global:FxMissingDrive -and $p.StartsWith($global:FxMissingDrive, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
-    if ($global:FxDirs.ContainsKey($p)) { return $true }
+    if ($global:FxDirs.ContainsKey($p)) {
+        return (-not $global:FxDirs[$p].IsFile -or $PathType -ne "Container")
+    }
     if ($global:FxFiles.ContainsKey($p)) { return ($PathType -ne "Container") }
     if ($p -match '^[A-Za-z]:\\$') { return $true }
     return $false
@@ -493,19 +603,26 @@ function New-Item {
 
 function Get-ChildItem {
     param([string]$LiteralPath, [switch]$Directory, [switch]$Recurse, [switch]$Force)
-    foreach ($k in @(Get-FxDescendants -Dir $LiteralPath)) { [pscustomobject]@{ FullName = $k } }
+    foreach ($k in @(Get-FxDescendants -Dir $LiteralPath)) {
+        $isFile = $global:FxDirs[$k].IsFile
+        if (-not ($Directory -and $isFile)) {
+            [pscustomobject]@{ FullName = $k; PSIsContainer = (-not $isFile) }
+        }
+    }
 }
 
 function ConvertTo-FxAce {
     param([string]$Spec, [bool]$Deny)
     if ($Spec -notmatch '^(?<id>.+?):(?<mods>(?:\(\w+\))*)(?<right>\w+)$') { throw "fake icacls: bad spec $Spec" }
     $id = $Matches['id']
+    $mods = $Matches['mods']
+    $right = $Matches['right']
     if ($id -ieq "SYSTEM") { $id = "NT AUTHORITY\SYSTEM" }
     elseif ($id -ieq "Administrators") { $id = "BUILTIN\Administrators" }
     elseif ($id -notmatch '\\') { $id = "HOST\" + $id }
     $tag = ""
     if ($Deny) { $tag = "(DENY)" }
-    return ($id + ":" + $Matches['mods'] + $tag + "(" + $Matches['right'] + ")")
+    return ($id + ":" + $mods + $tag + "(" + $right + ")")
 }
 
 function icacls {
@@ -563,8 +680,8 @@ function Write-FxState {
 
 $code = 0
 if ($Mode -eq "verify") {
-    $extra = @()
-    if ($sc.recurse) { $extra += "-Recurse" }
+    $extra = @{ Recurse = [bool]$sc.recurse }
+    if ($sc.computer_name) { $extra.ComputerName = $sc.computer_name }
     & $Script -BaseRoot $sc.base_root -VaultRoot $sc.vault_root @extra
     $code = $LASTEXITCODE
 } elseif ($Mode -eq "bootstrap") {
@@ -687,12 +804,90 @@ def test_verify_baseline_passes(tmp_path: Path) -> None:
 
 
 @needs_ps
+def test_verify_uses_explicit_computer_name(tmp_path: Path) -> None:
+    scenario = _verify_scenario()
+    for item in scenario["dirs"].values():
+        item["raw"] = [line.replace("HOST\\", "RESEARCHPC\\") for line in item["raw"]]
+    scenario["computer_name"] = "RESEARCHPC"
+    code, out = _run_ps(tmp_path, "verify", VERIFY, scenario)
+    assert code == 0, out
+
+
+@needs_ps
 @pytest.mark.parametrize(
     ("case", "target", "change"),
     [
         ("unexpected_output", "zone_a", {"raw": ["unexpected output"]}),
         ("empty_output", "zone_a", {"raw": []}),
         ("icacls_failure", "zone_b", {"exit": 5}),
+        (
+            "foreignOnly",
+            "zone_a",
+            {"aces": [SYSTEM_ACE, ADMIN_ACE, r"OTHERDOMAIN\quant_dev:(OI)(CI)(M)"]},
+        ),
+        (
+            "foreignExtra",
+            "zone_a",
+            {
+                "aces": [
+                    SYSTEM_ACE,
+                    ADMIN_ACE,
+                    _owner_ace("quant_dev"),
+                    r"OTHERDOMAIN\quant_dev:(OI)(CI)(M)",
+                ]
+            },
+        ),
+        (
+            "malformed",
+            "zone_a",
+            {"aces": [SYSTEM_ACE, ADMIN_ACE, _owner_ace("quant_dev"), "Everyone:(DENY)(junk)"]},
+        ),
+        (
+            "malformed2",
+            "zone_a",
+            {"aces": [SYSTEM_ACE, ADMIN_ACE, r"HOST\quant_dev:(CI,M,OI)"]},
+        ),
+        (
+            "denyEveryone",
+            "zone_a",
+            {"aces": [SYSTEM_ACE, ADMIN_ACE, _owner_ace("quant_dev"), "Everyone:(DENY)(F)"]},
+        ),
+        (
+            "denyUsers",
+            "zone_a",
+            {
+                "aces": [
+                    SYSTEM_ACE,
+                    ADMIN_ACE,
+                    _owner_ace("quant_dev"),
+                    r"BUILTIN\Users:(DENY)(M)",
+                ]
+            },
+        ),
+        (
+            "denyForeign",
+            "zone_a",
+            {
+                "aces": [
+                    SYSTEM_ACE,
+                    ADMIN_ACE,
+                    _owner_ace("quant_dev"),
+                    r"OTHERDOMAIN\quant_eval:(N)",
+                ]
+            },
+        ),
+        (
+            "denyMissingRight",
+            "zone_a",
+            {
+                "aces": [
+                    SYSTEM_ACE,
+                    ADMIN_ACE,
+                    _owner_ace("quant_dev"),
+                    r"HOST\quant_eval:(DENY)",
+                ]
+            },
+        ),
         (
             "everyone_allow_on_a",
             "zone_a",
@@ -824,6 +1019,43 @@ def test_verify_recurse_rejects_unexpected_child_grant(tmp_path: Path) -> None:
     scenario["recurse"] = False
     code, out = _run_ps(tmp_path, "verify", VERIFY, scenario)
     assert code == 0, out
+
+
+@needs_ps
+@pytest.mark.parametrize("case", ["control", "childFull", "childOnlySys", "fileAllow"])
+def test_verify_recurse_checks_complete_acls_for_dirs_and_files(tmp_path: Path, case: str) -> None:
+    root = _fx_dirs()["zone_a"]
+    child = f"{root}\\cache"
+    ledger = f"{root}\\zone_a_ledger.sqlite"
+    dir_aces = [
+        r"NT AUTHORITY\SYSTEM:(I)(OI)(CI)(F)",
+        r"BUILTIN\Administrators:(I)(OI)(CI)(F)",
+        r"HOST\quant_dev:(I)(OI)(CI)(M)",
+        r"HOST\quant_eval:(I)(OI)(CI)(DENY)(F)",
+    ]
+    file_aces = [r"SYSTEM:(I)(F)", r"Administrators:(I)(F)", r"HOST\quant_dev:(I)(M)"]
+    if case == "childFull":
+        dir_aces[2] = r"HOST\quant_dev:(I)(OI)(CI)(F)"
+    elif case == "childOnlySys":
+        dir_aces = dir_aces[:1]
+    elif case == "fileAllow":
+        file_aces.append("Everyone:(M)")
+    scenario = _verify_scenario(
+        {
+            child: {"parent": root, "raw": _good_raw(child, "quant_dev", dir_aces)},
+            ledger: {
+                "parent": root,
+                "is_file": True,
+                "raw": _good_raw(ledger, "quant_dev", file_aces),
+            },
+        }
+    )
+    scenario["recurse"] = True
+    code, out = _run_ps(tmp_path, "verify", VERIFY, scenario)
+    assert code == (0 if case == "control" else 1), out
+    if case == "control":
+        assert f"CALL|icacls {child}" in out
+        assert f"CALL|icacls {ledger}" in out
 
 
 def _bootstrap_state() -> dict[str, Any]:

@@ -98,10 +98,11 @@ function Set-ZoneAcl {
     # inheritance cut and the exclusive allowlist written.
     Invoke-Icacls @($Dir, "/reset", "/T", "/C", "/Q")
     Invoke-Icacls @($Dir, "/inheritance:r")
-    Invoke-Icacls @($Dir, "/grant:r", "SYSTEM:(OI)(CI)F", "Administrators:(OI)(CI)F", "${Account}:(OI)(CI)M")
+    $owner = "$env:COMPUTERNAME\$Account"
+    Invoke-Icacls @($Dir, "/grant:r", "NT AUTHORITY\SYSTEM:(OI)(CI)F", "BUILTIN\Administrators:(OI)(CI)F", "${owner}:(OI)(CI)M")
     if ($ApplyDeny) {
         foreach ($other in $OtherAccounts) {
-            Invoke-Icacls @($Dir, "/deny", "${other}:(OI)(CI)F")
+            Invoke-Icacls @($Dir, "/deny", "$env:COMPUTERNAME\${other}:(OI)(CI)F")
         }
     }
     Write-Host "acl applied: $Dir -> $Account"
@@ -126,7 +127,7 @@ function Invoke-ZoneBootstrap {
     $others = @($zones | Where-Object { $_.Account -ne $zoneB.Account } | ForEach-Object { $_.Account })
     Set-ZoneAcl -Dir $VaultRoot -Account $zoneB.Account -OtherAccounts $others
 
-    # Fail closed: re-read every ACL (including child directories) and reject leftovers.
+    # Fail closed: re-read every ACL, including descendant directories and files.
     $verify = Join-Path $PSScriptRoot "verify_zone_acl.ps1"
     & $verify -BaseRoot $BaseRoot -VaultRoot $VaultRoot -Recurse
     if ($LASTEXITCODE -ne 0) { throw "post-bootstrap ACL verification failed" }
