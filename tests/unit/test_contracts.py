@@ -1,9 +1,12 @@
 import json
+import os
+import subprocess
+import sys
 from hashlib import sha256
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from core.contracts import (
     CliProvider,
@@ -22,10 +25,15 @@ from core.schemas import (
     AuxiliaryPrediction,
     BudgetDelta,
     BudgetReservation,
+    CohortContract,
     CostFeasibility,
     ExposureEvent,
     HypothesisCard,
+    JobResult,
+    LedgerEvent,
     MarketDataContract,
+    PromptJob,
+    RunRecord,
     VerdictRecord,
     WQCheckSnapshot,
     WQManualSubmitRecord,
@@ -41,6 +49,14 @@ def test_market_clock_enforces_strict_decision_before_execution() -> None:
 @pytest.mark.parametrize("clock", [(2, 1, 3, 4), (1, 3, 2, 4), (1, 2, 4, 3)])
 def test_market_clock_rejects_out_of_order_times(clock: tuple[int, int, int, int]) -> None:
     with pytest.raises(LookaheadViolationError):
+        assert_market_clock(*clock)
+
+
+@pytest.mark.parametrize(
+    "clock", [(False, False, False, True), (0, False, 0, True), (1.0, 2.0, 3.0, 4.0)]
+)
+def test_market_clock_requires_integer_epoch_milliseconds(clock: tuple[Any, Any, Any, Any]) -> None:
+    with pytest.raises(LookaheadViolationError, match="integer epoch milliseconds"):
         assert_market_clock(*clock)
 
 
@@ -120,6 +136,35 @@ def test_hypothesis_card_unresolved_requires_a_non_mechanism_explanation(
             HypothesisCard.model_validate(card_data)
 
 
+def test_hypothesis_card_specific_requires_nonempty_mechanism(card_data: dict[str, Any]) -> None:
+    card_data["competing_explanations"].append(
+        {"id": "CE2", "text": "inventory rebalancing", "kind": "MECHANISM"}
+    )
+    assert HypothesisCard.model_validate(card_data).mechanism
+    with pytest.raises(ValidationError, match="SPECIFIC requires a non-empty mechanism"):
+        HypothesisCard.model_validate({**card_data, "mechanism": {}})
+    unresolved = HypothesisCard.model_validate(
+        {**card_data, "mechanism": {}, "mechanism_claim": "UNRESOLVED"}
+    )
+    assert unresolved.mechanism == {}
+
+
+def test_hypothesis_card_slot_accepts_labels_and_integers_without_coercion(
+    card_data: dict[str, Any],
+) -> None:
+    for slot in (0, "0", "RANDOM"):
+        card = HypothesisCard.model_validate(
+            {**card_data, "mechanism_claim": "UNRESOLVED", "slot": slot}
+        )
+        assert type(card.slot) is type(slot)
+        assert card.slot == slot
+    for invalid_slot in (True, False, 0.0):
+        with pytest.raises(ValidationError, match="slot"):
+            HypothesisCard.model_validate(
+                {**card_data, "mechanism_claim": "UNRESOLVED", "slot": invalid_slot}
+            )
+
+
 def test_prediction_status_and_cost_provenance_are_validated() -> None:
     with pytest.raises(ValidationError, match="status"):
         AuxiliaryPrediction.model_validate(
@@ -142,6 +187,49 @@ def test_canonical_hash_deterministic_with_korean_text() -> None:
     assert canonical_json_hash(payload) == canonical_json_hash(reordered) == expected
     event = ExposureEvent(exposure_id="노출", evidence_scope={"market": "한국"})
     assert canonical_json_hash(event) == canonical_json_hash(event.model_dump(mode="json"))
+
+
+@pytest.mark.parametrize("nonfinite", [float("nan"), float("inf"), float("-inf")])
+def test_canonical_hash_rejects_nonfinite_numbers(nonfinite: float) -> None:
+    with pytest.raises(ValueError):
+        canonical_json_hash({"nested": {"value": nonfinite}})
+
+
+def test_contracts_re_export_phase_zero_schemas() -> None:
+    from core import contracts
+    from core.contracts import BudgetDelta as ContractBudgetDelta
+    from core.contracts import BudgetReservation as ContractBudgetReservation
+    from core.contracts import JobResult as ContractJobResult
+    from core.contracts import LedgerEvent as ContractLedgerEvent
+    from core.contracts import PromptJob as ContractPromptJob
+
+    assert ContractBudgetDelta is BudgetDelta
+    assert ContractBudgetReservation is BudgetReservation
+    assert ContractJobResult is JobResult
+    assert ContractLedgerEvent is LedgerEvent
+    assert ContractPromptJob is PromptJob
+    assert {"BudgetDelta", "BudgetReservation", "JobResult", "LedgerEvent", "PromptJob"} <= set(
+        contracts.__all__
+    )
+
+
+@pytest.mark.parametrize("first", ["contracts", "schemas"])
+def test_contracts_re_export_schemas_in_either_import_order(first: str) -> None:
+    script = (
+        f"import core.{first}\n"
+        "from core.contracts import BudgetDelta, BudgetReservation, JobResult, LedgerEvent, PromptJob\n"
+        "from core import schemas\n"
+        "for model in (BudgetDelta, BudgetReservation, JobResult, LedgerEvent, PromptJob):\n"
+        "    assert model is getattr(schemas, model.__name__)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "PYTHONUTF8": "1"},
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.fixture
@@ -190,6 +278,7 @@ def test_wq_submittable_requires_passing_official_account_checks() -> None:
         {"source": "UNVERIFIED"},
         {"account_role": "general"},
         {"required_checks": []},
+        {"checks": {}},
         {"checks": {"weight": "PASS"}},
         {"checks": {"weight": "PASS", "correlation": "PENDING"}},
         {"checks": {"weight": "PASS", "correlation": "ERROR"}},
@@ -199,6 +288,25 @@ def test_wq_submittable_requires_passing_official_account_checks() -> None:
             WQCheckSnapshot.model_validate({**fields, **override})
     with pytest.raises(ValidationError, match="status"):
         WQCheckSnapshot.model_validate({**fields, "status": "SUBMITTED"})
+
+
+@pytest.mark.parametrize("result", ["ERROR", "PENDING", "FAIL", "UNVERIFIED"])
+def test_wq_submittable_rejects_nonpassing_checks_outside_required_checks(result: str) -> None:
+    fields = {
+        "alpha_id": "alpha-1",
+        "account": "research-1",
+        "account_role": "research_consultant",
+        "checked_at": "2026-12-18T00:00:00Z",
+        "status": "SUBMITTABLE",
+        "source": "OFFICIAL",
+        "required_checks": ["weight"],
+        "checks": {"weight": "PASS", "correlation": "PASS"},
+    }
+    assert WQCheckSnapshot.model_validate(fields).status is WQLifecycleState.SUBMITTABLE
+    with pytest.raises(ValidationError, match="official"):
+        WQCheckSnapshot.model_validate(
+            {**fields, "checks": {"weight": "PASS", "correlation": result}}
+        )
 
 
 def test_no_forbidden_signal_pool_states() -> None:
@@ -249,6 +357,12 @@ def test_snapshots_are_frozen_versioned_and_reject_extra_fields() -> None:
         ExposureEvent.model_validate({**event.model_dump(), "unknown": True})
 
 
+@pytest.mark.parametrize("version", ["", "   "])
+def test_snapshot_requires_nonblank_schema_version(version: str) -> None:
+    with pytest.raises(ValidationError, match="schema_version"):
+        ExposureEvent(exposure_id="exposure-1", evidence_scope={}, schema_version=version)
+
+
 @pytest.mark.parametrize(
     "timestamp",
     [
@@ -268,11 +382,9 @@ def test_timestamps_require_a_valid_utc_iso_string(timestamp: str | int) -> None
         )
 
 
-def test_timestamps_preserve_microseconds_and_epoch_milliseconds() -> None:
-    timestamp = "2026-12-18T00:00:00.123456Z"
-    snapshot = WQCheckSnapshot(alpha_id="alpha-1", account="research-1", checked_at=timestamp)
-    assert snapshot.checked_at == timestamp
-    fields = {
+@pytest.fixture
+def market_data() -> dict[str, Any]:
+    return {
         "instrument": "BTCUSDT",
         "venue": "example-venue",
         "timezone": "UTC",
@@ -286,10 +398,138 @@ def test_timestamps_preserve_microseconds_and_epoch_milliseconds() -> None:
         "event_ms": 1797552000000,
         "available_ms": 1797552000001,
     }
-    assert MarketDataContract.model_validate(fields).event_ms == 1797552000000
+
+
+def test_timestamps_preserve_microseconds_and_epoch_milliseconds(
+    market_data: dict[str, Any],
+) -> None:
+    timestamp = "2026-12-18T00:00:00.123456Z"
+    snapshot = WQCheckSnapshot(alpha_id="alpha-1", account="research-1", checked_at=timestamp)
+    assert snapshot.checked_at == timestamp
+    assert MarketDataContract.model_validate(market_data).event_ms == 1797552000000
     for invalid_epoch in ("1797552000000", 1797552000000.0, True):
         with pytest.raises(ValidationError, match="event_ms"):
-            MarketDataContract.model_validate({**fields, "event_ms": invalid_epoch})
+            MarketDataContract.model_validate({**market_data, "event_ms": invalid_epoch})
+
+
+@pytest.fixture
+def refutation_data() -> dict[str, Any]:
+    return {
+        "execution_status": "VALID",
+        "evidence_status": "REFUTED_IN_SCOPE",
+        "decision": "REJECT",
+        "refutation_ci_upper": 0.0,
+    }
+
+
+@pytest.fixture
+def run_data() -> dict[str, Any]:
+    return {
+        "run_id": "run-1",
+        "attempt": 1,
+        "spec_hash": "spec",
+        "data_manifest_id": "manifest-1",
+        "code_hash": "code",
+        "environment": {},
+        "costs": {},
+        "window": {},
+        "trials": 0,
+        "budget_reservation_id": "res-1",
+        "policy_version": "1",
+        "started_at": "2026-12-18T00:00:00Z",
+    }
+
+
+@pytest.fixture
+def cohort_data() -> dict[str, Any]:
+    return {
+        "cohort_id": "cohort-1",
+        "evidence_scope": {},
+        "candidate_ids": ["card-1"],
+        "selection_rule": "preselect card-1",
+        "evaluation_at": "2026-12-19T00:00:00Z",
+        "evaluation_window": {},
+        "purpose": "confirm primary endpoint",
+        "cost_basis": {},
+        "statistics": ["sharpe"],
+        "criteria": {},
+        "primary_endpoint": "net return",
+        "test_count": 1,
+        "adjustment": "holm",
+        "release_fields": [],
+        "reporting_rule": "record result locally",
+        "frozen_at": "2026-12-18T00:00:00Z",
+    }
+
+
+@pytest.fixture
+def snapshot_data() -> dict[str, str]:
+    return {"alpha_id": "alpha-1", "account": "research-1", "checked_at": "2026-12-18T00:00:00Z"}
+
+
+@pytest.mark.parametrize(
+    ("model", "data_fixture", "field", "key"),
+    [
+        (VerdictRecord, "refutation_data", "refutation_ci_upper", None),
+        (VerdictRecord, "refutation_data", "sharpe", None),
+        (VerdictRecord, "refutation_data", "metrics", "sharpe"),
+        (RunRecord, "run_data", "sharpe", None),
+        (RunRecord, "run_data", "metrics", "sharpe"),
+        (WQCheckSnapshot, "snapshot_data", "sharpe", None),
+        (WQCheckSnapshot, "snapshot_data", "returns", None),
+        (WQCheckSnapshot, "snapshot_data", "fitness", None),
+        (WQCheckSnapshot, "snapshot_data", "drawdown", None),
+        (WQCheckSnapshot, "snapshot_data", "turnover", None),
+        (MarketDataContract, "market_data", "multiplier", None),
+        (CohortContract, "cohort_data", "alpha_allocation", "primary"),
+    ],
+)
+def test_float_fields_accept_numbers_and_reject_coercion(
+    request: pytest.FixtureRequest,
+    model: type[BaseModel],
+    data_fixture: str,
+    field: str,
+    key: str | None,
+) -> None:
+    data: dict[str, Any] = request.getfixturevalue(data_fixture)
+    for valid in (0, 1, 0.0, -1.5):
+        payload = {**data, field: valid if key is None else {key: valid}}
+        expected = float(valid) if key is None else {key: float(valid)}
+        assert model.model_validate(payload).model_dump()[field] == expected
+        assert model.model_validate_json(json.dumps(payload)).model_dump()[field] == expected
+    for invalid in (False, True, "1.0", float("nan"), float("inf"), float("-inf")):
+        payload = {**data, field: invalid if key is None else {key: invalid}}
+        with pytest.raises(ValidationError, match=field):
+            model.model_validate(payload)
+        with pytest.raises(ValidationError, match=field):
+            model.model_validate_json(json.dumps(payload))
+
+
+def test_run_seed_requires_an_integer(run_data: dict[str, Any]) -> None:
+    for seed in (0, -1):
+        payload = {**run_data, "seed": seed}
+        assert RunRecord.model_validate(payload).seed == seed
+        assert RunRecord.model_validate_json(json.dumps(payload)).seed == seed
+    for invalid in (False, True, "1.0", 0.0):
+        payload = {**run_data, "seed": invalid}
+        with pytest.raises(ValidationError, match="seed"):
+            RunRecord.model_validate(payload)
+        with pytest.raises(ValidationError, match="seed"):
+            RunRecord.model_validate_json(json.dumps(payload))
+
+
+def test_cost_items_require_a_number_or_null() -> None:
+    item = {"name": "fee", "unit": "bp", "provenance": "MEASURED"}
+    for value in (None, 0, 0.0, -1.5):
+        payload = {"method": "EVENT_STUDY", "items": [{**item, "value": value}]}
+        assert CostFeasibility.model_validate(payload).items[0].value == value
+        assert CostFeasibility.model_validate_json(json.dumps(payload)).items[0].value == value
+    for invalid in (False, True, "1.0"):
+        payload = {"method": "EVENT_STUDY", "items": [{**item, "value": invalid}]}
+        with pytest.raises(ValidationError, match=r"items\.0\.value"):
+            CostFeasibility.model_validate(payload)
+        with pytest.raises(ValidationError, match=r"items\.0\.value"):
+            CostFeasibility.model_validate_json(json.dumps(payload))
 
 
 def test_budget_uses_subscription_cli_and_resource_units() -> None:

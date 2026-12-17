@@ -12,7 +12,41 @@ from pydantic import BaseModel
 from core.exceptions import LookaheadViolationError
 
 if TYPE_CHECKING:
-    from core.schemas import LedgerEvent
+    from core.schemas import BudgetDelta, BudgetReservation, JobResult, LedgerEvent, PromptJob
+
+__all__ = [
+    "BudgetDelta",
+    "BudgetReservation",
+    "CliProvider",
+    "EvidenceClass",
+    "EvidenceStatus",
+    "ExecutionStatus",
+    "JobResult",
+    "JobStatus",
+    "LedgerEvent",
+    "LedgerProtocol",
+    "LessonType",
+    "OwnLifecycleState",
+    "PromptJob",
+    "SiloId",
+    "SiloStatus",
+    "TriageClass",
+    "VerdictDecision",
+    "WQLifecycleState",
+    "ZoneId",
+    "assert_market_clock",
+    "canonical_json_hash",
+]
+
+
+def __getattr__(name: str) -> type[BaseModel]:
+    if name in {"BudgetDelta", "BudgetReservation", "JobResult", "LedgerEvent", "PromptJob"}:
+        # Schemas depend on the enums in this module, so resolve re-exports on demand.
+        from core import schemas
+
+        model: type[BaseModel] = getattr(schemas, name)
+        return model
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class ZoneId(str, Enum):
@@ -153,7 +187,9 @@ def canonical_json_hash(payload: BaseModel | dict[str, Any]) -> str:
         if isinstance(payload, BaseModel)
         else payload
     )
-    encoded = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    encoded = json.dumps(
+        data, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
     return sha256(encoded.encode("utf-8")).hexdigest()
 
 
@@ -161,6 +197,11 @@ def assert_market_clock(
     event_ms: int, available_ms: int, decision_ms: int, execution_ms: int
 ) -> None:
     """Enforce data availability at decision time and execution after the decision."""
+    timestamps = (event_ms, available_ms, decision_ms, execution_ms)
+    if any(isinstance(ts, bool) or not isinstance(ts, int) for ts in timestamps):
+        raise LookaheadViolationError(
+            f"Market clock timestamps must be integer epoch milliseconds, got {timestamps!r}"
+        )
     if not event_ms <= available_ms <= decision_ms < execution_ms:
         raise LookaheadViolationError(
             "Expected event_ms <= available_ms <= decision_ms < execution_ms, "

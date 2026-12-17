@@ -30,9 +30,12 @@ from core.contracts import (
 
 _JsonObject = dict[str, JsonValue]
 _NonBlank = Annotated[str, Field(pattern=r"\S")]
-_EpochMilliseconds = Annotated[int, Field(strict=True)]
-_NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
-_NonNegativeFloat = Annotated[FiniteFloat, Field(strict=True, ge=0)]
+_StrictInt = Annotated[int, Field(strict=True)]
+_StrictFiniteFloat = Annotated[FiniteFloat, Field(strict=True)]
+_EpochMilliseconds = _StrictInt
+_NonNegativeInt = Annotated[_StrictInt, Field(ge=0)]
+_PositiveInt = Annotated[_StrictInt, Field(ge=1)]
+_NonNegativeFloat = Annotated[_StrictFiniteFloat, Field(ge=0)]
 _Provenance = Literal["MEASURED", "ASSUMPTION", "UNKNOWN"]
 _Representation = Literal["TargetPositionPolicy", "OrderEventPolicy", "MultiLegPolicy"]
 _CheckResult = Literal["PASS", "FAIL", "PENDING", "ERROR", "UNVERIFIED"]
@@ -56,7 +59,7 @@ _UtcTimestamp = Annotated[
 class _Snapshot(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
-    schema_version: str = "1.0"
+    schema_version: _NonBlank = "1.0"
 
 
 class _BudgetAmounts(_Snapshot):
@@ -88,7 +91,7 @@ class MarketDataContract(_Snapshot):
     data_version: _NonBlank
     entitlement: _NonBlank
     currency: _NonBlank
-    multiplier: FiniteFloat
+    multiplier: _StrictFiniteFloat
     lineage: list[str]
 
     @model_validator(mode="after")
@@ -169,7 +172,7 @@ class AuxiliaryPrediction(_Snapshot):
 
 class _CostItem(_Snapshot):
     name: _NonBlank
-    value: float | None
+    value: _StrictFiniteFloat | None
     unit: _NonBlank
     provenance: _Provenance
     source: str | None = None
@@ -197,12 +200,12 @@ class _CompetingExplanation(_Snapshot):
 
 class HypothesisCard(_Snapshot):
     card_id: _NonBlank
-    version: Annotated[int, Field(strict=True, ge=1)] = 1
+    version: _PositiveInt = 1
     root_id: _NonBlank
     parents: list[str] = Field(default_factory=list)
     campaign_id: str | None = None
     cycle_id: str | None = None
-    slot: str | int | None = None
+    slot: str | _StrictInt | None = None
     sample_id: str | None = None
     model_manifest_id: str | None = None
     context_snapshot_id: str | None = None
@@ -230,14 +233,14 @@ class HypothesisCard(_Snapshot):
     budget_estimate: _JsonObject = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def validate_competing_explanations(self) -> Self:
-        if (
-            self.mechanism_claim == "SPECIFIC"
-            and len({item.id for item in self.competing_explanations}) < 2
-        ):
-            raise ValueError(
-                "SPECIFIC requires at least two competing explanations with distinct IDs"
-            )
+    def validate_mechanism_claim(self) -> Self:
+        if self.mechanism_claim == "SPECIFIC":
+            if not self.mechanism:
+                raise ValueError("SPECIFIC requires a non-empty mechanism")
+            if len({item.id for item in self.competing_explanations}) < 2:
+                raise ValueError(
+                    "SPECIFIC requires at least two competing explanations with distinct IDs"
+                )
         if not any(item.kind == "NON_MECHANISM" for item in self.competing_explanations):
             raise ValueError(
                 f"{self.mechanism_claim} requires a non-mechanism competing explanation"
@@ -247,12 +250,12 @@ class HypothesisCard(_Snapshot):
 
 class RunRecord(_Snapshot):
     run_id: _NonBlank
-    attempt: Annotated[int, Field(strict=True, ge=1)]
+    attempt: _PositiveInt
     spec_hash: _NonBlank
     data_manifest_id: _NonBlank
     code_hash: _NonBlank
     environment: _JsonObject
-    seed: int | None = None
+    seed: _StrictInt | None = None
     costs: _JsonObject
     window: _JsonObject
     trials: _NonNegativeInt
@@ -263,8 +266,8 @@ class RunRecord(_Snapshot):
     started_at: _UtcTimestamp
     finished_at: _UtcTimestamp | None = None
     execution_status: ExecutionStatus | None = None
-    sharpe: float | None = None
-    metrics: dict[str, float | None] = Field(default_factory=dict)
+    sharpe: _StrictFiniteFloat | None = None
+    metrics: dict[str, _StrictFiniteFloat | None] = Field(default_factory=dict)
 
 
 class VerdictRecord(_Snapshot):
@@ -278,10 +281,10 @@ class VerdictRecord(_Snapshot):
     cohort_id: str | None = None
     policy_version: str | None = None
     failure_tags: list[str] = Field(default_factory=list)
-    sharpe: float | None = None
-    metrics: dict[str, float | None] = Field(default_factory=dict)
+    sharpe: _StrictFiniteFloat | None = None
+    metrics: dict[str, _StrictFiniteFloat | None] = Field(default_factory=dict)
     uncertainty: _JsonObject = Field(default_factory=dict)
-    refutation_ci_upper: float | None = None
+    refutation_ci_upper: _StrictFiniteFloat | None = None
     refutation_evidence_ref: str | None = None
     decided_at: _UtcTimestamp | None = None
 
@@ -341,7 +344,7 @@ class CohortContract(_Snapshot):
     primary_endpoint: _NonBlank
     test_count: _NonNegativeInt
     adjustment: _NonBlank
-    alpha_allocation: dict[str, float] = Field(default_factory=dict)
+    alpha_allocation: dict[str, _StrictFiniteFloat] = Field(default_factory=dict)
     release_at: _UtcTimestamp | None = None
     release_fields: list[str]
     reporting_rule: _NonBlank
@@ -441,7 +444,7 @@ class LedgerEvent(_Snapshot):
     visibility: _NonBlank
     causation_id: str | None = None
     correlation_id: str | None = None
-    attempt: Annotated[int, Field(strict=True, ge=1)] = 1
+    attempt: _PositiveInt = 1
     idempotency_key: _NonBlank
     payload: _JsonObject
 
@@ -455,11 +458,11 @@ class WQCheckSnapshot(_Snapshot):
     delay: _NonNegativeInt | None = None
     alpha_type: str | None = None
     settings: _JsonObject = Field(default_factory=dict)
-    sharpe: float | None = None
-    returns: float | None = None
-    fitness: float | None = None
-    drawdown: float | None = None
-    turnover: float | None = None
+    sharpe: _StrictFiniteFloat | None = None
+    returns: _StrictFiniteFloat | None = None
+    fitness: _StrictFiniteFloat | None = None
+    drawdown: _StrictFiniteFloat | None = None
+    turnover: _StrictFiniteFloat | None = None
     checks: dict[_NonBlank, _CheckResult] = Field(default_factory=dict)
     required_checks: list[_NonBlank] = Field(default_factory=list)
     source: Literal["OFFICIAL", "FALLBACK", "UNVERIFIED"] = "UNVERIFIED"
@@ -486,9 +489,13 @@ class WQCheckSnapshot(_Snapshot):
             raise ValueError("official submission checks require a research_consultant account")
         if self.status is WQLifecycleState.SUBMITTABLE and (
             not self.required_checks
-            or any(self.checks.get(check) != "PASS" for check in self.required_checks)
+            or not self.checks
+            or not set(self.required_checks).issubset(self.checks)
+            or any(result != "PASS" for result in self.checks.values())
         ):
-            raise ValueError("SUBMITTABLE requires all applicable official checks to pass")
+            raise ValueError(
+                "SUBMITTABLE requires all required and recorded official checks to pass"
+            )
         return self
 
 
