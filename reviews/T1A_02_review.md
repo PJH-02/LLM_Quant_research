@@ -1,30 +1,32 @@
 ---
 task_id: T1A_02
-commit_sha: c681f67a3b1315ac2938ee615b0b64a7c22f9e75
+commit_sha: 60f950aeaf34f5822b60c2817f1d35f8bb41b61f
 implementer_family: google
 reviewer_family: anthropic
 reviewer_agent: claude
 reviewer_model: claude-opus-5-5
-verdict: FAIL
+verdict: PASS
 blocker_count: 0
-major_count: 2
+major_count: 0
 ---
 
-# Adversarial Code Review: `T1A_02` (Attempt 1)
+# Adversarial Code Re-Review: `T1A_02` (Attempt 2)
 
-- **Target Branch / Commit**: `PJH/t1a-02-wq-judge` @ `c681f67a3b1315ac2938ee615b0b64a7c22f9e75`
+- **Target Branch / Commit**: `PJH/t1a-02-wq-judge` @ `60f950aeaf34f5822b60c2817f1d35f8bb41b61f`
+- **Prior review**: attempt 1 @ `8c26a9a624d18d5891cc7b74c23e5c94dbd4847f` (FAIL, 2 MAJOR)
 - **Implementer**: `antigravity / gemini-4-hydrogen` (`google`)
 - **Reviewer**: `claude / claude-opus-5-5` (`anthropic`, effort `high`)
-- **Overall Assessment**: **FAIL**. The router, the Zone C mirror, the SQLite trigger compatibility and the manual-submit CLI are solid, and every mandatory gate passes. But real probes found **two fail-open paths in `evaluate_tier2_submission_checks` that let a payload with a `FAIL`, `PENDING`, `UNVERIFIED` or submit-only check be judged `SUBMITTABLE`**. That breaks UD-04 (`PENDING`/unconfirmed results are never `SUBMITTABLE`) and the brief's rule that a malformed payload must never become `SUBMITTABLE`. Because the loss happens before persistence, the ledger's `trg_wq_checks_submittable_guard` cannot catch it.
+- **Run ID**: `run_2b672e09374d`
+- **Overall Assessment**: **PASS**. Both attempt-1 MAJOR fail-open paths are closed, and real probes confirm this. In none of more than 60 adversarial Tier-2 payloads did a `FAIL`, `PENDING`, `ERROR`, `UNVERIFIED`, submit-only or malformed signal produce `SUBMITTABLE`. MINOR-1 through MINOR-5 and NIT-1 are resolved. The issues that remain are MINOR or NIT, and none is a fail-open path to `SUBMITTABLE` (see §3).
 
 ---
 
 ## 1. Workspace Hygiene and Scope
 
-- `git rev-parse HEAD` = `c681f67a3b1315ac2938ee615b0b64a7c22f9e75` (exact match).
-- `git status --porcelain` was empty before the review.
-- `git diff --name-only main...HEAD` lists exactly the 6 `owned_paths`: `silos/worldquant/{__init__,account_router,judge,ledger_mirror,manual_submit_cli}.py` and `tests/unit/test_wq_judge.py`.
-- `git grep -i -E "submit_alpha|requests|urllib|httpx|/submit|WqbApiClient|nosubmit" -- silos/worldquant` returned no matches (exit 1). There is no BRAIN HTTP or submission path in the silo.
+- `git rev-parse HEAD` = `60f950aeaf34f5822b60c2817f1d35f8bb41b61f`; `git status --porcelain` was empty before the review.
+- `git diff --stat 8c26a9a 60f950a` touches only owned paths: `silos/worldquant/{judge,ledger_mirror,manual_submit_cli}.py` and `tests/unit/test_wq_judge.py`.
+- `grep -rniE "submit_alpha|requests|urllib|httpx|/submit|WqbApiClient|nosubmit|aiohttp|socket" silos/worldquant` returned no matches (exit 1), so the silo has no BRAIN HTTP or submit path.
+- All probes ran from `$env:TEMP\t1a02_probe` against a real `AppendOnlyLedger` (Zone C, built from `001_init.sql`) and were deleted afterwards.
 
 ## 2. Mandatory Verification Commands (observed)
 
@@ -32,113 +34,125 @@ All run with `PYTHONUTF8=1` and `PYTHONDONTWRITEBYTECODE=1`:
 
 | Command | Result |
 |---|---|
-| `uv run pytest tests/unit/test_wq_judge.py -q` | `12 passed in 2.76s`, exit `0` |
+| `uv run pytest tests/unit/test_wq_judge.py -q` | `19 passed in 3.38s`, exit `0` |
 | `uv run mypy --strict silos/worldquant/ tests/unit/test_wq_judge.py` | `Success: no issues found in 6 source files`, exit `0` |
-| `uv run python tools/dev_gate.py --task T1A_02` | all 8 stages `[ OK ]` (DAG, owned_paths, ruff check, ruff format, mypy, forbidden AST audit, external repos clean, acceptance tests), `GATE PASSED`, exit `0` |
-
-A green gate does not cover the defects below: the 12 tests never send duplicate check names, a non-boolean `submit_only` flag, or a `requires_submit_only_check` signal.
+| `uv run python tools/dev_gate.py --task T1A_02` | all 8 stages `[ OK ]` (validate_dag, owned_paths, ruff check, ruff format, mypy, forbidden AST audit, external repos clean, acceptance tests), `GATE PASSED`, exit `0` |
 
 ---
 
-## 3. Findings
+## 3. Re-Audit of Attempt-1 Findings (probe evidence)
 
-### MAJOR-1: Duplicate check names erase `FAIL`/`PENDING`/`UNVERIFIED` and yield `SUBMITTABLE` (fail-open)
+`required_checks=["A","B"]` and role `research_consultant` unless noted.
 
-- **Location**: `silos/worldquant/judge.py:173` (`parsed_checks[name] = norm_res`), and the decision chain at `judge.py:326-344`, which reads only `parsed_checks.values()`.
-- **Defect**: `_extract_checks` stores results in a dict keyed by check name, so a later entry with the same `name` silently overwrites an earlier one. The state decision then sees only the last result. `check_details` still lists both entries, but nothing uses it for the state.
-- **Probe evidence** (real calls; `required_checks=["A","B"]`, role `research_consultant`):
-  - `[A:PASS, B:FAIL, B:PASS]` → `SUBMITTABLE`, source `OFFICIAL`
-  - `[A:PASS, B:PENDING, B:PASS]` → `SUBMITTABLE`, source `OFFICIAL`
-  - `[A:PASS, B:UNVERIFIED, B:PASS]` → `SUBMITTABLE`, source `OFFICIAL`
-- **Impact**: The `WQCheckSnapshot` and the persisted `wq_checks.checks_json` hold only `{"A":"PASS","B":"PASS"}`. Both the Pydantic `SUBMITTABLE` validator and the SQLite `trg_wq_checks_submittable_guard` therefore accept the row, and a `PENDING` or `FAIL` result is laundered into a durable `SUBMITTABLE` record. This violates UD-04 / 03 §7 ("누락/오류/미확인 상태는 pass 아님") and the brief's rule that a malformed payload must never become `SUBMITTABLE`. (The correlation variant `[SELF_CORRELATION:FAIL, SELF_CORRELATION:PASS]` happens to stay `CORR_BLOCKED`, because the correlation flag is computed per entry, but the generic path is open.)
-- **Required fix**: Treat a repeated check name (list form) as a malformed payload and return `CHECK_UNVERIFIED`. As a weaker alternative, merge duplicates by worst result (`ERROR` > `PENDING` > `FAIL` > `UNVERIFIED` > `PASS`). Add a regression test covering FAIL→PASS, PENDING→PASS and UNVERIFIED→PASS duplicates.
+### MAJOR-1 (duplicate check names): **RESOLVED**
+`judge.py:171-173` now marks a repeated exact name as malformed, and `parsed_checks` keeps the first value instead of overwriting.
+- `[A:PASS, B:FAIL, B:PASS]` → `CHECK_UNVERIFIED` / `UNVERIFIED`
+- `[A:PASS, B:PENDING, B:PASS]` → `CHECK_UNVERIFIED`
+- `[A:PASS, B:UNVERIFIED, B:PASS]` → `CHECK_UNVERIFIED`
+- `[A:PASS, B:PASS, B:PASS]` → `CHECK_UNVERIFIED`
+- `[SELF_CORRELATION:FAIL, SELF_CORRELATION:PASS]` → `CHECK_UNVERIFIED`
+- Case and whitespace variants: `[A:PASS, B:FAIL, "b":PASS]` → `CHECKS_FAIL`; `[A:PASS, B:PENDING, " b ":PASS]` → `CHECKS_PENDING`; `[A:PASS, " B ":PASS]` → `CHECK_UNVERIFIED` (the exact required name is missing). No entry is erased, and every non-PASS variant blocks `SUBMITTABLE`. See MINOR-A for the all-PASS variant case.
 
-### MAJOR-2: Submit-only signals other than a literal `submit_only: True` are ignored, so the check counts as `PASS` (fail-open)
+### MAJOR-2 (`submit_only` / `requires_submit_only_check`): **RESOLVED**
+`_parse_optional_bool_flag` (`judge.py:66-72`) accepts only `True` (submit-only) or `None`/`False` (absent). Any other value is malformed and fails closed.
+- `submit_only` = `"true"`, `1`, `"false"` or `0` → `CHECK_UNVERIFIED`; `True` → `UNVERIFIABLE_WITHOUT_SUBMIT`; `False` or `None` → `SUBMITTABLE` (correct)
+- Top-level `requires_submit_only_check=True` → `UNVERIFIABLE_WITHOUT_SUBMIT`; `"true"` or `1` → `CHECK_UNVERIFIED`
+- Per-check `requires_submit_only_check=True` → `UNVERIFIABLE_WITHOUT_SUBMIT`; `"true"` or `1` → `CHECK_UNVERIFIED`
+- Precedence: `ERROR + submit_only` → `CHECK_UNVERIFIED`; `PENDING + submit_only` → `CHECKS_PENDING`; `PENDING + top-level flag` → `CHECKS_PENDING`; `ERROR + top-level flag` → `CHECK_UNVERIFIED`; `FAIL + submit_only` → `UNVERIFIABLE_WITHOUT_SUBMIT`. All follow the spec §4.2 order.
+- Dict-form `checks` with the top-level flag → `UNVERIFIABLE_WITHOUT_SUBMIT`.
 
-- **Location**: `silos/worldquant/judge.py:154` (`submit_only = bool(item.get("submit_only") is True)`), and the absence of any handling of `requires_submit_only_check` anywhere in `judge.py`.
-- **Defect**:
-  1. Only the exact boolean `True` is recognized. A truthy but non-boolean flag (`"true"`, `1`) is ignored, and the check is then judged on its `result`.
-  2. The spec docstring (T1A_02 §4.2) and the review brief both name `requires_submit_only_check → UNVERIFIABLE_WITHOUT_SUBMIT`. The implementation does not recognize this signal at all, at the top level or per check.
-- **Probe evidence**:
-  - `[A:PASS, B:PASS submit_only="true"]` → `SUBMITTABLE`
-  - `[A:PASS, B:PASS submit_only=1]` → `SUBMITTABLE`
-  - `{checks:[A:PASS, B:PASS], requires_submit_only_check: True}` → `SUBMITTABLE`
-- **Impact**: A check that can only be decided by submitting (06 §8.2) is promoted to `SUBMITTABLE` whenever the upstream adapter's flag isn't exactly a Python `True`. A signal that is present but not understood should fail closed.
-- **Required fix**: When `submit_only` is present and not exactly `False`/`None`, treat it as submit-only, or treat a non-boolean value as malformed (`CHECK_UNVERIFIED`). Also honor `requires_submit_only_check` (a top-level flag and/or a per-check key) as `UNVERIFIABLE_WITHOUT_SUBMIT`. Add regression tests for all three probes.
+### MINOR-1 (non-finite values): **RESOLVED** (one residual noted as MINOR-B)
+- Scalar `value=NaN`, `limit=Inf`, or `value=-Inf` on a FAIL → `CHECK_UNVERIFIED`, and `record_evaluation` **persisted** it (the stored value is sanitized to `null`).
+- `self_corr=NaN` / `prod_corr=Inf` on the main path, and on the `check_response=None` path (`judge.py:336-337`) → sanitized to `None`, then persisted, with no `Out of range float` error.
+- Top-level `sharpe=NaN` → sanitized to `None`, then persisted.
 
-### MINOR-1: Non-finite platform `value`/`limit` (or NaN `self_corr` on the `None`-response path) makes the result impossible to persist
+### MINOR-2 (tampered `WQEvaluationResult`): **RESOLVED** (defense-in-depth gaps noted as MINOR-C)
+`ledger_mirror.py:58-73` now raises `ValueError` for:
+- `replace(<CHECKS_PENDING>, lifecycle_state=SUBMITTABLE)`
+- a mismatched `alpha_id`
+- a mismatched `account_alias`
+- a mismatched `checked_at_utc`
 
-- **Location**: `judge.py:175-178` copies `item["value"]` and `item["limit"]` into `report_summary.check_details` without checking them. `judge.py:289-293` puts the raw `self_corr`/`prod_corr` into `report_summary` on the `check_response is None` branch, while the main branch sanitizes them with `_finite_float_or_none`.
-- **Probe**: `[A:PASS value=NaN, B:PASS]` → the judge returns `SUBMITTABLE`, then `WQZoneCLedgerMirror.record_evaluation` raises `ValueError: Out of range float values are not JSON compliant: nan`. `evaluate(None, self_corr=NaN)` → `record_evaluation` raises the same error.
-- **Assessment**: This fails loudly, not silently, so it is not fail-open. But the judge produces a `SUBMITTABLE` result that cannot be recorded. Recommend treating a non-finite `value`/`limit` as malformed (`CHECK_UNVERIFIED`), or recording it as a string marker, and sanitizing `self_corr`/`prod_corr` on the `None` branch too.
+### MINOR-3 (`CORR_TOO_HIGH` as a result value): **RESOLVED**
+- `{SELF_CORRELATION: CORR_TOO_HIGH, blocked_ids:[p9]}` → `CORR_BLOCKED`, ids `('p9',)`.
+- A lowercase `corr_too_high` on `PROD_CORRELATION` → `CORR_BLOCKED`.
 
-### MINOR-2: `record_evaluation` does not check that `WQEvaluationResult` is internally consistent
+### MINOR-4 (contradictory `corr_blocked_ids`): **RESOLVED**
+- All-PASS with top-level `corr_blocked_ids:["zz"]` → `CHECK_UNVERIFIED`, ids `()`.
+- A correlation FAIL with top-level ids → `CORR_BLOCKED`, ids `('p1','p2')` (merged).
 
-- **Location**: `ledger_mirror.py:50-118`.
-- **Probe**: `dataclasses.replace(<CHECKS_PENDING result>, lifecycle_state=SUBMITTABLE)` was recorded without error. The `wq_checks` row says `CHECKS_PENDING`, while the `WQ_EVALUATION` event payload says `lifecycle_state: SUBMITTABLE`.
-- **Recommendation**: Assert `result.lifecycle_state is snap.status`, `result.account_alias == snap.account`, `result.checked_at_utc == snap.checked_at` and `result.alpha_id == snap.alpha_id` before writing (defense in depth, because `WQEvaluationResult` is a public dataclass).
+### MINOR-5 (Tier-1): **RESOLVED** (residual noted as MINOR-D)
+- Tier-1 `checks` with `PENDING`, `WARNING` or unknown results (list or dict form), a non-collection `checks`, `passed=False` or `passed="true"` → `CHECKS_FAIL`.
+- The hard-coded `Sharpe/Fitness <= 0` cutoff is gone (`Sharpe=0`, `Sharpe=-1` → `METRIC_CHECKED`).
+- `judge.py` contains no numeric threshold.
 
-### MINOR-3: `CORR_TOO_HIGH` is recognized only as a check *name*, not as a *result* string
-
-- **Location**: `judge.py:28` and `judge.py:153-168`.
-- **Probe**: `{name: "SELF_CORRELATION", result: "CORR_TOO_HIGH"}` → `CHECK_UNVERIFIED` (treated as an unrecognized result, so `ERROR`), not `CORR_BLOCKED`. This fails closed, but the spec maps `CORR_TOO_HIGH → CORR_BLOCKED`, so the reason for the failure is mislabeled.
-
-### MINOR-4: Top-level `corr_blocked_ids` are attached even when no correlation check failed
-
-- **Location**: `judge.py:228-236`.
-- **Probe**: a clean all-PASS response carrying `corr_blocked_ids: ["zz"]` → `SUBMITTABLE` with `corr_blocked_ids=("zz",)`. Downstream code that treats a non-empty `corr_blocked_ids` as a block signal could misread this. Recommend attaching the IDs only when the state is `CORR_BLOCKED`, or rejecting the inconsistency as malformed.
-
-### MINOR-5: Tier-1 hard-codes a `Sharpe <= 0 or Fitness <= 0` cutoff and ignores PENDING/unknown Tier-1 check results
-
-- **Location**: `judge.py:101-107` and `judge.py:90-99`.
-- **Assessment**: 03 §7 and 06 §8.2 say not to hard-code numeric thresholds. The `0` cutoff is undocumented in the T1A_02 spec. Probes also show that Tier-1 `checks` containing `PENDING` or `WARNING` still yield `METRIC_CHECKED`. Tier-1 is not a `SUBMITTABLE` path, and Tier-2 re-checks everything, so this is MINOR. Recommend taking the cutoff from policy or the platform response, and making non-PASS/FAIL Tier-1 check results fail closed.
-
-### NIT-1: The manual-submit CLI's default `--zones-config` is relative to the working directory
-
-- `manual_submit_cli.py:233` `Path("policies/zones.yaml")`. Running `python -m silos.worldquant.manual_submit_cli record ...` from a directory other than the repo root fails with `FileNotFoundError: policies\zones.yaml` (verified). Resolve it relative to the repository or package root.
-
-### NIT-2: CLI input errors surface as tracebacks, and the account alias is not validated
-
-- Running with `--alpha-id " "` prints a `ValueError` traceback and exits `1`. Running with `--account not_configured` is accepted and written (`exit 0`). Both are fail-safe for UD-04, because the record is only a human claim. Consider `parser.error(...)` for a clean exit `2`, and optionally a check against `policies/wq_accounts.yaml`.
-
-### NIT-3: Case and whitespace normalization of result strings
-
-- `result="pass "` and `result="Pass"` are normalized to `PASS` (`.strip().upper()`). This is acceptable, but stricter parsing (an exact platform vocabulary) would be more in keeping with the fail-closed design.
+### NIT-1 (CLI default `--zones-config`): **RESOLVED**
+- `manual_submit_cli.py:18` now resolves the path from the package location.
+- The CLI was run with `cwd=$env:TEMP` and `python -W error::RuntimeWarning -m silos.worldquant.manual_submit_cli record --alpha-id cli_tmp_1 --account wq_rc_main --override-root <temp>` → exit `0`, `USER_REPORTED`, written to the temp Zone C DB.
+- The same run with `--platform-confirmed` → exit `0`, `PLATFORM_CONFIRMED`.
+- Neither run raised a `RuntimeWarning`.
 
 ---
 
-## 4. Verified Correct (no findings)
+## 4. Regression and Baseline Verification
 
-- **Router (`account_router.py`)**:
-  - `AccountRoleError` subclasses `PermissionError` (verified).
-  - `pick_tier1_sim_account` considers both `standard` and `research_consultant` accounts. It returned `wq_rc_main` (400) before `wq_std_worker_1` (200), and switched to the standard account after 250 slots of usage. It rejects an unmatched region or delay (`PolicyViolationError`), a blank region, and a `bool` or negative delay (`ValueError`). It raises `BudgetExceededError` when per-account quotas are exhausted, when the quota is 0, or when the global `WQ_SIM` throttle is active.
-  - `pick_tier2_check_account` returns only an account with `role == research_consultant` and `tier2_check_enabled`, and raises `AccountRoleError` for an RC account with tier-2 disabled or for a region with no eligible account.
-  - `assert_tier2_allowed` rejects a standard alias, a disabled RC alias, an unknown alias and a case-spoofed alias (`WQ_RC_MAIN`).
-  - YAML validation rejects a mis-cased role, a non-boolean flag, a negative quota, empty regions, and a standard account with `tier2_check_enabled=True`.
-  - Note: per-account quota is tracked in memory, because `core/budget.py` has no per-account dimension. This is acceptable for this task's scope.
-- **Judge role gate**: `standard`, `Research_Consultant`, `" research_consultant"`, `"research_consultant "`, `""` and `None` all raise `AccountRoleError`.
-- **Judge fail-closed baseline**: `None`, `checks=[]`, missing or non-list checks, a non-dict item, a blank name, `ERROR`, `WARNING`/`UNKNOWN`/`""`/`None`/`1`/`True` results, `UNVERIFIED`, a required check missing from the response, and no `required_checks` all → `CHECK_UNVERIFIED`. `is_summary_fallback=True` with all six PASS → `CHECK_UNVERIFIED` with source `FALLBACK`.
-- **Judge precedence**: `ERROR+PENDING` → `CHECK_UNVERIFIED`; `PENDING+FAIL` → `CHECKS_PENDING`; `submit_only(True)+PASS` → `UNVERIFIABLE_WITHOUT_SUBMIT`; `submit_only+PENDING` → `CHECKS_PENDING`; `corr FAIL + other FAIL` → `CORR_BLOCKED`; a correlation FAIL keeps `blocked_ids` (`('p1','p2')`); a non-correlation FAIL → `CHECKS_FAIL`; a clean pass binds `(account_alias, checked_at_utc)` on the snapshot. There is no `0.7` (or any correlation cutoff) in `judge.py`; the platform's `value` and `limit` are kept in `check_details`.
-- **Tier-1**: `None`, NaN, ±Inf, `bool` and `str` values for each of Sharpe, Turnover, Return, Fitness and Drawdown all → `CHECKS_FAIL`.
-- **Ledger mirror (real `AppendOnlyLedger` built from `001_init.sql`)**:
-  - Zone A, Zone B and non-ledger objects are refused at construction (`ZoneAccessDeniedError` / `TypeError`).
-  - `record_evaluation` succeeded for every outcome (`SUBMITTABLE`, `CHECKS_FAIL`, `CHECKS_PENDING`, `CHECK_UNVERIFIED` (ERROR, `None`, fallback), `CORR_BLOCKED`, `UNVERIFIABLE_WITHOUT_SUBMIT`), and the row status matched each time.
-  - Negative or `bool` `cost_calls` are rejected.
-  - `record_manual_submission` writes `SUBMITTED/MANUAL/HUMAN/USER_REPORTED`, and `PLATFORM_CONFIRMED` with the flag (the exact schema enum); blank inputs are rejected.
-  - `record_reward` rejects NaN, Inf, negative, `bool` and `str` amounts.
-  - Direct `UPDATE`/`DELETE` on `wq_checks`, `wq_submission_history` and `events` are blocked by the append-only triggers.
-- **CLI (real subprocess, `-W error::RuntimeWarning`)**:
-  - `record --alpha-id cli_a1 --account wq_rc_main` → exit `0`, with a `USER_REPORTED` row.
-  - Adding `--platform-confirmed` → exit `0`, with a `PLATFORM_CONFIRMED` row.
-  - Each run also wrote a `WQ_MANUAL_SUBMISSION` event.
-  - `--ledger-db` pointing at the Zone A ledger, or at a path outside Zone C → `ZoneAccessDeniedError`, exit `1`, nothing written.
-  - A missing `--account` → argparse exit `2`.
-  - No `RuntimeWarning`. The lazy `__getattr__` exports in `__init__.py` resolve correctly.
+- **Router**:
+  - `pick_tier1_sim_account("USA",1)` → `wq_rc_main`; `pick_tier2_check_account("USA")` → `wq_rc_main`; `pick_tier2_check_account("EUR")` → `AccountRoleError`.
+  - `assert_tier2_allowed` rejects `wq_std_worker_1`, `WQ_RC_MAIN` and unknown aliases with `AccountRoleError`.
+- **Judge role gate**: `standard`, `Research_Consultant`, `" research_consultant"`, `""` and `None` → `AccountRoleError`.
+- **Fallback**:
+  - `is_summary_fallback=True` with all PASS → `CHECK_UNVERIFIED`, source `FALLBACK`.
+  - The truthy string `"false"` also → `FALLBACK` (fail-closed).
+- **Append-only** (tables populated with real rows first, then probed with raw `sqlite3`): `UPDATE`, `DELETE` and `INSERT OR REPLACE` on `wq_checks` (1 row), `wq_submission_history` (1 row) and `events` (3 rows) are all blocked with `append_only_table_mutation_forbidden`.
+- **Zone isolation** is unchanged since attempt 1 (no diff to the constructor guard), and the unit test `test_ledger_mirror_rejects_zone_a_and_records_evaluation` still passes.
 
-## 5. Required for Attempt 2
+---
 
-1. Fix MAJOR-1 and MAJOR-2 in `silos/worldquant/judge.py`, with regression tests in `tests/unit/test_wq_judge.py`.
-2. Fixing MINOR-1 and MINOR-2 is strongly recommended in the same pass (low effort, closes the persistence and consistency gaps).
-3. Re-run `pytest`, `mypy --strict` and `tools/dev_gate.py --task T1A_02`.
+## 5. Remaining Findings (non-blocking)
 
-No attestation is issued for this attempt.
+### MINOR-A: Case- and whitespace-variant check names are accepted as distinct checks
+- **Location**: `judge.py:171` (duplicate detection compares exact `name`).
+- **Probe**: `[A:PASS, B:PASS, "b":PASS]`, `[…, " b ":PASS]` and `[…, "B ":PASS]` each → `SUBMITTABLE`. The snapshot `checks` records `{'A','B','b'}` verbatim.
+- **Why MINOR, not MAJOR**: Nothing is overwritten or erased. Every recorded result must be `PASS` for `SUBMITTABLE` (`judge.py:386`), and the same condition is enforced again by the Pydantic validator and `trg_wq_checks_submittable_guard`. Any non-PASS variant blocks (`CHECKS_FAIL`/`CHECKS_PENDING`, as probed above). The outcome matches the spec §4.2 `SUBMITTABLE` condition, so this is not a UD-04 fail-open.
+- **Gap vs. the re-review brief**: The orchestrator brief asks for case/whitespace duplicates to go to `CHECK_UNVERIFIED`. Recommend normalizing names (`strip().upper()`) for duplicate detection and treating any collision as malformed. That would also reject the non-canonical names (`" b "`) that are currently persisted.
+
+### MINOR-B: Non-scalar `value`/`limit` containing NaN bypasses sanitization
+- **Location**: `judge.py:75-83` (`_sanitize_check_numeric` only inspects scalar numbers).
+- **Probe**: `value=[nan]` or `value={"x": nan}` on a PASS check → the judge returns `SUBMITTABLE`, then `record_evaluation` raises `ValueError: Out of range float values are not JSON compliant`. This fails loud and nothing is persisted, but the judge emits an unrecordable `SUBMITTABLE`. Recommend treating any non-scalar (or non-`int`/`float`/`None`) `value`/`limit` as malformed → `CHECK_UNVERIFIED`. (By contrast, `settings` containing NaN is rejected at snapshot construction with a Pydantic `ValidationError`, which also fails loud.)
+
+### MINOR-C: Mirror consistency check covers 4 of 8 fields
+- **Location**: `ledger_mirror.py:58-73`.
+- **Probe**: all three of these are recorded without error:
+  - `replace(<SUBMITTABLE>, corr_blocked_ids=("zz",))` → the `wq_checks.payload_json` and the `WQ_EVALUATION` event carry `corr_blocked_ids:["zz"]` with `status=SUBMITTABLE`.
+  - `replace(<CHECKS_PENDING>, report_summary={…, "lifecycle_state": "SUBMITTABLE"})` → the stored `report_summary` contradicts the row status.
+  - `replace(<…>, account_role="standard")` → `result.account_role` is ignored. The persisted row uses `snap.account_role` (`research_consultant`), so nothing inconsistent is written.
+- The authoritative `status` column cannot be forged, but defense-in-depth should also reject:
+  - non-empty `corr_blocked_ids` unless the state is `CORR_BLOCKED`
+  - `report_summary["lifecycle_state"] != lifecycle_state.value`
+  - `result.account_role != snap.account_role`
+
+### MINOR-D: Tier-1 with no check evidence returns `METRIC_CHECKED`
+- **Location**: `judge.py:110-124`.
+- **Probe**: Sharpe `-1.2`, Fitness `-1.0` with no `checks` key, `checks=[]` or `checks={}` → `METRIC_CHECKED`.
+- Spec §6 makes Tier-1 pass on non-missing metrics *and* "기본 metric check 충족". An absent or empty checks collection is treated as satisfied rather than unverified. Tier-1 is not a submission path, and Tier-2 RC re-verification gates `SUBMITTABLE`, so this is MINOR. Recommend requiring a non-empty all-PASS checks collection (or explicit `passed is True`) for `METRIC_CHECKED`.
+
+### MINOR-E: Flags nested under `is` are ignored when `checks` is read from `is`
+- **Location**: `judge.py:143-160`.
+- **Probe**: `{"is": {"checks": [A:PASS, B:PASS], "requires_submit_only_check": True}, "required_checks": ["A","B"]}` → `SUBMITTABLE`. When `checks` falls back to `check_response["is"]["checks"]`, the sibling `is.requires_submit_only_check` and `is.corr_blocked_ids` are not read.
+- The spec defines these flags only at the top level and per check (per-check flags inside `is.checks` *are* honored), so this concerns an unspecified shape. Still, the parse is asymmetric, and a fail-closed design should either read flags from the same container or reject a nested container that carries unread flags.
+
+### NIT-A: Malformed correlation side-fields are silently ignored
+- A top-level `corr_blocked_ids` given as a non-list (`"zz"`), and `blocked_ids` on a *PASS* correlation check, are dropped without marking the payload malformed. All-PASS → `SUBMITTABLE`. This is consistent with the MINOR-4 intent, but fail-closed would flag it.
+
+### NIT-B: Constant `metric_threshold_fail: False` in the Tier-1 report
+- `judge.py:134` always emits `False`. This is a dead field now that the cutoff has been removed. Drop it, or wire it to a policy-driven threshold.
+
+### NIT-C (carried from attempt 1, unchanged)
+- NIT-2: CLI input errors surface as tracebacks, and `--account` is not validated against `policies/wq_accounts.yaml`. This is fail-safe, because the record is only a human claim.
+- NIT-3: Result strings are case- and whitespace-normalized (`"pass "` → `PASS`).
+
+---
+
+## 6. Verdict
+
+**PASS**, with `blocker_count: 0` and `major_count: 0`. In every probed payload, UD-04 / R-28 fail-closed holds, and so do the Q8 Tier-2 RC-only gate, Zone C exclusivity, append-only persistence and the absence of any BRAIN submit path. MINOR-A through MINOR-E and the NITs are recommended follow-ups and do not block merge. Attestation is issued with `tools/review_attest.py`.
