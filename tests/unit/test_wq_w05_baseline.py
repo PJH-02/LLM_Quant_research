@@ -1,0 +1,346 @@
+"""T1A_03: W0.5 headless 0-LLM GA baseline runner and engine (offline, scripted clients)."""
+
+from __future__ import annotations
+
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+import yaml
+
+from adapters.genomic_wqb.headless_runner import (
+    HeadlessGenomicRunner,
+    WQCandidateSpec,
+    WQSimOutcome,
+)
+from adapters.genomic_wqb.module_guard import load_pure_module
+from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
+from core.budget import BudgetManager
+from core.contracts import WQLifecycleState, ZoneId
+from core.exceptions import PolicyViolationError
+from registry.ledger import AppendOnlyLedger
+from silos.worldquant.account_router import WQAccountRouter
+from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
+from silos.worldquant.w05_baseline import W05BaselineEngine
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+POLICY = REPO_ROOT / "policies" / "wq_accounts.yaml"
+BUDGET_DEFAULTS = REPO_ROOT / "policies" / "budget_defaults.yaml"
+WQB_ROOT = Path(yaml.safe_load(POLICY.read_text(encoding="utf-8"))["genomic_wqb_root"])
+
+pytestmark = pytest.mark.skipif(
+    not (WQB_ROOT / "server" / "wqb_api.py").is_file(), reason="GenomicWQB checkout not present"
+)
+
+GOOD = {"Sharpe": 1.8, "Turnover": 0.3, "Return": 0.1, "Fitness": 1.2, "Drawdown": 0.05}
+STD = "wq_std_worker_1"
+RC = "wq_rc_main"
+
+
+@pytest.fixture(autouse=True)
+def _unmount() -> Iterator[None]:
+    yield
+    for name in [n for n in sys.modules if n.startswith("genomic_wqb_ext")]:
+        del sys.modules[name]
+
+
+def expr(n: int) -> str:
+    return f"rank(ts_delta(close, {n}))"
+
+
+def spec(n: int, family: str = "fam", directive: str | None = None) -> WQCandidateSpec:
+    return WQCandidateSpec(
+        expression=expr(n),
+        settings={"region": "USA", "delay": 1, "universe": "TOP3000"},
+        genome={"family": family, "origin": "random", "directive": directive},
+        family=family,
+        source_tag="w05_ga",
+    )
+
+
+class FakeBrain:
+    """Scripted BRAIN: per-expression Tier-1 profile and Tier-2 check response."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.alpha_expr: dict[str, str] = {}
+        self.tier1_fail: dict[str, list[str]] = {}  # expr -> failing check names
+        self.sim_fail: set[str] = set()
+        self.check: dict[str, Any] | None = None
+        self.counter = 0
+
+    def attach(self, alias: str, role: str, root: Path) -> SafeWqbSessionFacade:
+        cls = make_nosubmit_client_class(load_pure_module("wqb_api", wqb_root=root))
+        client = cls(f"{alias}@example.invalid", "x")
+
+        def submit_simulation(code: str, settings: dict[str, Any], *a: Any, **k: Any) -> Any:
+            self.calls.append((alias, "submit_simulation"))
+            if code in self.sim_fail:
+                return None
+            self.counter += 1
+            alpha_id = f"{alias}-{self.counter}"
+            self.alpha_expr[alpha_id] = code
+            return f"progress:{alpha_id}"
+
+        def poll(url: str, *a: Any, **k: Any) -> Any:
+            self.calls.append((alias, "poll"))
+            return {"status": "COMPLETE", "alpha": {"id": url.split(":", 1)[1]}}
+
+        def harvest_alpha(alpha_id: str) -> Any:
+            self.calls.append((alias, "harvest_alpha"))
+            code = self.alpha_expr[alpha_id]
+            return {
+                "metrics": dict(GOOD),
+                "fail": [{"name": n} for n in self.tier1_fail.get(code, [])],
+            }
+
+        def check_alpha(alpha_id: str, *a: Any, **k: Any) -> Any:
+            self.calls.append((alias, "check_alpha"))
+            return self.check
+
+        client.submit_simulation = submit_simulation
+        client.poll = poll
+        client.harvest_alpha = harvest_alpha
+        client.check_alpha = check_alpha
+        return SafeWqbSessionFacade(client, alias, role)
+
+
+SUBMITTABLE_CHECK: dict[str, Any] = {
+    "checks": [{"name": "LOW_SHARPE", "result": "PASS"}, {"name": "SELF_CORR", "result": "PASS"}],
+    "required_checks": ["LOW_SHARPE", "SELF_CORR"],
+    "region": "USA",
+    "universe": "TOP3000",
+    "delay": 1,
+    "sharpe": 1.8,
+}
+
+
+class Env:
+    def __init__(self, tmp_path: Path) -> None:
+        accounts = {
+            "schema_version": "1.0",
+            "accounts": [
+                {
+                    "alias": RC,
+                    "role": "research_consultant",
+                    "tier1_sim_enabled": False,
+                    "tier2_check_enabled": True,
+                    "regions": ["USA"],
+                    "default_universe": "TOP3000",
+                    "default_delay": 1,
+                    "daily_sim_quota": 100,
+                },
+                {
+                    "alias": STD,
+                    "role": "standard",
+                    "tier1_sim_enabled": True,
+                    "tier2_check_enabled": False,
+                    "regions": ["USA"],
+                    "default_universe": "TOP3000",
+                    "default_delay": 1,
+                    "daily_sim_quota": 100,
+                },
+            ],
+        }
+        yaml_path = tmp_path / "accounts.yaml"
+        yaml_path.write_text(yaml.safe_dump(accounts), encoding="utf-8")
+        self.budget = BudgetManager(tmp_path / "budget.sqlite", BUDGET_DEFAULTS)
+        self.router = WQAccountRouter(yaml_path, self.budget)
+        self.ledger = AppendOnlyLedger(tmp_path / "zone_c_ledger.sqlite", ZoneId.ZONE_C)
+        self.ledger.initialize()
+        self.mirror = WQZoneCLedgerMirror(self.ledger)
+        self.brain = FakeBrain()
+        roles = {RC: "research_consultant", STD: "standard"}
+        self.runner = HeadlessGenomicRunner(
+            self.router,
+            lambda alias: self.brain.attach(alias, roles[alias], WQB_ROOT),
+            self.budget,
+            self.mirror,
+            wqb_root=WQB_ROOT,
+        )
+        self.reports = tmp_path / "reports"
+        self.engine = W05BaselineEngine(
+            self.runner,
+            wqb_root=WQB_ROOT,
+            reports_dir=self.reports,
+            datafield_palette=["close", "open", "volume"],
+        )
+
+    def feed(self, specs: list[WQCandidateSpec]) -> None:
+        """Make the engine generate exactly ``specs`` for the next round."""
+        self.engine.generate_candidates = lambda **_: list(specs)  # type: ignore[method-assign]
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> Env:
+    return Env(tmp_path)
+
+
+def sim_slots_used(env: Env) -> float:
+    return sum(s.usage_pct for s in env.budget.get_throttle_status() if s.resource_kind == "WQ_SIM")
+
+
+# ------------------------------------------------------------------ required tests
+
+
+def test_headless_runner_routes_tier1_to_standard_and_tier2_to_rc(env: Env) -> None:
+    env.brain.check = SUBMITTABLE_CHECK
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier1_account == STD
+    assert out.tier1_state is WQLifecycleState.METRIC_CHECKED
+    assert out.tier2_result is not None
+    assert out.tier2_result.account_alias == RC
+    assert out.tier2_result.lifecycle_state is WQLifecycleState.SUBMITTABLE
+    assert out.sim_slots_consumed == 2
+    assert [a for a, m in env.brain.calls if m == "check_alpha"] == [RC]
+    assert all(a == STD for a, m in env.brain.calls[:3])
+    assert env.router.remaining_sim_quota(STD) == 99
+    assert env.router.remaining_sim_quota(RC) == 99
+
+
+def test_headless_runner_rejects_unguarded_client(env: Env) -> None:
+    plain = MagicMock()
+    plain._nosubmit_guarded = True  # a copied marker must not be trusted
+    runner = HeadlessGenomicRunner(
+        env.router, lambda alias: plain, env.budget, env.mirror, wqb_root=WQB_ROOT
+    )
+    with pytest.raises(PolicyViolationError):
+        runner.run_batch([spec(3)], campaign_id="c1")
+    plain.submit_simulation.assert_not_called()
+
+
+def test_five_consecutive_failures_mark_family_dormant(env: Env) -> None:
+    for n in range(2, 7):
+        env.brain.tier1_fail[expr(n)] = ["LOW_SHARPE"]
+        assert "fam" not in env.engine.dormant_families
+        env.feed([spec(n)])
+        env.engine.run_round(campaign_id="c1", round_num=n)
+    assert "fam" in env.engine.dormant_families
+    # same mutation class stays blocked; a changed class resumes
+    assert env.engine._is_blocked(spec(9))
+    assert not env.engine._is_blocked(spec(9, directive="decay"))
+
+
+def test_four_failures_then_pass_does_not_mark_dormant(env: Env) -> None:
+    for n in range(2, 6):
+        env.brain.tier1_fail[expr(n)] = ["LOW_SHARPE"]
+        env.feed([spec(n)])
+        env.engine.run_round(campaign_id="c1", round_num=n)
+    env.brain.check = SUBMITTABLE_CHECK
+    env.feed([spec(7)])
+    env.engine.run_round(campaign_id="c1", round_num=7)
+    env.brain.tier1_fail[expr(8)] = ["LOW_SHARPE"]
+    env.feed([spec(8)])
+    env.engine.run_round(campaign_id="c1", round_num=8)
+    assert env.engine.dormant_families == {}
+
+
+def test_error_and_unverified_excluded_from_bandit_update(env: Env) -> None:
+    env.brain.check = None  # Tier-2 unverifiable -> CHECK_UNVERIFIED
+    env.brain.sim_fail.add(expr(4))  # Tier-1 ERROR
+    env.feed([spec(3), spec(4)])
+    summary = env.engine.run_round(campaign_id="c1", round_num=1)
+    assert summary["state_counts"][WQLifecycleState.CHECK_UNVERIFIED.value] == 1
+    assert summary["bandit_updates"] == 0
+    assert env.engine.bandit_means == {}
+    assert env.engine.elites == []
+    # a verified failure does train it
+    env.brain.tier1_fail[expr(5)] = ["LOW_SHARPE"]
+    env.feed([spec(5)])
+    assert env.engine.run_round(campaign_id="c1", round_num=2)["bandit_updates"] == 1
+    assert env.engine.bandit_means
+
+
+def test_submittable_generates_report_without_any_submit_call(env: Env) -> None:
+    env.brain.check = SUBMITTABLE_CHECK
+    env.feed([spec(3), spec(4)])
+    summary = env.engine.run_round(campaign_id="camp/1", round_num=1)
+    assert summary["state_counts"] == {WQLifecycleState.SUBMITTABLE.value: 2}  # no halt
+    md = env.reports / "wq_submittable_camp_1.md"
+    js = env.reports / "wq_submittable_camp_1.json"
+    assert summary["submittable_reports"] == [str(md), str(md)]
+    text = md.read_text(encoding="utf-8")
+    assert expr(3) in text and expr(4) in text and RC in text and "snapshot" in text
+    assert '"account_alias": "wq_rc_main"' in js.read_text(encoding="utf-8")
+    assert not [m for _, m in env.brain.calls if m.startswith("submit_a")]
+    assert {m for _, m in env.brain.calls} <= {
+        "submit_simulation",
+        "poll",
+        "harvest_alpha",
+        "check_alpha",
+    }
+
+
+# ------------------------------------------------------------------ edge cases
+
+
+def test_lint_failure_consumes_no_quota(env: Env) -> None:
+    bad = WQCandidateSpec(
+        "rank(ts_delta(close, 3)", {"region": "USA", "delay": 1}, None, "f", "w05_ga"
+    )
+    ok, issues, _ = env.runner.lint_and_canonicalize(bad)
+    assert not ok and issues
+    [out] = env.runner.run_batch([bad], campaign_id="c1")
+    assert out.tier1_state is WQLifecycleState.GENERATED
+    assert out.sim_slots_consumed == 0 and env.brain.calls == []
+
+
+def test_cache_hit_reuses_tier1_and_never_grants_submittable(env: Env) -> None:
+    env.brain.check = SUBMITTABLE_CHECK
+    first, second = env.runner.run_batch([spec(3), spec(3)], campaign_id="c1")
+    assert not first.cache_hit and first.sim_slots_consumed == 2
+    assert second.cache_hit and second.sim_slots_consumed == 0
+    assert second.tier1_state is WQLifecycleState.METRIC_CHECKED
+    assert second.tier2_result is None
+    assert len([1 for _, m in env.brain.calls if m == "submit_simulation"]) == 2
+
+
+def test_tier1_failure_skips_tier2_and_queues_turnover_mutation(env: Env) -> None:
+    env.brain.tier1_fail[expr(3)] = ["HIGH_TURNOVER"]
+    env.feed([spec(3)])
+    summary = env.engine.run_round(campaign_id="c1", round_num=1)
+    assert summary["state_counts"] == {WQLifecycleState.CHECKS_FAIL.value: 1}
+    assert not [1 for _, m in env.brain.calls if m == "check_alpha"]
+    assert summary["directed_queue"] == 1
+    queued = env.engine.directed_queue[0]
+    assert (queued.genome or {})["directive"] == "decay"
+    assert queued.expression.startswith("ts_decay_linear(")
+
+
+def test_failed_simulation_releases_lease_and_is_not_cached(env: Env) -> None:
+    env.brain.sim_fail.add(expr(3))
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier1_state is WQLifecycleState.SYNTAX_VALID
+    assert "error" in out.tier1_metrics and out.sim_slots_consumed == 0
+    assert sim_slots_used(env) == 0
+    env.brain.sim_fail.clear()
+    [retry] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert not retry.cache_hit and retry.tier1_state is WQLifecycleState.METRIC_CHECKED
+
+
+def test_tier2_pending_check_is_not_submittable(env: Env) -> None:
+    env.brain.check = {
+        "checks": [{"name": "LOW_SHARPE", "result": "PENDING"}],
+        "required_checks": ["LOW_SHARPE"],
+    }
+    env.feed([spec(3)])
+    summary = env.engine.run_round(campaign_id="c1", round_num=1)
+    assert WQLifecycleState.SUBMITTABLE.value not in summary["state_counts"]
+    assert not (env.reports / "wq_submittable_c1.md").exists()
+
+
+def test_generate_candidates_merges_seeds_and_runs_offline(env: Env) -> None:
+    seed = WQCandidateSpec(expr(11), {"region": "USA", "delay": 1}, None, "kn", "w1_knowledge")
+    cands = env.engine.generate_candidates(round_num=1, n_candidates=4, extra_seeds=[seed])
+    assert cands[0] == seed and len(cands) >= 5
+    assert all(isinstance(c, WQCandidateSpec) for c in cands)
+    again = env.engine.generate_candidates(round_num=1, n_candidates=4, extra_seeds=[seed])
+    assert [c.expression for c in again] == [c.expression for c in cands]
+
+
+def test_outcome_is_frozen_dataclass() -> None:
+    fields = WQSimOutcome.__dataclass_fields__
+    assert {"tier1_account", "cache_hit", "sim_slots_consumed", "tier2_result"} <= set(fields)
