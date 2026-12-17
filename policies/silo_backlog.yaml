@@ -1,0 +1,7 @@
+schema_version: "1.0"
+silos:
+  CR: { status: "ACTIVE", runtime: "own_quant", primary_clocks: ["UTC"] }
+  WQ: { status: "ACTIVE", runtime: "wq_commercial" }
+  KR: { status: "STAGED", runtime: "own_quant", pit_audit_passed: false, external_execution_confirmed: false }
+  US: { status: "BLOCKED_DATA", runtime: "own_quant" }
+  FX: { status: "BLOCKED_DATA", runtime: "own_quant" }

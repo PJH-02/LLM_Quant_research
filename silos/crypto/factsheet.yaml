@@ -1,0 +1,59 @@
+schema_version: "1.0"
+silo: CR
+campaign_1:
+  discovery:
+    start_utc: "2020-01-01T00:00:00Z"
+    end_utc: "2021-12-31T23:59:59.999Z"
+    low_breadth_warning: true
+    low_breadth_year: 2020
+    documented_symbol_count: [11, 25]
+  is:
+    start_utc: "2022-01-01T00:00:00Z"
+    end_utc: "2024-12-31T23:59:59.999Z"
+  oos:
+    start_utc: "2025-01-01T00:00:00Z"
+    end_utc: null
+    zone_a_allowed: false
+stage_3_primary: perp_taker_pessimistic
+cost_models:
+  perp_taker_pessimistic:
+    scenario: "perp:stress/robust_1"
+    one_way_fee_bp: 5.0
+    round_trip_fee_bp: 10.0
+    one_way_slippage_ticks: 1.0
+    round_trip_slippage_ticks: 2.0
+  perp_taker_base:
+    scenario: "perp:stress/base"
+    one_way_fee_bp: 5.0
+    round_trip_fee_bp: 10.0
+    one_way_slippage_ticks: 0.5
+    round_trip_slippage_ticks: 1.0
+  perp_zero_fee_info:
+    scenario: "perp:base/base"
+    one_way_fee_bp: 0.0
+    round_trip_fee_bp: 0.0
+    one_way_slippage_ticks: 0.5
+    round_trip_slippage_ticks: 1.0
+    informational_only: true
+    decision_eligible: false
+  spot_taker_pessimistic:
+    scenario: "spot:stress/robust_1"
+    one_way_fee_bp: 10.0
+    round_trip_fee_bp: 20.0
+    one_way_slippage_ticks: 1.0
+    round_trip_slippage_ticks: 2.0
+  maker:
+    capability_available: false
+    status: BLOCKED_CAPABILITY
+  multi_leg:
+    per_leg_cost_model: perp_taker_pessimistic
+    legging_slippage_ticks: 1.0
+  carry:
+    funding: realized_full
+    hedge_rebalance_cost_model: perp_taker_pessimistic
+stress_episodes:
+  "2020-03": COVID selloff
+  "2021-05": Crypto deleveraging
+  "2022-05": LUNA/UST collapse
+  "2022-11": FTX collapse
+  "2023-03": USDC depeg
