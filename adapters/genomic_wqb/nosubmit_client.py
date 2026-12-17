@@ -58,7 +58,6 @@ ACCOUNT_ROLES: frozenset[str] = frozenset({"research_consultant", "standard"})
 
 _MAX_UNQUOTE_ROUNDS = 8
 _GUARD_MARK = "_w0_nosubmit_guarded"
-_HARDENED_MARK = "_W0_NOSUBMIT_HARDENED"
 _VERBS = ("get", "post", "put", "patch", "delete", "head", "options")
 _GUARD_LOCK = threading.RLock()
 
@@ -205,7 +204,6 @@ def _within(child: Path, parent: Path) -> bool:
 class _NoSubmitClientMixin:
     """Placed first in the MRO of the GenomicWQB client; see ``make_nosubmit_client_class``."""
 
-    _W0_NOSUBMIT_HARDENED = True
     _w0_wqb_root: Path | None = None
 
     def __init__(
@@ -277,13 +275,26 @@ def make_nosubmit_client_class(wqb_api_mod: ModuleType) -> type:
         return cls
 
 
+def _is_hardened_client(client: object) -> bool:
+    """Genuine MRO hardening: an instance of exactly a class built by the factory.
+
+    A marker attribute could be copied onto any class; subclasses of a hardened class could
+    re-open the submission method. Only the factory's own classes are accepted.
+    """
+    if not isinstance(client, _NoSubmitClientMixin):
+        return False
+    with _GUARD_LOCK:
+        hardened = [cls for _, cls in _CLASS_CACHE.values()]
+    return any(type(client) is cls for cls in hardened)
+
+
 class SafeWqbSessionFacade:
     """Allowlisted research surface over a hardened client; nothing else is reachable."""
 
     __slots__ = ("_account_alias", "_account_role", "_client")
 
     def __init__(self, client: Any, account_alias: str, account_role: str) -> None:
-        if not getattr(type(client), _HARDENED_MARK, False):
+        if not _is_hardened_client(client):
             raise TypeError("SafeWqbSessionFacade requires a make_nosubmit_client_class client")
         if not isinstance(account_alias, str) or not account_alias.strip():
             raise ValueError("account_alias must be a non-empty string")

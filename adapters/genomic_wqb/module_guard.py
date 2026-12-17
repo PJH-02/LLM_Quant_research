@@ -308,15 +308,31 @@ def _blocking_stub_strings(func: ast.FunctionDef | ast.AsyncFunctionDef) -> set[
     if _exception_name(exc) != _BLOCKING_EXCEPTION or body[0].cause is not None:
         return None
     if isinstance(exc, ast.Call):
+        # Only plain string literals: an f-string could execute arbitrary code (even a
+        # submission request) while the exception message is being built.
         for arg in (*exc.args, *(kw.value for kw in exc.keywords)):
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                exempt.add(id(arg))
-            elif isinstance(arg, ast.JoinedStr):
-                exempt.add(id(arg))
-                exempt.update(id(v) for v in arg.values if isinstance(v, ast.Constant))
-            else:
+            if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
                 return None
+            exempt.add(id(arg))
     return exempt
+
+
+def _call_arg(node: ast.Call, position: int, keyword: str) -> ast.expr | None:
+    """The argument bound to ``keyword`` (positionally at ``position``), if given."""
+    if len(node.args) > position and not any(
+        isinstance(arg, ast.Starred) for arg in node.args[: position + 1]
+    ):
+        return node.args[position]
+    for kw in node.keywords:
+        if kw.arg == keyword:
+            return kw.value
+    return None
+
+
+def _constant_int(node: ast.expr | None) -> int:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        return int(node.value)
+    return 0
 
 
 class _NoSubmitAudit(ast.NodeVisitor):
@@ -338,18 +354,34 @@ class _NoSubmitAudit(ast.NodeVisitor):
         for alias in node.names:
             self._module_ref(node, alias.name)
 
+    def _relative_ref(self, node: ast.AST, tail: str, package: str | None = None) -> None:
+        """A relative import may land in a forbidden module wherever the code is mounted."""
+        stripped = tail.lstrip(".")
+        if any(part.lower() in FORBIDDEN_MODULES for part in stripped.split(".")):
+            self._hit(node, f"forbidden GenomicWQB import (relative {tail!r})")
+        elif package:
+            # importlib semantics: one dot is ``package`` itself, each further dot a parent.
+            anchor_parts = package.split(".")
+            keep = len(anchor_parts) - (len(tail) - len(stripped) - 1)
+            if keep > 0:
+                anchor = ".".join(anchor_parts[:keep])
+                self._module_ref(node, f"{anchor}.{stripped}" if stripped else anchor)
+        if stripped.rpartition(".")[2] == _SUBMIT_METHOD:
+            self._hit(node, f"import of the submission method ({tail})")
+
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         base = node.module or ""
-        if base:
-            parts = base.split(".")
-            if node.level == 0 or "server" in parts:
-                self._module_ref(node, base)
+        dots = "." * node.level
+        if node.level:
+            self._relative_ref(node, dots + base)
+        elif base:
+            self._module_ref(node, base)
         for alias in node.names:
             full = f"{base}.{alias.name}" if base else alias.name
-            if node.level == 0 or "server" in full.split("."):
+            if node.level:
+                self._relative_ref(node, dots + full)
+            else:
                 self._module_ref(node, full)
-            elif alias.name == _SUBMIT_METHOD:
-                self._hit(node, "import of the submission method")
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         if node.name == _SUBMIT_METHOD:
@@ -369,11 +401,41 @@ class _NoSubmitAudit(ast.NodeVisitor):
             dotted = func.id
         elif isinstance(func, ast.Attribute):
             dotted = func.attr
-        if dotted in {"import_module", "__import__"} and node.args:
-            name = _folded(node.args[0])
-            if name is not None:
-                self._module_ref(node, name)
+        if dotted == "import_module":
+            self._dynamic_import(node, relative=None)
+        elif dotted == "__import__":
+            self._dynamic_import(node, relative=_constant_int(_call_arg(node, 4, "level")) > 0)
         self.generic_visit(node)
+
+    def _dynamic_import(self, node: ast.Call, *, relative: bool | None) -> None:
+        """``importlib.import_module(name, package)`` / ``__import__(name, ..., fromlist)``."""
+        name_node = _call_arg(node, 0, "name")
+        name = _folded(name_node) if name_node is not None else None
+        if name is None:
+            return
+        if relative is None:  # import_module: a leading dot makes it package-relative
+            package_node = _call_arg(node, 1, "package")
+            package = _folded(package_node) if package_node is not None else None
+            if name.startswith("."):
+                self._relative_ref(node, name, package)
+            else:
+                self._module_ref(node, name)
+            return
+        if relative:
+            self._relative_ref(node, "." + name)
+        else:
+            self._module_ref(node, name)
+        fromlist = _call_arg(node, 3, "fromlist")
+        if isinstance(fromlist, ast.List | ast.Tuple | ast.Set):
+            for element in fromlist.elts:
+                item = _folded(element)
+                if item is None:
+                    continue
+                full = f"{name}.{item}" if name else item
+                if relative:
+                    self._relative_ref(node, "." + full)
+                else:
+                    self._module_ref(node, full)
 
     def _string(self, node: ast.expr, value: str | None) -> None:
         if value is None or id(node) in self.exempt:
@@ -383,16 +445,35 @@ class _NoSubmitAudit(ast.NodeVisitor):
         if is_submit_url(value):
             self._hit(node, "alpha submission URL literal")
 
+    def _visit_folded_operands(self, node: ast.expr) -> None:
+        """Audit the code inside a folded ``+`` chain without re-checking its literals."""
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            self._visit_folded_operands(node.left)
+            self._visit_folded_operands(node.right)
+        elif isinstance(node, ast.JoinedStr):
+            self._visit_formatted_values(node)
+        elif not isinstance(node, ast.Constant):
+            self.visit(node)
+
+    def _visit_formatted_values(self, node: ast.JoinedStr) -> None:
+        # Literal chunks are already covered by the folded value of the whole f-string; the
+        # ``{...}`` expressions (and nested format specs) are ordinary code to be audited.
+        for value in node.values:
+            if isinstance(value, ast.FormattedValue):
+                self.visit(value)
+
     def visit_BinOp(self, node: ast.BinOp) -> None:
         if isinstance(node.op, ast.Add):
             folded = _folded(node)
             if folded is not None:
                 self._string(node, folded)
+                self._visit_folded_operands(node)
                 return
         self.generic_visit(node)
 
     def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
         self._string(node, _folded(node))
+        self._visit_formatted_values(node)
 
     def visit_Constant(self, node: ast.Constant) -> None:
         if isinstance(node.value, str):

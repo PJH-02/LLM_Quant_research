@@ -469,7 +469,22 @@ def test_safe_facade_rejects_unhardened_clients_and_unknown_roles(stub_wqb_root:
     raw_client = raw_module.WqbApiClient("a@example.invalid", "pw")
     with pytest.raises(TypeError):
         SafeWqbSessionFacade(raw_client, "wq_rc_main", "research_consultant")
+
+    class Spoofed(raw_module.WqbApiClient):  # type: ignore[misc,name-defined]
+        _W0_NOSUBMIT_HARDENED = True
+
+    spoofed = Spoofed("a@example.invalid", "pw")
+    with pytest.raises(TypeError):
+        SafeWqbSessionFacade(spoofed, "wq_rc_main", "research_consultant")
+    spoofed_type = type("Spoofed2", (), {"_W0_NOSUBMIT_HARDENED": True})
+    with pytest.raises(TypeError):
+        SafeWqbSessionFacade(spoofed_type(), "wq_rc_main", "research_consultant")
     client, _ = _hardened_client("stub", stub_wqb_root)
+    derived = type("Derived", (type(client),), {})
+    with pytest.raises(TypeError):
+        SafeWqbSessionFacade(
+            derived("a@example.invalid", "pw"), "wq_rc_main", "research_consultant"
+        )
     with pytest.raises(ValueError):
         SafeWqbSessionFacade(client, "wq_rc_main", "admin")
     with pytest.raises(ValueError):
@@ -535,6 +550,35 @@ def test_vault_fails_closed_on_corruption_and_missing_key(tmp_path: Path) -> Non
             vault.store_credentials(alias, "e@example.invalid", "pw")
 
 
+def test_vault_temp_names_are_unique_per_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-2: a same-process temp file (e.g. another thread mid-write) never collides."""
+    import os
+
+    vault = _vault(ZoneId.ZONE_C, tmp_path / "zones")
+    vault.init_key()
+    target = vault.credential_path("wq_rc_main")
+    legacy_tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    legacy_tmp.write_bytes(b"in-flight write of another thread")
+    seen: list[str] = []
+    real_replace = os.replace
+
+    def spy(src: Any, dst: Any) -> None:
+        seen.append(Path(src).name)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy)
+    for _ in range(3):
+        vault.store_credentials("wq_rc_main", "rc@example.invalid", "pw")
+    monkeypatch.undo()
+    assert len(seen) == 3
+    assert len(set(seen)) == 3, seen
+    assert legacy_tmp.name not in seen
+    assert legacy_tmp.read_bytes() == b"in-flight write of another thread"
+    assert vault.load_credentials("wq_rc_main").password == "pw"
+
+
 def test_vault_refuses_paths_inside_a_git_repository() -> None:
     probe = REPO_ROOT / ".t1a01_vault_probe_never_created"
     with pytest.raises(PolicyViolationError):
@@ -586,6 +630,102 @@ def test_static_audit_allows_blocking_stub_only_in_nosubmit_client(tmp_path: Pat
     )
     assert _audit_fixture(tmp_path / "ok", {"adapters/genomic_wqb/nosubmit_client.py": stub}) == []
     assert _audit_fixture(tmp_path / "elsewhere", {"adapters/other.py": stub}) != []
+
+
+_FSTRING_BYPASSES: dict[str, str] = {
+    "fstring_call": "def f(client):\n    return f\"{client.submit_alpha('abc')}\"\n",
+    "fstring_import": "def f():\n    return f\"{__import__('submit_push')}\"\n",
+    "concat_fstring_call": "def f(client):\n    return 'x' + f\"{client.submit_alpha('abc')}\"\n",
+    "fstring_format_spec": "def f(c, v):\n    return f\"{v:{c.submit_alpha('abc')}}\"\n",
+    "concat_nested_fstring": (
+        "def f(i):\n    return 'a' + ('b' + f\"{importlib.import_module('submit_push')}\")\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_FSTRING_BYPASSES))
+def test_static_audit_descends_into_fstring_expressions(tmp_path: Path, name: str) -> None:
+    """MAJOR-1: expressions inside ``{...}`` are audited, also when ``+``-folded."""
+    hits = _audit_fixture(tmp_path / name, {"mod.py": _FSTRING_BYPASSES[name]})
+    assert hits, name
+    assert all(h.startswith("mod.py:") for h in hits), hits
+
+
+def test_static_audit_fstring_hits_are_not_duplicated(tmp_path: Path) -> None:
+    hits = _audit_fixture(
+        tmp_path / "dup",
+        {"mod.py": "def f(i):\n    return '/alphas/' + f'{i}' + '/submit'\n"},
+    )
+    assert hits == ["mod.py:2: alpha submission URL literal"], hits
+
+
+def test_static_audit_rejects_fstring_blocking_stub_with_expressions(tmp_path: Path) -> None:
+    """MAJOR-1: a fake blocking stub may not hide calls inside its f-string message."""
+    sneaky = (
+        "from core.exceptions import SubmitForbiddenError\n\n"
+        "class C:\n"
+        "    def submit_alpha(self, alpha_id):\n"
+        '        raise SubmitForbiddenError(f"{self.session.post('
+        "'https://api.worldquantbrain.com/alphas/abc/submit')}\")\n"
+    )
+    hits = _audit_fixture(tmp_path / "s", {"adapters/genomic_wqb/nosubmit_client.py": sneaky})
+    assert any("outside a blocking stub" in h for h in hits), hits
+    assert any("submission URL" in h for h in hits), hits
+    harmless_fstring = (
+        "from core.exceptions import SubmitForbiddenError\n\n"
+        "class C:\n"
+        "    def submit_alpha(self, alpha_id):\n"
+        '        raise SubmitForbiddenError(f"forbidden {alpha_id!r}")\n'
+    )
+    hits = _audit_fixture(
+        tmp_path / "h", {"adapters/genomic_wqb/nosubmit_client.py": harmless_fstring}
+    )
+    assert any("outside a blocking stub" in h for h in hits), hits
+
+
+_IMPORT_BYPASSES: dict[str, str] = {
+    "kw_import_module": (
+        "import importlib\nimportlib.import_module(name='genomic_wqb_ext.server.submit_push')\n"
+    ),
+    "kw_dunder_import": "__import__(name='submit_push')\n",
+    "relative_import_module": (
+        "import importlib\n"
+        "importlib.import_module('.submit_push', package='genomic_wqb_ext.server')\n"
+    ),
+    "relative_import_module_positional_pkg": (
+        "import importlib\nimportlib.import_module('..server.worker', 'genomic_wqb_ext.x')\n"
+    ),
+    "relative_import_module_kw_name": (
+        "import importlib\n"
+        "importlib.import_module(package='genomic_wqb_ext.server', name='.superalpha')\n"
+    ),
+    "from_dot_import": "from . import submit_push\n",
+    "from_dot_module_import": "from .submit_push import push\n",
+    "from_dotdot_nested": "from ..pkg.worker import run\n",
+    "dunder_import_fromlist": "__import__('genomic_wqb_ext.server', fromlist=['submit_push'])\n",
+    "dunder_import_relative_level": "__import__('app', globals(), None, [], 1)\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_IMPORT_BYPASSES))
+def test_static_audit_flags_keyword_and_relative_forbidden_imports(
+    tmp_path: Path, name: str
+) -> None:
+    """MAJOR-2: keyword ``name=``/``package=`` and relative forms are all flagged."""
+    hits = _audit_fixture(tmp_path / name, {"pkg/mod.py": _IMPORT_BYPASSES[name]})
+    assert any("forbidden GenomicWQB import" in h for h in hits), (name, hits)
+
+
+def test_static_audit_allows_harmless_relative_imports(tmp_path: Path) -> None:
+    ok = (
+        "import importlib\n"
+        "from . import helpers\n"
+        "from .models import Thing\n"
+        "from ..core.application import run\n"
+        "importlib.import_module('.helpers', package='pkg')\n"
+        "importlib.import_module(name='json')\n"
+    )
+    assert _audit_fixture(tmp_path / "ok", {"pkg/mod.py": ok}) == []
 
 
 def test_static_audit_passes_on_production_codebase() -> None:

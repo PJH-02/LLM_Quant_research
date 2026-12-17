@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -92,7 +93,8 @@ def _write_secret(path: Path, payload: bytes, *, exclusive: bool) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         return
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    # pid + random token: concurrent writers in one process (threads) never share a name.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
     fd = os.open(tmp, flags, _SECRET_MODE)
     try:
         with os.fdopen(fd, "wb") as handle:
