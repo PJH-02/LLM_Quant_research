@@ -1,0 +1,334 @@
+"""Quota-accounted prompt execution and Zone A lesson extraction."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Literal, cast
+from uuid import uuid4
+
+from core.budget import BudgetManager
+from core.context_compiler import ContextCompiler, ContextItem, ContextMode
+from core.contracts import (
+    CliProvider,
+    EvidenceStatus,
+    ExecutionStatus,
+    JobStatus,
+    LessonType,
+    VerdictDecision,
+    ZoneId,
+    canonical_json_hash,
+)
+from core.exceptions import CliQuotaExhaustedError, PolicyViolationError, SchemaValidationError
+from core.model_gateway import ModelGateway
+from core.prompt_compiler import PromptCompiler
+from core.schemas import (
+    BudgetDelta,
+    BudgetRequest,
+    HypothesisCard,
+    LessonRecord,
+    PromptJob,
+    ResearchMandate,
+    VerdictRecord,
+)
+from registry.ledger import AppendOnlyLedger
+from research.hypothesis.registration import load_mandate_policy
+
+Role = Literal["DIRECTOR", "RESEARCHER", "ENGINEER", "REVIEWER"]
+_FAMILY = {CliProvider.CODEX: "openai", CliProvider.CLAUDE: "anthropic", CliProvider.AGY: "google"}
+
+
+def utc_stamp() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def stage_reached(verdict: VerdictRecord) -> int:
+    stage = (verdict.evidence_scope or {}).get("stage", 0)
+    if type(stage) is not int or stage not in (0, 1, 2, 3):
+        raise ValueError(f"Invalid Stage 0–3 verdict stage: {stage!r}")
+    return stage
+
+
+def card_version(card: HypothesisCard) -> str:
+    return f"{card.card_id}:v{card.version}"
+
+
+@dataclass(frozen=True)
+class SkillResult:
+    artifact: dict[str, Any]
+    snapshot_id: str
+    model_id: str
+    family: str
+
+
+@dataclass(frozen=True)
+class SkillRunner:
+    mandate: ResearchMandate
+    budget: BudgetManager
+    prompts: PromptCompiler
+    contexts: ContextCompiler
+    gateway: ModelGateway
+    ledger: AppendOnlyLedger | None = None
+
+    def run(
+        self,
+        *,
+        skill: str,
+        role: Role,
+        mode: ContextMode,
+        cycle_id: str,
+        inputs: dict[str, Any],
+        items: list[ContextItem],
+        artifact_schema: dict[str, Any],
+        card_id: str | None = None,
+        exclude_family: str | None = None,
+    ) -> SkillResult:
+        pack = self.contexts.compile(
+            role=role,
+            task_id=skill,
+            context_mode=mode,
+            candidates=items,
+            strict=True,
+        )
+        try:
+            provider, model, _ = self.gateway.select_route(role, exclude_family=exclude_family)
+        except CliQuotaExhaustedError:
+            if exclude_family is None:
+                raise
+            provider, model, _ = self.gateway.select_route(role)
+            exclude_family = None
+        job_id = f"{skill}_{uuid4().hex}"
+        timeout = 180
+        reservation = self.budget.reserve(
+            BudgetRequest(
+                request_id=job_id, cli_provider=provider, calls=1, session_wall_sec=timeout
+            ),
+            campaign_id=self.mandate.campaign_id,
+        )
+        schema = {
+            "type": "object",
+            "required": ["status"],
+            "additionalProperties": False,
+            "properties": {
+                "status": {"enum": [status.value for status in JobStatus]},
+                "artifact": artifact_schema,
+                "artifact_type": {"type": "string"},
+                "evidence_refs": {"type": "array", "items": {"type": "string"}},
+                "assumptions": {"type": "array", "items": {"type": "string"}},
+                "limitations": {"type": "array", "items": {"type": "string"}},
+                "proposed_next_action": {"type": ["string", "null"]},
+            },
+            "if": {"properties": {"status": {"const": "OK"}}},
+            "then": {"required": ["artifact"]},
+            "$defs": artifact_schema.get("$defs", {}),
+        }
+        try:
+            job = PromptJob(
+                job_id=job_id,
+                zone=ZoneId.ZONE_A,
+                role=role,
+                task_id=skill,
+                mandate_id=self.mandate.mandate_id,
+                cycle_id=cycle_id,
+                card_id=card_id,
+                policy_hash=canonical_json_hash(self.mandate),
+                role_version=self.prompts._roles[role].version,
+                skill_version=self.prompts.skill_entry(skill).version,
+                adapter_version=self.prompts._adapters[provider].version,
+                model_manifest_id=f"{provider.value}:{model}",
+                context_snapshot_id=pack.snapshot_id,
+                context_mode=mode,
+                allowed_tools=[],
+                allowed_dataset_ids=self.mandate.allowed_dataset_ids,
+                allowed_windows=self.mandate.allowed_windows,
+                budget_reservation_id=reservation.reservation_id,
+                max_tool_calls=0,
+                max_output_tokens=4096,
+                deadline=(datetime.now(UTC) + timedelta(seconds=timeout)).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ"
+                ),
+                output_schema_version="1.0",
+            )
+            compiled = self.prompts.compile_job(
+                job=job,
+                context_pack=pack,
+                policy_digest_vars={
+                    "mandate_summary": self.mandate.objective,
+                    "policy_version": self.mandate.policy_version,
+                },
+                task_inputs=inputs,
+                output_schema=schema,
+                cli_provider=provider.value,
+            )
+            with TemporaryDirectory(prefix="evrl-prompt-") as directory:
+                result = self.gateway.execute_job(
+                    job,
+                    compiled.text(),
+                    schema,
+                    work_dir=Path(directory),
+                    exclude_family=exclude_family,
+                )
+        finally:
+            # Gateway normally settles its lease, including retries. A failure before
+            # handoff (or an injected gateway) can leave the initial reservation open.
+            try:
+                self.budget.settle(reservation.reservation_id, BudgetDelta(), "CANCELLED")
+            except ValueError as exc:
+                if (
+                    str(exc)
+                    != f"reservation {reservation.reservation_id!r} is unknown or already settled"
+                ):
+                    raise
+        if result.status is not JobStatus.OK or not isinstance(result.artifact, dict):
+            raise SchemaValidationError(
+                f"{skill} returned {result.status.value}: {result.limitations}"
+            )
+        if self.ledger is not None:
+            events = self.ledger.query_events(
+                filters={
+                    "event_type": "MODEL_CLI_INVOCATION",
+                    "correlation_id": job_id,
+                }
+            )
+            if events:
+                route = json.loads(events[-1]["payload_json"])
+                provider, model = CliProvider(route["cli_provider"]), str(route["model_name"])
+        return SkillResult(
+            result.artifact, pack.snapshot_id, f"{provider.value}:{model}", _FAMILY[provider]
+        )
+
+
+def _lesson_type(verdict: VerdictRecord) -> LessonType:
+    tags = set(verdict.failure_tags)
+    if tags & {"DATA_GAP", "BLOCKED_DATA"}:
+        return LessonType.DATA_GAP
+    if verdict.execution_status is not ExecutionStatus.VALID:
+        return LessonType.IMPL_DEFECT
+    if verdict.evidence_status is EvidenceStatus.REFUTED_IN_SCOPE:
+        return LessonType.CLOSED_SCOPE
+    if "INSUFFICIENT_EVIDENCE" in tags:
+        return LessonType.EVIDENCE_GAP
+    if "ECONOMIC_THRESHOLD_NOT_MET" in tags:
+        return LessonType.ECONOMIC_REJECT
+    if verdict.decision is VerdictDecision.ADVANCE and stage_reached(verdict) >= 2:
+        return LessonType.DEV_POSITIVE_PATTERN
+    return LessonType.EVIDENCE_GAP
+
+
+class AutopsyAndLessonExtractor:
+    def __init__(
+        self,
+        prompt_compiler: PromptCompiler,
+        context_compiler: ContextCompiler,
+        gateway: ModelGateway,
+        skill_dir: Path,
+        *,
+        skill_runner: SkillRunner | None = None,
+    ) -> None:
+        self._prompts = prompt_compiler
+        self._contexts = context_compiler
+        self._gateway = gateway
+        self._skill_dir = skill_dir
+        self._runner = skill_runner
+
+    def run_autopsy(
+        self,
+        *,
+        card: HypothesisCard,
+        verdict: VerdictRecord,
+        trade_summary: dict[str, Any],
+        bt_summary: dict[str, Any],
+        campaign_id: str,
+        impl_family: str | None = None,
+    ) -> LessonRecord:
+        scope = verdict.evidence_scope or {}
+        if scope.get("zone", ZoneId.ZONE_A.value) != ZoneId.ZONE_A.value:
+            raise PolicyViolationError("autopsy requires Zone A evidence")
+        version = card_version(card)
+        source_runs = [verdict.run_id] if verdict.run_id else []
+        category = _lesson_type(verdict)
+        learned: dict[str, Any] = {}
+        if stage_reached(verdict) >= 2:
+            runner = self._runner
+            if runner is None:
+                mandate = load_mandate_policy(
+                    self._skill_dir.parent / "policies/mandates/crypto_evrl_lite_c1.yaml"
+                ).mandate
+                runner = SkillRunner(
+                    mandate,
+                    self._gateway._budget,
+                    self._prompts,
+                    self._contexts,
+                    self._gateway,
+                    cast(AppendOnlyLedger | None, self._gateway._ledger),
+                )
+            lesson = runner.run(
+                skill="symmetric_autopsy",
+                role="REVIEWER",
+                mode="EMPIRICAL",
+                cycle_id=card.cycle_id or campaign_id,
+                card_id=card.card_id,
+                exclude_family=impl_family,
+                inputs={"hypothesis_version": version, "run_refs": source_runs},
+                items=[
+                    ContextItem(
+                        version,
+                        "DEV_RESULT",
+                        ZoneId.ZONE_A,
+                        ("DEV",),
+                        {
+                            "card": card.model_dump(mode="json"),
+                            "verdict": verdict.model_dump(mode="json", exclude={"uncertainty"}),
+                            "trades": trade_summary,
+                            "backtest": bt_summary,
+                        },
+                    )
+                ],
+                artifact_schema={
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "type": {"enum": [kind.value for kind in LessonType]},
+                        "failed_prediction": {"enum": ["primary", "auxiliary", "both", "none"]},
+                        "supported_competing_explanation": {"type": ["string", "null"]},
+                        "next_test": {"type": ["string", "null"]},
+                    },
+                },
+            )
+            learned = lesson.artifact
+            additional_categories = {
+                LessonType.BOUNDARY_CONDITION,
+                LessonType.MECHANISM_EVIDENCE,
+                LessonType.COMPETING_EVIDENCE,
+                LessonType.CONTRADICTION,
+            }
+            proposed = LessonType(learned.get("type", category.value))
+            if category is LessonType.DEV_POSITIVE_PATTERN and proposed in additional_categories:
+                category = proposed
+        explanation = learned.get("supported_competing_explanation")
+        if explanation not in {item.id for item in card.competing_explanations}:
+            explanation = None
+        return LessonRecord(
+            lesson_id="lesson_"
+            + canonical_json_hash(
+                {
+                    "campaign_id": campaign_id,
+                    "version": version,
+                    "verdict": verdict.verdict_id,
+                }
+            ),
+            learning_kind="PROCEDURAL" if category is LessonType.IMPL_DEFECT else "MARKET",
+            source_runs=source_runs,
+            type=category,
+            hypothesis_version=version,
+            scope=scope,
+            failed_prediction=learned.get("failed_prediction", "none"),
+            failure_tags=verdict.failure_tags,
+            supported_competing_explanation=explanation,
+            next_test=learned.get("next_test") if category is not LessonType.EVIDENCE_GAP else None,
+            claim_type="dev_observation",
+            status="ACTIVE",
+        )
