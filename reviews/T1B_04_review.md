@@ -1,54 +1,70 @@
-# T1B_04 | Bounded EDA UTC window re-review, Attempt 2
+---
+task_id: T1B_04
+commit_sha: 5e22af910beb655332b4ea906da6048113d61c27
+implementer_family: openai
+reviewer_family: google
+reviewer_agent: antigravity
+reviewer_model: gemini-4-neon
+verdict: PASS
+blocker_count: 0
+major_count: 0
+---
 
-**FAIL** · `blocker_count=0` · `major_count=1`
+# T1B_04 | Bounded EDA UTC Window & Zero-Loss Timestamp Parsing — Third-Family Re-Review (Attempt 3)
 
-Codex (openai) reviewed Claude's (anthropic) implementation at `159628a7ad11fb2c688eb74a6c7e867323f351e7` under Orca dispatch `ctx_3e8dfdd1e266`. Both original reproductions are fixed. One additional case still lets an out-of-mandate request execute.
+**Verdict**: **PASS** · `blocker_count=0` · `major_count=0` · `minor_count=0`
 
-## Major 1 — Timestamp precision loss changes the admission decision
+- **Task**: `T1B_04` (Attempt 3 third-family re-review)
+- **Implementer**: `codex / gpt-6.2-sol` (`implementer_family: openai`)
+- **Reviewer**: `antigravity / gemini-4-neon` (`reviewer_family: google`, `effort: high`)
+- **Implementation Commit Reviewed**: `5e22af910beb655332b4ea906da6048113d61c27` (on top of Attempt 2 FAIL review commit `678e0068371875abb52ac16dcf3d460b80e5afd0`)
+- **Branch**: `PJH/t1b-04-eda-utc-window-fix`
+- **Orca Dispatch**: `ctx_bb0ce5b0ad0f`
 
-At `research/observation/eda_runner.py:71–79`, `_endpoint` compares aliases only after `_utc` has converted them to datetimes. That conversion can discard nonzero digits. The containment and inversion checks at lines 126–136 then use the shortened instants. This affects even a single canonical endpoint.
+## Summary
 
-Reproduce with the January 2021 synthetic fixture and the standard Discovery request from `tests/unit/test_observation_eda.py`. Use these request and mandate windows with zero previous attempts.
+Attempt 3 resolves Attempt 2's sole `Major 1` finding cleanly and without regressions. In `research/observation/fixed_panels.py`, `_utc` now validates raw input strings against ASCII-only regexes (`_ISO_DATE`, `_UTC_TIMESTAMP`) before calling `datetime.fromisoformat`. Any nonzero digit beyond millisecond precision (`fraction[3:]`) or any nonzero fractional/non-UTC timezone offset (`tzfrac` or non-zero offset components) is rejected prior to `datetime.fromisoformat`, eliminating silent sub-microsecond and fractional-offset truncation across both `BoundedEDARunner` and `run_fixed_monitoring`.
 
-```json
-{
-  "request_window": {"zone_label": "DISCOVERY", "start": "2021-01-01", "end": "2021-01-02"},
-  "allowed_windows": [
-    {"window": "discovery", "start_utc": "2021-01-01T00:00:00.0000001Z", "end_utc": "2021-01-02T23:59:59.999Z"}
-  ]
-}
-```
+## Resolution of Attempt 2 Major 1
 
-The request starts 100 ns before the mandate permits. Preflight returned `(True, '')`. Execution recorded `COMPLETED`, `data_accessed=True`, one evaluated cell and 1,304 samples. A lower bound ending in `.000001Z` correctly failed the millisecond precision check. A lower bound ending in `.001Z` correctly failed containment.
+1. **Zero-loss pre-conversion raw timestamp validation (`research/observation/fixed_panels.py:24-30, 68-93`)**:
+   - `_ISO_DATE` (`\d{4}-\d{2}-\d{2}`, `re.ASCII`) with `.fullmatch()` accepts exact ASCII calendar dates only (rejecting non-ASCII digits, leading/trailing spaces or newlines, compact/week/ordinal forms) and expands `end=True` to `23:59:59.999Z` without overflow even at `9999-12-31`.
+   - `_UTC_TIMESTAMP` (`re.ASCII`, `.fullmatch()`) restricts timestamps to `YYYY-MM-DD[Tt ]HH:MM(:SS([.,]frac)?)?` with explicit zero-offset UTC suffix (`[Zz]` or `[+-]00:?00(:?00([.,]tzfrac)?)?`), normalizes trailing lowercase `z` to `Z`, rejects any nonzero digit in `fraction[3:]` or `offset_fraction` before `datetime.fromisoformat`, and retains the post-parse `utcoffset() != timedelta(0) or microsecond % 1000` defense-in-depth check.
+2. **Test coverage (`tests/unit/test_observation_eda.py:654-974`)**:
+   - Adds paired preflight + execution regressions covering sub-microsecond single mandate endpoints, comma fractions, aliased request/mandate pairs, leading and trailing IS entries, inverted exact-midnight mandate intervals, fractional UTC offsets on Discovery and 2025 cutoff preflight (preflight-only, no OOS access), non-ASCII/compact/week/ordinal timestamps, and lossless positive controls.
+   - Asserts zero `budget.reserve` calls, zero `runner._load` calls, audited `REJECTED` rows across `eda_requests`/`eda_queries`/`trials`/`exposures`, `data_accessed=False`, `evaluated_cells == visible_cells == 0`, and zero rows in `budget_reservations` in both ledger and `budget.sqlite`.
 
-- Pairing the same seven-digit timestamp with `start="2021-01-01"` on either the request or the mandate also completed with 1,304 samples. Putting the equivalent conflicting pair on a separate IS entry for January 1, 2022 completed in both entry orders.
-- Setting the mandate end to exact midnight with that 100 ns later start made an inverted interval appear equal. An exact-midnight point request completed with one evaluated cell and zero samples.
-- The conversion also lost a fractional offset. Adaptive Dev preflight accepted `2024-12-31T23:59:59.999-00:00:00.900` as the end, despite a nonzero offset that would place the instant past the cutoff. It rejected `-00:00:01` and `+09:00`. This cutoff probe used preflight only. No out-of-sample data was accessed.
+## Independent Adversarial Runtime Probes
 
-Validate each raw timestamp before any lossy conversion. Reject nonzero precision beyond milliseconds and non-UTC offsets, preserving valid date-only bounds, UTC forms and equivalent aliases. Add paired preflight and execution regressions for the synthetic cases above. Require a fresh audited rejection for each call before reservation or data access.
+An independent Python runtime probe script was executed from `$env:TEMP` (cleaned up immediately after completion) using temporary SQLite ledgers/budget DBs and synthetic January 2021 parquet bars:
 
-## Attempt 1 regressions and compatibility
-
-Independent PowerShell 5.1 probes used schema-validated requests with distinct IDs, temporary SQLite databases and synthetic bars. Temporary fixtures were cleaned up.
-
-| Cases | Result |
-| --- | --- |
-| 13 defective IS entries before and after a matching Discovery entry | 52 rejected calls across both methods. Covered malformed dates, missing endpoints, conflicting aliases, inverted bounds, logical labels including `oos`, `live`, integer and null, and invalid explicit zones. |
-| Four single-null pairings on both request and mandate | 16 rejected calls across both methods |
-| Campaign boundaries, zone mismatches, conflicting end and microsecond precision | 18 rejected calls across both methods |
-
-Each of the 86 calls added exactly one request, query, trial and exposure with `REJECTED`, a reason, zero evaluated and visible cells, and `data_accessed=False`. Call tracing counted zero `reserve` or `_load` calls. Both reservation tables stayed empty.
-
-Eleven valid preflights passed, covering full Discovery and Adaptive Dev ranges in both orders, untagged windows, explicit `RECENT_OBS`, explicit zone precedence over `is` and `oos`, mixed case and equivalent aliases. Valid Discovery execution returned 1,304 synthetic samples. Ordinary UTC boundary checks at 2020, 2022 and 2025 held even with a broad untagged mandate.
-
-## Scope and verification
-
-The initial working tree was clean. Relative to `95e44e0256c93c85eb425a9cdafb6a2f400c0c7d`, only the runner and its unit test changed. The `main...HEAD` diff additionally contained the prior review and deleted attestation. Both diff checks exited 0. The pinned external repositories were clean at `59e13d6` and `2f57dd2`. GenomicWQB contained zero bytecode files.
-
-| Command | Result | Exit |
+| Probe Group | Coverage | Result |
 | --- | --- | --- |
-| `uv run pytest tests/unit/test_observation_eda.py -q` | 77 passed in 29.48s | 0 |
-| `uv run mypy --strict research/observation/eda_runner.py tests/unit/test_observation_eda.py` | Success: no issues found in 2 source files | 0 |
-| `uv run python tools/dev_gate.py --task T1B_04` | GATE PASSED | 0 |
+| Direct `_utc` negative probes | 43 invalid forms × (`end=False`, `end=True`) = 86 checks: sub-microsecond (`.0000001Z`, `,0000001Z`, `.000000001Z`, 16-digit), microsecond (`.0001Z`, `.000001Z`), fractional/non-UTC offsets (`-00:00:00.900`, `+00:00:00.1`, `-00:00:00,900`, `-00:00:00.0000001`, `+000000.0000001`, `-00:00:01`, `+09:00`, `+00`, mixed-colon), non-ASCII digits, leading/trailing spaces & newlines, compact/week/ordinal ISO, naive timestamps, hour `24`, leap second, invalid Feb 29, non-`str` types | 86/86 rejected (`ValueError`/`TypeError`) |
+| Direct `_utc` positive lossless probes | 21 checks: `2021-01-01` (start/end), `9999-12-31` end, `Z`/`z`/`t`, `HH:MM`, `.0`/`.00`/`.000`/`.000000`/`.000000000`, `+00:00`/`-00:00`/`+0000`/`-00:00:00.000`/`+00:00:00.0000000`, comma fractions, `.1`/`.123`/`.1230000` | 21/21 exact UTC `datetime` |
+| `BoundedEDARunner` negative probes | 54 cases across single/aliased sub-microsecond endpoints, leading & trailing IS entries, inverted exact-midnight mandate, fractional/non-UTC offsets at Discovery (preflight + execute) and 2025 cutoff (preflight-only, no OOS access), non-ASCII/whitespace/newline/compact/week/ordinal/naive/mixed-colon strings, 4 single-null aliases, and 2020/2022/2025 boundary checks under broad untagged mandate | 54/54 cleanly rejected; exact +1 audited `REJECTED` row per call across all 4 ledger tables, `data_accessed=False`, `evaluated_cells=0`, `visible_cells=0`, 0 `reserve`/`_load` calls, 0 `budget_reservations` rows |
+| Positive lossless controls & baselines | 6 lossless aliases (`2021-01-01`, `...T00:00:00Z`, `.000Z`, `.000000Z`, `+00:00`, `-00:00:00.000`), canonical `policies/mandates/crypto_evrl_lite_c1.yaml` Discovery/IS windows in both orders, and `run_fixed_monitoring` rejection of sub-microsecond & fractional-offset inputs | All passed (`sample_count=1304` on synthetic Discovery executions; `run_fixed_monitoring` raised `ValueError` prior to data access) |
 
-Attestation withheld pending repair and independent re-review.
+## Diff Scope & External Repository Cleanliness
+
+- `git diff --name-status 678e0068371875abb52ac16dcf3d460b80e5afd0..5e22af910beb655332b4ea906da6048113d61c27` modified only `research/observation/fixed_panels.py` and `tests/unit/test_observation_eda.py`.
+- `git diff --name-status main...HEAD` (before this review commit) contained only `T1B_04` owned files (`research/observation/eda_runner.py`, `research/observation/fixed_panels.py`, `tests/unit/test_observation_eda.py`), `reviews/T1B_04_review.md`, and deleted `reviews/T1B_04.attest.json`.
+- Pinned external repositories verified clean:
+  - `C:\Users\박제형\Desktop\crypto_research`: `59e13d6`, empty `git status --porcelain`.
+  - `C:\Users\박제형\Desktop\GenomicWQB`: `2f57dd2`, empty `git status --porcelain`, `0` `.pyc` files.
+
+## Mandatory Verification Commands
+
+Executed in PowerShell 5.1 with `$env:PYTHONUTF8 = "1"` and `$env:PYTHONDONTWRITEBYTECODE = "1"`:
+
+| Command | Output | Exit |
+| --- | --- | --- |
+| `uv run pytest tests/unit/test_observation_eda.py -q` | `126 passed in 43.33s` | `0` |
+| `uv run mypy --strict research/observation tests/unit/test_observation_eda.py` | `Success: no issues found in 5 source files` | `0` |
+| `uv run python tools/dev_gate.py --task T1B_04` | `GATE PASSED` (all 7 checks `[ OK ]`) | `0` |
+
+## Findings
+
+- **Blockers (0)**: None.
+- **Majors (0)**: None.
+- **Minors (0)**: None.
