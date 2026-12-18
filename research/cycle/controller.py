@@ -570,8 +570,21 @@ class CycleController:
             sampling = slot["effective_route"]
             sample = f"{cycle_id}:{slot['slot_idx']}"
             card_id = "card_" + canonical_json_hash({"sample": sample, "seed": plan["seed"]})
-            task = _item(f"slot:{sample}", "TASK", slot)
-            evidence = [*base, task]
+            # Give each lesson its own compiler entry and keep its payload out of the task item.
+            lesson_items = [
+                _item(entry["lesson_id"], "DEV_LESSON", entry)
+                for entry in slot["context"]
+                if "lesson_id" in entry
+            ]
+            task = _item(
+                f"slot:{sample}",
+                "TASK",
+                {
+                    **slot,
+                    "context": [entry for entry in slot["context"] if "lesson_id" not in entry],
+                },
+            )
+            evidence = [*base, task, *lesson_items]
             if sampling in {"R01", "OPEN_DISCOVERY"} or route == "OPEN_DISCOVERY":
                 evidence.extend(observations)
             question = {
@@ -614,6 +627,7 @@ class CycleController:
                 entry["hypothesis_version"]
                 for entry in slot["context"]
                 if isinstance(entry.get("hypothesis_version"), str)
+                and entry.get("type") not in {"ECONOMIC_REJECT", "CLOSED_SCOPE"}
             ]
             root_id, parents = card_id, []
             if (
