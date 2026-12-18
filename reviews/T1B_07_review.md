@@ -1,82 +1,109 @@
-# T1B_07 Campaign 1 mandate hotfix review
+---
+task_id: T1B_07
+commit_sha: bff3b121a1935de242192232d947abbb4c068fd2
+implementer_family: anthropic
+reviewer_family: openai
+reviewer_agent: codex
+reviewer_model: gpt-6.3-astra
+verdict: PASS
+blocker_count: 0
+major_count: 0
+minor_count: 0
+---
 
-**FAIL** — The registered policy rejects all eight Cross-EDA requests on `bars_1m`.
+# Campaign 1 mandate hotfix review, attempt 2
 
-| Field | Value |
+**Verdict: PASS** · **BLOCKER: 0** · **MAJOR: 0**
+
+BLOCKER-1 is resolved on `PJH/t1b-07-mandate-eda-align` against `main` at
+`22a0a93cf3723e86ef41eeae6859fa4f822cf9e9`. The original Discovery case
+now passes for all eight statistics with the registered UTC endpoints.
+The implementation is by Claude Sonnet 5.5 (Anthropic). Codex
+(gpt-6.3-astra, high, OpenAI) independently reviewed it.
+
+## Registered policy and runtime behavior
+
+The implementation diff adds six dataset IDs and eight statistics to
+`policies/mandates/crypto_evrl_lite_c1.yaml`. It leaves the UTC keys and
+dates intact. No runner code changes in this diff. I passed
+`resolve_mandate_policy(load_mandate_policy(path).mandate).mandate` to
+`BoundedEDARunner.validate_request`. The loaded and resolved policies
+compared equal. The serialized mandate stayed identical throughout and
+neither registered window contained `start` or `end` aliases.
+
+I used a temporary Zone A `AppendOnlyLedger`, a local `BudgetManager`
+initialized with 100 EDA cells, a real `CryptoLegacyDataBridge` pointing
+at temporary paths, and the registered three-attempt limit. These checks
+exercise validation only. They make no claims about data availability or
+execution. I removed the temporary scripts and databases.
+
+Each adaptive `scan_response` request had a fresh request and question ID,
+one expected cell and a clock aligned to the request start. I tested
+`mean_return`, `median_return`, `t_stat_hac`, `hit_rate`, `rank_ic`,
+`dispersion`, `quantile_spread` and `cond_2x2_contrast`. The contrast
+used two conditions on volume and open. Every acceptance below returned
+exactly `(True, "")` and produced no rejection record.
+
+| Request window (UTC) | Dataset coverage | Accepted |
+| --- | --- | ---: |
+| DISCOVERY, 2020-01-01 through 2021-12-31 23:59:59.999 | All seven individually | 56/56 |
+| ADAPTIVE_DEV, 2022-01-01 through 2024-12-31 23:59:59.999 | All seven individually | 56/56 |
+| Jan 1 to Jan 2 at midnight in 2021 and 2022 | `bars_1m` | 16/16 |
+| Discovery with two prior attempts | `bars_1m`, `mean_return` | 1/1 |
+
+The seven IDs were `crypto_legacy_campaign_1`, `bars_1m`, `funding`,
+`bars_1m@perp`, `funding@perp`, `open_interest` and `mark_price`.
+
+## Rejection and budget audit
+
+| Input | Returned with `False` |
 | --- | --- |
-| verdict | FAIL |
-| blocker_count | 1 |
-| major_count | 0 |
-| minor_count | 0 |
-| implementer_family | anthropic |
-| reviewer_family | openai |
-| Reviewer | Codex / gpt-6.3-astra, high |
-| Implementation | `339cd11a8c04a568e9a1cfbb8c8469bd35e9464d` |
-| Base | `main` at `8c2270b6ed1ed1d568125ce6ead8ac5484d8f30a` |
+| `hac` (evaluation bundle only) | EDA operation or statistic is outside the allowlist |
+| `bars_5m` | EDA dataset is outside the mandate |
+| End at 2025-01-01T00:00:00Z | EDA window reaches the Zone A cutoff |
+| End one minute beyond cutoff | EDA window reaches the Zone A cutoff |
+| Three prior attempts for the question | EDA question attempt limit reached (3) |
 
-## BLOCKER-1 — The runner cannot read the registered window endpoints
+Each control added one `REJECTED` row in `eda_requests`. The campaign,
+request and question IDs matched, the stored reason equaled the returned
+reason, and visible and evaluated cells were both zero. The budget database
+and Zone A reservation rows matched their initial snapshots after every
+control. There were zero `RESERVED` rows.
 
-`policies/mandates/crypto_evrl_lite_c1.yaml:26–34` declares both windows with
-`start_utc` and `end_utc`. In `research/observation/eda_runner.py:179`,
-`_validate` checks containment before checking statistics or datasets. With
-the loaded mandate, `validate_request` returns the following for every statistic.
+## Regression coverage and invariants
 
-```text
-(False, 'Invalid EDA window: Window endpoints must be ISO dates or UTC timestamps')
-```
+The added tests in `tests/unit/test_triage_and_own_judge.py` use real
+policy resolution, runner, budget and ledger instances. They check the exact
+success tuple across both windows, four distinct reasons with case-specific
+substrings, four audit rows and the last permitted attempt. They contain
+no mocks or relaxed success criteria. The test helper uses a 2021 clock for
+both windows. The independent probe also passed with clocks aligned to IS.
 
-The endpoint mismatch predates this diff and still blocks the hotfix's required
-behavior. The regression at `tests/unit/test_triage_and_own_judge.py:779–809`
-checks membership and policy values without submitting a request to the runner.
-This explains why the gate passes despite the rejection.
+The registered `crypto_evrl_lite_c1` policy retains all six evaluation
+bundles, `LOW_BREADTH_2020`, and the Zone A OOS exclusion.
+Stage 3 keeps `perp:stress/robust_1`, Calmar ≥ 2.0 or Sharpe ≥ 1.0, and
+absolute drawdown ≤ 0.25. Refutation retains a 1.0 net Sharpe effect at
+95% confidence. Budgets remain two refinements per root, three attempts
+per question, 12 batch slots and six ready executions. The diff introduces
+no preservation queue, `SIGNAL_POOL` or `LIVE_PILOT` path.
 
-### Reproduction and isolation
+## Verification
 
-I used a temporary Zone A `AppendOnlyLedger`, an initialized local `BudgetManager`
-with 100 EDA cells, and the policy's three-attempt limit. I called
-`BoundedEDARunner.validate_request` with fresh request and question IDs, zero
-prior attempts, and `load_mandate_policy(...).mandate`. No data fetch or
-execution was needed. The probe used the following inputs.
+The initial worktree and index were clean. Baseline `git diff --check`
+and `git diff --check main...HEAD` produced no diagnostics. The branch
+diff is confined to the mandate, the judge test and the two T1B_07 review
+artifacts. Both external worktrees were clean at their pins,
+`crypto_research` at `59e13d6` and `GenomicWQB` at `2f57dd2`.
+The latter contained zero `.pyc` files.
 
-- `scan_response` on `["bars_1m"]`, adaptive, one expected cell.
-- Window `{"zone_label":"DISCOVERY","start":"2021-01-01T00:00:00Z","end":"2021-01-02T00:00:00Z"}`.
-- Clock in milliseconds for event, availability, decision and execution respectively
-  `1609459200000`, `1609459260000`, `1609459260000`, `1609459320000`.
-- Variables `["volume","close"]`. For `cond_2x2_contrast` use
-  `["volume","open","close"]` with `["volume > 0","open > 0"]`.
-
-| Mandate supplied to validation | Result |
-| --- | --- |
-| Unmodified registered mandate | 0 of 8 accepted, identical window error |
-| Only a `start` or only an `end` alias on each window | Same error for `mean_return` |
-| Both aliases copied from the corresponding UTC fields in memory | 8 of 8 accepted, each returned `(True, '')` |
-
-The control kept every date unchanged. It still rejected `hac` as an EDA
-statistic, an unlisted dataset, a request at the OOS cutoff and a fourth attempt.
-`resolve_mandate_policy` correctly refused the altered copy because it differed
-from the registered file. Caller-side mutation therefore cannot resolve the issue.
-
-**Required for acceptance.** Align the runner's window parsing with the canonical
-UTC fields while retaining existing request syntax, containment and OOS checks.
-Coordinate the runner change with its owner. Add a regression that calls
-`validate_request` with the unmodified resolved mandate for each of the eight
-statistics and checks rejection at the cutoff. Re-run the probe before attesting.
-
-## Checks that passed
-
-- `git diff --name-only main..339cd11a8c04a568e9a1cfbb8c8469bd35e9464d` listed only the mandate YAML and the judge test above. Baseline `git diff --check` exited 0 with no diagnostics.
-- The loaded and resolved policies and mandates were equal. The 14 distinct entries exactly cover the eight Cross-EDA statistics and six evaluation bundles. The legacy ID and all six bridge IDs matched `_DATASET.fullmatch`.
-- Cost remains `perp:stress/robust_1`. The `CALMAR_OR_SHARPE` rule keeps minima 2.0 and 1.0, absolute drawdown cap 0.25 and net Sharpe refutation effect 1.0 at 95% confidence.
-- Discovery 2020–2021 retains `LOW_BREADTH_2020`. IS covers 2022–2024. Zone A excludes OOS from `2025-01-01T00:00:00Z`. Budgets remain two refinements, three EDA attempts, batch size 12 and six ready executions.
-
-## Verification on the implementation commit
-
-All three commands exited 0 in PowerShell 5.1 with UTF-8 enabled and bytecode writes disabled.
+All four commands exited 0 with UTF-8 enabled and bytecode writes disabled.
 
 ```text
 uv run pytest tests/unit/test_triage_and_own_judge.py -q
-........................                                                 [100%]
-24 passed in 8.05s
+26 passed in 7.33s
+
+uv run pytest tests/unit/test_evrl_lite_cycle.py -q
+23 passed in 151.51s (0:02:31)
 
 uv run mypy --strict tests/unit/test_triage_and_own_judge.py
 Success: no issues found in 1 source file
@@ -92,8 +119,3 @@ uv run python tools/dev_gate.py --task T1B_07
 [ OK ] 7. acceptance / invariant tests
 GATE PASSED
 ```
-
-The sibling T1B_08 hotfix is scheduled to add `_FixtureRunner` support for
-`eda_plan` and `eda_interpret` before merge, followed by combined regression
-on main. This review invoked the runner directly and excludes that fixture
-from the verdict. The previous attestation was removed pending a passing review.
