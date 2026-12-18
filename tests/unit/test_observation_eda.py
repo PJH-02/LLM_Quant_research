@@ -5,6 +5,7 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import polars as pl
 import pytest
@@ -650,6 +651,13 @@ MALFORMED_ENTRIES: dict[str, dict[str, Any]] = {
 }
 
 
+def assert_no_eda_reservations(ledger: AppendOnlyLedger, budget_db: Path) -> None:
+    assert ledger.query_events(table="budget_reservations") == []
+    with sqlite3.connect(budget_db) as connection:
+        count = connection.execute("SELECT COUNT(*) FROM budget_reservations").fetchone()[0]
+    assert count == 0
+
+
 def assert_audited_rejection_everywhere(
     runner: BoundedEDARunner,
     req: EDARequest,
@@ -671,10 +679,7 @@ def assert_audited_rejection_everywhere(
     assert exposures
     for row in exposures:
         assert json.loads(row["evidence_scope_json"])["data_accessed"] is False
-    assert ledger.query_events(table="budget_reservations") == []
-    with sqlite3.connect(budget_db) as connection:
-        count = connection.execute("SELECT COUNT(*) FROM budget_reservations").fetchone()[0]
-    assert count == 0
+    assert_no_eda_reservations(ledger, budget_db)
 
 
 @pytest.mark.parametrize("bad_first", [True, False], ids=["bad_first", "bad_trailing"])
@@ -784,4 +789,186 @@ def test_all_valid_entries_still_grant_access_in_either_order(
     result = runner.execute_request(
         request(), mandate=canonical_mandate(), current_question_attempts=0
     )
+    assert result["sample_count"] > 0
+
+
+DISCOVERY_END_UTC = "2021-01-02T23:59:59.999Z"
+MIDNIGHT_UTC = "2021-01-01T00:00:00Z"
+DISCOVERY_REQUEST = {"zone_label": "DISCOVERY", "start": START, "end": END}
+DISCOVERY_MANDATE = {"window": "discovery", "end_utc": DISCOVERY_END_UTC}
+IS_PRECISION_LOSS = {
+    "window": "is",
+    "start": "2022-01-01",
+    "start_utc": "2022-01-01T00:00:00.0000001Z",
+    "end_utc": IS_END_UTC,
+}
+SUBMICROSECOND_START = "2021-01-01T00:00:00.0000001Z"
+FRACTIONAL_UTC_OFFSETS = ["-00:00:00.900", "+00:00:00.1", "-00:00:00,900"]
+
+
+def assert_single_timestamp_rejection(ledger: AppendOnlyLedger, budget_db: Path) -> None:
+    for table in ("eda_requests", "eda_queries", "trials", "exposures"):
+        assert len(ledger.query_events(table=table)) == 1
+    assert_rejection(ledger)
+    query = ledger.query_events(table="eda_queries")[0]
+    assert query["status"] == "REJECTED"
+    assert query["evaluated_cells"] == json.loads(query["payload_json"])["visible_cells"] == 0
+    exposure = ledger.query_events(table="exposures")[0]
+    payload = json.loads(exposure["payload_json"])
+    assert payload["status"] == "REJECTED" and payload["rejection_reason"]
+    assert payload["evaluated_cells"] == payload["visible_cells"] == 0
+    assert json.loads(exposure["evidence_scope_json"])["data_accessed"] is False
+    assert_no_eda_reservations(ledger, budget_db)
+
+
+@pytest.mark.parametrize(
+    ("window", "allowed_windows"),
+    [
+        pytest.param(
+            DISCOVERY_REQUEST,
+            [{**DISCOVERY_MANDATE, "start_utc": SUBMICROSECOND_START}],
+            id="single-mandate-start",
+        ),
+        pytest.param(
+            DISCOVERY_REQUEST,
+            [{**DISCOVERY_MANDATE, "start_utc": "2021-01-01T00:00:00,0000001Z"}],
+            id="comma-fraction",
+        ),
+        pytest.param(
+            {**DISCOVERY_REQUEST, "start_utc": SUBMICROSECOND_START},
+            [DISCOVERY_ENTRY],
+            id="aliased-request-start",
+        ),
+        pytest.param(
+            DISCOVERY_REQUEST,
+            [{**DISCOVERY_MANDATE, "start": START, "start_utc": SUBMICROSECOND_START}],
+            id="aliased-mandate-start",
+        ),
+        pytest.param(DISCOVERY_REQUEST, [DISCOVERY_ENTRY, IS_PRECISION_LOSS], id="is-trailing"),
+        pytest.param(DISCOVERY_REQUEST, [IS_PRECISION_LOSS, DISCOVERY_ENTRY], id="is-first"),
+        pytest.param(
+            {**DISCOVERY_REQUEST, "end": MIDNIGHT_UTC},
+            [{**DISCOVERY_MANDATE, "start_utc": SUBMICROSECOND_START, "end_utc": MIDNIGHT_UTC}],
+            id="inverted-midnight-mandate",
+        ),
+        *[
+            pytest.param(
+                {**DISCOVERY_REQUEST, "end": f"2021-01-02T23:59:59.999{offset}"},
+                [DISCOVERY_ENTRY],
+                id=f"request-offset-{offset}",
+            )
+            for offset in FRACTIONAL_UTC_OFFSETS
+        ],
+        *[
+            pytest.param(
+                DISCOVERY_REQUEST,
+                [
+                    {
+                        **DISCOVERY_MANDATE,
+                        "start": START,
+                        "end_utc": f"2021-01-02T23:59:59.999{offset}",
+                    }
+                ],
+                id=f"mandate-offset-{offset}",
+            )
+            for offset in FRACTIONAL_UTC_OFFSETS
+        ],
+        *[
+            pytest.param({**DISCOVERY_REQUEST, "start": start}, [DISCOVERY_ENTRY], id=case)
+            for case, start in (
+                ("non-ascii-date", "\u0662\u0660\u0662\u0661-01-01"),
+                ("non-ascii-fraction", "2021-01-01T00:00:00.\u0660Z"),
+                ("week-date", "2020-W53-5"),
+                ("ordinal-date", "2021-001"),
+                ("compact-date", "20210101"),
+                ("compact-datetime-date", "20210101T00:00:00Z"),
+            )
+        ],
+    ],
+)
+@pytest.mark.parametrize("execute", [False, True], ids=["preflight", "execution"])
+def test_invalid_raw_timestamps_rejected_before_access(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    window: dict[str, Any],
+    allowed_windows: list[dict[str, Any]],
+    execute: bool,
+) -> None:
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    reserve = Mock(wraps=budget.reserve)
+    load = Mock(wraps=runner._load)
+    monkeypatch.setattr(budget, "reserve", reserve)
+    monkeypatch.setattr(runner, "_load", load)
+    req = windowed(window)
+    scope = canonical_mandate(allowed_windows)
+
+    if execute:
+        with pytest.raises(PolicyViolationError, match="Invalid EDA window"):
+            runner.execute_request(req, mandate=scope, current_question_attempts=0)
+    else:
+        valid, reason = runner.validate_request(req, mandate=scope, current_question_attempts=0)
+        assert not valid and "Invalid EDA window" in reason
+
+    reserve.assert_not_called()
+    load.assert_not_called()
+    assert_single_timestamp_rejection(ledger, tmp_path / "budget.sqlite")
+
+
+@pytest.mark.parametrize("offset", FRACTIONAL_UTC_OFFSETS)
+def test_fractional_utc_offset_rejected_in_cutoff_preflight(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    offset: str,
+) -> None:
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    reserve = Mock(side_effect=AssertionError("Cutoff preflight must not reserve"))
+    load = Mock(side_effect=AssertionError("Cutoff preflight must not load data"))
+    monkeypatch.setattr(budget, "reserve", reserve)
+    monkeypatch.setattr(runner, "_load", load)
+    req = windowed(
+        {
+            "zone_label": "ADAPTIVE_DEV",
+            "start": "2024-12-31",
+            "end_utc": f"2024-12-31T23:59:59.999{offset}",
+        }
+    )
+    valid, reason = runner.validate_request(
+        req, mandate=canonical_mandate(), current_question_attempts=0
+    )
+    assert not valid and "Invalid EDA window" in reason
+    reserve.assert_not_called()
+    load.assert_not_called()
+    assert_single_timestamp_rejection(ledger, tmp_path / "budget.sqlite")
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        START,
+        MIDNIGHT_UTC,
+        "2021-01-01T00:00:00.000Z",
+        "2021-01-01T00:00:00.000000Z",
+        "2021-01-01T00:00:00+00:00",
+        "2021-01-01T00:00:00-00:00:00.000",
+        "2021-01-01t00:00z",
+        "2021-01-01 00:00:00,0000000+000000,0",
+    ],
+)
+def test_lossless_utc_timestamp_aliases_pass_preflight_and_execution(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+    start: str,
+) -> None:
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    req = windowed({**DISCOVERY_REQUEST, "start_utc": start, "end_utc": DISCOVERY_END_UTC})
+    mandate = canonical_mandate([{**DISCOVERY_MANDATE, "start": START, "start_utc": start}])
+    assert runner.validate_request(req, mandate=mandate, current_question_attempts=0) == (True, "")
+    result = runner.execute_request(req, mandate=mandate, current_question_attempts=0)
     assert result["sample_count"] > 0
