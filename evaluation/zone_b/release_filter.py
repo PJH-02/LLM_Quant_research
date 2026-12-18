@@ -2,8 +2,7 @@
 
 A release request names a recorded verdict by ``verdict_id``. Nothing the request carries is
 released: the filter resolves the stored verdict, its registered frozen cohort and the
-cohort's completion event, and builds every released value from those trusted records. A
-request whose own values differ from the trusted ones is refused (not silently corrected).
+cohort's completion event, and builds every released value from those trusted records.
 
 The released fields are the intersection of
 
@@ -33,27 +32,26 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
 import yaml
 
-from core.contracts import EvidenceClass, VerdictDecision, canonical_json_hash
-from core.exceptions import PolicyViolationError
-from core.schemas import VerdictRecord
-from evaluation.zone_b.trusted_judge import (
-    completion_event,
-    recorded_verdict,
-    release_view,
-)
+from core.contracts import EvidenceClass, VerdictDecision, ZoneId, canonical_json_hash
+from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
+from core.zones import ZonePaths
+from evaluation.zone_b.trusted_judge import completion_event
 from evaluation.zone_b.trusted_runner import (
     IDENTIFIER,
     METRICS_SUMMARY_KEYS,
     RELEASABLE_FIELDS,
     Clock,
     Registration,
+    ZoneBAuditSink,
     load_registration,
     require_zone_b_ledger,
     stamp,
@@ -67,6 +65,7 @@ __all__ = [
     "RELEASABLE_FIELDS",
     "RELEASE_ACTOR",
     "RELEASE_EVENT_TYPE",
+    "RELEASE_REFUSED",
     "ReleaseFilter",
 ]
 
@@ -85,24 +84,31 @@ _MAX_POLICY_BYTES: Final = 64 * 1024
 _EVIDENCE_CLASSES: Final = frozenset(item.value for item in EvidenceClass)
 _DECISIONS: Final = frozenset(item.value for item in VerdictDecision)
 
-# Fixed public messages: a refusal never repeats a field name, value or identifier.
-MALFORMED: Final = "release blocked: malformed release request"
-UNRECORDED: Final = (
-    "release blocked: the request does not name a recorded, completed Zone B verdict"
+RELEASE_REFUSED: Final = "release refused"
+_REQUEST_ERRORS = (
+    TypeError,
+    ValueError,
+    KeyError,
+    AttributeError,
+    RecursionError,
+    sqlite3.Error,
+    PolicyViolationError,
+    OverflowError,
 )
-FORBIDDEN: Final = "release blocked: forbidden pattern in a requested field"
-MISMATCH: Final = "release blocked: requested values differ from the recorded verdict"
-WIDENED: Final = "release blocked: approved_fields exceed the frozen release permissions"
-POLICY_CHANGED: Final = "release blocked: release policy differs from the cohort's frozen approval"
-TOO_EARLY: Final = "release blocked: the cohort's release_at has not been reached"
-OUT_OF_DOMAIN: Final = "release blocked: a released value is outside its domain"
 
 
 class _Rejected(Exception):
-    def __init__(self, message: str, reason: str) -> None:
-        super().__init__(message)
-        self.message = message
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
         self.reason = reason
+
+
+@dataclass(frozen=True)
+class _StoredVerdict:
+    ledger: AppendOnlyLedger
+    verdict_id: str
+    cohort_id: str
+    candidate_id: str
 
 
 def _str_list(value: object, label: str) -> list[str]:
@@ -119,7 +125,7 @@ def _str_list(value: object, label: str) -> list[str]:
 
 
 def _is_label(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and len(value) <= _MAX_LABEL_CHARS
+    return type(value) is str and bool(value.strip()) and len(value) <= _MAX_LABEL_CHARS
 
 
 def _fold(text: str) -> str:
@@ -135,9 +141,32 @@ def _texts(value: object) -> list[str]:
     return [] if value is None else [str(value)]
 
 
-def _same(requested: object, trusted: object) -> bool:
-    """Exact equality of the canonical JSON encodings (no bool/int or NaN equivalences)."""
-    return canonical_json_hash({"v": requested}) == canonical_json_hash({"v": trusted})
+def _project(
+    stored: _StoredVerdict, fields: list[str], summary_keys: tuple[str, ...]
+) -> dict[str, Any]:
+    """Extract only authorized values from the append-only verdict's serialized record."""
+    released: dict[str, Any] = {}
+    if "cohort_id" in fields:
+        released["cohort_id"] = stored.cohort_id
+    if "candidate_id" in fields:
+        released["candidate_id"] = stored.candidate_id
+    if any(f in fields for f in ("decision", "evidence_class", "metrics_summary")):
+        with stored.ledger._reader() as connection:
+            row = connection.execute(
+                "SELECT payload_json FROM verdicts WHERE verdict_id = ?", (stored.verdict_id,)
+            ).fetchone()
+        if row is None:
+            raise _Rejected("unrecorded_verdict")
+        payload = json.loads(row["payload_json"])
+        for field in fields:
+            if field in ("evidence_class", "decision"):
+                released[field] = payload[field]
+            elif field == "metrics_summary":
+                metrics = payload["metrics"]
+                if type(metrics) is not dict:
+                    raise _Rejected("value_out_of_domain")
+                released[field] = {key: metrics[key] for key in summary_keys if key in metrics}
+    return released
 
 
 def _in_domain(field: str, value: object) -> bool:
@@ -176,9 +205,11 @@ class ReleaseFilter:
         policy_path: Path,
         zone_b_ledger: AppendOnlyLedger,
         *,
+        zone_b_paths: ZonePaths,
+        zone_map: Mapping[ZoneId, ZonePaths],
         clock: Clock = system_clock,
     ) -> None:
-        self._ledger = require_zone_b_ledger(zone_b_ledger)
+        self._ledger = require_zone_b_ledger(zone_b_ledger, zone_b_paths)
         self._clock = clock
         raw = Path(policy_path).read_bytes()
         if len(raw) > _MAX_POLICY_BYTES:
@@ -206,127 +237,117 @@ class ReleaseFilter:
             _str_list(policy.get("forbidden_patterns"), "forbidden_patterns")
         )
         self._policy_sha256 = hashlib.sha256(raw).hexdigest()
-        self._rejection_dir = self._ledger.db_path.parent / "audit" / "release_rejections"
+        self._rejection_sink = ZoneBAuditSink(
+            zone_b_paths=zone_b_paths, zone_map=zone_map, relative=("audit", "release_rejections")
+        )
 
     # ------------------------------------------------------------------ public
     def filter_and_record_release(
         self,
         *,
-        raw_zone_b_verdict: dict[str, Any],
+        verdict_id: str,
         recipient: str,
         purpose: str,
         approved_fields: list[str] | None = None,
-        actor: str = RELEASE_ACTOR,
     ) -> dict[str, Any]:
         """policies/release_policy.yaml 화이트리스트 외 필드·에러 메시지·시계열·카나리 패턴 완전 스트립.
         Release 이벤트(actor, recipient, fields, timestamp, cohort_id, purpose)를 Zone B 원장에 기록."""
         base: dict[str, Any] = {
-            "actor": actor if _is_label(actor) else None,
+            "actor": RELEASE_ACTOR,
             "recipient": recipient if _is_label(recipient) else None,
             "purpose": purpose if _is_label(purpose) else None,
         }
-        stored: VerdictRecord | None = None
+        stored: _StoredVerdict | None = None
         registration: Registration | None = None
         try:
-            if None in base.values() or not isinstance(raw_zone_b_verdict, Mapping):
-                raise _Rejected(MALFORMED, "malformed_request")
-            stored, registration = self._resolve(raw_zone_b_verdict)
-            return self._release(raw_zone_b_verdict, approved_fields, stored, registration, base)
+            if (
+                None in base.values()
+                or type(verdict_id) is not str
+                or _VERDICT_ID.fullmatch(verdict_id) is None
+                or (approved_fields is not None and type(approved_fields) is not list)
+            ):
+                raise _Rejected("malformed_request")
+            requested = None if approved_fields is None else tuple(approved_fields)
+            if requested is not None and any(type(f) is not str for f in requested):
+                raise _Rejected("malformed_request")
+            stored, registration = self._resolve(verdict_id)
+            return self._release(requested, stored, registration, base)
         except _Rejected as rejected:
-            message, reason = rejected.message, rejected.reason
-        except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
-            message, reason = MALFORMED, "malformed_request"
-        # Outside the handlers: neither the audit nor the refusal carries the original error.
-        self._audit_rejection(base, reason, stored, registration)
-        raise PolicyViolationError(message) from None
+            reason = rejected.reason
+        except _REQUEST_ERRORS:
+            reason = "internal_error"
+        try:
+            self._audit_rejection(base, reason, stored, registration)
+        except (*_REQUEST_ERRORS, OSError, ZoneAccessDeniedError):
+            # Audit availability cannot alter a public refusal.
+            pass
+        raise PolicyViolationError(RELEASE_REFUSED) from None
 
     # ------------------------------------------------------------------ steps
-    def _resolve(self, raw: Mapping[str, Any]) -> tuple[VerdictRecord, Registration]:
-        verdict_id = raw.get("verdict_id")
-        if not isinstance(verdict_id, str) or _VERDICT_ID.fullmatch(verdict_id) is None:
-            raise _Rejected(UNRECORDED, "unrecorded_verdict")
-        stored = recorded_verdict(self._ledger, verdict_id)
-        if stored is None or stored.verdict_id != verdict_id or stored.cohort_id is None:
-            raise _Rejected(UNRECORDED, "unrecorded_verdict")
-        try:
-            registration = load_registration(self._ledger, stored.cohort_id)
-            completion = completion_event(self._ledger, stored.cohort_id)
-        except PolicyViolationError:
-            raise _Rejected(UNRECORDED, "inconsistent_registration") from None
-        candidate = (stored.evidence_scope or {}).get("candidate_id")
+    def _resolve(self, verdict_id: str) -> tuple[_StoredVerdict, Registration]:
+        with self._ledger._reader() as connection:
+            rows = connection.execute(
+                "SELECT verdict_id, cohort_id, card_id FROM verdicts WHERE verdict_id = ? LIMIT 2",
+                (verdict_id,),
+            ).fetchall()
+        if len(rows) != 1 or rows[0]["verdict_id"] != verdict_id:
+            raise _Rejected("unrecorded_verdict")
+        stored = rows[0]
+        cohort_id, candidate = stored["cohort_id"], stored["card_id"]
+        if type(cohort_id) is not str or type(candidate) is not str:
+            raise _Rejected("unrecorded_verdict")
+        registration = load_registration(self._ledger, cohort_id)
+        completion = completion_event(self._ledger, cohort_id)
         if (
             registration is None
             or completion is None
-            or not isinstance(candidate, str)
             or candidate not in registration.terms.cohort.candidate_ids
             or completion.get("verdict_ids", {}).get(candidate) != verdict_id
             or completion.get("cohort_contract_sha256") != registration.terms.contract_sha256
         ):
-            raise _Rejected(UNRECORDED, "unrecorded_verdict")
-        return stored, registration
+            raise _Rejected("unrecorded_verdict")
+        return _StoredVerdict(self._ledger, verdict_id, cohort_id, candidate), registration
 
     def _release(
         self,
-        raw: Mapping[str, Any],
-        approved_fields: object,
-        stored: VerdictRecord,
+        approved_fields: tuple[str, ...] | None,
+        stored: _StoredVerdict,
         registration: Registration,
         base: Mapping[str, Any],
     ) -> dict[str, Any]:
         terms = registration.terms
-        requested = {f: raw[f] for f in RELEASABLE_FIELDS if f in raw}
-        if self._has_forbidden(requested):
-            raise _Rejected(FORBIDDEN, "forbidden_pattern_in_request")
-        trusted = release_view(stored)
-        trusted["metrics_summary"] = {
-            k: v
-            for k, v in trusted["metrics_summary"].items()
-            if k in self._summary_keys and k in terms.cohort.statistics
-        }
-        for field, value in requested.items():
-            if field == "metrics_summary":
-                # A request may show a narrower summary, never a different value.
-                if not isinstance(value, Mapping) or any(
-                    k not in stored.metrics or not _same(v, stored.metrics[k])
-                    for k, v in value.items()
-                ):
-                    raise _Rejected(MISMATCH, "value_mismatch")
-            elif field == RELEASED_AT or not _same(value, trusted[field]):
-                raise _Rejected(MISMATCH, "value_mismatch")
         if self._policy_sha256 != registration.release_policy_sha256:
-            raise _Rejected(POLICY_CHANGED, "policy_not_frozen_approval")
+            raise _Rejected("policy_not_frozen_approval")
         now = self._clock()
         if terms.release_at is not None and now < terms.release_at:
-            raise _Rejected(TOO_EARLY, "before_release_at")
+            raise _Rejected("before_release_at")
 
         permitted = [f for f in self._allowed if f in terms.cohort.release_fields]
         if approved_fields is None:
             fields = permitted
         else:
-            if not isinstance(approved_fields, list) or not all(
-                isinstance(f, str) for f in approved_fields
-            ):
-                raise _Rejected(MALFORMED, "malformed_approved_fields")
             if not set(approved_fields) <= set(permitted):
-                raise _Rejected(WIDENED, "approved_fields_widen_permissions")
+                raise _Rejected("approved_fields_widen_permissions")
             fields = [f for f in permitted if f in approved_fields]
 
         timestamp = stamp(now)
-        released: dict[str, Any] = {}
-        for field in fields:
-            released[field] = timestamp if field == RELEASED_AT else trusted[field]
+        summary_keys = tuple(key for key in self._summary_keys if key in terms.cohort.statistics)
+        projected = _project(stored, fields, summary_keys)
+        released = {
+            field: timestamp if field == RELEASED_AT else projected[field] for field in fields
+        }
         if self._has_forbidden(released):
-            raise _Rejected(FORBIDDEN, "forbidden_pattern_in_release")
+            raise _Rejected("forbidden_pattern_in_release")
         if not all(_in_domain(field, value) for field, value in released.items()):
-            raise _Rejected(OUT_OF_DOMAIN, "value_out_of_domain")
+            raise _Rejected("value_out_of_domain")
 
-        candidate = str((stored.evidence_scope or {})["candidate_id"])
         payload: dict[str, Any] = {
             **base,
             "fields": list(released),
             "timestamp": timestamp,
+            RELEASED_AT: timestamp,
             "cohort_id": terms.cohort.cohort_id,
-            "candidate_id": candidate,
+            "candidate_id": stored.candidate_id,
             "verdict_id": stored.verdict_id,
             "release_policy_sha256": self._policy_sha256,
             "released": released,
@@ -344,11 +365,11 @@ class ReleaseFilter:
         self,
         base: Mapping[str, Any],
         reason: str,
-        stored: VerdictRecord | None,
+        stored: _StoredVerdict | None,
         registration: Registration | None,
     ) -> None:
         """Record a refusal inside Zone B: no request values, only who, why and when."""
-        timestamp = stamp(self._clock())
+        timestamp = stamp(system_clock())
         payload: dict[str, Any] = {
             **base,
             "reason": reason,
@@ -360,10 +381,7 @@ class ReleaseFilter:
             payload["verdict_id"] = stored.verdict_id
             self._record(BLOCKED_EVENT_TYPE, registration, "release_blocked", payload)
             return
-        self._rejection_dir.mkdir(parents=True, exist_ok=True)
-        path = self._rejection_dir / f"{uuid.uuid4().hex}.json"
-        with open(path, "x", encoding="utf-8") as fh:
-            json.dump(payload, fh, sort_keys=True, ensure_ascii=False)
+        self._rejection_sink.write_json(payload)
 
     def _record(
         self,
@@ -380,7 +398,7 @@ class ReleaseFilter:
             campaign_id=terms.campaign_id,
             silo=terms.silo,
             spec_hash=self._policy_sha256,
-            actor=str(payload["actor"] or RELEASE_ACTOR),
+            actor=RELEASE_ACTOR,
             timestamp=str(payload["timestamp"]),
             payload={**payload, "event_nonce": nonce},
             idempotency_key=f"{event_type}:{nonce}",

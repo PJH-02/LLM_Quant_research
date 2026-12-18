@@ -71,7 +71,12 @@ from evaluation.sandbox.docker_runner import (
     SandboxExecutionResult,
     SandboxStatus,
 )
-from evaluation.sandbox.leakage_checks import audit_strategy_leakage
+from evaluation.sandbox.leakage_checks import (
+    _default_cuts,
+    audit_strategy_leakage,
+    run_future_perturbation_test,
+    run_prefix_truncation_test,
+)
 from evaluation.statistics.cost_models import compute_pessimistic_cost_and_c_star
 from evaluation.statistics.nav_accounting import compute_nav_metrics
 from registry.ledger import AppendOnlyLedger
@@ -82,6 +87,8 @@ __all__ = [
     "DECISION_STATISTICS",
     "ISOLATION_DOCKER",
     "ISOLATION_SUBPROCESS",
+    "LEAKAGE_COVERAGE_LIMITS",
+    "LOOKAHEAD_COVERAGE_INSUFFICIENT",
     "LOOKAHEAD_REPLAY_ERROR",
     "MAX_ABS_TARGET_POSITION",
     "METRICS_SUMMARY_KEYS",
@@ -98,6 +105,7 @@ __all__ = [
     "FrozenTerms",
     "Registration",
     "RestrictedSubprocessRunner",
+    "ZoneBAuditSink",
     "ZoneBTrustedRunner",
     "frozen_terms",
     "load_registration",
@@ -111,6 +119,12 @@ __all__ = [
 
 REDACTED_STRATEGY_ERROR: Final = "STRATEGY_RUNTIME_ERROR_REDACTED"
 LOOKAHEAD_REPLAY_ERROR: Final = "LOOKAHEAD_REPLAY_INCONSISTENT"
+LOOKAHEAD_COVERAGE_INSUFFICIENT: Final = "LOOKAHEAD_COVERAGE_INSUFFICIENT"
+AUDIT_WRITE_FAILED: Final = "ZONE_B_AUDIT_WRITE_FAILED"
+LEAKAGE_COVERAGE_LIMITS: Final = (
+    "Finite replay checks exercise positions at or shortly before listed cuts. "
+    "Lookahead strictly between cuts can go undetected, so passing does not prove causality."
+)
 PRIMARY_COST_MODEL: Final = "perp:stress/robust_1"
 ISOLATION_DOCKER: Final = "DOCKER_TIER_A"
 ISOLATION_SUBPROCESS: Final = "RESTRICTED_SUBPROCESS"
@@ -262,6 +276,126 @@ def _finite_or_none(value: object) -> float | None:
 def _is_redirect(st: os.stat_result) -> bool:
     reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & reparse)
+
+
+def _lexical(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _assert_zone_b_private(path: Path, zone_map: dict[ZoneId, ZonePaths]) -> None:
+    paths = zone_map[ZoneId.ZONE_B]
+    for normalize in (_lexical, _norm):
+        target = normalize(path)
+        if not _within(target, normalize(paths.root)):
+            raise ZoneAccessDeniedError("private filesystem path is outside Zone B")
+        for zone in (ZoneId.ZONE_A, ZoneId.ZONE_C):
+            if _within(target, normalize(zone_map[zone].root)):
+                raise ZoneAccessDeniedError("private filesystem path overlaps Zone A or C")
+        for protected in (paths.sealed_vault, paths.vault_dir, paths.secrets_dir):
+            if protected is not None and _within(target, normalize(protected)):
+                raise ZoneAccessDeniedError("private filesystem path overlaps the vault or secrets")
+    assert_zone_boundary(ZoneId.ZONE_B, path, zone_map)
+
+
+class ZoneBAuditSink:
+    """Write audit records through a fixed, verified private directory chain."""
+
+    def __init__(
+        self,
+        *,
+        zone_b_paths: ZonePaths,
+        zone_map: Mapping[ZoneId, ZonePaths],
+        relative: tuple[str, ...],
+    ) -> None:
+        if (
+            not isinstance(zone_b_paths, ZonePaths)
+            or zone_b_paths.zone is not ZoneId.ZONE_B
+            or set(zone_map) != set(ZoneId)
+        ):
+            raise ZoneAccessDeniedError("the audit sink needs the complete Zone B layout")
+        mapped = zone_map[ZoneId.ZONE_B]
+        try:
+            if (
+                not isinstance(mapped, ZonePaths)
+                or mapped.zone is not ZoneId.ZONE_B
+                or any(
+                    normalize(left) != normalize(right)
+                    for left, right in (
+                        (mapped.root, zone_b_paths.root),
+                        (mapped.ledger_db, zone_b_paths.ledger_db),
+                    )
+                    for normalize in (_lexical, _norm)
+                )
+            ):
+                raise ZoneAccessDeniedError("the audit sink layout disagrees with Zone B")
+        except (OSError, RuntimeError) as exc:
+            raise ZoneAccessDeniedError("cannot resolve the Zone B audit layout") from exc
+        if not relative or any(
+            not part or part in (".", "..") or re.fullmatch(r"[a-zA-Z0-9_.-]+", part) is None
+            for part in relative
+        ):
+            raise ZoneAccessDeniedError("the audit sink requires relative directory components")
+        layout = dict(zone_map)
+        layout[ZoneId.ZONE_B] = zone_b_paths
+        leaf = Path(os.path.abspath(zone_b_paths.root))
+        chain = [leaf]
+        for component in relative:
+            leaf /= component
+            chain.append(leaf)
+        try:
+            self._identities = tuple(
+                (path, self._prepare_directory(path, layout)) for path in chain
+            )
+            self._leaf = leaf.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ZoneAccessDeniedError("cannot prepare the Zone B audit directory") from exc
+
+    @staticmethod
+    def _prepare_directory(path: Path, layout: dict[ZoneId, ZonePaths]) -> tuple[int, int]:
+        try:
+            state = os.lstat(path)
+        except FileNotFoundError:
+            _assert_zone_b_private(path, layout)
+            try:
+                path.mkdir(mode=0o700)
+            except FileExistsError:
+                # Another sink may have created this same component.
+                pass
+            state = os.lstat(path)
+        if _is_redirect(state) or not stat.S_ISDIR(state.st_mode):
+            raise ZoneAccessDeniedError("redirected or non-directory audit path")
+        _assert_zone_b_private(path, layout)
+        _assert_zone_b_private(path.resolve(strict=True), layout)
+        return state.st_dev, state.st_ino
+
+    def _verify_directories(self) -> None:
+        for path, identity in self._identities:
+            state = os.lstat(path)
+            if (
+                _is_redirect(state)
+                or not stat.S_ISDIR(state.st_mode)
+                or (state.st_dev, state.st_ino) != identity
+            ):
+                raise ZoneAccessDeniedError("Zone B audit directory changed")
+
+    def write_json(self, payload: Mapping[str, Any]) -> str:
+        data = json.dumps(
+            dict(payload),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            self._verify_directories()
+            descriptor = os.open(self._leaf / f"{uuid.uuid4().hex}.json", flags, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(data)
+        except OSError as exc:
+            raise ZoneAccessDeniedError("cannot write the Zone B audit record") from exc
+        return _sha256_hex(data)
 
 
 def _read_regular(path: Path, label: str) -> bytes:
@@ -643,6 +777,7 @@ def _simulation_event(result: Mapping[str, Any], *, audit_sha256: str | None = N
         "strategy_sha256": result["strategy_sha256"],
         "isolation": result["isolation"],
         "execution_status": result["execution_status"],
+        "leakage_coverage": result["leakage_coverage"],
         "audit_ref": result["audit_ref"],
         "audit_sha256": audit_sha256,
     }
@@ -899,6 +1034,34 @@ def _sandbox_perspective(zone_map: Mapping[ZoneId, ZonePaths]) -> dict[ZoneId, Z
     }
 
 
+def _active_cut_coverage(
+    ts_ms: NDArray[np.int64], positions: NDArray[np.float64] | None, leakage_cuts: int
+) -> dict[str, Any]:
+    active = np.flatnonzero(positions != 0.0) if positions is not None else np.array([], dtype=int)
+    cuts = set(_default_cuts(ts_ms, leakage_cuts))
+    first = last = None
+    active_cuts: list[int] = []
+    if active.size:
+        first, last = int(ts_ms[active[0]]), int(ts_ms[active[-1]])
+        quantiles = max(3, leakage_cuts)
+        indices = {int(active[0]), int(active[-1])}
+        indices.update(
+            int(active[round(j * (active.size - 1) / (quantiles + 1))])
+            for j in range(1, quantiles + 1)
+        )
+        cuts.update(int(ts_ms[min(index, ts_ms.size - 2)]) for index in indices)
+        active_cuts = sorted(cut for cut in cuts if first <= cut <= last)
+    return {
+        "active_bar_count": int(active.size),
+        "first_active_ts_ms": first,
+        "last_active_ts_ms": last,
+        "cuts_ms": sorted(cuts),
+        "active_cuts_ms": active_cuts,
+        "covered": False,
+        "limits": LEAKAGE_COVERAGE_LIMITS,
+    }
+
+
 # --------------------------------------------------------------------------------------
 # runner
 # --------------------------------------------------------------------------------------
@@ -948,10 +1111,10 @@ class ZoneBTrustedRunner:
         ):
             raise ZoneAccessDeniedError("zone_map does not describe these Zone B paths")
         self._zone_map: dict[ZoneId, ZonePaths] = dict(zone_map)
-        self._paths = zone_b_paths
+        self._zone_map[ZoneId.ZONE_B] = zone_b_paths
         self._sandbox = docker_runner
         self._tier_a: DockerTierARunner | None = (
-            DockerTierARunner(docker_runner.config, zone_map=_sandbox_perspective(zone_map))
+            DockerTierARunner(docker_runner.config, zone_map=_sandbox_perspective(self._zone_map))
             if isinstance(docker_runner, DockerTierARunner)
             else None
         )
@@ -959,23 +1122,15 @@ class ZoneBTrustedRunner:
         self._clock = clock
         self._cuts = leakage_cuts
         self._stage_root = zone_b_paths.root / _STAGE_DIR
-        self._audit_dir = zone_b_paths.root / "audit" / "strategy_runs"
-        for path in (self._stage_root, self._audit_dir):
-            self._assert_zone_b_private(path)
+        self._assert_zone_b_private(self._stage_root)
+        self._audit_sink = ZoneBAuditSink(
+            zone_b_paths=zone_b_paths, zone_map=zone_map, relative=("audit", "strategy_runs")
+        )
 
     # ------------------------------------------------------------------ private paths
     def _assert_zone_b_private(self, path: Path) -> None:
         """``path`` must be inside Zone B and unreachable from Zone A or C (05 §5)."""
-        assert_zone_boundary(ZoneId.ZONE_B, path, self._zone_map)
-        for other in (ZoneId.ZONE_A, ZoneId.ZONE_C):
-            try:
-                assert_zone_boundary(other, path, self._zone_map)
-            except ZoneAccessDeniedError:
-                continue
-            raise ZoneAccessDeniedError(f"Zone B staging path is reachable from {other.value}")
-        for protected in (self._paths.sealed_vault, self._paths.secrets_dir):
-            if protected is not None and _within(_norm(path), _norm(protected)):
-                raise ZoneAccessDeniedError("Zone B staging may not use the vault or secrets")
+        _assert_zone_b_private(path, self._zone_map)
 
     def _private_dir(self, path: Path) -> Path:
         """Create (or accept) a real directory at ``path`` after checking where it lands."""
@@ -1061,10 +1216,11 @@ class ZoneBTrustedRunner:
             positions, host_detail = self._read_signals(
                 sandbox, main / "out", frozen_sha, view_sha, ts_ms
             )
+            coverage = _active_cut_coverage(ts_ms, positions, self._cuts)
             causal: bool | None = None
             if positions is not None:
                 causal, replay_details = self._causality_replay(
-                    stage, view, positions, source, frozen_sha
+                    stage, view, positions, source, frozen_sha, coverage
                 )
         finally:
             shutil.rmtree(stage)
@@ -1083,6 +1239,7 @@ class ZoneBTrustedRunner:
             "execution_status": "INVALID",
             "error": REDACTED_STRATEGY_ERROR,
             "leakage_audit_passed": causal,
+            "leakage_coverage": coverage,
             "symbol": terms.symbol,
             "window_covered": True,
             "post_freeze": post_freeze,
@@ -1092,15 +1249,30 @@ class ZoneBTrustedRunner:
             "metrics": {},
             "short_sample_warning": None,
             "account_ruined": None,
-            "audit_ref": f"{run_id}.json",
+            "audit_ref": None,
         }
-        if positions is not None and causal is True:
+        if positions is not None and coverage["covered"] is not True:
+            result["error"] = LOOKAHEAD_COVERAGE_INSUFFICIENT
+        elif positions is not None and causal is True:
             result.update(self._simulate(ts_ms, close, positions, terms.tick_bp))
             result["execution_status"] = "VALID"
             result["error"] = None
         elif positions is not None:
             result["error"] = LOOKAHEAD_REPLAY_ERROR  # quarantined: never advances
-        audit_sha = self._write_audit(result, sandbox, host_detail, replay_details)
+        audit_sha = None
+        try:
+            audit_sha = self._write_audit(result, sandbox, host_detail, replay_details)
+            result["audit_ref"] = audit_sha  # the sink assigns the filename independently
+        except (ZoneAccessDeniedError, TypeError, ValueError):
+            result.update(
+                execution_status="INVALID",
+                error=AUDIT_WRITE_FAILED,
+                metrics={},
+                period_start=None,
+                period_end=None,
+                short_sample_warning=None,
+                account_ruined=None,
+            )
         self._ledger.append_event(_simulation_event(result, audit_sha256=audit_sha))
         return result
 
@@ -1176,6 +1348,7 @@ class ZoneBTrustedRunner:
         main_positions: NDArray[np.float64],
         source: bytes,
         frozen_sha: str,
+        coverage: dict[str, Any],
     ) -> tuple[bool, list[str]]:
         """Re-run the strategy on prefixes and future-perturbed views in fresh sandboxes.
 
@@ -1209,6 +1382,12 @@ class ZoneBTrustedRunner:
 
         try:
             audit = audit_strategy_leakage(signal_fn, view, n_cuts=self._cuts)
+            prefix_ok, prefix_detail = run_prefix_truncation_test(
+                signal_fn, view, coverage["cuts_ms"]
+            )
+            future_ok, future_detail = run_future_perturbation_test(
+                signal_fn, view, coverage["cuts_ms"], seed=42
+            )
         except (
             _ReplayFailedError,
             LookaheadViolationError,
@@ -1218,7 +1397,15 @@ class ZoneBTrustedRunner:
             pl.exceptions.PolarsError,
         ) as exc:
             return False, [f"replay aborted: {type(exc).__name__}: {exc}", *failures]
-        return audit.passed, [*audit.details, *failures]
+        coverage["covered"] = bool(coverage["active_cuts_ms"]) and not any(
+            "INCOMPLETE" in detail for detail in (prefix_detail, future_detail)
+        )
+        return audit.passed and prefix_ok and future_ok, [
+            *audit.details,
+            prefix_detail,
+            future_detail,
+            *failures,
+        ]
 
     def _simulate(
         self,
@@ -1269,7 +1456,11 @@ class ZoneBTrustedRunner:
             "c_star_one_way_bp": _finite_or_none(cost.c_star_one_way_bp),
         }
         return {
-            "period_start": period_start,
+            "period_start": (
+                period_start
+                if int(ts_ms[0]) % 86_400_000 == 0
+                else stamp(datetime.fromtimestamp(int(ts_ms[0]) / 1000, UTC))
+            ),
             "period_end": period_end,
             "metrics": metrics,
             "short_sample_warning": bool(nav_metrics.short_sample_warning),
@@ -1295,12 +1486,7 @@ class ZoneBTrustedRunner:
             "stderr_snippet": sandbox.stderr_snippet,
             "host_detail": host_detail,
             "causality_replay": replay_details,
+            "leakage_coverage": result["leakage_coverage"],
             "recorded_at_utc": utc_now(),
         }
-        data = json.dumps(record, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
-        self._private_dir(self._audit_dir.parent)
-        self._private_dir(self._audit_dir)
-        path = self._audit_dir / str(result["audit_ref"])
-        with open(path, "xb") as fh:
-            fh.write(data)
-        return _sha256_hex(data)
+        return self._audit_sink.write_json(record)

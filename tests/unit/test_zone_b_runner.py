@@ -10,13 +10,35 @@ OOS window 2025-01-01T00:00Z..2025-02-14T23:59:59Z (1,080 hourly bars), evaluati
 moves the injected clock.
 
 Attempt-2 regressions are tagged with the review finding they reproduce (B1..B5, M1..M6).
+
+MUTATION_KILLS (set ZONE_B_TEST_MUTATION to one row's name and run this module):
+
+| Mutation | Killing pytest test ID |
+| --- | --- |
+| early_projection | test_release_refusal_is_identical_for_secret_variants |
+| chained_refusal | test_release_refusal_is_identical_for_secret_variants |
+| missing_embargo | test_release_refusal_is_identical_for_secret_variants |
+| caller_after_snapshot | test_judge_ignores_caller_mutation_after_snapshot[claim] |
+| dict_subclasses | test_judge_refuses_dict_subclass_results[outer] |
+| default_cuts_only | test_active_cut_placement |
+| runner_without_coverage | test_flat_strategy_is_coverage_insufficient |
+| judge_without_coverage | test_judge_requires_active_coverage_even_with_a_passing_replay |
+| audit_ancestor_redirect | test_audit_sink_rejects_private_ancestor_redirect |
+| audit_write_identity | test_audit_sink_rejects_replaced_directory_identity |
+| audit_recursive_mkdir | test_audit_sink_creates_components_individually |
+| exposure_reference_ignored | test_unresolved_exposure_stays_historical[wrong-reference] |
+| exposure_classifications_skipped | test_unresolved_exposure_stays_historical[extra-historical] |
+| exposure_admission_skipped | test_unresolved_exposure_stays_historical[absent-admission] |
+| exposure_historical_accepted | test_unresolved_exposure_stays_historical[extra-historical] |
 """
 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -27,6 +49,8 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from textwrap import dedent
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -34,6 +58,7 @@ import polars as pl
 import pytest
 import yaml
 
+from core.budget import BudgetManager
 from core.contracts import (
     EvidenceClass,
     EvidenceStatus,
@@ -46,9 +71,13 @@ from core.contracts import (
 from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
 from core.schemas import CohortContract, VerdictRecord
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
+from evaluation.cohort import LocalCohortManager
+from evaluation.exposure import ExposureGraph
 from evaluation.sandbox.docker_runner import DockerTierARunner, SandboxConfig
 from evaluation.zone_b import (
+    LOOKAHEAD_COVERAGE_INSUFFICIENT,
     REDACTED_STRATEGY_ERROR,
+    RELEASE_REFUSED,
     CodeHashMismatchError,
     ReleaseFilter,
     RestrictedSubprocessRunner,
@@ -58,8 +87,10 @@ from evaluation.zone_b import (
     register_frozen_cohort,
     release_view,
 )
+from evaluation.zone_b import release_filter as release_module
 from evaluation.zone_b import trusted_judge as judge_module
 from evaluation.zone_b import trusted_runner as runner_module
+from registry import ledger as ledger_module
 from registry.ledger import AppendOnlyLedger
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -84,6 +115,154 @@ _ALL_RELEASE_FIELDS = [
     "released_at_utc",
 ]
 _ALL_STATISTICS = ["net_calmar", "net_sharpe", "max_drawdown", "trade_count"]
+
+
+_MUTATIONS: dict[str, tuple[Any, str, tuple[tuple[str, str], ...]]] = {
+    "early_projection": (
+        ReleaseFilter,
+        "_release",
+        (
+            (
+                "    terms = registration.terms",
+                "    _project(stored, [], ())\n    terms = registration.terms",
+            ),
+        ),
+    ),
+    "chained_refusal": (
+        ReleaseFilter,
+        "filter_and_record_release",
+        (("from None", "from ValueError('internal refusal cause')"),),
+    ),
+    "missing_embargo": (
+        ReleaseFilter,
+        "_release",
+        (("if terms.release_at is not None and now < terms.release_at:", "if False:"),),
+    ),
+    "caller_after_snapshot": (
+        ZoneBTrustedJudge,
+        "evaluate_cohort",
+        (("self._assess(snapshot[c], terms)", "self._assess(sim_results[c], terms)"),),
+    ),
+    "dict_subclasses": (
+        judge_module,
+        "_snapshot_results",
+        (
+            ("type(sim_results) is not dict", "not isinstance(sim_results, dict)"),
+            ("type(value) is not dict", "not isinstance(value, dict)"),
+            ("if kind is dict:", "if isinstance(value, dict):"),
+        ),
+    ),
+    "default_cuts_only": (
+        runner_module,
+        "_active_cut_coverage",
+        (
+            (
+                "        cuts.update(int(ts_ms[min(index, ts_ms.size - 2)]) for index in indices)\n",
+                "",
+            ),
+        ),
+    ),
+    "runner_without_coverage": (
+        ZoneBTrustedRunner,
+        "run_isolated_strategy",
+        (('if positions is not None and coverage["covered"] is not True:', "if False:"),),
+    ),
+    "judge_without_coverage": (
+        ZoneBTrustedJudge,
+        "_assess",
+        (
+            (
+                'result.get("execution_status") == ExecutionStatus.VALID.value and missing_coverage',
+                "False",
+            ),
+        ),
+    ),
+    "audit_ancestor_redirect": (
+        runner_module.ZoneBAuditSink,
+        "_prepare_directory",
+        (
+            (
+                "_is_redirect(state) or not stat.S_ISDIR(state.st_mode)",
+                "not stat.S_ISDIR(state.st_mode)",
+            ),
+        ),
+    ),
+    "audit_write_identity": (
+        runner_module.ZoneBAuditSink,
+        "write_json",
+        (("        self._verify_directories()\n", ""),),
+    ),
+    "audit_recursive_mkdir": (
+        runner_module.ZoneBAuditSink,
+        "_prepare_directory",
+        (("path.mkdir(mode=0o700)", "path.mkdir(mode=0o700, parents=True)"),),
+    ),
+    "exposure_reference_ignored": (
+        judge_module,
+        "resolve_exposure_binding",
+        (('scope.get("exposure_check_ref") != cohort_id', "False"),),
+    ),
+    "exposure_classifications_skipped": (
+        judge_module,
+        "resolve_exposure_binding",
+        (
+            ("not classifications or period_start is None", "period_start is None"),
+            ("for row in classifications:\n", "for row in ():\n"),
+            (
+                "data_min_event_utc=max(minima)",
+                "data_min_event_utc=max(minima, default=terms.window_start)",
+            ),
+        ),
+    ),
+    "exposure_admission_skipped": (
+        judge_module,
+        "resolve_exposure_binding",
+        (
+            (
+                (
+                    "        if len(admitted) != 1:\n"
+                    "            return None\n"
+                    "        admission = dict(admitted[0])\n"
+                    '        admission_payload = json.loads(admission["payload_json"])\n'
+                    "        if (\n"
+                    '            admission_payload.get("card_id") != candidate_id\n'
+                    '            or admission_payload.get("policy_hash") != policy_hash\n'
+                    "        ):\n"
+                    "            return None\n"
+                ),
+                "        admission = {}\n",
+            ),
+        ),
+    ),
+    "exposure_historical_accepted": (
+        judge_module,
+        "_classification_minimum",
+        (
+            (
+                'payload.get("evidence_class") != EvidenceClass.INDEPENDENT_OOS.value',
+                'payload.get("evidence_class") not in ("INDEPENDENT_OOS", "HISTORICAL_PASS")',
+            ),
+        ),
+    ),
+}
+
+
+@pytest.fixture(autouse=True)
+def _apply_single_guard_mutation(monkeypatch: pytest.MonkeyPatch) -> None:
+    mutation = os.environ.get("ZONE_B_TEST_MUTATION")
+    if mutation is None:
+        return
+    owner, name, replacements = _MUTATIONS[mutation]
+    original = getattr(owner, name)
+    source = dedent(inspect.getsource(original))
+    for before, after in replacements:
+        assert source.count(before) == 1, f"mutation target changed: {mutation}"
+        source = source.replace(before, after, 1)
+    patched: dict[str, Any] = {}
+    exec(  # noqa: S102 - only fixed mutations of local source, in this test process
+        compile(source, f"<Zone B mutation: {mutation}>", "exec"), original.__globals__, patched
+    )
+    monkeypatch.setattr(owner, name, patched[name])
 
 
 # --------------------------------------------------------------------------------------
@@ -198,8 +377,12 @@ def _unexposed_scope(**extra: Any) -> dict[str, Any]:
         "campaign_id": "crypto_c1",
         "silo": "CR",
         "symbols": ["BTCUSDT"],
+        "markets": ["binance_usdm_perp"],
+        "instruments": ["BTCUSDT"],
+        "start_utc": "2025-01-01T00:00:00Z",
+        "end_utc": "2025-02-14T23:59:59Z",
         "window_exposed_before_evaluation": False,
-        "exposure_check_ref": "exposure-audit-2025-02-15",
+        "exposure_check_ref": "cohort-o2-001",
     }
     scope.update(extra)
     return scope
@@ -374,6 +557,8 @@ def _forged_result(
     execution_status: str = "VALID",
     short_sample_warning: bool = False,
     claim: bool = True,
+    covered: bool = True,
+    period_start: str = "2025-01-01",
 ) -> dict[str, Any]:
     """A simulation result recorded exactly as the trusted runner records one.
 
@@ -399,11 +584,12 @@ def _forged_result(
         "execution_status": execution_status,
         "error": None if valid else REDACTED_STRATEGY_ERROR,
         "leakage_audit_passed": True if valid else None,
+        "leakage_coverage": {"covered": covered},
         "symbol": "BTCUSDT",
         "window_covered": True,
         "post_freeze": True,
         "cost_model": "perp:stress/robust_1",
-        "period_start": "2025-01-01",
+        "period_start": period_start,
         "period_end": "2025-02-14",
         "metrics": (
             {
@@ -433,7 +619,20 @@ def _judge(env: _Env) -> ZoneBTrustedJudge:
 
 
 def _filter(env: _Env, policy: Path = _RELEASE_POLICY) -> ReleaseFilter:
-    return ReleaseFilter(policy, env.ledger_b, clock=env.clock)
+    return ReleaseFilter(
+        policy, env.ledger_b, zone_b_paths=env.zone_b, zone_map=env.zone_map, clock=env.clock
+    )
+
+
+def _audit_file(env: _Env, result: Mapping[str, Any]) -> Path:
+    audit_dir = env.zone_b.root / "audit" / "strategy_runs"
+    files = [
+        path
+        for path in audit_dir.glob("*.json")
+        if hashlib.sha256(path.read_bytes()).hexdigest() == result["audit_ref"]
+    ]
+    assert len(files) == 1
+    return files[0]
 
 
 def _judged(
@@ -448,6 +647,787 @@ def _judged(
 
 def _formatted(excinfo: pytest.ExceptionInfo[BaseException]) -> str:
     return "".join(traceback.format_exception(excinfo.value))
+
+
+def _verdict_id(verdict: VerdictRecord) -> str:
+    assert verdict.verdict_id is not None
+    return verdict.verdict_id
+
+
+def test_release_signature_is_id_only(env: _Env) -> None:
+    release = _filter(env).filter_and_record_release
+    assert tuple(inspect.signature(release).parameters) == (
+        "verdict_id",
+        "recipient",
+        "purpose",
+        "approved_fields",
+    )
+    for keyword in ("raw_zone_b_verdict", "decision", "actor"):
+        kwargs: dict[str, Any] = {keyword: {}}
+        with pytest.raises(TypeError, match="unexpected keyword"):
+            release(verdict_id="zbverdict_" + "0" * 64, recipient="r", purpose="p", **kwargs)
+
+
+def test_result_snapshot_is_immutable() -> None:
+    caller = {"candidate": {"metrics": {"net_sharpe": 0.2}, "sample": [1, (2, {"n": 3})]}}
+    snapshot = judge_module._snapshot_results(caller)
+    with pytest.raises(TypeError):
+        snapshot["candidate"] = {}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        snapshot["candidate"]["metrics"]["net_sharpe"] = 20.0
+    with pytest.raises(TypeError):
+        snapshot["candidate"]["sample"][1][1]["n"] = 20
+    assert canonical_json_hash(judge_module._thaw(snapshot)) == canonical_json_hash(caller)
+
+
+def _zone_a_entries(env: _Env) -> dict[str, tuple[int, int]]:
+    root = env.zone_map[ZoneId.ZONE_A].root
+    entries = {}
+    for path in root.rglob("*"):
+        state = path.stat()
+        entries[str(path.relative_to(root))] = (state.st_size, state.st_mtime_ns)
+    return entries
+
+
+def test_release_refusal_is_identical_for_secret_variants(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = []
+    for name, calmar, sharpe, trades in (("a", 3.0, 2.0, 3.0), ("b", 0.1, 0.2, 4.0)):
+        cohort = _cohort(
+            cohort_id=f"cohort-{name}",
+            release_fields=["candidate_id"],
+            release_at="2025-03-01T00:00:00Z",
+            statistics=_ALL_STATISTICS,
+        )
+        verdicts, _ = _judged(env, cohort, net_calmar=calmar, net_sharpe=sharpe, trade_count=trades)
+        verdict = verdicts["cand-1"]
+        assert verdict.metrics["trade_count"] == trades
+        assert verdict.decision is (
+            VerdictDecision.ADVANCE if name == "a" else VerdictDecision.REJECT
+        )
+        ids.append(_verdict_id(verdict))
+
+    calls = []
+    project = release_module._project
+
+    def spy(*args: Any) -> dict[str, Any]:
+        calls.append(args[1])
+        return project(*args)
+
+    monkeypatch.setattr(release_module, "_project", spy)
+    correct = _filter(env)
+    changed = _policy_copy(env, "  - confidential-marker\n")
+    incorrect = _filter(env, changed)
+    release_at = datetime(2025, 3, 1, tzinfo=UTC)
+    zone_a_before = _zone_a_entries(env)
+    cases = (
+        (correct, _RUN_AT, "r", None),
+        (incorrect, release_at, "r", None),
+        (correct, release_at, "r", ["decision"]),
+        (correct, release_at, "r", ["metrics_summary"]),
+        (correct, release_at, " ", None),
+    )
+    returned: list[dict[str, Any]] = []
+    for release, env.clock.now, recipient, fields in cases:
+        observed = []
+        for verdict_id in ids:
+            with pytest.raises(PolicyViolationError) as refused:
+                returned.append(
+                    release.filter_and_record_release(
+                        verdict_id=verdict_id,
+                        recipient=recipient,
+                        purpose="p",
+                        approved_fields=fields,
+                    )
+                )
+            error = refused.value
+            assert error.__cause__ is None and error.__context__ is None
+            observed.append(
+                (
+                    type(error),
+                    str(error),
+                    error.args,
+                    _formatted(refused).replace(verdict_id, "<id>"),
+                )
+            )
+        assert observed[0] == observed[1]
+        assert observed[0][:3] == (PolicyViolationError, RELEASE_REFUSED, (RELEASE_REFUSED,))
+    assert returned == [] and calls == []
+    assert _zone_a_entries(env) == zone_a_before
+    assert _events(env.ledger_b, "ZONE_B_RELEASE") == []
+    for verdict_id in ids:
+        for fields, expected in (([], {}), (None, {"candidate_id": "cand-1"})):
+            assert (
+                correct.filter_and_record_release(
+                    verdict_id=verdict_id,
+                    recipient="r",
+                    purpose="p",
+                    approved_fields=fields,
+                )
+                == expected
+            )
+    for event in _events(env.ledger_b, "ZONE_B_RELEASE"):
+        payload = json.loads(event["payload_json"])
+        assert payload["released_at_utc"] == payload["timestamp"]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        TypeError,
+        ValueError,
+        KeyError,
+        AttributeError,
+        RecursionError,
+        sqlite3.OperationalError,
+        PolicyViolationError,
+    ],
+)
+def test_release_internal_errors_are_uniform_and_audited(
+    env: _Env, monkeypatch: pytest.MonkeyPatch, kind: type[Exception]
+) -> None:
+    verdicts, _ = _judged(env, _cohort())
+    release = _filter(env)
+
+    def fail_projection(*args: Any) -> dict[str, Any]:
+        raise kind(_CANARY)
+
+    monkeypatch.setattr(release_module, "_project", fail_projection)
+    with pytest.raises(PolicyViolationError, match=f"^{RELEASE_REFUSED}$") as exc:
+        release.filter_and_record_release(
+            verdict_id=_verdict_id(verdicts["cand-1"]),
+            recipient="r",
+            purpose="p",
+        )
+    assert exc.value.__context__ is None and exc.value.__cause__ is None
+    assert _CANARY not in _formatted(exc)
+    assert _events(env.ledger_b, "ZONE_B_RELEASE") == []
+    (entry,) = _events(env.ledger_b, "ZONE_B_RELEASE_BLOCKED")
+    assert json.loads(entry["payload_json"])["reason"] == "internal_error"
+    assert _CANARY not in entry["payload_json"]
+
+
+@pytest.mark.parametrize("boundary", ["claim", "snapshot"])
+def test_judge_ignores_caller_mutation_after_snapshot(
+    env: _Env, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    cohort = _cohort(release_fields=["metrics_summary"])
+    result = _forged_result(env, cohort, "cand-1", net_calmar=0.1, net_sharpe=0.2)
+    results = {"cand-1": result}
+    digest = canonical_json_hash(result)
+
+    def change_caller() -> None:
+        result["metrics"]["net_sharpe"] = 20.0
+        result["late_key"] = True
+
+    if boundary == "claim":
+        original_claim = ZoneBTrustedJudge._claim
+
+        def claim(*args: Any) -> dict[str, Any]:
+            value = original_claim(*args)
+            change_caller()
+            return value
+
+        monkeypatch.setattr(ZoneBTrustedJudge, "_claim", staticmethod(claim))
+    else:
+        original_snapshot = judge_module._snapshot_results
+
+        def snapshot(values: object) -> Mapping[str, Mapping[str, Any]]:
+            value = original_snapshot(values)
+            change_caller()
+            return value
+
+        monkeypatch.setattr(judge_module, "_snapshot_results", snapshot)
+    verdict = _judge(env).evaluate_cohort(
+        cohort=cohort,
+        sim_results=results,
+        zone_b_ledger=env.ledger_b,
+    )["cand-1"]
+    assert verdict.decision is VerdictDecision.REJECT
+    persisted = judge_module.recorded_verdict(env.ledger_b, _verdict_id(verdict))
+    assert persisted is not None and persisted.metrics["net_sharpe"] == 0.2
+    assert persisted.metrics["net_calmar"] == 0.1
+    claim_event = judge_module.find_evaluation_claim(env.ledger_b, cohort.cohort_id)
+    assert claim_event is not None and claim_event["result_sha256"] == {"cand-1": digest}
+    released = _filter(env).filter_and_record_release(
+        verdict_id=_verdict_id(verdict),
+        recipient="r",
+        purpose="p",
+    )
+    assert released["metrics_summary"]["net_sharpe"] == 0.2
+
+
+class _VariableDict(dict[str, Any]):
+    def __init__(self, data: dict[str, Any], changed: dict[str, Any]) -> None:
+        super().__init__(data)
+        self.first = data
+        self.changed = changed
+        self.reads = 0
+
+    def _current(self) -> dict[str, Any]:
+        self.reads += 1
+        return self.first if self.reads == 1 else self.changed
+
+    def __getitem__(self, key: str) -> Any:
+        return self._current()[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._current().get(key, default)
+
+    def items(self) -> Any:
+        return self._current().items()
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._current())
+
+
+@pytest.mark.parametrize("placement", ["outer", "candidate", "metrics"])
+def test_judge_refuses_dict_subclass_results(env: _Env, placement: str) -> None:
+    cohort = _cohort()
+    result = _forged_result(env, cohort, "cand-1")
+    results = {"cand-1": result}
+    changed_metrics = {**result["metrics"], "net_sharpe": 20.0}
+    changed_result = {**result, "metrics": changed_metrics}
+    if placement == "outer":
+        foreign = _VariableDict(results, {"cand-1": changed_result})
+        results = foreign
+    elif placement == "candidate":
+        foreign = _VariableDict(result, changed_result)
+        results["cand-1"] = foreign
+    else:
+        foreign = _VariableDict(result["metrics"], changed_metrics)
+        result["metrics"] = foreign
+    with pytest.raises(PolicyViolationError):
+        _judge(env).evaluate_cohort(cohort=cohort, sim_results=results, zone_b_ledger=env.ledger_b)
+    assert foreign.reads == 0
+    assert _events(env.ledger_b, "ZONE_B_COHORT_EVALUATION_CLAIM") == []
+    assert env.ledger_b.query_events(table="verdicts") == []
+    assert _events(env.ledger_b, "ZONE_B_COHORT_EVALUATED") == []
+
+
+class _ForeignList(list[int]):
+    pass
+
+
+class _ForeignString(str):
+    pass
+
+
+class _ForeignFloat(float):
+    pass
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        _ForeignList([1]),
+        _ForeignString("foreign"),
+        _ForeignFloat(0.5),
+        np.float64(0.5),
+        MappingProxyType({"x": 1}),
+        float("inf"),
+        float("nan"),
+        {1: "not a string key"},
+    ],
+)
+def test_result_snapshot_rejects_foreign_values(variant: object) -> None:
+    with pytest.raises(PolicyViolationError):
+        judge_module._snapshot_results({"candidate": {"value": variant}})
+
+
+def test_result_snapshot_limits_depth_and_node_count() -> None:
+    deep: Any = 0
+    for _ in range(33):
+        deep = [deep]
+    for value in (deep, [0] * 10_000, {str(i): i for i in range(5_001)}):
+        with pytest.raises(PolicyViolationError, match="size or depth|size limit"):
+            judge_module._snapshot_results({"candidate": {"value": value}})
+
+
+def _window_strategy(window: str, *, causal: bool = False) -> str:
+    index = "pl.int_range(pl.len())"
+    active = f"({index} < 120)" if window == "early" else f"({index} >= pl.len() - 120)"
+    change = (
+        "pl.col('close') - pl.col('close').shift(1)"
+        if causal
+        else ("pl.col('close').shift(-2) - pl.col('close').shift(-1)")
+    )
+    return (
+        "import polars as pl\n"
+        "def compute_forecast(b):\n"
+        f"    forecast = ({change}).sign().fill_null(0.0)\n"
+        f"    return b.select('ts', pl.when({active}).then(forecast)"
+        ".otherwise(0.0).alias('target_position'))\n"
+    )
+
+
+def _check_window_replay(
+    env: _Env, runner: ZoneBTrustedRunner, *, window: str, causal: bool = False
+) -> None:
+    cohort = _cohort()
+    files = _prepare(env, cohort, {"cand-1": _window_strategy(window, causal=causal)})
+    result = _run(runner, files, cohort, "cand-1")
+    coverage = result["leakage_coverage"]
+    assert coverage["covered"] is True
+    assert coverage["first_active_ts_ms"] in coverage["cuts_ms"]
+    assert coverage["active_cuts_ms"]
+    assert 1 <= coverage["active_bar_count"] <= 120
+    assert coverage["limits"] == runner_module.LEAKAGE_COVERAGE_LIMITS
+    (event,) = _events(env.ledger_b, "ZONE_B_STRATEGY_RUN")
+    assert json.loads(event["payload_json"])["leakage_coverage"] == coverage
+    assert (
+        json.loads(_audit_file(env, result).read_text(encoding="utf-8"))["leakage_coverage"]
+        == coverage
+    )
+    if causal:
+        assert result["execution_status"] == "VALID" and result["leakage_audit_passed"] is True
+    else:
+        assert result["execution_status"] == "INVALID" and result["leakage_audit_passed"] is False
+        assert result["error"] == runner_module.LOOKAHEAD_REPLAY_ERROR
+        verdict = _judge(env).evaluate_cohort(
+            cohort=cohort,
+            sim_results={"cand-1": result},
+            zone_b_ledger=env.ledger_b,
+        )["cand-1"]
+        assert verdict.decision is not VerdictDecision.ADVANCE
+
+
+def test_offline_early_window_lookahead_quarantined(env: _Env) -> None:
+    _check_window_replay(env, _subprocess_runner(env, cuts=3), window="early")
+
+
+def test_offline_late_window_lookahead_quarantined(env: _Env) -> None:
+    _check_window_replay(env, _subprocess_runner(env, cuts=3), window="late")
+
+
+def test_offline_early_window_causal_control_valid(env: _Env) -> None:
+    _check_window_replay(env, _subprocess_runner(env, cuts=3), window="early", causal=True)
+
+
+def _check_no_coverage(env: _Env, source: str, count: int) -> None:
+    cohort = _cohort()
+    files = _prepare(env, cohort, {"cand-1": source})
+    result = _run(_subprocess_runner(env), files, cohort, "cand-1")
+    assert result["execution_status"] == "INVALID"
+    assert result["error"] == LOOKAHEAD_COVERAGE_INSUFFICIENT
+    assert result["metrics"] == {}
+    coverage = result["leakage_coverage"]
+    assert coverage["covered"] is False and coverage["active_cuts_ms"] == []
+    assert coverage["active_bar_count"] == count
+    verdict = _judge(env).evaluate_cohort(
+        cohort=cohort,
+        sim_results={"cand-1": result},
+        zone_b_ledger=env.ledger_b,
+    )["cand-1"]
+    assert (verdict.execution_status, verdict.evidence_status, verdict.decision) == (
+        ExecutionStatus.INVALID,
+        EvidenceStatus.INCONCLUSIVE,
+        VerdictDecision.REJECT,
+    )
+    assert LOOKAHEAD_COVERAGE_INSUFFICIENT in verdict.failure_tags
+
+
+def test_flat_strategy_is_coverage_insufficient(env: _Env) -> None:
+    _check_no_coverage(env, _constant_strategy(0.0), 0)
+
+
+def test_last_bar_only_strategy_is_coverage_insufficient(env: _Env) -> None:
+    last_ts = int(_START.timestamp() * 1000) + (_N_BARS - 1) * _HOUR_MS
+    _check_no_coverage(
+        env,
+        (
+            "import polars as pl\n"
+            "def compute_forecast(b):\n"
+            f"    return b.select('ts', (pl.col('ts').dt.epoch('ms') == {last_ts})"
+            ".cast(pl.Float64).alias('target_position'))\n"
+        ),
+        1,
+    )
+
+
+def test_judge_requires_active_coverage_even_with_a_passing_replay(env: _Env) -> None:
+    verdicts, _ = _judged(env, _cohort(), covered=False)
+    verdict = verdicts["cand-1"]
+    assert verdict.execution_status is ExecutionStatus.INVALID
+    assert verdict.evidence_class is EvidenceClass.NOT_EVALUATED
+    assert verdict.evidence_status is EvidenceStatus.INCONCLUSIVE
+    assert verdict.decision is VerdictDecision.REJECT
+    assert LOOKAHEAD_COVERAGE_INSUFFICIENT in verdict.failure_tags
+
+
+def test_explicit_replay_interruption_leaves_coverage_insufficient(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = _cohort()
+    files = _prepare(env, cohort, {"cand-1": _LONG_STRATEGY})
+
+    def interrupted(*args: Any, **kwargs: Any) -> tuple[bool, str]:
+        raise RuntimeError("test interrupted the explicit future perturbation replay")
+
+    monkeypatch.setattr(runner_module, "run_future_perturbation_test", interrupted)
+    result = _run(_subprocess_runner(env), files, cohort, "cand-1")
+    coverage = result["leakage_coverage"]
+    assert coverage["active_cuts_ms"] and coverage["covered"] is False
+    assert result["execution_status"] == "INVALID"
+    assert result["error"] == LOOKAHEAD_COVERAGE_INSUFFICIENT
+    assert result["leakage_audit_passed"] is False
+    audit = _audit_file(env, result).read_text(encoding="utf-8")
+    assert "test interrupted the explicit future perturbation replay" in audit
+
+
+def test_active_cut_placement() -> None:
+    ts = np.arange(_N_BARS, dtype=np.int64) * _HOUR_MS
+    positions = np.zeros(_N_BARS)
+    positions[300:421] = -1.0
+    coverage = runner_module._active_cut_coverage(ts, positions, 1)
+    assert coverage["cuts_ms"] == [int(ts[i]) for i in (300, 330, 360, 390, 420, 540)]
+    assert coverage["active_cuts_ms"] == [int(ts[i]) for i in (300, 330, 360, 390, 420)]
+    assert coverage["active_bar_count"] == 121
+
+
+def _directory_link(path: Path, target: Path) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(path), str(target)],
+            check=True,
+            capture_output=True,
+            env={**os.environ, "PYTHONUTF8": "1"},
+        )
+    else:
+        path.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("component", ["parent", "leaf"])
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("owner", ["release", "runner"])
+def test_zone_b_audit_sinks_reject_zone_a_junction(
+    env: _Env, owner: str, component: str, when: str
+) -> None:
+    make = _filter if owner == "release" else _subprocess_runner
+    relative_leaf = "release_rejections" if owner == "release" else "strategy_runs"
+    audit = env.zone_b.root / "audit"
+    link = audit if component == "parent" else audit / relative_leaf
+    if when == "before" and component == "leaf":
+        audit.mkdir()
+    service = make(env) if when == "after" else None
+    if when == "after":
+        link.rename(link.with_name(link.name + "_original"))
+    zone_a = env.zone_map[ZoneId.ZONE_A].root
+    before = _zone_a_entries(env)
+    _directory_link(link, zone_a)
+    try:
+        if when == "before":
+            with pytest.raises(ZoneAccessDeniedError):
+                make(env)
+        elif isinstance(service, ReleaseFilter):
+            with pytest.raises(PolicyViolationError, match=RELEASE_REFUSED) as refused:
+                service.filter_and_record_release(
+                    verdict_id="zbverdict_" + "0" * 64,
+                    recipient="r",
+                    purpose="audit-fixture",
+                )
+            assert refused.value.__cause__ is None and refused.value.__context__ is None
+        else:
+            assert isinstance(service, ZoneBTrustedRunner)
+            cohort = _cohort()
+            files = _prepare(env, cohort, {"cand-1": _constant_strategy(0.0)})
+            result = _run(service, files, cohort, "cand-1")
+            assert result["execution_status"] == "INVALID"
+            assert result["error"] == runner_module.AUDIT_WRITE_FAILED
+            assert result["audit_ref"] is None
+        assert _zone_a_entries(env) == before
+    finally:
+        if os.name == "nt":
+            link.rmdir()
+        else:
+            link.unlink()
+
+
+def test_audit_sink_rejects_private_ancestor_redirect(env: _Env) -> None:
+    audit = env.zone_b.root / "audit"
+    target = env.zone_b.root / "private_dir"
+    target.mkdir()
+    _directory_link(audit, target)
+    try:
+        with pytest.raises(ZoneAccessDeniedError):
+            _filter(env)
+        assert list(target.iterdir()) == []
+    finally:
+        if os.name == "nt":
+            audit.rmdir()
+        else:
+            audit.unlink()
+
+
+def test_audit_sink_rejects_replaced_directory_identity(env: _Env) -> None:
+    sink = runner_module.ZoneBAuditSink(
+        zone_b_paths=env.zone_b,
+        zone_map=env.zone_map,
+        relative=("audit", "fixture"),
+    )
+    path = env.zone_b.root / "audit" / "fixture"
+    path.rename(path.with_name("previous"))
+    path.mkdir()
+    with pytest.raises(ZoneAccessDeniedError):
+        sink.write_json({"status": "fixture"})
+    assert list(path.iterdir()) == []
+
+
+def test_audit_sink_creates_components_individually(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mkdir = Path.mkdir
+    calls: list[tuple[Path, int, bool]] = []
+
+    def record(
+        path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        calls.append((path, mode, parents))
+        mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", record)
+    _filter(env)
+    audit = env.zone_b.root / "audit"
+    assert calls == [(audit, 0o700, False), (audit / "release_rejections", 0o700, False)]
+
+
+def _local_exposure_manager(env: _Env) -> LocalCohortManager:
+    budget = BudgetManager(
+        env.root / "budget.sqlite", _REPO_ROOT / "policies" / "budget_defaults.yaml", env.ledger_a
+    )
+    return LocalCohortManager(env.ledger_a, budget)
+
+
+def _classify_local(
+    env: _Env,
+    manager: LocalCohortManager,
+    cohort: CohortContract,
+    *,
+    minimum: str = "2025-01-01T00:00:00Z",
+    captured: str | None = "2025-02-16T00:00:00Z",
+) -> EvidenceClass:
+    return manager.classify_evidence_class(
+        cohort=cohort,
+        exposure_graph=ExposureGraph(env.ledger_a),
+        frozen_at_utc=cohort.frozen_at,
+        data_min_event_utc=minimum,
+        prospective_captured_utc=captured,
+    )
+
+
+def _record_local_exposure(
+    env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    cohort: CohortContract,
+    *,
+    admit: bool = True,
+    minimum: str = "2025-01-01T00:00:00Z",
+) -> LocalCohortManager:
+    manager = _local_exposure_manager(env)
+    with monkeypatch.context() as clock:
+        clock.setattr(ledger_module, "_utc_now", lambda: runner_module.stamp(_REGISTER_AT))
+        assert manager.preregister_cohort(cohort) == cohort.cohort_id
+    if admit:
+        for candidate in cohort.candidate_ids:
+            manager.assert_candidate_in_locked_cohort(
+                cohort.cohort_id, candidate, canonical_json_hash(cohort)
+            )
+    assert _classify_local(env, manager, cohort, minimum=minimum) is EvidenceClass.INDEPENDENT_OOS
+    return manager
+
+
+def test_independence_requires_resolved_exposure(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    _record_local_exposure(env, monkeypatch, cohort)
+    rows_before = env.ledger_a.query_events(table="exposures")
+    result = _forged_result(env, cohort, "cand-1")
+    verdict = _judge(env).evaluate_cohort(
+        cohort=cohort,
+        sim_results={"cand-1": result},
+        zone_b_ledger=env.ledger_b,
+        exposure_ledger=env.ledger_a,
+    )["cand-1"]
+    assert verdict.evidence_class is EvidenceClass.INDEPENDENT_OOS
+    assert judge_module.EXPOSURE_UNVERIFIED not in verdict.failure_tags
+    claim = judge_module.find_evaluation_claim(env.ledger_b, cohort.cohort_id)
+    assert claim is not None and len(claim["exposure_binding_sha256"]["cand-1"]) == 64
+    assert env.ledger_a.query_events(table="exposures") == rows_before
+
+
+def _additional_classification(
+    env: _Env, cohort: CohortContract, *, changes: Mapping[str, Any], corrupt_id: bool = False
+) -> None:
+    (row,) = env.ledger_a.query_events(
+        table="exposures",
+        filters={"cohort_id": cohort.cohort_id, "source": "EVIDENCE_CLASSIFICATION"},
+    )
+    record = {
+        "cohort_id": row["cohort_id"],
+        "source": row["source"],
+        "evidence_scope_json": json.loads(row["evidence_scope_json"]),
+        "payload_json": {**json.loads(row["payload_json"]), **changes},
+    }
+    suffix = "0" * 64 if corrupt_id else canonical_json_hash(record)
+    env.ledger_a.insert_record("exposures", {**record, "exposure_id": "evidence_class:" + suffix})
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "wrong-reference",
+        "absent-ledger",
+        "absent-cohort",
+        "wrong-policy",
+        "wrong-scope-window",
+        "absent-admission",
+        "extra-historical",
+        "data-outside-window",
+        "earlier-period",
+        "dropped-table",
+        "missing-classification",
+        "wrong-classification-id",
+        "wrong-frozen-at",
+    ],
+)
+def test_unresolved_exposure_stays_historical(
+    env: _Env, monkeypatch: pytest.MonkeyPatch, variant: str
+) -> None:
+    scope = _unexposed_scope()
+    if variant == "wrong-reference":
+        scope["exposure_check_ref"] = "does-not-exist"
+    cohort = _cohort(evidence_scope=scope)
+    exposure: AppendOnlyLedger | None = env.ledger_a
+    if variant == "absent-cohort":
+        _local_exposure_manager(env)
+    elif variant == "wrong-policy":
+        other = cohort.model_copy(update={"reporting_rule": "another frozen policy"})
+        _record_local_exposure(env, monkeypatch, other)
+    elif variant == "missing-classification":
+        manager = _local_exposure_manager(env)
+        manager.preregister_cohort(cohort)
+        manager.assert_candidate_in_locked_cohort(
+            cohort.cohort_id, "cand-1", canonical_json_hash(cohort)
+        )
+    else:
+        if variant == "wrong-scope-window":
+            insert = env.ledger_a.insert_record
+
+            def insert_fixture(table: str, row: dict[str, Any], **kwargs: Any) -> int:
+                if table == "cohorts":
+                    row = {
+                        **row,
+                        "evidence_scope_json": {**scope, "end_utc": "2025-02-01T00:00:00Z"},
+                    }
+                return insert(table, row, **kwargs)
+
+            monkeypatch.setattr(env.ledger_a, "insert_record", insert_fixture)
+        minimum = "2025-01-01T01:00:00Z" if variant == "earlier-period" else "2025-01-01T00:00:00Z"
+        manager = _record_local_exposure(
+            env,
+            monkeypatch,
+            cohort,
+            admit=variant != "absent-admission",
+            minimum=minimum,
+        )
+        if variant == "absent-ledger":
+            exposure = None
+        elif variant == "extra-historical":
+            assert (
+                _classify_local(env, manager, cohort, captured=None)
+                is EvidenceClass.HISTORICAL_PASS
+            )
+        elif variant == "data-outside-window":
+            _additional_classification(
+                env, cohort, changes={"data_min_event_utc": "2025-04-01T00:00:00Z"}
+            )
+        elif variant == "wrong-frozen-at":
+            _additional_classification(
+                env, cohort, changes={"frozen_at_utc": "2024-12-30T00:00:00Z"}
+            )
+        elif variant == "wrong-classification-id":
+            _additional_classification(env, cohort, changes={}, corrupt_id=True)
+        elif variant == "dropped-table":
+            with env.ledger_a._writer() as connection:
+                connection.execute("DROP TABLE exposures")
+
+    result = _forged_result(env, cohort, "cand-1")
+    verdict = _judge(env).evaluate_cohort(
+        cohort=cohort,
+        sim_results={"cand-1": result},
+        zone_b_ledger=env.ledger_b,
+        exposure_ledger=exposure,
+    )["cand-1"]
+    assert verdict.execution_status is ExecutionStatus.VALID
+    assert verdict.evidence_class is EvidenceClass.HISTORICAL_PASS
+    assert judge_module.EXPOSURE_UNVERIFIED in verdict.failure_tags
+    claim = judge_module.find_evaluation_claim(env.ledger_b, cohort.cohort_id)
+    assert claim is not None and claim["exposure_binding_sha256"] == {"cand-1": None}
+
+
+@pytest.mark.parametrize("historical", [True, False])
+def test_resumed_evaluation_downgrades_changed_exposure_binding(
+    env: _Env, monkeypatch: pytest.MonkeyPatch, historical: bool
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    manager = _record_local_exposure(env, monkeypatch, cohort)
+    result = _forged_result(env, cohort, "cand-1")
+    judge = _judge(env)
+    append = env.ledger_b.append_event
+
+    def pause_completion(event: Any) -> str:
+        if event.event_type == judge_module.COHORT_EVENT_TYPE:
+            raise RuntimeError("test interruption before completing the cohort")
+        return append(event)
+
+    with monkeypatch.context() as interrupt:
+        interrupt.setattr(env.ledger_b, "append_event", pause_completion)
+        with pytest.raises(RuntimeError, match="test interruption"):
+            judge.evaluate_cohort(
+                cohort=cohort,
+                sim_results={"cand-1": result},
+                zone_b_ledger=env.ledger_b,
+                exposure_ledger=env.ledger_a,
+            )
+    (original,) = env.ledger_b.query_events(table="verdicts")
+    assert original["evidence_class"] == EvidenceClass.INDEPENDENT_OOS.value
+    if historical:
+        assert _classify_local(env, manager, cohort, captured=None) is EvidenceClass.HISTORICAL_PASS
+    else:
+        assert (
+            _classify_local(env, manager, cohort, captured="2025-02-17T00:00:00Z")
+            is EvidenceClass.INDEPENDENT_OOS
+        )
+        registration = runner_module.require_registration(env.ledger_b, cohort)
+        new_binding = judge_module.resolve_exposure_binding(
+            env.ledger_a, registration, "cand-1", result
+        )
+        claim = judge_module.find_evaluation_claim(env.ledger_b, cohort.cohort_id)
+        assert new_binding is not None and claim is not None
+        assert new_binding.binding_sha256 != claim["exposure_binding_sha256"]["cand-1"]
+    verdict = judge.evaluate_cohort(
+        cohort=cohort,
+        sim_results={"cand-1": result},
+        zone_b_ledger=env.ledger_b,
+        exposure_ledger=env.ledger_a,
+    )["cand-1"]
+    assert verdict.evidence_class is EvidenceClass.HISTORICAL_PASS
+    assert judge_module.EXPOSURE_UNVERIFIED in verdict.failure_tags
+    release = _filter(env)
+    with pytest.raises(PolicyViolationError, match=RELEASE_REFUSED):
+        release.filter_and_record_release(
+            verdict_id=original["verdict_id"], recipient="r", purpose="p"
+        )
+    assert (
+        release.filter_and_record_release(
+            verdict_id=_verdict_id(verdict),
+            recipient="r",
+            purpose="p",
+        )["evidence_class"]
+        == "HISTORICAL_PASS"
+    )
 
 
 # --------------------------------------------------------------------------------------
@@ -503,7 +1483,7 @@ def _assert_leak_redacted(env: _Env, runner: ZoneBTrustedRunner) -> dict[str, An
 
     # The detail is kept, but only in the Zone B internal audit log.
     audit_dir = env.zone_b.root / "audit" / "strategy_runs"
-    audit = audit_dir / result["audit_ref"]
+    audit = _audit_file(env, result)
     assert audit.parent == audit_dir
     assert _CANARY in audit.read_text(encoding="utf-8")
 
@@ -520,7 +1500,7 @@ def _assert_leak_redacted(env: _Env, runner: ZoneBTrustedRunner) -> dict[str, An
     assert verdict.execution_status is ExecutionStatus.INVALID
     assert lifecycle_after_zone_b_verdict(verdict) is OwnLifecycleState.INVALID
     released = _filter(env).filter_and_record_release(
-        raw_zone_b_verdict=release_view(verdict),
+        verdict_id=_verdict_id(verdict),
         recipient="zone_a_researcher",
         purpose="cohort outcome notice",
     )
@@ -674,9 +1654,10 @@ def test_offline_staging_is_private_to_zone_b(env: _Env, monkeypatch: pytest.Mon
     cohort = _cohort(("cand-ok", "cand-fail"))
     files = _prepare(env, cohort, {"cand-ok": _LONG_STRATEGY, "cand-fail": _LEAK_STRATEGY})
     runner = _subprocess_runner(env)
-    assert _run(runner, files, cohort, "cand-ok")["execution_status"] == "VALID"
+    ok = _run(runner, files, cohort, "cand-ok")
+    assert ok["execution_status"] == "VALID"
     assert _run(runner, files, cohort, "cand-fail")["execution_status"] == "INVALID"
-    assert len(seen) == 1 + 3 + 1  # main + replay runs (cuts=1: 1 fresh + 2 cuts) + failure
+    assert len(seen) == 1 + 1 + 2 + 2 * len(ok["leakage_coverage"]["cuts_ms"]) + 1
     _assert_nothing_left(env, zone_a_temp)
 
 
@@ -829,11 +1810,11 @@ def test_release_respects_frozen_release_fields(env: _Env) -> None:
     """B3: policy ∩ frozen release_fields ∩ approval; the timestamp only when authorized."""
     cohort = _cohort()  # frozen release_fields: cohort_id, candidate_id, evidence_class, decision
     verdicts, _ = _judged(env, cohort)
-    raw = release_view(verdicts["cand-1"])
+    verdict_id = _verdict_id(verdicts["cand-1"])
     release = _filter(env)
 
     released = release.filter_and_record_release(
-        raw_zone_b_verdict=raw, recipient="zone_a_researcher", purpose="default"
+        verdict_id=verdict_id, recipient="zone_a_researcher", purpose="default"
     )
     assert released == {
         "cohort_id": "cohort-o2-001",
@@ -842,20 +1823,20 @@ def test_release_respects_frozen_release_fields(env: _Env) -> None:
         "decision": "ADVANCE",
     }
     empty = release.filter_and_record_release(
-        raw_zone_b_verdict=raw, recipient="zone_a_researcher", purpose="nothing", approved_fields=[]
+        verdict_id=verdict_id, recipient="zone_a_researcher", purpose="nothing", approved_fields=[]
     )
     assert empty == {}
     decision_only = release.filter_and_record_release(
-        raw_zone_b_verdict=raw,
+        verdict_id=verdict_id,
         recipient="zone_a_researcher",
         purpose="decision only",
         approved_fields=["decision"],
     )
     assert decision_only == {"decision": "ADVANCE"}
     for widened in (["metrics_summary"], ["released_at_utc"], ["decision", "raw_trades"]):
-        with pytest.raises(PolicyViolationError, match="exceed the frozen release permissions"):
+        with pytest.raises(PolicyViolationError, match=RELEASE_REFUSED):
             release.filter_and_record_release(
-                raw_zone_b_verdict=raw,
+                verdict_id=verdict_id,
                 recipient="zone_a_researcher",
                 purpose="widen",
                 approved_fields=widened,
@@ -873,13 +1854,13 @@ def test_release_respects_frozen_release_fields(env: _Env) -> None:
 def test_release_waits_for_release_at(env: _Env) -> None:
     cohort = _cohort(release_at="2025-03-01T00:00:00Z", release_fields=_ALL_RELEASE_FIELDS)
     verdicts, _ = _judged(env, cohort)
-    with pytest.raises(PolicyViolationError, match="release_at"):
+    with pytest.raises(PolicyViolationError, match=RELEASE_REFUSED):
         _filter(env).filter_and_record_release(
-            raw_zone_b_verdict=release_view(verdicts["cand-1"]), recipient="r", purpose="p"
+            verdict_id=_verdict_id(verdicts["cand-1"]), recipient="r", purpose="p"
         )
     env.clock.now = datetime(2025, 3, 1, tzinfo=UTC)
     released = _filter(env).filter_and_record_release(
-        raw_zone_b_verdict=release_view(verdicts["cand-1"]), recipient="r", purpose="p"
+        verdict_id=_verdict_id(verdicts["cand-1"]), recipient="r", purpose="p"
     )
     assert released["released_at_utc"] == "2025-03-01T00:00:00.000000Z"
 
@@ -889,17 +1870,32 @@ def test_release_waits_for_release_at(env: _Env) -> None:
 # --------------------------------------------------------------------------------------
 
 
-def test_release_filter_strips_unapproved_fields_and_records_release_event(env: _Env) -> None:
+def _verdict_fixture_fields(env: _Env, monkeypatch: pytest.MonkeyPatch, **fields: Any) -> None:
+    insert = env.ledger_b.insert_record
+
+    def store(table: str, record: Mapping[str, Any], **kwargs: Any) -> int:
+        values = dict(record)
+        if table == "verdicts":
+            values["payload_json"] = {**values["payload_json"], **fields}
+        return insert(table, values, **kwargs)
+
+    monkeypatch.setattr(env.ledger_b, "insert_record", store)
+
+
+def test_release_filter_strips_unapproved_fields_and_records_release_event(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cohort = _cohort(release_fields=_ALL_RELEASE_FIELDS, statistics=_ALL_STATISTICS)
-    verdicts, _ = _judged(env, cohort)
-    raw = release_view(verdicts["cand-1"])
-    raw.update(
+    _verdict_fixture_fields(
+        env,
+        monkeypatch,
         raw_trades=[{"ts": 1, "px": 101.5}],
         oos_bars=[[1, 100.0], [2, 101.0]],
         internal_debug="Traceback (most recent call last): sealed raw_bars",
     )
+    verdicts, _ = _judged(env, cohort)
     released = _filter(env).filter_and_record_release(
-        raw_zone_b_verdict=raw,
+        verdict_id=_verdict_id(verdicts["cand-1"]),
         recipient="zone_a_researcher",
         purpose="candidate report input",
     )
@@ -933,12 +1929,12 @@ def test_release_filter_strips_unapproved_fields_and_records_release_event(env: 
         ("candidate_id", "cand-sealed-7", True),
         ("cohort_id", "cohort-traceback-1", True),
         ("decision", "ADVANCE Traceback (most recent call last)", False),
-        ("cohort_id", "G:\\QuantResearch_ZoneB_Vault\\btc", False),
+        ("decision", "G:\\QuantResearch_ZoneB_Vault\\btc", False),
         ("evidence_class", "see STDERR", False),
     ],
 )
 def test_release_filter_rejects_forbidden_pattern_in_allowed_field(
-    env: _Env, field: str, value: str, registered: bool
+    env: _Env, monkeypatch: pytest.MonkeyPatch, field: str, value: str, registered: bool
 ) -> None:
     overrides: dict[str, Any] = {"release_fields": _ALL_RELEASE_FIELDS}
     candidate = "cand-1"
@@ -947,13 +1943,12 @@ def test_release_filter_rejects_forbidden_pattern_in_allowed_field(
     elif registered:
         overrides["cohort_id"] = value
     cohort = _cohort((candidate,), **overrides)
-    verdicts, _ = _judged(env, cohort)
-    raw = release_view(verdicts[candidate])
     if not registered:
-        raw[field] = value  # smuggled into a whitelisted field of a genuine verdict
-    with pytest.raises(PolicyViolationError, match="forbidden") as excinfo:
+        _verdict_fixture_fields(env, monkeypatch, **{field: value})
+    verdicts, _ = _judged(env, cohort)
+    with pytest.raises(PolicyViolationError, match=RELEASE_REFUSED) as excinfo:
         _filter(env).filter_and_record_release(
-            raw_zone_b_verdict=raw,
+            verdict_id=_verdict_id(verdicts[candidate]),
             recipient="zone_a_researcher",
             purpose="candidate report input",
         )
@@ -961,25 +1956,33 @@ def test_release_filter_rejects_forbidden_pattern_in_allowed_field(
     assert _events(env.ledger_b, "ZONE_B_RELEASE") == []
     blocked = _events(env.ledger_b, "ZONE_B_RELEASE_BLOCKED")
     assert len(blocked) == 1
+    assert json.loads(blocked[0]["payload_json"])["reason"] == "forbidden_pattern_in_release"
     if not registered:
         assert value not in blocked[0]["payload_json"]
 
 
-def test_release_filter_rejects_time_series_and_free_text(env: _Env) -> None:
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("metrics", {"net_sharpe": [1.0, 2.0]}),
+        ("decision", "price was 101.5 on Feb 2"),
+        ("metrics", {"trade_count": -99999.125}),
+    ],
+)
+def test_release_filter_rejects_time_series_and_free_text(
+    env: _Env, monkeypatch: pytest.MonkeyPatch, field: str, value: Any
+) -> None:
     cohort = _cohort(release_fields=_ALL_RELEASE_FIELDS, statistics=_ALL_STATISTICS)
+    _verdict_fixture_fields(env, monkeypatch, **{field: value})
     verdicts, _ = _judged(env, cohort)
     release = _filter(env)
-    series = dict(release_view(verdicts["cand-1"]), metrics_summary={"net_sharpe": [1.0, 2.0]})
-    with pytest.raises(PolicyViolationError):
+    with pytest.raises(PolicyViolationError, match=RELEASE_REFUSED):
         release.filter_and_record_release(
-            raw_zone_b_verdict=series, recipient="zone_a_researcher", purpose="x"
-        )
-    prose = dict(release_view(verdicts["cand-1"]), decision="price was 101.5 on Feb 2")
-    with pytest.raises(PolicyViolationError):
-        release.filter_and_record_release(
-            raw_zone_b_verdict=prose, recipient="zone_a_researcher", purpose="x"
+            verdict_id=_verdict_id(verdicts["cand-1"]), recipient="zone_a_researcher", purpose="x"
         )
     assert _events(env.ledger_b, "ZONE_B_RELEASE") == []
+    (event,) = _events(env.ledger_b, "ZONE_B_RELEASE_BLOCKED")
+    assert json.loads(event["payload_json"])["reason"] == "value_out_of_domain"
 
 
 # --------------------------------------------------------------------------------------
@@ -1008,9 +2011,11 @@ def test_release_refuses_unrecorded_or_mutated_verdicts(env: _Env) -> None:
         _raw_verdict(verdict_id="zbverdict_" + "0" * 64),
         _raw_verdict(metrics_summary={"trade_count": -99999.125}),
     ):
-        with pytest.raises(PolicyViolationError, match="recorded, completed") as excinfo:
+        with pytest.raises(PolicyViolationError, match=RELEASE_REFUSED) as excinfo:
             release.filter_and_record_release(
-                raw_zone_b_verdict=fabricated, recipient="zone_a_researcher", purpose="x"
+                verdict_id=fabricated.get("verdict_id", ""),
+                recipient="zone_a_researcher",
+                purpose="x",
             )
         assert _CANARY not in _formatted(excinfo) and "99999" not in _formatted(excinfo)
 
@@ -1028,16 +2033,24 @@ def test_release_refuses_unrecorded_or_mutated_verdicts(env: _Env) -> None:
         dict(genuine, released_at_utc="2020-01-01T00:00:00Z"),
     ]
     for mutated in mutations:
-        with pytest.raises(PolicyViolationError, match="differ from the recorded verdict"):
+        kwargs: dict[str, Any] = {"raw_zone_b_verdict": mutated}
+        with pytest.raises(TypeError, match="unexpected keyword"):
             release.filter_and_record_release(
-                raw_zone_b_verdict=mutated, recipient="zone_a_researcher", purpose="x"
+                verdict_id=genuine["verdict_id"],
+                recipient="zone_a_researcher",
+                purpose="x",
+                **kwargs,
             )
     # Another candidate's verdict id cannot be presented with this candidate's values.
     other = verdicts["cand-2"]
     swapped = dict(genuine, verdict_id=other.verdict_id)
-    with pytest.raises(PolicyViolationError, match="differ from the recorded verdict"):
+    kwargs = {"raw_zone_b_verdict": swapped}
+    with pytest.raises(TypeError, match="unexpected keyword"):
         release.filter_and_record_release(
-            raw_zone_b_verdict=swapped, recipient="zone_a_researcher", purpose="x"
+            verdict_id=_verdict_id(other),
+            recipient="zone_a_researcher",
+            purpose="x",
+            **kwargs,
         )
     assert _events(env.ledger_b, "ZONE_B_RELEASE") == []
     rejections = list((env.zone_b.root / "audit" / "release_rejections").iterdir())
@@ -1046,34 +2059,34 @@ def test_release_refuses_unrecorded_or_mutated_verdicts(env: _Env) -> None:
         assert _CANARY not in path.read_text(encoding="utf-8")
 
 
-def test_release_errors_never_echo_canaries(env: _Env) -> None:
+def test_release_errors_never_echo_canaries(env: _Env, monkeypatch: pytest.MonkeyPatch) -> None:
     """M3: fixed messages, no exception chain, controlled rejection of malformed input."""
     cohort = _cohort(release_fields=_ALL_RELEASE_FIELDS, statistics=_ALL_STATISTICS)
+    _verdict_fixture_fields(env, monkeypatch, uncertainty={"silo": _CANARY})
     verdicts, _ = _judged(env, cohort)
-    genuine = release_view(verdicts["cand-1"])
+    verdict_id = _verdict_id(verdicts["cand-1"])
     release = _filter(env)
-    probes: list[tuple[Any, Any]] = [
-        (genuine, [_CANARY]),
-        (dict(genuine, decision=[_CANARY]), None),
-        (dict(genuine, metrics_summary={_CANARY: 1.0}), None),
-        (dict(genuine, verdict_id=[_CANARY]), None),
-        ([_CANARY], None),
-        (genuine, _CANARY),
+    probes: list[tuple[Any, Any, Any]] = [
+        (verdict_id, [_CANARY], "r"),
+        (verdict_id, [[_CANARY]], "r"),
+        (verdict_id, {_CANARY: 1.0}, "r"),
+        ({"verdict_id": [_CANARY]}, None, "r"),
+        ([_CANARY], None, "r"),
+        (verdict_id, _CANARY, "r"),
+        (verdict_id, None, [_CANARY]),
     ]
-    for raw, approved in probes:
+    for identity, approved, recipient in probes:
         with pytest.raises(PolicyViolationError) as excinfo:
             release.filter_and_record_release(
-                raw_zone_b_verdict=raw,
-                recipient="zone_a_researcher",
+                verdict_id=identity,
+                recipient=recipient,
                 purpose="x",
                 approved_fields=approved,
             )
         assert excinfo.value.__cause__ is None and excinfo.value.__context__ is None
         assert _CANARY not in _formatted(excinfo)
-    # A canary in a non-whitelisted part of a genuine request is simply not released.
-    tainted = dict(genuine, evidence_scope={"silo": _CANARY})
     released = release.filter_and_record_release(
-        raw_zone_b_verdict=tainted, recipient="zone_a_researcher", purpose="x"
+        verdict_id=verdict_id, recipient="zone_a_researcher", purpose="x"
     )
     assert _CANARY not in json.dumps(released)
     for event in env.ledger_b.query_events(table="events"):
@@ -1105,14 +2118,14 @@ def test_release_policy_schema_and_narrowing_only(env: _Env) -> None:
     cohort = _cohort(release_fields=_ALL_RELEASE_FIELDS, statistics=_ALL_STATISTICS)
     _register(env, cohort, policy=narrowed)
     verdicts, _ = _judged(env, cohort)
-    raw = release_view(verdicts["cand-1"])
+    verdict_id = _verdict_id(verdicts["cand-1"])
     released = _filter(env, narrowed).filter_and_record_release(
-        raw_zone_b_verdict=raw, recipient="r", purpose="p"
+        verdict_id=verdict_id, recipient="r", purpose="p"
     )
     assert released["metrics_summary"] == {"net_sharpe": 3.0}
     # The shipped policy is not the one frozen with this cohort: its releases are refused.
-    with pytest.raises(PolicyViolationError, match="frozen approval"):
-        _filter(env).filter_and_record_release(raw_zone_b_verdict=raw, recipient="r", purpose="p")
+    with pytest.raises(PolicyViolationError, match=RELEASE_REFUSED):
+        _filter(env).filter_and_record_release(verdict_id=verdict_id, recipient="r", purpose="p")
 
 
 # --------------------------------------------------------------------------------------
@@ -1125,7 +2138,7 @@ def test_zone_b_runner_denies_zone_a_ledger(env: _Env) -> None:
     with pytest.raises(ZoneAccessDeniedError):
         ZoneBTrustedRunner(env.zone_b, env.vault, sandbox, env.ledger_a, zone_map=env.zone_map)
     with pytest.raises(ZoneAccessDeniedError):
-        ReleaseFilter(_RELEASE_POLICY, env.ledger_a)
+        ReleaseFilter(_RELEASE_POLICY, env.ledger_a, zone_b_paths=env.zone_b, zone_map=env.zone_map)
     with pytest.raises(ZoneAccessDeniedError):
         _judge(env).evaluate_cohort(cohort=_cohort(), sim_results={}, zone_b_ledger=env.ledger_a)
     with pytest.raises(ZoneAccessDeniedError):
@@ -1436,7 +2449,7 @@ def test_position_limit_boundary(env: _Env, position: float, status: str) -> Non
     assert result["execution_status"] == status
     if status == "INVALID":  # full length and aligned: only the magnitude is wrong
         assert result["error"] == REDACTED_STRATEGY_ERROR and result["metrics"] == {}
-        audit = env.zone_b.root / "audit" / "strategy_runs" / result["audit_ref"]
+        audit = _audit_file(env, result)
         assert "target_position| exceeds" in audit.read_text(encoding="utf-8")
 
 
@@ -1450,7 +2463,11 @@ def test_drawdown_limit_boundary(env: _Env, drawdown: float, decision: VerdictDe
     verdict = verdicts["cand-1"]
     assert verdict.decision is decision
     if decision is VerdictDecision.REJECT:
-        assert verdict.failure_tags == ["ECONOMIC_THRESHOLD_NOT_MET", "MAX_DRAWDOWN"]
+        assert verdict.failure_tags == [
+            "ECONOMIC_THRESHOLD_NOT_MET",
+            "MAX_DRAWDOWN",
+            "EXPOSURE_UNVERIFIED",
+        ]
 
 
 # --------------------------------------------------------------------------------------
@@ -1466,7 +2483,7 @@ def test_lookahead_strategy_is_quarantined(env: _Env) -> None:
     assert peek["execution_status"] == "INVALID"
     assert peek["error"] == "LOOKAHEAD_REPLAY_INCONSISTENT"
     assert peek["leakage_audit_passed"] is False and peek["metrics"] == {}
-    audit = env.zone_b.root / "audit" / "strategy_runs" / peek["audit_ref"]
+    audit = _audit_file(env, peek)
     assert "FAILED" in audit.read_text(encoding="utf-8")
     control = _run(runner, files, cohort, "cand-long")
     assert control["execution_status"] == "VALID" and control["leakage_audit_passed"] is True
@@ -1497,7 +2514,9 @@ def test_runner_rejects_wrong_instrument_or_partial_window(
     assert _events(env.ledger_b, "ZONE_B_STRATEGY_RUN") == []
 
 
-def test_independent_oos_needs_post_freeze_window_and_exposure_provenance(env: _Env) -> None:
+def test_independent_oos_needs_post_freeze_window_and_exposure_provenance(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cases: list[tuple[dict[str, Any], datetime, EvidenceClass]] = [
         ({"evidence_scope": _unexposed_scope()}, _REGISTER_AT, EvidenceClass.INDEPENDENT_OOS),
         (  # exposure claimed without naming the check that verified it
@@ -1526,9 +2545,18 @@ def test_independent_oos_needs_post_freeze_window_and_exposure_provenance(env: _
         ),
     ]
     for index, (overrides, registered_at, expected) in enumerate(cases):
-        cohort = _cohort(cohort_id=f"cohort-scope-{index}", **overrides)
+        cohort_id = "cohort-o2-001" if index == 0 else f"cohort-scope-{index}"
+        cohort = _cohort(cohort_id=cohort_id, **overrides)
         _register(env, cohort, at=registered_at)
-        verdicts, _ = _judged(env, cohort)
+        if index == 0:
+            _record_local_exposure(env, monkeypatch, cohort)
+        result = _forged_result(env, cohort, "cand-1")
+        verdicts = _judge(env).evaluate_cohort(
+            cohort=cohort,
+            sim_results={"cand-1": result},
+            zone_b_ledger=env.ledger_b,
+            exposure_ledger=env.ledger_a,
+        )
         assert verdicts["cand-1"].evidence_class is expected, index
 
 
@@ -1571,6 +2599,27 @@ def test_docker_strategy_exception_redacted(
 
 
 @pytest.mark.docker
+def test_docker_early_window_lookahead_quarantined(
+    env: _Env, docker_tier_a: Callable[[_Env], ZoneBTrustedRunner]
+) -> None:
+    _check_window_replay(env, docker_tier_a(env), window="early")
+
+
+@pytest.mark.docker
+def test_docker_late_window_lookahead_quarantined(
+    env: _Env, docker_tier_a: Callable[[_Env], ZoneBTrustedRunner]
+) -> None:
+    _check_window_replay(env, docker_tier_a(env), window="late")
+
+
+@pytest.mark.docker
+def test_docker_early_window_causal_control_valid(
+    env: _Env, docker_tier_a: Callable[[_Env], ZoneBTrustedRunner]
+) -> None:
+    _check_window_replay(env, docker_tier_a(env), window="early", causal=True)
+
+
+@pytest.mark.docker
 def test_docker_end_to_end_private_causal_run_judge_release(
     env: _Env,
     docker_tier_a: Callable[[_Env], ZoneBTrustedRunner],
@@ -1580,6 +2629,7 @@ def test_docker_end_to_end_private_causal_run_judge_release(
     seen, zone_a_temp = _watch_staging(env, monkeypatch)
     runner = docker_tier_a(env)
     cohort = _cohort(("cand-long", "cand-short", "cand-peek"), evidence_scope=_unexposed_scope())
+    _record_local_exposure(env, monkeypatch, cohort)
     files = _prepare(
         env,
         cohort,
@@ -1597,11 +2647,16 @@ def test_docker_end_to_end_private_causal_run_judge_release(
     nav = _expected_nav(bars["close"].to_numpy(), np.ones(bars.height))
     assert long_result["metrics"]["total_return"] == pytest.approx(nav[-1] - 1.0, rel=1e-12)
     assert results["cand-peek"]["error"] == "LOOKAHEAD_REPLAY_INCONSISTENT"
-    assert len(seen) == 3 * (1 + 1 + 2 * 3)  # main + fresh full run + 3 prefixes + 3 futures
+    assert len(seen) == sum(
+        2 + 2 * 3 + 2 * len(result["leakage_coverage"]["cuts_ms"]) for result in results.values()
+    )
     _assert_nothing_left(env, zone_a_temp)
 
     verdicts = _judge(env).evaluate_cohort(
-        cohort=cohort, sim_results=results, zone_b_ledger=env.ledger_b
+        cohort=cohort,
+        sim_results=results,
+        zone_b_ledger=env.ledger_b,
+        exposure_ledger=env.ledger_a,
     )
     assert verdicts["cand-long"].decision is VerdictDecision.ADVANCE
     assert verdicts["cand-long"].evidence_class is EvidenceClass.INDEPENDENT_OOS
@@ -1613,7 +2668,7 @@ def test_docker_end_to_end_private_causal_run_judge_release(
     assert lifecycle_after_zone_b_verdict(peek) is OwnLifecycleState.INVALID
 
     released = _filter(env).filter_and_record_release(
-        raw_zone_b_verdict=release_view(verdicts["cand-long"]),
+        verdict_id=_verdict_id(verdicts["cand-long"]),
         recipient="zone_a_researcher",
         purpose="candidate report input",
     )

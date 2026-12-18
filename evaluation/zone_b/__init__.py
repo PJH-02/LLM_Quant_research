@@ -9,6 +9,7 @@ ledger (UD-02).
 from evaluation.zone_b.release_filter import (
     BLOCKED_EVENT_TYPE,
     RELEASE_EVENT_TYPE,
+    RELEASE_REFUSED,
     ReleaseFilter,
 )
 from evaluation.zone_b.trusted_judge import (
@@ -20,12 +21,14 @@ from evaluation.zone_b.trusted_judge import (
 )
 from evaluation.zone_b.trusted_runner import (
     ATTEMPT_EVENT_TYPE,
+    LOOKAHEAD_COVERAGE_INSUFFICIENT,
     PRIMARY_COST_MODEL,
     REDACTED_STRATEGY_ERROR,
     REGISTRATION_EVENT_TYPE,
     RUN_EVENT_TYPE,
     CodeHashMismatchError,
     RestrictedSubprocessRunner,
+    ZoneBAuditSink,
     ZoneBTrustedRunner,
     register_frozen_cohort,
 )
@@ -35,14 +38,17 @@ __all__ = [
     "BLOCKED_EVENT_TYPE",
     "CLAIM_EVENT_TYPE",
     "COHORT_EVENT_TYPE",
+    "LOOKAHEAD_COVERAGE_INSUFFICIENT",
     "PRIMARY_COST_MODEL",
     "REDACTED_STRATEGY_ERROR",
     "REGISTRATION_EVENT_TYPE",
     "RELEASE_EVENT_TYPE",
+    "RELEASE_REFUSED",
     "RUN_EVENT_TYPE",
     "CodeHashMismatchError",
     "ReleaseFilter",
     "RestrictedSubprocessRunner",
+    "ZoneBAuditSink",
     "ZoneBTrustedJudge",
     "ZoneBTrustedRunner",
     "lifecycle_after_zone_b_verdict",

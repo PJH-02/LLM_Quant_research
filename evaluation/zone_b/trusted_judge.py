@@ -23,10 +23,8 @@ Verdict mapping (03 §6.2, UD-01):
 * criteria met -> ``SUPPORTED_IN_SCOPE + ADVANCE`` (``LIVE_PILOT_READY``), unless the frozen
   selection rule picks another candidate (``REJECT`` with ``NOT_SELECTED_BY_FROZEN_RULE``).
 
-``evidence_class`` is ``INDEPENDENT_OOS`` only for a valid Tier A run whose whole window
-starts at or after both ``frozen_at`` and the registration, and whose evidence scope states
-``window_exposed_before_evaluation: false`` with a non-blank ``exposure_check_ref`` naming
-the exposure check. Anything else yields ``HISTORICAL_PASS`` (fail closed, P0-02).
+``INDEPENDENT_OOS`` requires a valid Tier A run and a matching local exposure binding.
+The judge uses a private immutable snapshot of the recorded results throughout evaluation.
 """
 
 from __future__ import annotations
@@ -35,6 +33,9 @@ import json
 import math
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from types import MappingProxyType
 from typing import Any, Final
 
 from core.contracts import (
@@ -47,8 +48,10 @@ from core.contracts import (
 )
 from core.exceptions import AppendOnlyViolationError, PolicyViolationError
 from core.schemas import CohortContract, VerdictRecord
+from evaluation.exposure import scope_time
 from evaluation.zone_b.trusted_runner import (
     ISOLATION_DOCKER,
+    LOOKAHEAD_COVERAGE_INSUFFICIENT,
     LOOKAHEAD_REPLAY_ERROR,
     METRICS_SUMMARY_KEYS,
     PRIMARY_COST_MODEL,
@@ -70,6 +73,7 @@ __all__ = [
     "CLAIM_EVENT_TYPE",
     "COHORT_EVENT_TYPE",
     "OOS_STAGE",
+    "ExposureBinding",
     "ZoneBTrustedJudge",
     "checked_metrics",
     "completion_event",
@@ -77,6 +81,7 @@ __all__ = [
     "lifecycle_after_zone_b_verdict",
     "recorded_verdict",
     "release_view",
+    "resolve_exposure_binding",
 ]
 
 COHORT_EVENT_TYPE: Final = "ZONE_B_COHORT_EVALUATED"
@@ -88,6 +93,7 @@ INSUFFICIENT_EVIDENCE: Final = "INSUFFICIENT_EVIDENCE"
 NON_ISOLATED_EXECUTION: Final = "NON_ISOLATED_EXECUTION"
 LOOKAHEAD: Final = "LOOKAHEAD"
 NOT_SELECTED: Final = "NOT_SELECTED_BY_FROZEN_RULE"
+EXPOSURE_UNVERIFIED: Final = "EXPOSURE_UNVERIFIED"
 _RESULT_METRICS: Final = (
     "net_calmar",
     "net_sharpe",
@@ -99,6 +105,177 @@ _RESULT_METRICS: Final = (
     "zero_fee_info_ratio",
     "c_star_one_way_bp",
 )
+
+
+def _snapshot_results(sim_results: object) -> Mapping[str, Mapping[str, Any]]:
+    if type(sim_results) is not dict:
+        raise PolicyViolationError("sim_results must be a plain dict")
+    remaining = 9_999  # the outer dictionary counts as the first node
+
+    def freeze(value: Any, depth: int) -> Any:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > 32:
+            raise PolicyViolationError("simulation results exceed the snapshot size or depth limit")
+        kind = type(value)
+        if kind is dict:
+            return MappingProxyType(
+                {key: freeze(item, depth + 1) for key, item in checked_items(value)}
+            )
+        if kind in (list, tuple):
+            return tuple(freeze(item, depth + 1) for item in value)
+        if value is None or kind in (str, int, bool) or (kind is float and math.isfinite(value)):
+            return value
+        raise PolicyViolationError("simulation results must contain plain finite JSON values")
+
+    def checked_items(value: dict[Any, Any]) -> list[tuple[str, Any]]:
+        nonlocal remaining
+        if 2 * len(value) > remaining:
+            raise PolicyViolationError("simulation results exceed the snapshot size limit")
+        items = list(value.items())
+        if any(type(key) is not str for key, _ in items):
+            raise PolicyViolationError("simulation result keys must be plain strings")
+        remaining -= len(items)
+        return items
+
+    try:
+        items = checked_items(sim_results)
+        if any(type(value) is not dict for _, value in items):
+            raise PolicyViolationError("each simulation result must be a plain dict")
+        snapshots = {candidate: freeze(value, 1) for candidate, value in items}
+    except RuntimeError as exc:
+        raise PolicyViolationError("simulation results changed during snapshot capture") from exc
+    return MappingProxyType(snapshots)
+
+
+def _thaw(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw(item) for item in value]
+    return value
+
+
+@dataclass(frozen=True)
+class ExposureBinding:
+    cohort_row_policy_hash: str
+    classification_ids: tuple[str, ...]
+    candidate_access_id: str
+    data_min_event_utc: datetime
+    binding_sha256: str
+
+
+def _classification_minimum(
+    row: Mapping[str, Any], scope: Mapping[str, Any], terms: FrozenTerms
+) -> datetime | None:
+    payload = json.loads(row["payload_json"])
+    evidence = json.loads(row["evidence_scope_json"])
+    minimum = scope_time(payload.get("data_min_event_utc"))
+    if (
+        payload.get("evidence_class") != EvidenceClass.INDEPENDENT_OOS.value
+        or payload.get("policy_hash") != terms.contract_sha256
+        or canonical_json_hash(evidence) != canonical_json_hash({**scope, "data_accessed": False})
+        or scope_time(payload.get("frozen_at_utc")) != terms.frozen_at
+        or minimum is None
+        or not terms.window_start <= minimum <= terms.window_end
+    ):
+        return None
+    record = {
+        "cohort_id": row["cohort_id"],
+        "source": row["source"],
+        "evidence_scope_json": evidence,
+        "payload_json": payload,
+    }
+    return (
+        minimum if row["exposure_id"] == "evidence_class:" + canonical_json_hash(record) else None
+    )
+
+
+def resolve_exposure_binding(
+    exposure_ledger: AppendOnlyLedger | None,
+    registration: Registration,
+    candidate_id: str,
+    snapshot: Mapping[str, Any],
+) -> ExposureBinding | None:
+    """Resolve the cohort, all classifications and candidate admission in one read snapshot."""
+    try:
+        if exposure_ledger is None:
+            return None
+        terms = registration.terms
+        scope = terms.cohort.evidence_scope
+        cohort_id = terms.cohort.cohort_id
+        if (
+            scope.get("exposure_check_ref") != cohort_id
+            or scope.get("window_exposed_before_evaluation") is not False
+            or terms.window_start < max(terms.frozen_at, registration.registered_at)
+        ):
+            return None
+        access_id = "cohort_access:" + canonical_json_hash(
+            {"cohort_id": cohort_id, "card_id": candidate_id}
+        )
+        with exposure_ledger._reader() as connection:
+            cohorts = connection.execute(
+                "SELECT * FROM cohorts WHERE cohort_id = ?", (cohort_id,)
+            ).fetchall()
+            if len(cohorts) != 1:
+                return None
+            cohort_row = dict(cohorts[0])
+            cohort_payload = json.loads(cohort_row["payload_json"])
+            policy_hash = cohort_payload.get("policy_hash")
+            candidates = cohort_payload.get("candidate_ids")
+            if (
+                policy_hash != terms.contract_sha256
+                or type(candidates) is not list
+                or candidate_id not in candidates
+                or canonical_json_hash(json.loads(cohort_row["evidence_scope_json"]))
+                != canonical_json_hash(scope)
+            ):
+                return None
+            classifications = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM exposures WHERE cohort_id = ? AND source = ? ORDER BY exposure_id",
+                    (cohort_id, "EVIDENCE_CLASSIFICATION"),
+                )
+            ]
+            admitted = connection.execute(
+                "SELECT * FROM exposures WHERE exposure_id = ? AND cohort_id = ? AND source = ?",
+                (access_id, cohort_id, "COHORT_CANDIDATE_ACCESS"),
+            ).fetchall()
+        if len(admitted) != 1:
+            return None
+        admission = dict(admitted[0])
+        admission_payload = json.loads(admission["payload_json"])
+        if (
+            admission_payload.get("card_id") != candidate_id
+            or admission_payload.get("policy_hash") != policy_hash
+        ):
+            return None
+        period_start = scope_time(snapshot.get("period_start"))
+        if not classifications or period_start is None:
+            return None
+        minima: list[datetime] = []
+        for row in classifications:
+            minimum = _classification_minimum(row, scope, terms)
+            if minimum is None or period_start < minimum:
+                return None
+            minima.append(minimum)
+        return ExposureBinding(
+            cohort_row_policy_hash=terms.contract_sha256,
+            classification_ids=tuple(row["exposure_id"] for row in classifications),
+            candidate_access_id=access_id,
+            data_min_event_utc=max(minima),
+            binding_sha256=canonical_json_hash(
+                {
+                    "cohort": cohort_row,
+                    "classifications": classifications,
+                    "candidate_access": admission,
+                }
+            ),
+        )
+    except Exception:  # noqa: BLE001 - unresolved provenance must always fail closed
+        # Any unavailable or malformed provenance is explicitly downgraded by the judge.
+        return None
 
 
 def _metric(metrics: Mapping[str, Any], key: str) -> float | None:
@@ -186,6 +363,7 @@ class ZoneBTrustedJudge:
         cohort: CohortContract,
         sim_results: dict[str, dict[str, Any]],
         zone_b_ledger: AppendOnlyLedger,
+        exposure_ledger: AppendOnlyLedger | None = None,
     ) -> dict[str, VerdictRecord]:
         """동결된 selection_rule 및 사전등록 기준 집행. 중간 추가/변경 거부."""
         ledger = require_zone_b_ledger(zone_b_ledger)
@@ -193,14 +371,13 @@ class ZoneBTrustedJudge:
             raise TypeError("cohort must be a CohortContract")
         registration = require_registration(ledger, cohort)
         terms = registration.terms
-        if not isinstance(sim_results, Mapping):
-            raise TypeError("sim_results must map candidate_id -> simulation result")
+        snapshot = _snapshot_results(sim_results)
         registered = set(terms.cohort.candidate_ids)
-        if any(key not in registered for key in sim_results):
+        if any(key not in registered for key in snapshot):
             raise PolicyViolationError(
                 "results for candidates outside the frozen cohort are refused"
             )
-        missing = sorted(registered - set(sim_results))
+        missing = sorted(registered - set(snapshot))
         if missing:
             raise PolicyViolationError(
                 f"the frozen cohort must be evaluated whole; no results for {missing}"
@@ -211,17 +388,32 @@ class ZoneBTrustedJudge:
                 f"cohort {terms.cohort.cohort_id!r} may not be evaluated before evaluation_at"
             )
         hashes = {
-            candidate: self._check_recorded(ledger, registration, candidate, sim_results[candidate])
+            candidate: self._check_recorded(ledger, registration, candidate, snapshot[candidate])
             for candidate in terms.cohort.candidate_ids
         }
-        claim = self._claim(ledger, terms, hashes, stamp(now))
+        bindings = {
+            candidate: resolve_exposure_binding(exposure_ledger, registration, candidate, result)
+            for candidate, result in snapshot.items()
+        }
+        binding_hashes = {
+            candidate: binding.binding_sha256 if binding is not None else None
+            for candidate, binding in bindings.items()
+        }
+        claim = self._claim(ledger, terms, hashes, stamp(now), binding_hashes)
+        claimed_bindings = claim.get("exposure_binding_sha256", {})
 
-        outcomes = {c: self._assess(sim_results[c], terms) for c in terms.cohort.candidate_ids}
+        outcomes = {c: self._assess(snapshot[c], terms) for c in terms.cohort.candidate_ids}
         if terms.selection_rule == "BEST_BY_PRIMARY_ENDPOINT":
             self._select_best(terms.cohort, outcomes)
         verdicts = {
             candidate: self._verdict(
-                registration, sim_results[candidate], outcomes[candidate], claim
+                registration,
+                snapshot[candidate],
+                outcomes[candidate],
+                claim,
+                bindings[candidate]
+                if claimed_bindings.get(candidate) == binding_hashes[candidate]
+                else None,
             )
             for candidate in terms.cohort.candidate_ids
         }
@@ -276,7 +468,11 @@ class ZoneBTrustedJudge:
     # ------------------------------------------------------------------ claim
     @staticmethod
     def _claim(
-        ledger: AppendOnlyLedger, terms: FrozenTerms, hashes: dict[str, str], decided_at: str
+        ledger: AppendOnlyLedger,
+        terms: FrozenTerms,
+        hashes: dict[str, str],
+        decided_at: str,
+        binding_hashes: dict[str, str | None],
     ) -> dict[str, Any]:
         """Claim the cohort's single evaluation, or resume an interrupted one exactly."""
         cohort_id = terms.cohort.cohort_id
@@ -287,6 +483,7 @@ class ZoneBTrustedJudge:
                 "claim_id": uuid.uuid4().hex,
                 "cohort_contract_sha256": terms.contract_sha256,
                 "result_sha256": dict(sorted(hashes.items())),
+                "exposure_binding_sha256": binding_hashes,
                 "decided_at": decided_at,
             }
             try:
@@ -323,7 +520,7 @@ class ZoneBTrustedJudge:
             raise PolicyViolationError(
                 f"cohort {cohort_id!r} has an unfinished evaluation over other results"
             )
-        return existing  # resume: same claim, so the same verdict ids and completion event
+        return existing
 
     # ------------------------------------------------------------------ checks
     @staticmethod
@@ -364,7 +561,7 @@ class ZoneBTrustedJudge:
         )
         if len(events) != 1:
             raise PolicyViolationError(f"no recorded Zone B run for candidate {candidate!r}")
-        digest = canonical_json_hash(dict(result))
+        digest = canonical_json_hash(_thaw(result))
         if json.loads(events[0]["payload_json"]).get("result_sha256") != digest:
             raise PolicyViolationError(
                 f"simulation result for {candidate!r} does not match the recorded run"
@@ -374,6 +571,17 @@ class ZoneBTrustedJudge:
     # ------------------------------------------------------------------ assessment
     @staticmethod
     def _assess(result: Mapping[str, Any], terms: FrozenTerms) -> _Outcome:
+        coverage = result.get("leakage_coverage")
+        missing_coverage = not isinstance(coverage, Mapping) or coverage.get("covered") is not True
+        if result.get("error") == LOOKAHEAD_COVERAGE_INSUFFICIENT or (
+            result.get("execution_status") == ExecutionStatus.VALID.value and missing_coverage
+        ):
+            return _Outcome(
+                ExecutionStatus.INVALID,
+                EvidenceStatus.INCONCLUSIVE,
+                VerdictDecision.REJECT,
+                [INSUFFICIENT_EVIDENCE, LOOKAHEAD_COVERAGE_INSUFFICIENT],
+            )
         invalid: list[str] = []
         if result.get("isolation") != ISOLATION_DOCKER:
             invalid.append(NON_ISOLATED_EXECUTION)
@@ -444,20 +652,11 @@ class ZoneBTrustedJudge:
                 outcome.tags = [NOT_SELECTED]
 
     @staticmethod
-    def _evidence_class(registration: Registration, valid: bool) -> EvidenceClass:
-        terms = registration.terms
+    def _evidence_class(valid: bool, binding: ExposureBinding | None) -> EvidenceClass:
         if not valid:
             return EvidenceClass.NOT_EVALUATED
-        scope = terms.cohort.evidence_scope
-        reference = scope.get("exposure_check_ref")
-        unexposed = scope.get("window_exposed_before_evaluation") is False and (
-            isinstance(reference, str) and bool(reference.strip())
-        )
-        post_freeze = terms.window_start >= max(terms.frozen_at, registration.registered_at)
         return (
-            EvidenceClass.INDEPENDENT_OOS
-            if unexposed and post_freeze
-            else (EvidenceClass.HISTORICAL_PASS)
+            EvidenceClass.INDEPENDENT_OOS if binding is not None else EvidenceClass.HISTORICAL_PASS
         )
 
     def _verdict(
@@ -466,10 +665,14 @@ class ZoneBTrustedJudge:
         result: Mapping[str, Any],
         outcome: _Outcome,
         claim: Mapping[str, Any],
+        binding: ExposureBinding | None,
     ) -> VerdictRecord:
         terms = registration.terms
         valid = outcome.execution is ExecutionStatus.VALID
-        evidence_class = self._evidence_class(registration, valid)
+        evidence_class = self._evidence_class(valid, binding)
+        tags = list(outcome.tags)
+        if evidence_class is not EvidenceClass.INDEPENDENT_OOS:
+            tags.append(EXPOSURE_UNVERIFIED)
         metrics: dict[str, float | None] = checked_metrics(result["metrics"]) if valid else {}
         scope: dict[str, Any] = {
             **terms.cohort.evidence_scope,
@@ -499,7 +702,7 @@ class ZoneBTrustedJudge:
             "evidence_status": None if outcome.evidence is None else outcome.evidence.value,
             "decision": None if outcome.decision is None else outcome.decision.value,
             "evidence_class": evidence_class.value,
-            "failure_tags": outcome.tags,
+            "failure_tags": tags,
             "metrics": metrics,
             "decided_at": decided_at,
         }
@@ -513,7 +716,7 @@ class ZoneBTrustedJudge:
             evidence_scope=scope,
             cohort_id=terms.cohort.cohort_id,
             policy_version=policy_version,
-            failure_tags=list(outcome.tags),
+            failure_tags=tags,
             sharpe=metrics.get("net_sharpe"),
             metrics=metrics,
             uncertainty=uncertainty,
@@ -535,11 +738,7 @@ def lifecycle_after_zone_b_verdict(verdict: VerdictRecord) -> OwnLifecycleState:
 
 
 def release_view(verdict: VerdictRecord) -> dict[str, Any]:
-    """Raw Zone B verdict for the Release Filter (still Zone B internal: never send as is).
-
-    The filter re-derives every released value from the recorded verdict named by
-    ``verdict_id``; this view is the request, not the source of truth.
-    """
+    """Serialize a Zone B verdict for internal inspection."""
     scope = verdict.evidence_scope or {}
     candidate = scope.get("candidate_id")
     if not isinstance(candidate, str) or not candidate:
