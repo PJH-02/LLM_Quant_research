@@ -1,118 +1,92 @@
 ---
 task_id: T1A_05
-commit_sha: e3883579f0442aa19b66298f0f1e2afd8e68086c
+commit_sha: 5cc0f7faf9c56e55a1ba936aee38fb3018b90de2
 implementer_family: anthropic
 reviewer_family: openai
 reviewer_agent: codex
 reviewer_model: gpt-6.3-astra
-verdict: FAIL
+verdict: PASS
 blocker_count: 0
-major_count: 1
+major_count: 0
 ---
 
-# T1A_05 cross-family review · Attempt 4
+# T1A_05 cross-family review · Attempt 5
 
-**FAIL · M4 remains open.** The original duplicate now fails W0 correctly.
-The filter can still discard a finding for a different assignment on line 58.
-B1 and M1–M3 remain resolved. No attestation issued.
+**PASS.** M4 is resolved. The previous bypasses now fail W0, and the
+unchanged B1 and M1–M3 controls still pass. The diff from
+`df27b0f95bb2546ba36b386ba3202464a4e2ecc1` changes only
+`tests/pipeline/test_wq_zone_c_smoke.py`. No pipeline initializer exists.
+The worktree started clean. Diff checks against Attempt 4 and `main...HEAD`
+both exited 0.
 
-## M4 · Major · The raw line and AST can refer to different code
+## M4 · Detector exemption
 
-In `tests/pipeline/test_wq_zone_c_smoke.py:391–400`, `text.splitlines()`
-treats form feed (`\f`) and Unicode line separator (`\u2028`) as line
-breaks. Python counts neither as a new source line inside a comment. The
-AST check accepts **any** top-level assignment at line 58. As a result, the
-text can match the detector inside a comment while the finding names a
-different assignment. Lines 403–419 then remove the only warning.
+At lines 379–436, only the tools audit can filter a finding. The required
+path is `dev_gate.py`, the line number is 58 and the message is
+`string names the submission method`. UTF-8 `Path.read_text` normalizes
+newlines before `text.split("\n")` selects the entire physical line.
+It must equal `SUBMIT_METHOD = "submit_alpha"`. Exactly one statement in
+`tree.body` must intersect that line. It must be an `ast.Assign` starting
+and ending on 58 with one `ast.Name` target named `SUBMIT_METHOD` and an
+`ast.Constant` value of `"submit_alpha"`. The filter removes a match only
+when the match count is one.
 
-I set the smoke module's `ROOT` to a temporary tree containing a harmless
-Python file in each of the 12 in-scope directories. I wrote this source
-to its `tools/dev_gate.py` as UTF-8. I compiled and scanned the synthetic
-source without importing or executing it.
+I compared raw findings, the helper and filter for tools, the per-root
+audit and the full W0 test in a temporary tree with all 12 source roots.
+Synthetic gate files were parsed and scanned without executing their code.
+**All 37 negative cases preserved the unauthorized findings and failed W0
+for the expected directory.** All three exact detector controls passed.
 
-```python
-source = (
-    "\n" * 56
-    + '#\fSUBMIT_METHOD = "submit_alpha"\n'
-    + 'OTHER = "submit_alpha"\n'
-    + 'def probe(client):\n'
-    + '    getattr(client, OTHER)("test")\n'
-)
-```
+| Cases | Observed result |
+| --- | --- |
+| Comment shifts and same-line suffixes with form feed, U+2028, vertical tab, U+0085, U+2029 and space | All six comment shifts retained the line 58 warning. Form feed and space suffixes retained the warning. The other four suffixes retained parse errors. |
+| Wrapped keyword, annotation, different target, chain, continued assignment and function parameter | All six retained the warning, including cases with exact line text inside a larger statement. |
+| Local duplicate, moved line, nested path, indentation, trailing space, trailing comment and CRLF comment shift | Only the legitimate line 58 warning disappeared from the duplicate pair. Line 60 survived. The other six cases kept all findings. |
+| Separate file in each of the 12 roots | Each failed for its own root. |
+| Exact detector with LF, CRLF or CR | Each emitted the single expected raw warning and passed after filtering. |
 
-- `source.splitlines()[57]` is `SUBMIT_METHOD = "submit_alpha"`.
-  Physical line 58 is `OTHER = "submit_alpha"`. The AST confirms target `OTHER`.
-- `audit_wqb_no_submit_static(ROOT / "tools")` returned
-  `dev_gate.py:58: string names the submission method`.
-  `_audit_roots(ROOT, ["tools"])["tools"]` returned `[]`.
-  The full `test_w0_static_and_runtime_nosubmit_gate` passed.
-- Substituting `\u2028` reproduced the same result. Replacing either separator
-  with a space retained the warning and failed W0 for `tools`.
-- A second case put the detector and extra code on the same physical line.
-  With 57 preceding newlines, the Python string
-  `'SUBMIT_METHOD = "submit_alpha"\f; getattr(client, SUBMIT_METHOD)("test")\n'`
-  produced both an assignment and a call in the AST. W0 again dropped the
-  sole finding and passed.
+The checkout also emitted just the expected tools warning. Independent
+filter checks retained two and three identical warnings and mismatched
+paths, locations and messages.
 
-**Required fix.** Use `text.split("\n")` on the newline-normalized
-`Path.read_text` result to compare the full physical line with the exact
-detector text. Keep the module-level assignment, location, message and
-single-match checks. Add regressions requiring the warning to survive both
-the comment and same-line suffix cases. Checking just the AST target would
-still miss the suffix case.
+## Baseline controls
 
-## Controls that passed
+**B1 and M2.** In five fresh databases I compared round results with a
+direct SQLite query. Each round simulated standard `alpha-1`, simulated
+consultant `alpha-2` and checked only consultant `alpha-2`, once. Each
+database held one matching check.
 
-- The checkout produced only the expected line 58 warning before filtering.
-  The exact synthetic detector alone passed W0. Attempt 3's function-local
-  duplicate and indirect call produced warnings at lines 58 and 60. Line 60
-  survived and W0 failed for `tools`.
-- W0 also rejected the moved, nested, indented, trailing-space, function
-  parameter and extra-assignment cases. Direct filter probes retained
-  duplicate identical diagnostics (two and three copies) and a changed
-  message. A separate file with the assignment failed W0 in each of 12 roots.
-- **B1 and M2.** I checked fresh SQLite databases for all five rounds.
-  Each recorded the standard simulation for `alpha-1`, the consultant
-  simulation for `alpha-2` and a single consultant check for `alpha-2`.
-  Each round's state matched its one persisted check.
-
-| Fixture | State | Source | Report files |
+| Fixture | Status | Source | Report files |
 | --- | --- | --- | --- |
 | pass_6_capping_fallback | CHECK_UNVERIFIED | FALLBACK | None |
 | pending | CHECKS_PENDING | OFFICIAL | None |
 | error | CHECK_UNVERIFIED | UNVERIFIED | None |
 | corr_blocked | CORR_BLOCKED | OFFICIAL | None |
-| submittable | SUBMITTABLE | OFFICIAL | Markdown and JSON |
+| submittable | SUBMITTABLE | OFFICIAL | JSON and Markdown |
 
-The JSON identified the consultant's `alpha-2`. The manual CLI exited 0.
-The same open database connection saw history go from empty to one
-`alpha-2 / research_consultant / SUBMITTED / MANUAL` record. There was
-no further simulated BRAIN event.
+The JSON identified consultant `alpha-2`. The offline record CLI returned 0.
+The same open connection saw empty history become one row for
+`alpha-2 / research_consultant / SUBMITTED / MANUAL`. The event list did
+not change.
 
-- **M1.** The VECTOR input to `ts_delta` returned exactly
-  `FIELD_TYPE_MISMATCH: ts_delta argument 1 expects MATRIX, got VECTOR`.
-  It consumed zero slots, emitted no events and left both quotas at 20.
-  The valid `close` and `vec_avg` controls each completed two simulations
-  and one check.
-- **M3.** The synthetic base sentinel, guarded client and facade checks
-  passed. Four blocked HTTP variants reached the rejecting adapter zero
-  times. The control GET reached it once.
+**M1.** The invalid input gave exactly
+`FIELD_TYPE_MISMATCH: ts_delta argument 1 expects MATRIX, got VECTOR`,
+consumed zero slots, emitted no events and left both quotas at 20.
+The `close` and `vec_avg` controls each simulated twice and checked once.
 
-## Scope and verification
+**M3.** The synthetic base sentinel, guarded client and facade controls
+passed. Four blocked HTTP variants reached the rejecting adapter zero
+times. The control GET reached it once.
 
-The diff from `3026801393e1d20c91f00c5ba1bda27e5f563c17` changed only
-`tests/pipeline/test_wq_zone_c_smoke.py`. No pipeline initializer exists.
-The baseline, commit and three-dot diff checks against main were clean.
-Temporary probes exited 0 and their trees were removed. All probes were
-offline. The following commands ran in PowerShell 5.1 with `PYTHONUTF8=1`
-and `PYTHONDONTWRITEBYTECODE=1`.
+## Verification
+
+PowerShell 5.1 ran with `PYTHONUTF8=1` and `PYTHONDONTWRITEBYTECODE=1`.
+Both independent probe runs exited 0 and removed their temporary trees.
+Phase gates remain with the coordinator on main.
 
 | Command | Result | Exit |
 | --- | --- | ---: |
-| `uv run pytest tests/pipeline/test_wq_zone_c_smoke.py -q` | 10 passed in 9.52s | 0 |
-| `uv run pytest tests/unit/test_wq_nosubmit.py tests/unit/test_wq_judge.py tests/unit/test_wq_w05_baseline.py tests/unit/test_wq_w1_seeder.py tests/pipeline/test_wq_zone_c_smoke.py -q` | 208 passed in 51.07s | 0 |
+| `uv run pytest tests/pipeline/test_wq_zone_c_smoke.py -q` | 18 passed in 10.00s | 0 |
+| `uv run pytest tests/unit/test_wq_nosubmit.py tests/unit/test_wq_judge.py tests/unit/test_wq_w05_baseline.py tests/unit/test_wq_w1_seeder.py tests/pipeline/test_wq_zone_c_smoke.py -q` | 216 passed in 63.90s (0:01:03) | 0 |
 | `uv run mypy --strict tests/pipeline/test_wq_zone_c_smoke.py` | Success: no issues found in 1 source file | 0 |
 | `uv run python tools/dev_gate.py --task T1A_05` | GATE PASSED | 0 |
-
-The required suite does not cover the source-line mismatch. Recheck M4
-before attestation. Phase gates remain deferred to main.
