@@ -72,6 +72,48 @@ def _parse_optional_bool_flag(value: Any) -> tuple[bool, bool]:
     return False, True
 
 
+def _iter_payload_dicts(root: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect root and nested dicts safely without cycles."""
+    collected: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    stack: list[dict[str, Any]] = [root]
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        collected.append(current)
+        for val in current.values():
+            if isinstance(val, dict):
+                stack.append(val)
+    return collected
+
+
+def _dict_has_fallback_marker(payload: dict[str, Any]) -> bool:
+    """Return True if a single payload dict carries any fallback marker."""
+    source_raw = payload.get("source")
+    if isinstance(source_raw, str) and source_raw.strip().upper() == "FALLBACK":
+        return True
+
+    for flag_key in ("is_summary_fallback", "summary_fallback", "fallback"):
+        if flag_key in payload:
+            val_true, val_malformed = _parse_optional_bool_flag(payload[flag_key])
+            if val_true or val_malformed:
+                return True
+
+    for reason_key in ("fallback_reason", "summary_fallback_reason"):
+        if reason_key in payload:
+            reason_val = payload[reason_key]
+            if reason_val is None or reason_val is False:
+                continue
+            if isinstance(reason_val, str) and not reason_val.strip():
+                continue
+            return True
+
+    return False
+
+
 def _is_summary_fallback_response(
     check_response: dict[str, Any] | None, is_summary_fallback: Any
 ) -> bool:
@@ -82,25 +124,23 @@ def _is_summary_fallback_response(
     if not isinstance(check_response, dict):
         return False
 
-    source_raw = check_response.get("source")
-    if isinstance(source_raw, str) and source_raw.strip().upper() == "FALLBACK":
-        return True
+    return any(_dict_has_fallback_marker(ctx) for ctx in _iter_payload_dicts(check_response))
 
-    for flag_key in ("is_summary_fallback", "summary_fallback", "fallback"):
-        if flag_key in check_response:
-            val_true, val_malformed = _parse_optional_bool_flag(check_response[flag_key])
-            if val_true or val_malformed:
-                return True
 
-    for reason_key in ("fallback_reason", "summary_fallback_reason"):
-        if reason_key in check_response:
-            reason_val = check_response[reason_key]
-            if reason_val is None or reason_val is False:
-                continue
-            if isinstance(reason_val, str) and not reason_val.strip():
+def _has_non_official_source(check_response: dict[str, Any]) -> bool:
+    """Return True if any payload dict specifies an explicit non-OFFICIAL source."""
+    for ctx in _iter_payload_dicts(check_response):
+        if "source" not in ctx:
+            continue
+        source_raw = ctx["source"]
+        if source_raw is None:
+            continue
+        if isinstance(source_raw, str):
+            normalized = source_raw.strip().upper()
+            if not normalized or normalized == "OFFICIAL":
                 continue
             return True
-
+        return True
     return False
 
 
@@ -395,12 +435,14 @@ def evaluate_tier2_submission_checks(
         else []
     )
 
+    has_non_official_source = _has_non_official_source(check_response)
+
     source: Literal["OFFICIAL", "FALLBACK", "UNVERIFIED"]
     lifecycle_state: _SnapshotStatus
     if effective_is_summary_fallback:
         source = "FALLBACK"
         lifecycle_state = WQLifecycleState.CHECK_UNVERIFIED
-    elif not parsed_checks or has_unrecognized_or_error:
+    elif has_non_official_source or not parsed_checks or has_unrecognized_or_error:
         source = "UNVERIFIED"
         lifecycle_state = WQLifecycleState.CHECK_UNVERIFIED
     elif any(res == "PENDING" for res in parsed_checks.values()):

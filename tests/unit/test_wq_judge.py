@@ -735,3 +735,188 @@ def test_embedded_fallback_markers_fail_closed_without_kwarg() -> None:
     assert res_official_minimal.lifecycle_state is WQLifecycleState.SUBMITTABLE
     assert res_official_minimal.check_snapshot.source == "OFFICIAL"
     assert res_official_minimal.report_summary["is_summary_fallback"] is False
+
+
+def test_nested_is_checks_fallback_markers_fail_closed() -> None:
+    base_checks = [{"name": "LOW_SHARPE", "result": "PASS"}]
+    base_required = ["LOW_SHARPE"]
+
+    # Clean nested control without markers -> OFFICIAL / SUBMITTABLE.
+    res_clean_nested = evaluate_tier2_submission_checks(
+        "alpha_nested_clean",
+        "wq_rc_main",
+        "research_consultant",
+        {"is": {"checks": base_checks}, "required_checks": base_required},
+    )
+    assert res_clean_nested.lifecycle_state is WQLifecycleState.SUBMITTABLE
+    assert res_clean_nested.check_snapshot.source == "OFFICIAL"
+    assert res_clean_nested.report_summary["is_summary_fallback"] is False
+
+    # Clean nested control with explicit OFFICIAL -> OFFICIAL / SUBMITTABLE.
+    res_clean_nested_official = evaluate_tier2_submission_checks(
+        "alpha_nested_clean_official",
+        "wq_rc_main",
+        "research_consultant",
+        {
+            "is": {"source": "OFFICIAL", "is_summary_fallback": False, "checks": base_checks},
+            "required_checks": base_required,
+        },
+    )
+    assert res_clean_nested_official.lifecycle_state is WQLifecycleState.SUBMITTABLE
+    assert res_clean_nested_official.check_snapshot.source == "OFFICIAL"
+    assert res_clean_nested_official.report_summary["is_summary_fallback"] is False
+
+    nested_fallback_payloads: list[dict[str, object]] = [
+        {"is": {"source": "FALLBACK", "checks": base_checks}, "required_checks": base_required},
+        {"is": {"source": "fallback", "checks": base_checks}, "required_checks": base_required},
+        {
+            "is": {"is_summary_fallback": True, "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "is": {"summary_fallback": "true", "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {"is": {"fallback": 1, "checks": base_checks}, "required_checks": base_required},
+        {
+            "is": {"is_summary_fallback": "yes", "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "is": {"is_summary_fallback": ["capping"], "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "is": {"summary_fallback": {"reason": "capping"}, "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "is": {"fallback_reason": "PASS 6 capping", "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "is": {"summary_fallback_reason": "capping", "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "is": {"fallback_reason": ["capping"], "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "source": "OFFICIAL",
+            "is": {"source": "FALLBACK", "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "source": "FALLBACK",
+            "is": {"source": "OFFICIAL", "checks": base_checks},
+            "required_checks": base_required,
+        },
+    ]
+
+    for idx, payload in enumerate(nested_fallback_payloads):
+        res = evaluate_tier2_submission_checks(
+            f"alpha_nested_fb_{idx}",
+            "wq_rc_main",
+            "research_consultant",
+            payload,
+        )
+        assert res.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+        assert res.check_snapshot.status is WQLifecycleState.CHECK_UNVERIFIED
+        assert res.check_snapshot.source == "FALLBACK"
+        assert res.report_summary["is_summary_fallback"] is True
+
+
+def test_explicit_unverified_and_non_official_source_fail_closed() -> None:
+    base_checks = [{"name": "LOW_SHARPE", "result": "PASS"}]
+    base_required = ["LOW_SHARPE"]
+
+    unverified_payloads: list[dict[str, object]] = [
+        {"source": "UNVERIFIED", "checks": base_checks, "required_checks": base_required},
+        {"source": "unverified", "checks": base_checks, "required_checks": base_required},
+        {"source": "SCRAPED", "checks": base_checks, "required_checks": base_required},
+        {"source": 123, "checks": base_checks, "required_checks": base_required},
+        {"source": True, "checks": base_checks, "required_checks": base_required},
+        {"source": ["OFFICIAL"], "checks": base_checks, "required_checks": base_required},
+        {
+            "is": {"source": "UNVERIFIED", "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "is": {"source": "unverified", "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "is": {"source": "CACHED", "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "is": {"source": 42, "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "source": "OFFICIAL",
+            "is": {"source": "UNVERIFIED", "checks": base_checks},
+            "required_checks": base_required,
+        },
+    ]
+
+    for idx, payload in enumerate(unverified_payloads):
+        res = evaluate_tier2_submission_checks(
+            f"alpha_unverified_src_{idx}",
+            "wq_rc_main",
+            "research_consultant",
+            payload,
+        )
+        assert res.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+        assert res.check_snapshot.status is WQLifecycleState.CHECK_UNVERIFIED
+        assert res.check_snapshot.source == "UNVERIFIED"
+        assert res.report_summary["is_summary_fallback"] is False
+
+    # FALLBACK takes precedence over UNVERIFIED across outer and nested objects.
+    precedence_payloads: list[dict[str, object]] = [
+        {
+            "source": "UNVERIFIED",
+            "is_summary_fallback": True,
+            "checks": base_checks,
+            "required_checks": base_required,
+        },
+        {
+            "source": "UNVERIFIED",
+            "is": {"source": "FALLBACK", "checks": base_checks},
+            "required_checks": base_required,
+        },
+        {
+            "source": "FALLBACK",
+            "is": {"source": "UNVERIFIED", "checks": base_checks},
+            "required_checks": base_required,
+        },
+    ]
+    for idx, payload in enumerate(precedence_payloads):
+        res_fb = evaluate_tier2_submission_checks(
+            f"alpha_fb_over_unverified_{idx}",
+            "wq_rc_main",
+            "research_consultant",
+            payload,
+        )
+        assert res_fb.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+        assert res_fb.check_snapshot.source == "FALLBACK"
+        assert res_fb.report_summary["is_summary_fallback"] is True
+
+    # Clean OFFICIAL (case-insensitive) and omitted/None source controls remain SUBMITTABLE.
+    official_controls: list[dict[str, object]] = [
+        {"source": "official", "checks": base_checks, "required_checks": base_required},
+        {"source": None, "checks": base_checks, "required_checks": base_required},
+        {"checks": base_checks, "required_checks": base_required},
+        {"is": {"source": "official", "checks": base_checks}, "required_checks": base_required},
+    ]
+    for idx, ctrl_payload in enumerate(official_controls):
+        res_ok = evaluate_tier2_submission_checks(
+            f"alpha_official_ctrl_{idx}",
+            "wq_rc_main",
+            "research_consultant",
+            ctrl_payload,
+        )
+        assert res_ok.lifecycle_state is WQLifecycleState.SUBMITTABLE
+        assert res_ok.check_snapshot.source == "OFFICIAL"
+        assert res_ok.report_summary["is_summary_fallback"] is False
