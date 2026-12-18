@@ -73,19 +73,27 @@ def _parse_optional_bool_flag(value: Any) -> tuple[bool, bool]:
 
 
 def _iter_payload_dicts(root: dict[str, Any]) -> list[dict[str, Any]]:
-    """Collect root and nested dicts safely without cycles."""
+    """Collect root and every nested dict reached through dict values, list or tuple items.
+
+    Iterative (no recursion limit) with visited-container tracking so cyclic and shared
+    references terminate; individual check dicts inside ``checks``/``is.checks`` are included.
+    """
     collected: list[dict[str, Any]] = []
     seen: set[int] = set()
-    stack: list[dict[str, Any]] = [root]
+    stack: list[Any] = [root]
     while stack:
         current = stack.pop()
         obj_id = id(current)
         if obj_id in seen:
             continue
         seen.add(obj_id)
-        collected.append(current)
-        for val in current.values():
-            if isinstance(val, dict):
+        if isinstance(current, dict):
+            collected.append(current)
+            children: Any = current.values()
+        else:
+            children = current
+        for val in children:
+            if isinstance(val, (dict, list, tuple)) and id(val) not in seen:
                 stack.append(val)
     return collected
 
@@ -136,8 +144,8 @@ def _has_non_official_source(check_response: dict[str, Any]) -> bool:
         if source_raw is None:
             continue
         if isinstance(source_raw, str):
-            normalized = source_raw.strip().upper()
-            if not normalized or normalized == "OFFICIAL":
+            # Only an explicit OFFICIAL qualifies; blank/whitespace/unknown strings do not.
+            if source_raw.strip().upper() == "OFFICIAL":
                 continue
             return True
         return True
