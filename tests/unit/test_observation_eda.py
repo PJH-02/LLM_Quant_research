@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -601,3 +602,186 @@ def test_registered_mandate_yaml_windows_accept_campaign_requests(
     assert runner.validate_request(
         request(), mandate=canonical_mandate(windows), current_question_attempts=0
     ) == (True, "")
+
+
+DISCOVERY_ENTRY: dict[str, Any] = CANONICAL_WINDOWS[0]
+IS_END_UTC = "2024-12-31T23:59:59.999Z"
+
+MALFORMED_ENTRIES: dict[str, dict[str, Any]] = {
+    "malformed_timestamp": {"window": "is", "start_utc": "malformed", "end_utc": IS_END_UTC},
+    "missing_endpoint": {"window": "is", "start_utc": "2022-01-01T00:00:00Z"},
+    "conflicting_alias": {
+        "window": "is",
+        "start": "2022-02-01",
+        "start_utc": "2022-01-01T00:00:00Z",
+        "end_utc": IS_END_UTC,
+    },
+    "null_alias": {
+        "window": "is",
+        "start": None,
+        "start_utc": "2022-01-01T00:00:00Z",
+        "end_utc": IS_END_UTC,
+    },
+    "inverted_interval": {
+        "window": "is",
+        "start_utc": IS_END_UTC,
+        "end_utc": "2022-01-01T00:00:00Z",
+    },
+    "unknown_label": {
+        "window": "oos",
+        "start_utc": "2025-01-01T00:00:00Z",
+        "end_utc": "2025-12-31T23:59:59.999Z",
+    },
+    "non_string_label": {
+        "window": 7,
+        "start_utc": "2022-01-01T00:00:00Z",
+        "end_utc": IS_END_UTC,
+    },
+    "unknown_zone_label": {
+        "zone_label": "LIVE",
+        "start_utc": "2022-01-01T00:00:00Z",
+        "end_utc": IS_END_UTC,
+    },
+    "non_string_zone_label": {
+        "zone_label": None,
+        "start_utc": "2022-01-01T00:00:00Z",
+        "end_utc": IS_END_UTC,
+    },
+}
+
+
+def assert_audited_rejection_everywhere(
+    runner: BoundedEDARunner,
+    req: EDARequest,
+    mandate: ResearchMandate,
+    ledger: AppendOnlyLedger,
+    budget_db: Path,
+) -> None:
+    valid, reason = runner.validate_request(req, mandate=mandate, current_question_attempts=0)
+    assert not valid and reason
+    assert_rejection(ledger)
+    with pytest.raises(PolicyViolationError):
+        runner.execute_request(req, mandate=mandate, current_question_attempts=0)
+    assert_rejection(ledger)
+    for table in ("eda_requests", "eda_queries"):
+        assert all(row["status"] == "REJECTED" for row in ledger.query_events(table=table))
+    queries = ledger.query_events(table="eda_queries")
+    assert queries and all(row["evaluated_cells"] == 0 for row in queries)
+    exposures = ledger.query_events(table="exposures")
+    assert exposures
+    for row in exposures:
+        assert json.loads(row["evidence_scope_json"])["data_accessed"] is False
+    assert ledger.query_events(table="budget_reservations") == []
+    with sqlite3.connect(budget_db) as connection:
+        count = connection.execute("SELECT COUNT(*) FROM budget_reservations").fetchone()[0]
+    assert count == 0
+
+
+@pytest.mark.parametrize("bad_first", [True, False], ids=["bad_first", "bad_trailing"])
+@pytest.mark.parametrize("kind", sorted(MALFORMED_ENTRIES))
+def test_every_mandate_entry_is_validated_regardless_of_order(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+    tmp_path: Path,
+    kind: str,
+    bad_first: bool,
+) -> None:
+    bad = MALFORMED_ENTRIES[kind]
+    windows = [bad, DISCOVERY_ENTRY] if bad_first else [DISCOVERY_ENTRY, bad]
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    assert_audited_rejection_everywhere(
+        runner,
+        request().model_copy(update={"question_id": f"{kind}-{bad_first}"}),
+        canonical_mandate(windows),
+        ledger,
+        tmp_path / "budget.sqlite",
+    )
+
+
+NULL_ALIAS_REQUESTS: list[dict[str, Any]] = [
+    {"start": START, "start_utc": None, "end": END},
+    {"start": None, "start_utc": "2021-01-01T00:00:00Z", "end": END},
+    {"start": START, "end": END, "end_utc": None},
+    {"start": START, "end": None, "end_utc": "2021-01-02T23:59:59.999Z"},
+]
+
+
+@pytest.mark.parametrize("window", NULL_ALIAS_REQUESTS)
+def test_explicit_null_request_alias_is_rejected(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+    tmp_path: Path,
+    window: dict[str, Any],
+) -> None:
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    assert_audited_rejection_everywhere(
+        runner,
+        windowed({**window, "zone_label": "DISCOVERY"}),
+        canonical_mandate(),
+        ledger,
+        tmp_path / "budget.sqlite",
+    )
+
+
+NULL_ALIAS_MANDATES: list[dict[str, Any]] = [
+    {
+        "window": "discovery",
+        "start": "2020-01-01",
+        "start_utc": None,
+        "end_utc": "2021-12-31T23:59:59.999Z",
+    },
+    {
+        "window": "discovery",
+        "start": None,
+        "start_utc": "2020-01-01T00:00:00Z",
+        "end_utc": "2021-12-31T23:59:59.999Z",
+    },
+    {
+        "window": "discovery",
+        "start_utc": "2020-01-01T00:00:00Z",
+        "end": "2021-12-31",
+        "end_utc": None,
+    },
+    {
+        "window": "discovery",
+        "start_utc": "2020-01-01T00:00:00Z",
+        "end": None,
+        "end_utc": "2021-12-31T23:59:59.999Z",
+    },
+]
+
+
+@pytest.mark.parametrize("mandate_window", NULL_ALIAS_MANDATES)
+def test_explicit_null_mandate_alias_is_rejected(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+    tmp_path: Path,
+    mandate_window: dict[str, Any],
+) -> None:
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    assert_audited_rejection_everywhere(
+        runner,
+        request(),
+        canonical_mandate([mandate_window]),
+        ledger,
+        tmp_path / "budget.sqlite",
+    )
+
+
+def test_all_valid_entries_still_grant_access_in_either_order(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+) -> None:
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    for windows in (CANONICAL_WINDOWS, list(reversed(CANONICAL_WINDOWS))):
+        assert runner.validate_request(
+            request(), mandate=canonical_mandate(windows), current_question_attempts=0
+        ) == (True, "")
+    result = runner.execute_request(
+        request(), mandate=canonical_mandate(), current_question_attempts=0
+    )
+    assert result["sample_count"] > 0
