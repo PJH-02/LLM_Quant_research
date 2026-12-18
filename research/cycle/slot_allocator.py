@@ -25,7 +25,13 @@ _FALLBACK = {
     "OPEN_DISCOVERY": "R01",
     "R02_R03": "R03",
 }
-_LESSON_TYPES = {"DEV_POSITIVE_PATTERN", "BOUNDARY_CONDITION", "COMPETING_EVIDENCE", "CLOSED_SCOPE"}
+_LESSON_TYPES = {
+    "DEV_POSITIVE_PATTERN",
+    "BOUNDARY_CONDITION",
+    "COMPETING_EVIDENCE",
+    "CLOSED_SCOPE",
+    "ECONOMIC_REJECT",
+}
 
 
 class SlotAllocatorProtocol(Protocol):
@@ -88,12 +94,25 @@ class FixedSlotAllocator:
             if not pool:
                 pool = pools["R02_R03" if effective == "R03" else effective]
             for _ in range(count):
+                limit = min(len(pool), 1 if route == "RANDOM" else 3)
+                required: list[dict[str, Any]] = []
+                if effective == "R06" and len(pool) > limit:
+                    positive = [
+                        lesson for lesson in pool if lesson["type"] == "DEV_POSITIVE_PATTERN"
+                    ]
+                    rejected = [lesson for lesson in pool if lesson["type"] == "ECONOMIC_REJECT"]
+                    if positive and rejected:
+                        required = [rng.choice(positive), rng.choice(rejected)]
+                remaining = [entry for entry in pool if entry not in required] if required else pool
+                context = required + rng.sample(
+                    remaining, min(len(remaining), limit - len(required))
+                )
                 slots.append(
                     {
                         "slot_idx": len(slots) + 1,
                         "route": route,
                         "effective_route": effective,
-                        "context": rng.sample(pool, min(len(pool), 1 if route == "RANDOM" else 3)),
+                        "context": context,
                     }
                 )
         return slots
