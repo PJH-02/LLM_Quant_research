@@ -1,6 +1,6 @@
 ---
 task_id: T1A_05
-commit_sha: 95728d583264b3870d4beabe7ce1bcecc08a74a9
+commit_sha: e3883579f0442aa19b66298f0f1e2afd8e68086c
 implementer_family: anthropic
 reviewer_family: openai
 reviewer_agent: codex
@@ -10,118 +10,109 @@ blocker_count: 0
 major_count: 1
 ---
 
-# T1A_05 cross-family review · Attempt 3
+# T1A_05 cross-family review · Attempt 4
 
-**FAIL.** M4 remains open. The W0 test silently drops a second static finding in
-`tools/dev_gate.py` when a function repeats the detector assignment. B1 and
-M1–M3 are resolved. No attestation issued.
+**FAIL · M4 remains open.** The original duplicate now fails W0 correctly.
+The filter can still discard a finding for a different assignment on line 58.
+B1 and M1–M3 remain resolved. No attestation issued.
 
-## M4 · Major · The detector exemption can suppress additional findings
+## M4 · Major · The raw line and AST can refer to different code
 
-At `tests/pipeline/test_wq_zone_c_smoke.py:378–385,431–435`,
-`_is_gate_detector_constant` checks the filename, message and stripped source
-text at **each finding's own line**. There is no constraint on the line number,
-indentation, scope or number of exemptions. The list comprehension removes
-every matching finding.
+In `tests/pipeline/test_wq_zone_c_smoke.py:391–400`, `text.splitlines()`
+treats form feed (`\f`) and Unicode line separator (`\u2028`) as line
+breaks. Python counts neither as a new source line inside a comment. The
+AST check accepts **any** top-level assignment at line 58. As a result, the
+text can match the detector inside a comment while the finding names a
+different assignment. Lines 403–419 then remove the only warning.
 
-I reproduced this in a temporary tree with a Python file under each of the
-12 in-scope roots. I set the smoke module's `ROOT` to that tree and placed
-the following text at lines 58–61 of its synthetic `tools/dev_gate.py`.
-The file was scanned as source only and never imported or executed.
+I set the smoke module's `ROOT` to a temporary tree containing a harmless
+Python file in each of the 12 in-scope directories. I wrote this source
+to its `tools/dev_gate.py` as UTF-8. I compiled and scanned the synthetic
+source without importing or executing it.
 
 ```python
-SUBMIT_METHOD = "submit_alpha"
-def probe(client):
-    SUBMIT_METHOD = "submit_alpha"
-    getattr(client, SUBMIT_METHOD)("test")
+source = (
+    "\n" * 56
+    + '#\fSUBMIT_METHOD = "submit_alpha"\n'
+    + 'OTHER = "submit_alpha"\n'
+    + 'def probe(client):\n'
+    + '    getattr(client, OTHER)("test")\n'
+)
 ```
 
-`audit_wqb_no_submit_static(ROOT / "tools")` returned both findings.
+- `source.splitlines()[57]` is `SUBMIT_METHOD = "submit_alpha"`.
+  Physical line 58 is `OTHER = "submit_alpha"`. The AST confirms target `OTHER`.
+- `audit_wqb_no_submit_static(ROOT / "tools")` returned
+  `dev_gate.py:58: string names the submission method`.
+  `_audit_roots(ROOT, ["tools"])["tools"]` returned `[]`.
+  The full `test_w0_static_and_runtime_nosubmit_gate` passed.
+- Substituting `\u2028` reproduced the same result. Replacing either separator
+  with a space retained the warning and failed W0 for `tools`.
+- A second case put the detector and extra code on the same physical line.
+  With 57 preceding newlines, the Python string
+  `'SUBMIT_METHOD = "submit_alpha"\f; getattr(client, SUBMIT_METHOD)("test")\n'`
+  produced both an assignment and a call in the AST. W0 again dropped the
+  sole finding and passed.
 
-```text
-dev_gate.py:58: string names the submission method
-dev_gate.py:60: string names the submission method
-```
+**Required fix.** Use `text.split("\n")` on the newline-normalized
+`Path.read_text` result to compare the full physical line with the exact
+detector text. Keep the module-level assignment, location, message and
+single-match checks. Add regressions requiring the warning to survive both
+the comment and same-line suffix cases. Checking just the AST target would
+still miss the suffix case.
 
-The full `test_w0_static_and_runtime_nosubmit_gate` **passed**. The filter
-removed both findings, leaving the indirect call unflagged. Changing the
-second variable name to `OTHER` retained its finding. A direct method call
-also failed the test in each of the 12 synthetic roots. This is a regression
-in what the smoke test can detect. I found no such extra call in the reviewed
-tree and made no live request.
+## Controls that passed
 
-**Required fix.** Exempt at most the single finding for the exact top-level
-detector assignment at `tools/dev_gate.py:58`. Check the exact relative path,
-line, diagnostic and unindented source, then retain every other finding.
-Add a temporary-source regression with the original constant and a second
-identical assignment inside a function. Require the second diagnostic to
-survive and fail the gate.
+- The checkout produced only the expected line 58 warning before filtering.
+  The exact synthetic detector alone passed W0. Attempt 3's function-local
+  duplicate and indirect call produced warnings at lines 58 and 60. Line 60
+  survived and W0 failed for `tools`.
+- W0 also rejected the moved, nested, indented, trailing-space, function
+  parameter and extra-assignment cases. Direct filter probes retained
+  duplicate identical diagnostics (two and three copies) and a changed
+  message. A separate file with the assignment failed W0 in each of 12 roots.
+- **B1 and M2.** I checked fresh SQLite databases for all five rounds.
+  Each recorded the standard simulation for `alpha-1`, the consultant
+  simulation for `alpha-2` and a single consultant check for `alpha-2`.
+  Each round's state matched its one persisted check.
 
-Root coverage itself is fixed. On this checkout the audit ran on `adapters`,
-`collaboration`, `core`, `evaluation`, `knowledge`, `registry`, `research`,
-`silos`, `skills` and `tools`. Only the line 58 detector finding appeared.
-`policies` and `scripts` had no Python files to discover. Both were detected
-and audited when populated in the temporary tree.
+| Fixture | State | Source | Report files |
+| --- | --- | --- | --- |
+| pass_6_capping_fallback | CHECK_UNVERIFIED | FALLBACK | None |
+| pending | CHECKS_PENDING | OFFICIAL | None |
+| error | CHECK_UNVERIFIED | UNVERIFIED | None |
+| corr_blocked | CORR_BLOCKED | OFFICIAL | None |
+| submittable | SUBMITTABLE | OFFICIAL | Markdown and JSON |
 
-## B1 · Resolved · Independent offline rounds
+The JSON identified the consultant's `alpha-2`. The manual CLI exited 0.
+The same open database connection saw history go from empty to one
+`alpha-2 / research_consultant / SUBMITTED / MANUAL` record. There was
+no further simulated BRAIN event.
 
-I created a fresh temporary Zone C database per fixture, supplied a W1-style
-seed via `W05BaselineEngine.run_round(..., extra_seeds=[seed])` and read
-`wq_checks` directly with SQLite. Each round returned exactly one state and
-one matching check. The negative report directories contained no files.
-The positive round produced one Markdown report and its JSON companion.
-
-| Fixture | Round state and persisted status | Persisted source | Reports |
-| --- | --- | --- | ---: |
-| pass_6_capping_fallback | CHECK_UNVERIFIED | FALLBACK | 0 |
-| pending | CHECKS_PENDING | OFFICIAL | 0 |
-| error | CHECK_UNVERIFIED | UNVERIFIED | 0 |
-| corr_blocked | CORR_BLOCKED | OFFICIAL | 0 |
-| submittable | SUBMITTABLE | OFFICIAL | 1 |
-
-Lines 673–709 now exercise the runner through the engine. The embedded fallback
-flag travels in the response. No direct judge call or keyword override remains.
-
-## M1–M3 · Resolved
-
-- **M1** (lines 587–656). The offline typed catalog registers
-  `anl_eps_vector`. The real runner returned exactly
+- **M1.** The VECTOR input to `ts_delta` returned exactly
   `FIELD_TYPE_MISMATCH: ts_delta argument 1 expects MATRIX, got VECTOR`.
-  The invalid batch consumed zero slots and generated no events. Both account
-  quotas stayed at 20. I also ran both valid controls through the runner.
-  `rank(ts_delta(close, 5))` and `rank(vec_avg(anl_eps_vector))` each passed
-  lint and completed two simulations and one check.
-- **M2** (lines 220–255, 544–584). Every independent round recorded the standard
-  simulation for `alpha-1`, the consultant simulation for `alpha-2`, then one
-  consultant check for `alpha-2`. The positive JSON and check row matched.
-  The manual CLI exited 0. The same open SQLite connection saw history go
-  from empty to one `alpha-2 / research_consultant / SUBMITTED / MANUAL` row.
-  No extra BRAIN event occurred. The suite also checks UPDATE and DELETE
-  denial and both Zone A access denials.
-- **M3** (lines 388–423). The synthetic base raised the sentinel
-  `SYNTHETIC_BASE_SUBMIT_REACHED`. The guarded client and facade raised
-  `SubmitForbiddenError`. All four blocked HTTP variants on a reserved
-  `.invalid` host raised that exception with zero transport calls. A control
-  GET reached the rejecting adapter exactly once.
+  It consumed zero slots, emitted no events and left both quotas at 20.
+  The valid `close` and `vec_avg` controls each completed two simulations
+  and one check.
+- **M3.** The synthetic base sentinel, guarded client and facade checks
+  passed. Four blocked HTTP variants reached the rejecting adapter zero
+  times. The control GET reached it once.
 
 ## Scope and verification
 
-Reviewed the Claude Sonnet 5.5 revision on top of `6e85157`. The two-commit
-comparison changed only the JSON and smoke module. The three-dot diff from
-`main` also included the YAML and prior review. Both diff checks were clean.
-No pipeline initializer exists. The W1 path uses the real `ModelGateway`,
-deterministic CLI runner, atom isolation check and unpatched baseline
-candidate generation. The temporary probes exited 0 and were removed.
+The diff from `3026801393e1d20c91f00c5ba1bda27e5f563c17` changed only
+`tests/pipeline/test_wq_zone_c_smoke.py`. No pipeline initializer exists.
+The baseline, commit and three-dot diff checks against main were clean.
+Temporary probes exited 0 and their trees were removed. All probes were
+offline. The following commands ran in PowerShell 5.1 with `PYTHONUTF8=1`
+and `PYTHONDONTWRITEBYTECODE=1`.
 
-PowerShell 5.1 with `PYTHONUTF8=1` and `PYTHONDONTWRITEBYTECODE=1` returned
-the following results on the reviewed commit.
-
-| Command | Output | Exit |
+| Command | Result | Exit |
 | --- | --- | ---: |
-| `uv run pytest tests/pipeline/test_wq_zone_c_smoke.py -q` | 9 passed in 3.18s | 0 |
-| `uv run pytest tests/unit/test_wq_nosubmit.py tests/unit/test_wq_judge.py tests/unit/test_wq_w05_baseline.py tests/unit/test_wq_w1_seeder.py tests/pipeline/test_wq_zone_c_smoke.py -q` | 207 passed in 19.43s | 0 |
+| `uv run pytest tests/pipeline/test_wq_zone_c_smoke.py -q` | 10 passed in 9.52s | 0 |
+| `uv run pytest tests/unit/test_wq_nosubmit.py tests/unit/test_wq_judge.py tests/unit/test_wq_w05_baseline.py tests/unit/test_wq_w1_seeder.py tests/pipeline/test_wq_zone_c_smoke.py -q` | 208 passed in 51.07s | 0 |
 | `uv run mypy --strict tests/pipeline/test_wq_zone_c_smoke.py` | Success: no issues found in 1 source file | 0 |
 | `uv run python tools/dev_gate.py --task T1A_05` | GATE PASSED | 0 |
 
-The required commands do not exercise the duplicate-exemption case. Recheck
-M4 before issuing an attestation. Phase gates remain deferred to main.
+The required suite does not cover the source-line mismatch. Recheck M4
+before attestation. Phase gates remain deferred to main.
