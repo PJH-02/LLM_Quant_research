@@ -1,74 +1,206 @@
-# Quant Research OS — V4.3.1 Final Freeze + Errata 1 (V4.3.1-E1) 패키지
+# LLM Quant Research OS (V4.3.1-E1)
 
-상태: 구현 착수용 정본(설계). 구현·수익성은 검증하지 않았다. 실제 레포·데이터·운영 환경을 보지 않았으므로 구현 가능성도 검증되지 않았다. 판정과 조건은 `V4.3.1_Freeze_Report.md` §6.
-E1은 V4.3.1의 정오표(국소 수정)이며 V4.4가 아니다. 그래서 파일명은 `_v4_3_1`을 유지한다. 정오표 이전 정본은 `history/v4_3_1/`에 있다.
+AI 모델이 직접 시장을 관측하고, 가설을 세우고, 코드를 구현하고 검증해서 **거래할 만한 전략 후보**나 **WorldQuant BRAIN에 제출할 수 있는 알파**를 찾아 보고하는 로컬 연구 시스템입니다. 이 저장소에는 다음 세 가지가 함께 있습니다.
 
-## 읽는 순서
-1. `00_project_context_and_handoff_v4_3_1.md` — 개요·범위·우선순위, §7 문서 계층(D04)
-2. `00A_decision_log_v4_3_1.md` — §8 **사용자 확정 결정 UD-01~UD-04**, 확정 전제(P1~P12), 설계 원칙(P13~P20), 기각 대안(R-01~R-30), 구현 기본값(D-xx)
-3. `09_research_cycle_and_learning_loop_v4_3_1.md` — 실행 루프 정본(EVRL-Lite 범위 포함)
-4. `11_prompt_and_research_harness_v4_3_1.md` — Role·Prompt·Context·Harness 정본
-5. `01`~`08` — 헌장, 사일로, 방어 엔진(Own lifecycle 03 §6.2, WQ 03 §7), 지식·평가 거버넌스, 아키텍처·구현 순서(05 §7), 공격·WQ 엔진, 협업·데이터, 인계 자료
-6. `A_appendix_archive_v4_1_reference_v4_3_1.md` — V4.1 원문 발췌(REFERENCE ONLY)
-7. `10_changelog_v4_3_1.md` — Part III: V4.3.1 → E1 변경 목록과 대체된 원문
+1. **설계 정본**: V4.3.1-E1 명세(`00`~`09`, `11`)
+2. **개발 계획**: 여러 AI 코딩 에이전트가 사람에게 묻지 않고 자율로 개발하도록 쪼갠 계획(`plans/`)
+3. **구현 코드**: 위 계획에 따라 Orca로 오케스트레이션해서 만드는 Python 코드베이스(`core/`, `research/`, `evaluation/` 등)
 
-## 그 밖의 파일
-- `V4.3.1_Canonical_Research_OS.md` — 위 정본을 읽는 순서대로 결합한 통합본(내용 동일)
-- `V4.3.1_Freeze_Report.md` — E1판: 항목별 명세(문제/수정/위치/시점/유예/검수), F/H/V 보존 상태, 최종 검수 1~15, 잔여 위험, 판정
-- `archive_v4_1/` — V4.1 원본 8개(바이트 그대로)
-- `history/v4_3/`, `history/v4_3_1/` — 이전 정본(바이트 그대로), `history/diff_v4_3_1_to_v4_3_1_E1.patch` — 정본 00~09·11·A의 정오표 diff
-
-## 우선순위
-사용자 결정 UD-01~UD-04 및 P1~P12 > V4.3.1-E1 본문 > Appendix A §A.2 판정 > archive 원문·V4.2·V4.3·V4.3.1 이전 본문. `crypto_research` 레포의 동결·승인 규칙은 그 레포가 정본이다.
-
-## 문서 계층 (00 §7)
-| 계층 | 파일 | Researcher 자동 검색 |
-|---|---|---|
-| Full Design Archive | Appendix A, `archive_v4_1/`, `history/`, changelog, Freeze Report | 제외 |
-| Active Specification | 정본 00~09, 11 | 기본 제외. 구현자 참조, policy digest로 컴파일 |
-| Runtime Policy | 구현 시 `policies/*.yaml` | Controller만 |
-| Role/Task Prompt | 구현 시 `skills/` | Prompt Compiler가 주입 |
+> 이 저장소의 어떤 결과도 수익을 보장하지 않습니다. 실거래 주문, 자동 배포, BRAIN 자동 제출은 **의도적으로 구현하지 않습니다**.
 
 ---
 
-## 인계 체크리스트
+## 1. 목적
 
-### A. 코딩 전에 사용자가 정해 주어야 할 것
-- [ ] 연구자별 월 AI·compute 예산과 경고·제한 비율(초기값 80%/95%, 01 §2)
-- [ ] 사용할 모델 provider와 실행 형태(API / 구독 CLI)와 약관 확인. 모델 ID는 문서에 고정하지 않았다
-- [ ] Own 첫 캠페인 mandate(시장·기간·cohort 사전등록 내용)와 Dev/IS/OOS 구간 정의
-- [ ] Zone A/B/C를 분리할 OS 사용자 계정
-- [ ] WQ 계정 목록과 각 계정의 공식 검사 확인 방법
-- [ ] (협업 시) 참여자 사용권·ACL·공유 범위 합의
-
-### B. 첫 구현 순서 (05 §7)
-| 순서 | 항목 | 완료 조건 |
-|---|---|---|
-| 1 | 공통 Day-1: 연구자 로컬 예산 예약 원장(예약·해제·정산), Zone 권한, append-only ledger, prospective 수집 시작, `policies/doc_manifest.yaml` | 권한 거부 테스트 통과, 예약 초과 시 job 미실행 |
-| 2 | **WQ W0**: GenomicWQB checkout·버전 고정, 기능 확인, **자동 제출 비활성화 또는 호출 경로 제거**, 계정별 검사 기록 방식·quota·동시성 확인 | 연구 OS의 어떤 경로에서도 submit 호출 불가 확인 |
-| 3 | **WQ W0.5**: 기존 baseline 가동, SUBMITTABLE 보고, 비용·시행·검사 기록, 사용자 수동 제출 후 SUBMITTED 수동 기록 | 2번 확인 전에는 시작하지 않음. W1을 기다리지 않음 |
-| 4 | **Own O0**: crypto_research checkout·테스트 baseline(read-only), 데이터 PIT inventory, 실행 방식별 비용 Factsheet | 원본 변경 0 |
-| 5 | **Own EVRL-Lite**: 4 Role 최소 prompt + 핵심 skill, 제한된 EDA, 기존 backtest 호출, 최소 ledger(09 §5), 고정 슬롯 | Own Cycle 2회 완주(알파 성공은 조건 아님) |
-| 6 | **O2 보호 평가 최소형**: Trusted Simulation Runner·Judge·Release Filter, cohort 사전등록·release 기록 | 첫 OOS 평가 전 완료. Dev 연구는 기다리지 않음 |
-| 7 | WQ W1 / Full EVRL / 협업 | 실제 연구 기록이 생긴 뒤 |
-
-### C. 구현 중 반드시 지킬 제약
-- [ ] **WQ**: LLM·Scheduler·GA·Adapter·기타 worker에 실제 제출 권한을 주지 않는다. 시스템이 적격성 확인을 위해 제출하지 않는다. PENDING·ERROR·통신 오류·불완전 scrape는 SUBMITTABLE이 아니다(03 §7).
-- [ ] **Own**: 종착점은 `LIVE_PILOT_READY` → Candidate Report → 다음 연구. Export·LIVE_PILOT 추적·kill switch·netting을 만들지 않는다(03 §6.3).
-- [ ] 기준 미달·불확실 후보는 `REJECT`. 보존 Pool·재활성화 큐를 만들지 않는다. 최소 기록과 Lesson은 남긴다(03 §6.1, 09 §5).
-- [ ] 경제적 기각(`INCONCLUSIVE + REJECT`)과 통계적 반증(`REFUTED_IN_SCOPE`)을 섞지 않는다.
-- [ ] 노출된 역사 구간의 통과는 `HISTORICAL_PASS`이며 `INDEPENDENT_OOS`로 기록하지 않는다. 새 cohort_id ≠ 새 독립 증거.
-- [ ] 평가·Evidence Budget·trial accounting은 연구자 로컬. 중앙 서버·전역 lock을 만들지 않는다. 노출 상속과 로컬 Zone B 격리는 유지한다.
-- [ ] 데이터 누출·비용 누락·회계 오류·시행 수 누락을 허용하는 쪽으로 기준을 낮추지 않는다(EVRL-Lite도 동일).
-- [ ] 연구 OS에 주문 key를 두지 않는다. 계정 비밀·토큰을 전송하지 않는다.
-- [ ] Archive·changelog·history를 Researcher 검색 인덱스에 넣지 않는다.
-- [ ] 측정하지 않은 성과·데이터 경로·예산·모델 ID를 지어내지 않는다.
-
-### D. 검수 위치
-| 영역 | 위치 |
+| 구분 | 내용 |
 |---|---|
-| Research Cycle·Triage·슬롯·Lesson | 09 §6 |
-| Prompt·Harness·attack capability fixture | 11 §13 |
-| Zone·노출·검색 범위 | 04 §5 |
-| 전체 acceptance | 05 §7 이후 검수 문단 |
-| E1 항목별 최소 검수 | Freeze Report §1 |
+| 문제 | 아이디어는 사람이 내고 AI에게는 검증만 맡기던 방식에서, **AI가 스스로 관측하고 연구하는** 방식으로 넘어가려고 합니다. 그 과정에서 그럴듯한 설명만 있는 AI Slop, 데이터 스누핑, 적응적 평가 과적합, 이미 사라진 알파는 걸러내야 합니다. |
+| 1순위 목표 | 비용을 차감한 뒤에도 수익이 나는 Own 전략 후보(`LIVE_PILOT_READY`)나, BRAIN 공식 검사를 통과한 알파(`SUBMITTABLE`)를 확보합니다. 여기서 실현한 수익은 AI·데이터·컴퓨트에 다시 투자합니다. |
+| 연구 사일로 | **Own Investment**(Crypto가 1차, Korea는 PIT 실사를 통과한 뒤 활성화)와 **Commercial**(WQ BRAIN) |
+| 범위 밖 | OMS, 실주문, 실시간 리스크, 포트폴리오 최적화, LIVE_PILOT 추적, 중앙 평가 서버. 실운용 시스템은 따로 있습니다. |
+
+### 확정된 사용자 결정 (재논쟁하지 않음)
+- **UD-01**: 기준에 못 미치거나 불확실한 전략은 `REJECT`합니다. 보존 풀이나 재활성화 큐는 만들지 않습니다. 경제적 기각(`INCONCLUSIVE + REJECT`)과 통계적 반증(`REFUTED_IN_SCOPE`)은 따로 기록합니다.
+- **UD-02**: 평가는 연구자별 로컬에서 합니다. 중앙 Evaluation Authority나 전역 lock은 두지 않습니다.
+- **UD-03**: Own 경로는 `LIVE_PILOT_READY → REPORTED → NEXT_RESEARCH`에서 끝납니다.
+- **UD-04**: WQ 경로는 `SUBMITTABLE → REPORTED`에서 끝납니다. **실제 제출은 사용자가 BRAIN에서 직접 합니다.** 시스템의 어떤 경로도 submit을 호출할 수 없습니다.
+- 런타임 LLM은 **구독 CLI**(`agy`, `claude`, `codex`)만 씁니다. USD API 예산 대신 호출 수, 세션 시간, 쿼터 서킷브레이커로 통제합니다.
+- Own Crypto Campaign 1 구간: Discovery `2020-01-01~2021-12-31`, IS `2022-01-01~2024-12-31`, OOS `2025-01-01~`. Stage 3의 기본 비관 비용은 `perp:stress/robust_1`(왕복 10bp + 2틱)입니다.
+
+---
+
+## 2. 최종 AI 리서치 시스템 구조
+
+### 2.1 전체 구조: 권한 Zone과 외부 자산
+
+```mermaid
+flowchart TB
+  H["👤 Human Research Director<br/>예산·정책·동결 승인·수동 BRAIN 제출"]
+
+  subgraph GW["공통 기반 (core / registry / policies)"]
+    MG["Model Gateway<br/>구독 CLI: agy · claude · codex<br/>쿼터 서킷브레이커"]
+    PC["Prompt / Context Compiler<br/>6계층 프롬프트 · provenance"]
+    LED[("Append-Only SQLite Ledger<br/>UPDATE/DELETE 트리거 차단")]
+    BUD["Budget Reservation<br/>예약 · 해제 · 정산"]
+  end
+
+  subgraph ZA["Zone A — Own 연구 (quant_dev)"]
+    CYC["EVRL Cycle Controller<br/>ORIENT → UPDATE"]
+    OBS["Fixed Monitoring + Bounded EDA"]
+    HYP["Hypothesis Card · Triage · Spec Lock"]
+    SBX["Docker Tier A Sandbox<br/>--network none · read-only · 3g/2cpu"]
+    JDG["Own Judge Stage 0–3<br/>NAV 회계 · 비관 비용 · HAC · Placebo · MVS"]
+    KN["Knowledge FTS5 · Lessons · Research Map"]
+  end
+
+  subgraph ZB["Zone B — 보호 평가 (quant_eval)"]
+    TR["Trusted Simulation Runner"]
+    TJ["Trusted Judge"]
+    RF["Release Filter"]
+    PV[("Prospective Vault<br/>Binance 1m · funding · OI 매일 수집")]
+  end
+
+  subgraph ZC["Zone C — WQ 전용 (wq_user)"]
+    NS["NoSubmitWqbClient<br/>submit 경로 물리 차단"]
+    W05["W0.5 0-LLM GA Baseline"]
+    W1["W1 지식 시딩 · 실패 진단"]
+    WJ["2계층 Judge<br/>다계정 METRIC_CHECKED → RC 전용 SUBMITTABLE"]
+  end
+
+  CR[("crypto_research<br/>read-only pin 59e13d6")]
+  GW_REPO[("GenomicWQB<br/>순수 모듈만 import · pin 2f57dd2")]
+
+  H --> CYC
+  CYC --> OBS --> HYP --> SBX --> JDG --> KN --> CYC
+  CYC -. LLM 호출 .-> MG
+  MG --- PC
+  CYC --> LED
+  CYC --> BUD
+  CR -->|"adapters/crypto_legacy"| OBS
+  CR -->|"alpha.bt · alpha.stats"| JDG
+  JDG -->|"IS 통과 후보 · 인간 동결 승인"| TR --> TJ --> RF
+  PV --> TR
+  RF -->|"승인된 정보만"| KN
+  RF --> REP1["📄 Candidate Report<br/>LIVE_PILOT_READY"]
+  GW_REPO -->|"adapters/genomic_wqb"| NS
+  NS --> W05 --> WJ
+  W1 --> WJ
+  W1 -. LLM 호출 .-> MG
+  WJ --> REP2["📄 SUBMITTABLE Report"]
+  REP1 --> H
+  REP2 -->|"사용자 수동 제출"| H
+```
+
+### 2.2 연구 루프: EVRL Research Cycle (`09` §2)
+
+```mermaid
+flowchart LR
+  O1["1 ORIENT<br/>Map·Lesson·예산 → cycle_plan<br/>(K=12 슬롯)"] --> O2["2 OBSERVE-FIXED<br/>결정론 패널"]
+  O2 --> O3["3 OBSERVE-EXPLORE<br/>EDA_PLAN → 승인 runner → EDA_INTERPRET"]
+  O3 --> G["4 GENERATE<br/>Hypothesis Card (LLM)"]
+  G --> T["5 TRIAGE<br/>HARD_BLOCK / READY / PROBE /<br/>REPLICATION / DEFERRED"]
+  T --> R["6 REGISTER<br/>spec_hash lock"]
+  R --> I["7 IMPLEMENT<br/>Engineer in Sandbox Tier A"]
+  I --> TS["8 TEST (IS)<br/>Stage 0–3 · MVS · same-spec placebo<br/>+ FALSIFICATION_AUDIT"]
+  TS --> A["9 AUTOPSY<br/>다른 계열 Reviewer → Lesson"]
+  A --> U["10 UPDATE<br/>Map · scope_verdict · process stats"]
+  U --> O1
+  TS -->|"IS 통과 후보만"| F["11 FREEZE → Zone B OOS → REPORT"]
+```
+
+- 사이클마다 모든 노출(exposure), 실행(run), 판정(verdict), 교훈(lesson)을 append-only 원장에 기록합니다. 그래서 시행 횟수와 데이터 노출을 감출 수 없습니다.
+- 다음 사이클의 가설 생성(GENERATE)은 이전 사이클의 Lesson과 Research Map을 컨텍스트로 받습니다. 기각된 전략을 재활성화하는 경로는 없습니다.
+- 구현자 모델과 감사·부검 모델은 서로 다른 계열(`exclude_family`)로 배정합니다.
+
+### 2.3 개발 오케스트레이션 구조
+
+```mermaid
+flowchart TB
+  ORC["오케스트레이터<br/>plans/00 · 01 · 02 · TASK_DAG.yaml<br/>(.orchestrator_state.json 체크포인트)"]
+  SPEC["설계·명세 보완<br/>claude / Opus 5.5 medium"]
+  subgraph IMPL["구현 워커 (각자 git worktree)"]
+    HI["HIGH: Opus 5.5 · codex 6.2 Sol"]
+    MED["MEDIUM: Sonnet · Hydrogen"]
+    LOW["LOW: GPT Luna · Hydrogen"]
+  end
+  REV["교차 계열 리뷰어<br/>Opus 5.5 / Gemini Neon / codex 6.3 Sol<br/>(구현자와 다른 계열 필수)"]
+  GATE["tools/dev_gate.py<br/>owned_paths · ruff · mypy --strict · pytest"]
+  ATT["tools/review_attest.py<br/>reviews/&lt;TASK&gt;.attest.json"]
+  MAIN(["main 병합 → Phase Exit Gate"])
+
+  ORC -->|"brief + spec-file"| IMPL
+  ORC -. 명세 모순 · HIGH 2회 실패 .-> SPEC
+  IMPL --> GATE --> REV
+  REV -->|"BLOCKER = 0"| ATT --> ORC --> MAIN
+  REV -->|"FAIL"| ORC
+```
+
+- **문서 계층**: `AGENTS.md`/`CLAUDE.md`(모든 에이전트 규칙) → `plans/00`~`02`(총괄·모델 정책·개발 루프) → `plans/phases/P*.md`(Phase 계획) → `plans/tasks/T*.md`(시그니처·불변조건·엣지 케이스까지 담은 원자 태스크 32개)
+- **실패 에스컬레이션**: Attempt 1(primary) → Attempt 2(같은 워커가 리뷰 결과를 반영해 수정) → Attempt 3(티어를 올리고 다른 계열 모델로 교체, 1회만). 그래도 실패하면 `blocked_tasks`에 기록하고 무한 재시도하지 않습니다.
+
+---
+
+## 3. 저장소 구성
+
+```text
+LLM_Quant_research/
+  AGENTS.md, CLAUDE.md        # 코딩 에이전트 최상위 규칙
+  00_*.md ~ 09_*.md, 11_*.md  # V4.3.1-E1 설계 정본 (Active Specification)
+  plans/                      # 개발 계획: 총괄 · Phase 5종 · Task 32종 · DAG · 런북
+  core/                       # 계약·스키마·예산·모델 게이트웨이·프롬프트/컨텍스트 컴파일러·Zone
+  registry/                   # append-only SQLite 원장 + 마이그레이션
+  adapters/                   # crypto_legacy (read-only) · genomic_wqb (no-submit)
+  research/                   # knowledge · observation · hypothesis · cycle
+  evaluation/                 # sandbox(Docker Tier A) · statistics · prospective · own_judge
+  silos/                      # crypto · worldquant (korea는 활성화 시)
+  skills/                     # Role/Task 프롬프트 (global_policy_digest, roles, common, wq)
+  policies/                   # 런타임 정책 YAML (mandate, panels, accounts, manifest 등)
+  knowledge/                  # 지식 원자 · 코퍼스
+  tools/                      # dev_gate.py · review_attest.py · validate_dag.py
+  reviews/                    # 교차 계열 리뷰 + attestation
+  tests/                      # unit · invariants · security · pipeline · prompt_fixtures
+```
+
+설계 문서 읽는 순서: `00_project_context` → `00A_decision_log` → `09_research_cycle` → `11_prompt_and_research_harness` → `01`~`08`.
+`archive_v4_1/`, `history/`, 통합 사본(`V4.3.1_Canonical_Research_OS.md`), changelog, appendix, Freeze Report는 이력 보존용입니다. **코딩 에이전트와 런타임 검색 인덱스는 이 파일들을 읽지 않습니다**(`AGENTS.md` §3).
+
+---
+
+## 4. 진행 사항
+
+<!-- PROGRESS:START -->
+기준일 2026-12-18, `main` 기준. 완료된 태스크 수는 교차 계열 attestation을 받고 병합까지 끝난 태스크만 셉니다.
+
+| Phase | 내용 | 태스크 | 상태 |
+|---|---|---|---|
+| **P0** Day-1 Foundation | 스캐폴드·dev gate, 계약/스키마, append-only 원장, 예산 예약, Zone ACL, Prospective Vault, 구독 CLI 게이트웨이 | T0_01–T0_07 | ✅ 7/7 · Exit Gate 통과 |
+| **P1A** WQ W0→W0.5→W1 | No-Submit 클라이언트·모듈 가드, 2계층 Judge·계정 라우터, W0.5 GA baseline, W1 지식 시딩, Zone C 스모크 | T1A_01–T1A_05 | ✅ 5/5 |
+| **P1B** Own O0→O1 EVRL-Lite | crypto 어댑터·O0 인벤토리, FTS5 지식, Prompt/Context Compiler, Fixed Monitoring·EDA, Docker Tier A, 통계·MVS, Triage·Own Judge, Cycle Controller, 15종 프롬프트 픽스처·2-Cycle E2E | T1B_01–T1B_09 | ✅ 9/9 · Exit Gate 통과 |
+| **P2** Own O2 Zone B | Trusted Runner·Judge·Release Filter, cohort 사전등록·노출 상속, 동결·Candidate Report, 카나리 보안 테스트 | T2_01–T2_04 | ▶️ 다음 차례 |
+| **P3** 확장 | Full EVRL, Procedural Retrospective, Synthetic Replay, WQ W2, Korea 활성화, Git 협업, rclone Drive | T3_01–T3_07 | ⏳ 대기 |
+
+**전체 21/32 태스크 병합 완료.** Phase 1B의 마지막 태스크 T1B_09에서는 라이브 Docker 샌드박스 위에서 EVRL-Lite 연구 사이클 2회를 끝까지 돌렸습니다. 이 E2E 테스트와 15종 프롬프트 하네스 픽스처를 함께 검증했습니다. 리뷰 FAIL이 두 번 나와 Attempt 3에서 HIGH 티어 다른 계열 모델로 넘겨 통과했습니다.
+
+남은 하드닝 메모(`plans/.orchestrator_state.json`의 `deferred_hardening_notes`):
+- `eda_requests`/`eda_queries` 테이블에 append-only 트리거 추가 (T0_03 후속)
+- `extract_json_text`에서 깊게 중첩된 JSON의 RecursionError 방어 (T0_07 후속)
+- WQ judge의 `is.requires_submit_only_check` 중첩 플래그 점검 (T1A_02 후속)
+- E2E 원장 검증에서 IS exposure의 `root_id`·`card_version`·`stage` 교차 확인 보강 (T1B_09 후속, MINOR-A)
+- Fixture 13 임계값 등록 단계에 변경된 mandate 전달 (T1B_09 후속, NIT-1)
+<!-- PROGRESS:END -->
+
+---
+
+## 5. 개발 환경 빠른 시작 (Windows 11 · PowerShell 5.1)
+
+```powershell
+uv sync --dev
+uv run python tools/validate_dag.py
+uv run python tools/dev_gate.py --task <TASK_ID>
+uv run python tools/dev_gate.py --phase-gate <PHASE>
+```
+
+- 저장소 경로에 비ASCII 문자가 있어서 `pyproject.toml`의 `dev-mode-exact = true`와 `editables>=0.6`을 유지해야 합니다.
+- 파일 I/O는 항상 `encoding="utf-8"`로 하고, subprocess에는 `PYTHONUTF8=1`을 넘깁니다. 리소스 상한은 `POLARS_MAX_THREADS=4`, `OMP_NUM_THREADS=2`입니다.
+- 런타임 운영 안내는 [`README_OS.md`](README_OS.md), 최초 부트스트랩 절차는 [`plans/BOOTSTRAP_RUNBOOK.md`](plans/BOOTSTRAP_RUNBOOK.md)에 있습니다.
+- 외부 저장소 `crypto_research`(`59e13d6`)와 `GenomicWQB`(`2f57dd2`)는 고정된 read-only 의존성입니다. 이 저장소의 어떤 코드도 두 저장소를 수정하지 않습니다.
