@@ -17,6 +17,12 @@ mandate:
   policy_version: crypto_evrl_lite_c1@1.0
   allowed_dataset_ids:
     - crypto_legacy_campaign_1
+    - bars_1m
+    - funding
+    - bars_1m@perp
+    - funding@perp
+    - open_interest
+    - mark_price
   allowed_windows:
     - window: discovery
       start_utc: "2020-01-01T00:00:00Z"
@@ -34,6 +40,15 @@ mandate:
     - same_spec_placebo
     - hac
     - feature_ablation
+    # Bounded EDA statistics (research.observation.cross_eda.ALLOWED_STATISTICS)
+    - mean_return
+    - median_return
+    - t_stat_hac
+    - hit_rate
+    - rank_ic
+    - dispersion
+    - quantile_spread
+    - cond_2x2_contrast
 
 lanes: [L1, L2]
 

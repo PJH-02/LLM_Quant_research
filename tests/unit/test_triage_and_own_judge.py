@@ -44,8 +44,10 @@ from research.hypothesis import (
     compute_spec_hash,
     load_mandate_policy,
     register_and_lock_spec,
+    resolve_mandate_policy,
     validate_hypothesis_card,
 )
+from research.observation.cross_eda import ALLOWED_STATISTICS
 
 REPO = Path(__file__).resolve().parents[2]
 MANDATE_PATH = REPO / "policies" / "mandates" / "crypto_evrl_lite_c1.yaml"
@@ -772,6 +774,39 @@ def test_mandate_policy_is_preregistered_and_excludes_oos(
     leaked.write_text(yaml.safe_dump(raw), encoding="utf-8")
     with pytest.raises(PolicyViolationError):
         load_mandate_policy(leaked)
+
+
+def test_mandate_authorizes_cross_eda_statistics_and_bridge_datasets(
+    policy: MandatePolicy,
+) -> None:
+    resolved = resolve_mandate_policy(policy.mandate)
+    stage_bundles = {
+        "mvs_bundle",
+        "pessimistic_cost_and_c_star",
+        "nav_metrics",
+        "same_spec_placebo",
+        "hac",
+        "feature_ablation",
+    }
+    bridge_datasets = {
+        "crypto_legacy_campaign_1",
+        "bars_1m",
+        "funding",
+        "bars_1m@perp",
+        "funding@perp",
+        "open_interest",
+        "mark_price",
+    }
+    for candidate in (policy, resolved):
+        statistics = set(candidate.mandate.allowed_statistics)
+        assert set(ALLOWED_STATISTICS) <= statistics
+        assert stage_bundles <= statistics
+        assert bridge_datasets <= set(candidate.mandate.allowed_dataset_ids)
+        assert candidate.cost.stage_3_primary_cost_model == "perp:stress/robust_1"
+        assert candidate.thresholds.min_net_calmar == 2.0
+        assert candidate.thresholds.min_net_sharpe == 1.0
+        assert candidate.thresholds.max_drawdown_abs == 0.25
+        assert candidate.oos.allowed_in_zone_a is False
 
 
 # ============================================================================ 5. own judge
