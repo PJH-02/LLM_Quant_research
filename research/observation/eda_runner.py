@@ -65,6 +65,34 @@ class _Plan:
     cells: int
 
 
+_WINDOW_ZONES = {"discovery": "DISCOVERY", "is": "ADAPTIVE_DEV"}
+
+
+def _endpoint(window: dict[str, Any], key: str, *, end: bool) -> datetime:
+    plain, canonical = window.get(key), window.get(f"{key}_utc")
+    if plain is None and canonical is None:
+        raise ValueError(f"Window requires {key} or {key}_utc")
+    values = [_utc(value, end=end) for value in (plain, canonical) if value is not None]
+    if len(values) == 2 and values[0] != values[1]:
+        raise ValueError(f"Window {key} and {key}_utc disagree")
+    return values[0]
+
+
+def _window_endpoints(window: dict[str, Any]) -> tuple[datetime, datetime]:
+    """Resolve start/start_utc and end/end_utc; aliases must name the same instant."""
+    return _endpoint(window, "start", end=False), _endpoint(window, "end", end=True)
+
+
+def _window_zone_label(window: dict[str, Any], default: str) -> str | None:
+    """Explicit zone_label wins; a logical window label maps to one zone; else default."""
+    if "zone_label" in window:
+        label = window["zone_label"]
+        return label if isinstance(label, str) else None
+    if "window" in window:
+        return _WINDOW_ZONES.get(str(window["window"]).strip().casefold())
+    return default
+
+
 def _contained(req: EDARequest, mandate: ResearchMandate) -> tuple[datetime, datetime]:
     zone_label = req.window.get("zone_label")
     if (
@@ -74,7 +102,7 @@ def _contained(req: EDARequest, mandate: ResearchMandate) -> tuple[datetime, dat
     ):
         raise PolicyViolationError("EDA requires a Zone A mandate and an approved window zone")
     try:
-        start, end = _utc(req.window.get("start")), _utc(req.window.get("end"), end=True)
+        start, end = _window_endpoints(req.window)
         if start > end:
             raise ValueError("Window start follows its end")
         if end >= _CUTOFF:
@@ -86,8 +114,9 @@ def _contained(req: EDARequest, mandate: ResearchMandate) -> tuple[datetime, dat
         ):
             raise PolicyViolationError("EDA window does not match its Campaign 1 zone")
         for window in mandate.allowed_windows:
-            if window.get("zone_label", zone_label) == zone_label and (
-                _utc(window.get("start")) <= start <= end <= _utc(window.get("end"), end=True)
+            lower, upper = _window_endpoints(window)
+            if _window_zone_label(window, zone_label) == zone_label and (
+                lower <= start <= end <= upper
             ):
                 return start, end
     except (TypeError, ValueError) as exc:

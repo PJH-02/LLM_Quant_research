@@ -6,6 +6,7 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+import yaml
 
 from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge, SealedAccessError
 from core.budget import BudgetManager
@@ -314,3 +315,288 @@ def test_bound_errors_and_runtime_failure_are_logged(
     assert_rejection(ledger, "FAILED")
     scope = json.loads(ledger.query_events(table="exposures")[-1]["evidence_scope_json"])
     assert scope["month_bucket"] == "2021-01"
+
+
+CANONICAL_WINDOWS: list[dict[str, object]] = [
+    {
+        "window": "discovery",
+        "start_utc": "2020-01-01T00:00:00Z",
+        "end_utc": "2021-12-31T23:59:59.999Z",
+        "warning_tags": ["LOW_BREADTH_2020"],
+    },
+    {
+        "window": "is",
+        "start_utc": "2022-01-01T00:00:00Z",
+        "end_utc": "2024-12-31T23:59:59.999Z",
+        "warning_tags": [],
+    },
+]
+
+
+def canonical_mandate(windows: list[dict[str, object]] | None = None) -> ResearchMandate:
+    return ResearchMandate(
+        mandate_id="mandate",
+        campaign_id="campaign",
+        silo=SiloId.CR,
+        zone=ZoneId.ZONE_A,
+        objective="Understand joint behavior",
+        policy_version="v1",
+        allowed_dataset_ids=[DATASET],
+        allowed_windows=CANONICAL_WINDOWS if windows is None else windows,
+    )
+
+
+def windowed(window: dict[str, object]) -> EDARequest:
+    return request().model_copy(update={"window": window})
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        {"start": "2020-01-01", "end": "2021-12-31", "zone_label": "DISCOVERY"},
+        {"start": START, "end": END, "zone_label": "DISCOVERY"},
+        {
+            "start_utc": "2021-01-01T00:00:00Z",
+            "end_utc": "2021-01-02T23:59:59.999Z",
+            "zone_label": "DISCOVERY",
+        },
+        {
+            "start": "2021-01-01",
+            "start_utc": "2021-01-01T00:00:00Z",
+            "end": "2021-01-02",
+            "end_utc": "2021-01-02T23:59:59.999Z",
+            "zone_label": "DISCOVERY",
+        },
+        {"start": "2022-01-01", "end": "2024-12-31", "zone_label": "ADAPTIVE_DEV"},
+        {
+            "start_utc": "2023-03-01T00:00:00Z",
+            "end_utc": "2023-06-30T12:00:00.000Z",
+            "zone_label": "ADAPTIVE_DEV",
+        },
+    ],
+)
+def test_canonical_utc_mandate_windows_accept_matching_zone_requests(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+    window: dict[str, object],
+) -> None:
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    assert runner.validate_request(
+        windowed(window), mandate=canonical_mandate(), current_question_attempts=0
+    ) == (True, "")
+    assert ledger.query_events(table="eda_requests") == []
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        {"start": "2022-01-01", "end": "2022-02-01", "zone_label": "DISCOVERY"},
+        {"start": "2021-12-01", "end": "2022-01-01", "zone_label": "DISCOVERY"},
+        {"start": "2021-01-01", "end": "2021-02-01", "zone_label": "ADAPTIVE_DEV"},
+        {"start": "2021-12-31", "end": "2022-01-31", "zone_label": "ADAPTIVE_DEV"},
+        {"start": "2024-12-01", "end": "2025-01-01", "zone_label": "ADAPTIVE_DEV"},
+        {
+            "start_utc": "2025-01-01T00:00:00Z",
+            "end_utc": "2025-02-01T00:00:00Z",
+            "zone_label": "RECENT_OBS",
+        },
+        {"start": "2019-12-31", "end": "2020-01-31", "zone_label": "DISCOVERY"},
+        {"start": "2021-01-01", "end": "2021-02-01", "zone_label": "RECENT_OBS"},
+    ],
+)
+def test_canonical_utc_mandate_windows_reject_wrong_zone_or_cutoff(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+    window: dict[str, object],
+) -> None:
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    valid, reason = runner.validate_request(
+        windowed(window), mandate=canonical_mandate(), current_question_attempts=0
+    )
+    assert not valid and reason
+    assert_rejection(ledger)
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        {"start": "2021-01-01", "start_utc": "2021-01-02T00:00:00Z", "end": END},
+        {"start": START, "end": "2021-01-02", "end_utc": "2021-01-03T00:00:00Z"},
+        {"start": START, "start_utc": "not-a-date", "end": END},
+        {"start": START, "end": END, "end_utc": 7},
+        {"start": START},
+        {"end": END},
+        {"start": "", "end": END},
+        {"start_utc": "2021-01-01T00:00:00+09:00", "end": END},
+        {"start": None, "start_utc": None, "end": END},
+    ],
+)
+def test_conflicting_malformed_or_missing_request_endpoints_fail_closed(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+    window: dict[str, object],
+) -> None:
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    valid, reason = runner.validate_request(
+        windowed({**window, "zone_label": "DISCOVERY"}),
+        mandate=canonical_mandate(),
+        current_question_attempts=0,
+    )
+    assert not valid and reason
+    assert_rejection(ledger)
+
+
+@pytest.mark.parametrize(
+    "mandate_window",
+    [
+        {
+            "window": "discovery",
+            "start": "2020-01-01",
+            "start_utc": "2020-06-01T00:00:00Z",
+            "end_utc": "2021-12-31T23:59:59.999Z",
+        },
+        {
+            "window": "discovery",
+            "start_utc": "2020-01-01T00:00:00Z",
+            "end": "2021-06-30",
+            "end_utc": "2021-12-31T23:59:59.999Z",
+        },
+        {"window": "discovery", "start_utc": "2020-01-01T00:00:00Z"},
+        {"window": "discovery", "start_utc": "garbage", "end_utc": "2021-12-31T23:59:59.999Z"},
+    ],
+)
+def test_conflicting_or_malformed_mandate_endpoints_fail_closed(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+    mandate_window: dict[str, object],
+) -> None:
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    valid, reason = runner.validate_request(
+        request(), mandate=canonical_mandate([mandate_window]), current_question_attempts=0
+    )
+    assert not valid and reason
+    assert_rejection(ledger)
+
+
+def test_equivalent_mandate_aliases_are_accepted(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+) -> None:
+    window: dict[str, object] = {
+        "window": "discovery",
+        "start": "2020-01-01",
+        "start_utc": "2020-01-01T00:00:00Z",
+        "end": "2021-12-31",
+        "end_utc": "2021-12-31T23:59:59.999Z",
+    }
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    assert runner.validate_request(
+        request(), mandate=canonical_mandate([window]), current_question_attempts=0
+    ) == (True, "")
+
+
+@pytest.mark.parametrize(
+    ("label", "zone", "start", "end"),
+    [
+        ("DISCOVERY", "DISCOVERY", START, END),
+        (" Discovery ", "DISCOVERY", START, END),
+        ("IS", "ADAPTIVE_DEV", "2022-02-01", "2022-03-01"),
+    ],
+)
+def test_window_label_maps_only_to_its_zone(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+    label: str,
+    zone: str,
+    start: str,
+    end: str,
+) -> None:
+    broad: dict[str, object] = {
+        "window": label,
+        "start_utc": "2020-01-01T00:00:00Z",
+        "end_utc": "2024-12-31T23:59:59.999Z",
+    }
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    mandate = canonical_mandate([broad])
+    assert runner.validate_request(
+        windowed({"start": start, "end": end, "zone_label": zone}),
+        mandate=mandate,
+        current_question_attempts=0,
+    ) == (True, "")
+    other_zone = "ADAPTIVE_DEV" if zone == "DISCOVERY" else "DISCOVERY"
+    other_start, other_end = ("2022-02-01", "2022-03-01") if zone == "DISCOVERY" else (START, END)
+    valid, _ = runner.validate_request(
+        windowed({"start": other_start, "end": other_end, "zone_label": other_zone}),
+        mandate=mandate,
+        current_question_attempts=0,
+    )
+    assert not valid
+    valid, _ = runner.validate_request(
+        windowed({"start": START, "end": END, "zone_label": "RECENT_OBS"}),
+        mandate=mandate,
+        current_question_attempts=0,
+    )
+    assert not valid
+
+
+@pytest.mark.parametrize("label", ["oos", "OOS", "recent", "", "discovery_2"])
+def test_unknown_window_label_never_matches(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+    label: str,
+) -> None:
+    broad: dict[str, object] = {
+        "window": label,
+        "start_utc": "2020-01-01T00:00:00Z",
+        "end_utc": "2024-12-31T23:59:59.999Z",
+    }
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    for zone, start, end in (
+        ("DISCOVERY", START, END),
+        ("ADAPTIVE_DEV", "2022-02-01", "2022-03-01"),
+        ("RECENT_OBS", START, END),
+    ):
+        valid, reason = runner.validate_request(
+            windowed({"start": start, "end": end, "zone_label": zone}),
+            mandate=canonical_mandate([broad]),
+            current_question_attempts=0,
+        )
+        assert not valid and reason
+
+
+def test_explicit_zone_label_overrides_window_label(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+) -> None:
+    window: dict[str, object] = {
+        "window": "is",
+        "zone_label": "DISCOVERY",
+        "start_utc": "2020-01-01T00:00:00Z",
+        "end_utc": "2021-12-31T23:59:59.999Z",
+    }
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    assert runner.validate_request(
+        request(), mandate=canonical_mandate([window]), current_question_attempts=0
+    ) == (True, "")
+
+
+def test_registered_mandate_yaml_windows_accept_campaign_requests(
+    bridge: CryptoLegacyDataBridge,
+    budget: BudgetManager,
+    ledger: AppendOnlyLedger,
+) -> None:
+    text = (ROOT / "policies" / "mandates" / "crypto_evrl_lite_c1.yaml").read_text(encoding="utf-8")
+    windows = yaml.safe_load(text)["mandate"]["allowed_windows"]
+    assert [window["window"] for window in windows] == ["discovery", "is"]
+    runner = BoundedEDARunner(bridge, budget, ledger)
+    assert runner.validate_request(
+        request(), mandate=canonical_mandate(windows), current_question_attempts=0
+    ) == (True, "")
