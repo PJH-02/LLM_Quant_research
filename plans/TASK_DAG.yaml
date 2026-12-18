@@ -637,7 +637,7 @@ tasks:
     title: "Zone B 4계층 신뢰 경계 (Trusted Runner, Trusted Judge, Release Filter)"
     tier: HIGH
     spec_file: "plans/tasks/T2_01_zone_b_trusted_runner_and_release_filter.md"
-    depends_on: [T0_06, T1B_05, T1B_06]
+    depends_on: [T0_06, T1B_05, T1B_06, T2_02]
     primary_agent: { agent: "claude", model: "claude-opus-5-5", effort: "high", family: "anthropic" }
     fallback_agent: { agent: "codex", model: "gpt-6.2-sol", effort: "high", family: "openai" }
     reviewer_candidates:
@@ -653,6 +653,11 @@ tasks:
     readonly_refs:
       - "core/zones.py"
       - "evaluation/sandbox/docker_runner.py"
+      - "evaluation/sandbox/leakage_checks.py"
+      - "evaluation/cohort.py"
+      - "evaluation/exposure.py"
+      - "registry/ledger.py"
+      - "core/contracts.py"
       - "04_knowledge_and_evaluation_governance_v4_3_1.md"
       - "05_architecture_and_migration_v4_3_1.md"
     acceptance_cmd: "uv run pytest tests/unit/test_zone_b_runner.py -q"
