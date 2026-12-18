@@ -1,29 +1,40 @@
 """Zone B Trusted Judge: apply a frozen cohort contract to recorded simulation results (T2_01).
 
-The judge only reads results that the Trusted Runner recorded in the Zone B ledger (the
-result hash must match the run event) and only under the exact cohort contract the runs
-were made for. It enforces the pre-registered candidate set, selection rule and economic
-criteria, refuses a second evaluation of the same cohort (no retries, additions or policy
-changes, 04 §5), and writes every verdict to the Zone B ledger (UD-02).
+The judge evaluates a cohort only under its registered frozen contract (see
+``trusted_runner.register_frozen_cohort``), only from results the Trusted Runner recorded
+for the single authorized attempt of each candidate (run id claimed in the ledger, result
+hash matching the run event, strategy digest equal to the registered one), and only after
+``evaluation_at``. It enforces the pre-registered candidate set, statistics, selection rule
+and economic criteria, and refuses a second evaluation of the same cohort (no retries,
+additions or policy changes, 04 §5).
+
+Publication is atomic per cohort. The judge first appends one evaluation claim (unique
+idempotency key, random claim id); a concurrent judge loses that append and is refused.
+Verdict ids and the completion event are deterministic functions of the claim, so a judge
+interrupted after its claim can be resumed with the same results and writes exactly the
+same records (one verdict per candidate, one completion event).
 
 Verdict mapping (03 §6.2, UD-01):
 
-* non-isolated or failed strategy execution -> ``INVALID`` (no evidence, no decision);
+* non-isolated, failed or causality-inconsistent execution -> ``INVALID`` (no evidence,
+  no decision; tags ``NON_ISOLATED_EXECUTION`` / ``LOOKAHEAD`` / redaction token);
 * short sample -> ``INCONCLUSIVE + REJECT`` with ``INSUFFICIENT_EVIDENCE``;
 * criteria missed -> ``INCONCLUSIVE + REJECT`` with ``ECONOMIC_THRESHOLD_NOT_MET``;
 * criteria met -> ``SUPPORTED_IN_SCOPE + ADVANCE`` (``LIVE_PILOT_READY``), unless the frozen
   selection rule picks another candidate (``REJECT`` with ``NOT_SELECTED_BY_FROZEN_RULE``).
 
-``evidence_class`` is ``INDEPENDENT_OOS`` only when the cohort's evidence scope states
-``window_exposed_before_evaluation: false``; ``true`` or anything else (``UNKNOWN``,
-missing) yields ``HISTORICAL_PASS`` (fail closed, P0-02).
+``evidence_class`` is ``INDEPENDENT_OOS`` only for a valid Tier A run whose whole window
+starts at or after both ``frozen_at`` and the registration, and whose evidence scope states
+``window_exposed_before_evaluation: false`` with a non-blank ``exposure_check_ref`` naming
+the exposure check. Anything else yields ``HISTORICAL_PASS`` (fail closed, P0-02).
 """
 
 from __future__ import annotations
 
 import json
+import math
+import uuid
 from collections.abc import Mapping
-from datetime import UTC, datetime
 from typing import Any, Final
 
 from core.contracts import (
@@ -34,100 +45,88 @@ from core.contracts import (
     VerdictDecision,
     canonical_json_hash,
 )
-from core.exceptions import PolicyViolationError
-from core.schemas import CohortContract, LedgerEvent, VerdictRecord
+from core.exceptions import AppendOnlyViolationError, PolicyViolationError
+from core.schemas import CohortContract, VerdictRecord
 from evaluation.zone_b.trusted_runner import (
-    EVENT_VISIBILITY,
     ISOLATION_DOCKER,
+    LOOKAHEAD_REPLAY_ERROR,
+    METRICS_SUMMARY_KEYS,
     PRIMARY_COST_MODEL,
     REDACTED_STRATEGY_ERROR,
     RUN_EVENT_TYPE,
-    primary_tick_bp,
+    Clock,
+    FrozenTerms,
+    Registration,
+    claimed_run_id,
+    require_registration,
     require_zone_b_ledger,
-    scope_identity,
-    utc_now,
+    stamp,
+    system_clock,
+    zone_b_event,
 )
 from registry.ledger import AppendOnlyLedger
 
 __all__ = [
+    "CLAIM_EVENT_TYPE",
     "COHORT_EVENT_TYPE",
     "OOS_STAGE",
-    "PRIMARY_ENDPOINTS",
-    "RELEASE_SUMMARY_KEYS",
-    "SELECTION_RULES",
     "ZoneBTrustedJudge",
+    "checked_metrics",
+    "completion_event",
+    "find_evaluation_claim",
     "lifecycle_after_zone_b_verdict",
+    "recorded_verdict",
     "release_view",
 ]
 
 COHORT_EVENT_TYPE: Final = "ZONE_B_COHORT_EVALUATED"
-JUDGE_POLICY_VERSION: Final = "zone_b_trusted_judge/1.0"
+CLAIM_EVENT_TYPE: Final = "ZONE_B_COHORT_EVALUATION_CLAIM"
+JUDGE_POLICY_VERSION: Final = "zone_b_trusted_judge/2.0"
 OOS_STAGE: Final = 4
-SELECTION_RULES: Final = ("ALL_MEETING_CRITERIA", "BEST_BY_PRIMARY_ENDPOINT")
-PRIMARY_ENDPOINTS: Final = ("net_sharpe", "net_calmar")
-ECONOMIC_RULE: Final = "CALMAR_OR_SHARPE"
-RELEASE_SUMMARY_KEYS: Final = ("net_calmar", "net_sharpe", "max_drawdown", "trade_count")
 ECONOMIC_THRESHOLD_NOT_MET: Final = "ECONOMIC_THRESHOLD_NOT_MET"
 INSUFFICIENT_EVIDENCE: Final = "INSUFFICIENT_EVIDENCE"
 NON_ISOLATED_EXECUTION: Final = "NON_ISOLATED_EXECUTION"
+LOOKAHEAD: Final = "LOOKAHEAD"
 NOT_SELECTED: Final = "NOT_SELECTED_BY_FROZEN_RULE"
-_CRITERIA_LIMITS: Final = ("min_net_calmar", "min_net_sharpe", "max_drawdown_abs")
-_CRITERIA_KEYS: Final = frozenset({"economic_rule", *_CRITERIA_LIMITS})
+_RESULT_METRICS: Final = (
+    "net_calmar",
+    "net_sharpe",
+    "max_drawdown",
+    "trade_count",
+    "net_cagr",
+    "total_return",
+    "pessimistic_cost_ratio",
+    "zero_fee_info_ratio",
+    "c_star_one_way_bp",
+)
 
 
-def _utc(value: str) -> datetime:
-    return datetime.fromisoformat(value).astimezone(UTC)
-
-
-def _real(value: object, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise PolicyViolationError(f"{label} must be a real number")
-    return float(value)
-
-
-def _optional_metric(metrics: Mapping[str, Any], key: str) -> float | None:
+def _metric(metrics: Mapping[str, Any], key: str) -> float | None:
     if key not in metrics:
         raise PolicyViolationError(f"simulation result lacks metric {key!r}")
     value = metrics[key]
-    return None if value is None else _real(value, f"metric {key}")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PolicyViolationError(f"metric {key} must be a real number or null")
+    number = float(value)
+    if not math.isfinite(number):
+        raise PolicyViolationError(f"metric {key} must be finite")
+    return number
 
 
-class _Rules:
-    """The frozen evaluation terms of one cohort contract."""
-
-    def __init__(self, cohort: CohortContract) -> None:
-        if cohort.selection_rule not in SELECTION_RULES:
-            raise PolicyViolationError(
-                f"cohort selection_rule {cohort.selection_rule!r} is not one of {SELECTION_RULES}"
-            )
-        if cohort.primary_endpoint not in PRIMARY_ENDPOINTS:
-            raise PolicyViolationError(
-                f"cohort primary_endpoint {cohort.primary_endpoint!r} is not one of "
-                f"{PRIMARY_ENDPOINTS}"
-            )
-        criteria = cohort.criteria
-        if set(criteria) != _CRITERIA_KEYS:
-            raise PolicyViolationError(
-                f"cohort criteria must pre-register exactly {sorted(_CRITERIA_KEYS)}; "
-                f"got {sorted(criteria)}"
-            )
-        if criteria["economic_rule"] != ECONOMIC_RULE:
-            raise PolicyViolationError(f"cohort criteria.economic_rule must be {ECONOMIC_RULE!r}")
-        limits = {key: _real(criteria[key], f"criteria.{key}") for key in _CRITERIA_LIMITS}
-        if limits["max_drawdown_abs"] < 0:
-            raise PolicyViolationError("criteria.max_drawdown_abs must be non-negative")
-        if cohort.interim_evaluation:
-            raise PolicyViolationError("interim (sequential) cohort evaluation is not supported")
-        if cohort.test_count < len(cohort.candidate_ids):
-            raise PolicyViolationError("cohort test_count is below its number of candidates")
-        if len(set(cohort.candidate_ids)) != len(cohort.candidate_ids) or not cohort.candidate_ids:
-            raise PolicyViolationError("cohort candidate_ids must be non-empty and unique")
-        primary_tick_bp(cohort)  # the cost basis must be the primary pessimistic cost
-        self.selection_rule = cohort.selection_rule
-        self.endpoint = cohort.primary_endpoint
-        self.min_calmar = limits["min_net_calmar"]
-        self.min_sharpe = limits["min_net_sharpe"]
-        self.max_drawdown = limits["max_drawdown_abs"]
+def checked_metrics(metrics: object) -> dict[str, float | None]:
+    """The runner's metric set, with every value inside its domain (or refused)."""
+    if not isinstance(metrics, Mapping) or set(metrics) != set(_RESULT_METRICS):
+        raise PolicyViolationError("simulation result metrics are not the runner's metric set")
+    values = {key: _metric(metrics, key) for key in _RESULT_METRICS}
+    trades = values["trade_count"]
+    if trades is None or trades < 0 or not trades.is_integer():
+        raise PolicyViolationError("metric trade_count must be a non-negative integer")
+    drawdown = values["max_drawdown"]
+    if drawdown is not None and drawdown > 0:
+        raise PolicyViolationError("metric max_drawdown must be non-positive")
+    return values
 
 
 class _Outcome:
@@ -146,8 +145,40 @@ class _Outcome:
         self.endpoint = endpoint
 
 
+def find_evaluation_claim(ledger: AppendOnlyLedger, cohort_id: str) -> dict[str, Any] | None:
+    """The cohort's evaluation claim payload, if one was appended."""
+    rows = ledger.query_events(
+        table="events", filters={"event_type": CLAIM_EVENT_TYPE, "node_id": cohort_id}
+    )
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise PolicyViolationError(f"cohort {cohort_id!r} has conflicting evaluation claims")
+    claim = json.loads(rows[0]["payload_json"])
+    if not isinstance(claim, dict):
+        raise PolicyViolationError(f"cohort {cohort_id!r} evaluation claim is malformed")
+    return claim
+
+
+def completion_event(ledger: AppendOnlyLedger, cohort_id: str) -> dict[str, Any] | None:
+    rows = ledger.query_events(
+        table="events", filters={"event_type": COHORT_EVENT_TYPE, "node_id": cohort_id}
+    )
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise PolicyViolationError(f"cohort {cohort_id!r} has conflicting completion events")
+    payload = json.loads(rows[0]["payload_json"])
+    if not isinstance(payload, dict):
+        raise PolicyViolationError(f"cohort {cohort_id!r} completion event is malformed")
+    return payload
+
+
 class ZoneBTrustedJudge:
     """Enforce a frozen cohort contract and record the verdicts in the Zone B ledger."""
+
+    def __init__(self, *, clock: Clock = system_clock) -> None:
+        self._clock = clock
 
     def evaluate_cohort(
         self,
@@ -160,50 +191,40 @@ class ZoneBTrustedJudge:
         ledger = require_zone_b_ledger(zone_b_ledger)
         if not isinstance(cohort, CohortContract):
             raise TypeError("cohort must be a CohortContract")
-        cohort = CohortContract.model_validate(cohort.model_dump(mode="python"))
+        registration = require_registration(ledger, cohort)
+        terms = registration.terms
         if not isinstance(sim_results, Mapping):
             raise TypeError("sim_results must map candidate_id -> simulation result")
-        rules = _Rules(cohort)
-        registered = set(cohort.candidate_ids)
-        extra = sorted(str(key) for key in sim_results if key not in registered)
-        if extra:
+        registered = set(terms.cohort.candidate_ids)
+        if any(key not in registered for key in sim_results):
             raise PolicyViolationError(
-                f"results for candidates outside the frozen cohort are refused: {extra}"
+                "results for candidates outside the frozen cohort are refused"
             )
         missing = sorted(registered - set(sim_results))
         if missing:
             raise PolicyViolationError(
                 f"the frozen cohort must be evaluated whole; no results for {missing}"
             )
-        self._check_timing(cohort)
-        if ledger.query_events(
-            table="events", filters={"event_type": COHORT_EVENT_TYPE, "node_id": cohort.cohort_id}
-        ) or ledger.query_events(table="verdicts", filters={"cohort_id": cohort.cohort_id}):
+        now = self._clock()
+        if now < terms.evaluation_at:
             raise PolicyViolationError(
-                f"cohort {cohort.cohort_id!r} was already evaluated; a re-run needs a new cohort"
+                f"cohort {terms.cohort.cohort_id!r} may not be evaluated before evaluation_at"
             )
+        hashes = {
+            candidate: self._check_recorded(ledger, registration, candidate, sim_results[candidate])
+            for candidate in terms.cohort.candidate_ids
+        }
+        claim = self._claim(ledger, terms, hashes, stamp(now))
 
-        contract_sha = canonical_json_hash(cohort)
-        run_ids: set[str] = set()
-        for candidate in cohort.candidate_ids:
-            result = sim_results[candidate]
-            self._check_recorded(ledger, cohort, contract_sha, candidate, result)
-            if result["run_id"] in run_ids:
-                raise PolicyViolationError("one simulation run cannot serve two candidates")
-            run_ids.add(result["run_id"])
-
-        outcomes = {c: self._assess(sim_results[c], rules) for c in cohort.candidate_ids}
-        if rules.selection_rule == "BEST_BY_PRIMARY_ENDPOINT":
-            self._select_best(cohort, outcomes)
-
-        policy_version = f"{JUDGE_POLICY_VERSION}+cohort:{contract_sha}"
+        outcomes = {c: self._assess(sim_results[c], terms) for c in terms.cohort.candidate_ids}
+        if terms.selection_rule == "BEST_BY_PRIMARY_ENDPOINT":
+            self._select_best(terms.cohort, outcomes)
         verdicts = {
             candidate: self._verdict(
-                cohort, sim_results[candidate], outcomes[candidate], policy_version
+                registration, sim_results[candidate], outcomes[candidate], claim
             )
-            for candidate in cohort.candidate_ids
+            for candidate in terms.cohort.candidate_ids
         }
-        campaign_id, silo = scope_identity(cohort)
         for candidate, verdict in verdicts.items():
             ledger.insert_record(
                 "verdicts",
@@ -211,7 +232,7 @@ class ZoneBTrustedJudge:
                     "verdict_id": verdict.verdict_id,
                     "run_id": verdict.run_id,
                     "card_id": candidate,
-                    "campaign_id": campaign_id,
+                    "campaign_id": terms.campaign_id,
                     "stage": OOS_STAGE,
                     "execution_status": verdict.execution_status,
                     "evidence_status": verdict.evidence_status,
@@ -226,113 +247,166 @@ class ZoneBTrustedJudge:
                 idempotency_key=str(verdict.verdict_id),
             )
         payload: dict[str, Any] = {
-            "cohort_id": cohort.cohort_id,
-            "cohort_contract_sha256": contract_sha,
-            "selection_rule": cohort.selection_rule,
+            "cohort_id": terms.cohort.cohort_id,
+            "cohort_contract_sha256": terms.contract_sha256,
+            "claim_id": claim["claim_id"],
+            "selection_rule": terms.selection_rule,
             "verdict_ids": {c: v.verdict_id for c, v in verdicts.items()},
             "decisions": {
                 c: None if v.decision is None else v.decision.value for c, v in verdicts.items()
             },
         }
         ledger.append_event(
-            LedgerEvent(
-                event_id="zbev_" + canonical_json_hash(payload),
-                event_type=COHORT_EVENT_TYPE,
-                timestamp=utc_now(),
+            zone_b_event(
+                COHORT_EVENT_TYPE,
+                node_id=terms.cohort.cohort_id,
+                campaign_id=terms.campaign_id,
+                silo=terms.silo,
+                spec_hash=terms.contract_sha256,
                 actor="zone_b.trusted_judge",
-                node_id=cohort.cohort_id,
-                campaign_id=campaign_id,
-                silo=silo,
-                spec_hash=contract_sha,
-                policy_version=JUDGE_POLICY_VERSION,
-                visibility=EVENT_VISIBILITY,
-                correlation_id=cohort.cohort_id,
-                idempotency_key=f"{COHORT_EVENT_TYPE}:{cohort.cohort_id}",
+                timestamp=str(claim["decided_at"]),
                 payload=payload,
+                idempotency_key=f"{COHORT_EVENT_TYPE}:{terms.cohort.cohort_id}",
+                correlation_id=terms.cohort.cohort_id,
+                policy_version=JUDGE_POLICY_VERSION,
             )
         )
         return verdicts
 
-    # ------------------------------------------------------------------ checks
+    # ------------------------------------------------------------------ claim
     @staticmethod
-    def _check_timing(cohort: CohortContract) -> None:
-        frozen, evaluation = _utc(cohort.frozen_at), _utc(cohort.evaluation_at)
-        if frozen > evaluation:
-            raise PolicyViolationError("cohort frozen_at is after its evaluation_at")
-        if datetime.now(UTC) < evaluation:
+    def _claim(
+        ledger: AppendOnlyLedger, terms: FrozenTerms, hashes: dict[str, str], decided_at: str
+    ) -> dict[str, Any]:
+        """Claim the cohort's single evaluation, or resume an interrupted one exactly."""
+        cohort_id = terms.cohort.cohort_id
+        existing = find_evaluation_claim(ledger, cohort_id)
+        if existing is None:
+            claim: dict[str, Any] = {
+                "cohort_id": cohort_id,
+                "claim_id": uuid.uuid4().hex,
+                "cohort_contract_sha256": terms.contract_sha256,
+                "result_sha256": dict(sorted(hashes.items())),
+                "decided_at": decided_at,
+            }
+            try:
+                ledger.append_event(
+                    zone_b_event(
+                        CLAIM_EVENT_TYPE,
+                        node_id=cohort_id,
+                        campaign_id=terms.campaign_id,
+                        silo=terms.silo,
+                        spec_hash=terms.contract_sha256,
+                        actor="zone_b.trusted_judge",
+                        timestamp=decided_at,
+                        payload=claim,
+                        idempotency_key=f"{CLAIM_EVENT_TYPE}:{cohort_id}",
+                        correlation_id=cohort_id,
+                        policy_version=JUDGE_POLICY_VERSION,
+                    )
+                )
+            except AppendOnlyViolationError:
+                raise PolicyViolationError(
+                    f"cohort {cohort_id!r} is already being evaluated; a re-run needs a new cohort"
+                ) from None
+            return claim
+        if completion_event(ledger, cohort_id) is not None:
             raise PolicyViolationError(
-                f"cohort {cohort.cohort_id!r} may not be evaluated before evaluation_at"
+                f"cohort {cohort_id!r} was already evaluated; a re-run needs a new cohort"
             )
+        if (
+            existing.get("cohort_contract_sha256") != terms.contract_sha256
+            or existing.get("result_sha256") != dict(sorted(hashes.items()))
+            or not isinstance(existing.get("claim_id"), str)
+            or not isinstance(existing.get("decided_at"), str)
+        ):
+            raise PolicyViolationError(
+                f"cohort {cohort_id!r} has an unfinished evaluation over other results"
+            )
+        return existing  # resume: same claim, so the same verdict ids and completion event
 
+    # ------------------------------------------------------------------ checks
     @staticmethod
     def _check_recorded(
         ledger: AppendOnlyLedger,
-        cohort: CohortContract,
-        contract_sha: str,
+        registration: Registration,
         candidate: str,
         result: object,
-    ) -> None:
+    ) -> str:
+        terms = registration.terms
         if not isinstance(result, Mapping):
             raise TypeError(f"simulation result for {candidate!r} must be a mapping")
-        if result.get("cohort_id") != cohort.cohort_id or result.get("candidate_id") != candidate:
+        if (
+            result.get("cohort_id") != terms.cohort.cohort_id
+            or result.get("candidate_id") != candidate
+        ):
             raise PolicyViolationError(
                 f"simulation result for {candidate!r} belongs to another cohort or candidate"
             )
-        if result.get("cohort_contract_sha256") != contract_sha:
+        if result.get("cohort_contract_sha256") != terms.contract_sha256:
             raise PolicyViolationError(
                 f"simulation result for {candidate!r} was produced under a different cohort "
                 "contract; a changed contract is a new cohort"
             )
+        if result.get("strategy_sha256") != registration.code_sha256[candidate]:
+            raise PolicyViolationError(
+                f"simulation result for {candidate!r} did not run the registered frozen code"
+            )
         run_id = result.get("run_id")
-        if not isinstance(run_id, str) or not run_id.strip():
-            raise PolicyViolationError(f"simulation result for {candidate!r} has no run_id")
+        if not isinstance(run_id, str) or run_id != claimed_run_id(
+            ledger, terms.cohort.cohort_id, candidate
+        ):
+            raise PolicyViolationError(
+                f"simulation result for {candidate!r} is not the candidate's authorized attempt"
+            )
         events = ledger.query_events(
             table="events", filters={"event_type": RUN_EVENT_TYPE, "node_id": run_id}
         )
         if len(events) != 1:
-            raise PolicyViolationError(
-                f"no recorded Zone B run {run_id!r} for candidate {candidate!r}"
-            )
-        recorded = json.loads(events[0]["payload_json"]).get("result_sha256")
-        if recorded != canonical_json_hash(dict(result)):
+            raise PolicyViolationError(f"no recorded Zone B run for candidate {candidate!r}")
+        digest = canonical_json_hash(dict(result))
+        if json.loads(events[0]["payload_json"]).get("result_sha256") != digest:
             raise PolicyViolationError(
                 f"simulation result for {candidate!r} does not match the recorded run"
             )
+        return digest
 
     # ------------------------------------------------------------------ assessment
     @staticmethod
-    def _assess(result: Mapping[str, Any], rules: _Rules) -> _Outcome:
+    def _assess(result: Mapping[str, Any], terms: FrozenTerms) -> _Outcome:
         invalid: list[str] = []
         if result.get("isolation") != ISOLATION_DOCKER:
             invalid.append(NON_ISOLATED_EXECUTION)
-        if result.get("execution_status") != ExecutionStatus.VALID.value:
+        if result.get("error") == LOOKAHEAD_REPLAY_ERROR:
+            invalid.append(LOOKAHEAD)
+        if (
+            result.get("execution_status") != ExecutionStatus.VALID.value
+            or result.get("leakage_audit_passed") is not True
+        ):
             invalid.append(REDACTED_STRATEGY_ERROR)
         if invalid:
             return _Outcome(ExecutionStatus.INVALID, None, None, invalid)
         if result.get("cost_model") != PRIMARY_COST_MODEL:
             raise PolicyViolationError(f"simulation result is not net of {PRIMARY_COST_MODEL!r}")
-        metrics = result.get("metrics")
-        if not isinstance(metrics, Mapping):
-            raise PolicyViolationError("simulation result has no metrics mapping")
-        calmar = _optional_metric(metrics, "net_calmar")
-        sharpe = _optional_metric(metrics, "net_sharpe")
-        drawdown = _optional_metric(metrics, "max_drawdown")
-        _optional_metric(metrics, "trade_count")
+        metrics = checked_metrics(result.get("metrics"))
+        calmar, sharpe = metrics["net_calmar"], metrics["net_sharpe"]
+        drawdown = metrics["max_drawdown"]
         short_sample = result.get("short_sample_warning")
-        if not isinstance(short_sample, bool):
-            raise PolicyViolationError("simulation result short_sample_warning must be a bool")
+        ruined = result.get("account_ruined")
+        if not isinstance(short_sample, bool) or not isinstance(ruined, bool):
+            raise PolicyViolationError("simulation result warnings must be booleans")
 
         shortfall: list[str] = []
-        if result.get("account_ruined") is True:
+        if ruined:
             shortfall.append("ACCOUNT_RUINED")
-        if drawdown is None or abs(drawdown) > rules.max_drawdown:
+        if drawdown is None or abs(drawdown) > terms.max_drawdown:
             shortfall.append("MAX_DRAWDOWN")
-        calmar_ok = calmar is not None and calmar >= rules.min_calmar
-        sharpe_ok = sharpe is not None and sharpe >= rules.min_sharpe
+        calmar_ok = calmar is not None and calmar >= terms.min_calmar
+        sharpe_ok = sharpe is not None and sharpe >= terms.min_sharpe
         if not (calmar_ok or sharpe_ok):
             shortfall.append("NET_CALMAR_AND_SHARPE_BELOW_THRESHOLD")
         economic = [ECONOMIC_THRESHOLD_NOT_MET, *shortfall] if shortfall else []
-        endpoint = calmar if rules.endpoint == "net_calmar" else sharpe
+        endpoint = calmar if terms.endpoint == "net_calmar" else sharpe
 
         if short_sample:
             return _Outcome(
@@ -370,30 +444,37 @@ class ZoneBTrustedJudge:
                 outcome.tags = [NOT_SELECTED]
 
     @staticmethod
+    def _evidence_class(registration: Registration, valid: bool) -> EvidenceClass:
+        terms = registration.terms
+        if not valid:
+            return EvidenceClass.NOT_EVALUATED
+        scope = terms.cohort.evidence_scope
+        reference = scope.get("exposure_check_ref")
+        unexposed = scope.get("window_exposed_before_evaluation") is False and (
+            isinstance(reference, str) and bool(reference.strip())
+        )
+        post_freeze = terms.window_start >= max(terms.frozen_at, registration.registered_at)
+        return (
+            EvidenceClass.INDEPENDENT_OOS
+            if unexposed and post_freeze
+            else (EvidenceClass.HISTORICAL_PASS)
+        )
+
     def _verdict(
-        cohort: CohortContract,
+        self,
+        registration: Registration,
         result: Mapping[str, Any],
         outcome: _Outcome,
-        policy_version: str,
+        claim: Mapping[str, Any],
     ) -> VerdictRecord:
+        terms = registration.terms
         valid = outcome.execution is ExecutionStatus.VALID
-        exposed = cohort.evidence_scope.get("window_exposed_before_evaluation")
-        if not valid:
-            evidence_class = EvidenceClass.NOT_EVALUATED
-        elif exposed is False:
-            evidence_class = EvidenceClass.INDEPENDENT_OOS
-        else:
-            evidence_class = EvidenceClass.HISTORICAL_PASS
-        raw_metrics = result.get("metrics") if valid else {}
-        metrics = (
-            {str(k): None if v is None else _real(v, str(k)) for k, v in raw_metrics.items()}
-            if isinstance(raw_metrics, Mapping)
-            else {}
-        )
+        evidence_class = self._evidence_class(registration, valid)
+        metrics: dict[str, float | None] = checked_metrics(result["metrics"]) if valid else {}
         scope: dict[str, Any] = {
-            **cohort.evidence_scope,
+            **terms.cohort.evidence_scope,
             "zone": "ZONE_B",
-            "cohort_id": cohort.cohort_id,
+            "cohort_id": terms.cohort.cohort_id,
             "candidate_id": result["candidate_id"],
             "stage": OOS_STAGE,
             "run_id": result["run_id"],
@@ -404,12 +485,15 @@ class ZoneBTrustedJudge:
         uncertainty: dict[str, Any] = {
             "short_sample_warning": result.get("short_sample_warning"),
             "account_ruined": result.get("account_ruined"),
-            "selection_rule": cohort.selection_rule,
+            "selection_rule": terms.selection_rule,
             "isolation": result.get("isolation"),
+            "leakage_audit_passed": result.get("leakage_audit_passed"),
             "reference_columns_informational_only": True,
         }
-        decided_at = utc_now()
+        decided_at = str(claim["decided_at"])
+        policy_version = f"{JUDGE_POLICY_VERSION}+cohort:{terms.contract_sha256}"
         content = {
+            "claim_id": claim["claim_id"],
             "scope": scope,
             "execution_status": outcome.execution.value,
             "evidence_status": None if outcome.evidence is None else outcome.evidence.value,
@@ -427,7 +511,7 @@ class ZoneBTrustedJudge:
             decision=outcome.decision,
             evidence_class=evidence_class,
             evidence_scope=scope,
-            cohort_id=cohort.cohort_id,
+            cohort_id=terms.cohort.cohort_id,
             policy_version=policy_version,
             failure_tags=list(outcome.tags),
             sharpe=metrics.get("net_sharpe"),
@@ -451,7 +535,11 @@ def lifecycle_after_zone_b_verdict(verdict: VerdictRecord) -> OwnLifecycleState:
 
 
 def release_view(verdict: VerdictRecord) -> dict[str, Any]:
-    """Raw Zone B verdict for the Release Filter (still Zone B internal: never send as is)."""
+    """Raw Zone B verdict for the Release Filter (still Zone B internal: never send as is).
+
+    The filter re-derives every released value from the recorded verdict named by
+    ``verdict_id``; this view is the request, not the source of truth.
+    """
     scope = verdict.evidence_scope or {}
     candidate = scope.get("candidate_id")
     if not isinstance(candidate, str) or not candidate:
@@ -459,6 +547,13 @@ def release_view(verdict: VerdictRecord) -> dict[str, Any]:
     raw = verdict.model_dump(mode="json", exclude_none=False)
     raw["candidate_id"] = candidate
     raw["metrics_summary"] = {
-        key: verdict.metrics[key] for key in RELEASE_SUMMARY_KEYS if key in verdict.metrics
+        key: verdict.metrics[key] for key in METRICS_SUMMARY_KEYS if key in verdict.metrics
     }
     return raw
+
+
+def recorded_verdict(ledger: AppendOnlyLedger, verdict_id: str) -> VerdictRecord | None:
+    rows = ledger.query_events(table="verdicts", filters={"verdict_id": verdict_id})
+    if len(rows) != 1:
+        return None
+    return VerdictRecord.model_validate(json.loads(rows[0]["payload_json"]))

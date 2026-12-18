@@ -1,33 +1,65 @@
 """Zone B Release Filter: the only path from a Zone B verdict to Zone A (T2_01, 04 §4-5).
 
-Only the top-level fields whitelisted in ``policies/release_policy.yaml`` (optionally
-narrowed by ``approved_fields``) leave Zone B. Inside ``metrics_summary`` only the
-pre-registered aggregate keys survive. Every released value must have its expected shape
-(identifiers, enum values, finite numbers): free text, lists and time series are refused,
-and a forbidden pattern anywhere in a released value blocks the release outright.
+A release request names a recorded verdict by ``verdict_id``. Nothing the request carries is
+released: the filter resolves the stored verdict, its registered frozen cohort and the
+cohort's completion event, and builds every released value from those trusted records. A
+request whose own values differ from the trusted ones is refused (not silently corrected).
+
+The released fields are the intersection of
+
+* the policy's ``allowed_release_fields`` (``policies/release_policy.yaml``),
+* the cohort's frozen ``release_fields``, and
+* the caller's ``approved_fields`` (which may only narrow: naming anything outside the
+  first two is refused).
+
+``metrics_summary`` holds at most the four pre-registered aggregates (``net_calmar``,
+``net_sharpe``, ``max_drawdown``, ``trade_count``); a policy may narrow that set with an
+optional ``metrics_summary_keys`` list and the cohort's ``statistics`` narrow it further.
+The release policy file must be byte-identical to the one approved at registration, and a
+release waits for the cohort's ``release_at``. ``released_at_utc`` is returned only when
+authorized; the release event always records the timestamp.
 
 Each release is recorded in the Zone B ledger with actor, recipient, fields, timestamp,
-cohort and purpose (04 §4). A blocked attempt is recorded too, by field and pattern only:
-neither the ledger record nor the exception repeats the offending value. A release is
-itself information (PASS/FAIL bits included); this filter minimises it, it does not make
-it zero-bit.
+cohort and purpose (04 §4). Every refusal raises ``PolicyViolationError`` with a fixed
+message that repeats nothing from the request, with no exception chain, and is audited in
+Zone B: in the ledger when the verdict was resolved, otherwise in an internal audit file.
+A release is itself information (PASS/FAIL bits included); this filter minimises it, it
+does not make it zero-bit.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
 
 import yaml
 
-from core.contracts import EvidenceClass, SiloId, VerdictDecision, canonical_json_hash
+from core.contracts import EvidenceClass, VerdictDecision, canonical_json_hash
 from core.exceptions import PolicyViolationError
-from core.schemas import LedgerEvent
-from evaluation.zone_b.trusted_runner import EVENT_VISIBILITY, require_zone_b_ledger, utc_now
+from core.schemas import VerdictRecord
+from evaluation.zone_b.trusted_judge import (
+    completion_event,
+    recorded_verdict,
+    release_view,
+)
+from evaluation.zone_b.trusted_runner import (
+    IDENTIFIER,
+    METRICS_SUMMARY_KEYS,
+    RELEASABLE_FIELDS,
+    Clock,
+    Registration,
+    load_registration,
+    require_zone_b_ledger,
+    stamp,
+    system_clock,
+    zone_b_event,
+)
 from registry.ledger import AppendOnlyLedger
 
 __all__ = [
@@ -42,15 +74,35 @@ RELEASE_EVENT_TYPE: Final = "ZONE_B_RELEASE"
 BLOCKED_EVENT_TYPE: Final = "ZONE_B_RELEASE_BLOCKED"
 RELEASE_ACTOR: Final = "zone_b.release_filter"
 RELEASED_AT: Final = "released_at_utc"
-# Fields this filter knows how to validate; a policy may not whitelist anything else.
-RELEASABLE_FIELDS: Final = frozenset(
-    {"cohort_id", "candidate_id", "evidence_class", "decision", "metrics_summary", RELEASED_AT}
-)
+RELEASE_POLICY_VERSION: Final = "zone_b_release_filter/2.0"
 _SUPPORTED_SCHEMA: Final = "1.0"
-_IDENTIFIER: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+_POLICY_KEYS: Final = frozenset(
+    {"schema_version", "allowed_release_fields", "forbidden_patterns", "metrics_summary_keys"}
+)
+_VERDICT_ID: Final = re.compile(r"zbverdict_[0-9a-f]{64}")
 _MAX_LABEL_CHARS: Final = 200
+_MAX_POLICY_BYTES: Final = 64 * 1024
 _EVIDENCE_CLASSES: Final = frozenset(item.value for item in EvidenceClass)
 _DECISIONS: Final = frozenset(item.value for item in VerdictDecision)
+
+# Fixed public messages: a refusal never repeats a field name, value or identifier.
+MALFORMED: Final = "release blocked: malformed release request"
+UNRECORDED: Final = (
+    "release blocked: the request does not name a recorded, completed Zone B verdict"
+)
+FORBIDDEN: Final = "release blocked: forbidden pattern in a requested field"
+MISMATCH: Final = "release blocked: requested values differ from the recorded verdict"
+WIDENED: Final = "release blocked: approved_fields exceed the frozen release permissions"
+POLICY_CHANGED: Final = "release blocked: release policy differs from the cohort's frozen approval"
+TOO_EARLY: Final = "release blocked: the cohort's release_at has not been reached"
+OUT_OF_DOMAIN: Final = "release blocked: a released value is outside its domain"
+
+
+class _Rejected(Exception):
+    def __init__(self, message: str, reason: str) -> None:
+        super().__init__(message)
+        self.message = message
+        self.reason = reason
 
 
 def _str_list(value: object, label: str) -> list[str]:
@@ -66,10 +118,8 @@ def _str_list(value: object, label: str) -> list[str]:
     return items
 
 
-def _label(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value.strip() or len(value) > _MAX_LABEL_CHARS:
-        raise PolicyViolationError(f"{name} must be a non-blank string of at most 200 chars")
-    return value
+def _is_label(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= _MAX_LABEL_CHARS
 
 
 def _fold(text: str) -> str:
@@ -77,7 +127,7 @@ def _fold(text: str) -> str:
 
 
 def _texts(value: object) -> list[str]:
-    """Every string (keys included) and scalar rendering inside a released value."""
+    """Every string (keys included) and scalar rendering inside a value."""
     if isinstance(value, Mapping):
         return [t for k, v in value.items() for t in (*_texts(k), *_texts(v))]
     if isinstance(value, (list, tuple)):
@@ -85,31 +135,78 @@ def _texts(value: object) -> list[str]:
     return [] if value is None else [str(value)]
 
 
-class ReleaseFilter:
-    """Strip a Zone B verdict to the approved minimum and record the release."""
+def _same(requested: object, trusted: object) -> bool:
+    """Exact equality of the canonical JSON encodings (no bool/int or NaN equivalences)."""
+    return canonical_json_hash({"v": requested}) == canonical_json_hash({"v": trusted})
 
-    def __init__(self, policy_path: Path, zone_b_ledger: AppendOnlyLedger) -> None:
+
+def _in_domain(field: str, value: object) -> bool:
+    if field in ("cohort_id", "candidate_id"):
+        return isinstance(value, str) and IDENTIFIER.fullmatch(value) is not None
+    if field == "evidence_class":
+        return isinstance(value, str) and value in _EVIDENCE_CLASSES
+    if field == "decision":
+        return value is None or (isinstance(value, str) and value in _DECISIONS)
+    if field == RELEASED_AT:
+        return isinstance(value, str)
+    if field == "metrics_summary":
+        if not isinstance(value, Mapping) or not set(value) <= set(METRICS_SUMMARY_KEYS):
+            return False
+        for key, number in value.items():
+            if number is None:
+                continue
+            if isinstance(number, bool) or not isinstance(number, float | int):
+                return False
+            real = float(number)
+            if not math.isfinite(real):
+                return False
+            if key == "trade_count" and (real < 0 or not real.is_integer()):
+                return False
+            if key == "max_drawdown" and real > 0:
+                return False
+        return True
+    return False
+
+
+class ReleaseFilter:
+    """Release the approved minimum of a recorded Zone B verdict and record the release."""
+
+    def __init__(
+        self,
+        policy_path: Path,
+        zone_b_ledger: AppendOnlyLedger,
+        *,
+        clock: Clock = system_clock,
+    ) -> None:
         self._ledger = require_zone_b_ledger(zone_b_ledger)
+        self._clock = clock
         raw = Path(policy_path).read_bytes()
+        if len(raw) > _MAX_POLICY_BYTES:
+            raise PolicyViolationError("release policy file is too large")
         policy = yaml.safe_load(raw.decode("utf-8"))
         if not isinstance(policy, dict) or policy.get("schema_version") != _SUPPORTED_SCHEMA:
-            raise PolicyViolationError(
-                f"release policy must declare schema_version 1.0: {policy_path}"
-            )
+            raise PolicyViolationError("release policy must declare schema_version 1.0")
+        if not set(policy) <= _POLICY_KEYS:
+            raise PolicyViolationError("release policy has keys outside schema 1.0")
         allowed = _str_list(policy.get("allowed_release_fields"), "allowed_release_fields")
-        unknown = sorted(set(allowed) - RELEASABLE_FIELDS)
-        if unknown:
-            raise PolicyViolationError(f"release policy whitelists unvalidated fields {unknown}")
+        if not set(allowed) <= set(RELEASABLE_FIELDS):
+            raise PolicyViolationError("release policy whitelists fields this filter cannot vet")
+        summary: tuple[str, ...] = METRICS_SUMMARY_KEYS
+        if "metrics_summary_keys" in policy:
+            keys = _str_list(policy["metrics_summary_keys"], "metrics_summary_keys")
+            if not set(keys) <= set(METRICS_SUMMARY_KEYS):
+                raise PolicyViolationError(
+                    "release policy metrics_summary_keys may only narrow the four "
+                    "pre-registered aggregates"
+                )
+            summary = tuple(k for k in METRICS_SUMMARY_KEYS if k in keys)
         self._allowed: tuple[str, ...] = tuple(allowed)
-        self._summary_keys: tuple[str, ...] = ()
-        if "metrics_summary" in allowed:
-            self._summary_keys = tuple(
-                _str_list(policy.get("metrics_summary_keys"), "metrics_summary_keys")
-            )
+        self._summary_keys = summary
         self._patterns: tuple[str, ...] = tuple(
             _str_list(policy.get("forbidden_patterns"), "forbidden_patterns")
         )
         self._policy_sha256 = hashlib.sha256(raw).hexdigest()
+        self._rejection_dir = self._ledger.db_path.parent / "audit" / "release_rejections"
 
     # ------------------------------------------------------------------ public
     def filter_and_record_release(
@@ -123,141 +220,171 @@ class ReleaseFilter:
     ) -> dict[str, Any]:
         """policies/release_policy.yaml 화이트리스트 외 필드·에러 메시지·시계열·카나리 패턴 완전 스트립.
         Release 이벤트(actor, recipient, fields, timestamp, cohort_id, purpose)를 Zone B 원장에 기록."""
-        if not isinstance(raw_zone_b_verdict, Mapping):
-            raise TypeError("raw_zone_b_verdict must be a mapping")
-        recipient = _label(recipient, "recipient")
-        purpose = _label(purpose, "purpose")
-        actor = _label(actor, "actor")
-        campaign_id, silo = self._scope(raw_zone_b_verdict)
-        fields = self._fields(approved_fields)
+        base: dict[str, Any] = {
+            "actor": actor if _is_label(actor) else None,
+            "recipient": recipient if _is_label(recipient) else None,
+            "purpose": purpose if _is_label(purpose) else None,
+        }
+        stored: VerdictRecord | None = None
+        registration: Registration | None = None
+        try:
+            if None in base.values() or not isinstance(raw_zone_b_verdict, Mapping):
+                raise _Rejected(MALFORMED, "malformed_request")
+            stored, registration = self._resolve(raw_zone_b_verdict)
+            return self._release(raw_zone_b_verdict, approved_fields, stored, registration, base)
+        except _Rejected as rejected:
+            message, reason = rejected.message, rejected.reason
+        except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
+            message, reason = MALFORMED, "malformed_request"
+        # Outside the handlers: neither the audit nor the refusal carries the original error.
+        self._audit_rejection(base, reason, stored, registration)
+        raise PolicyViolationError(message) from None
 
+    # ------------------------------------------------------------------ steps
+    def _resolve(self, raw: Mapping[str, Any]) -> tuple[VerdictRecord, Registration]:
+        verdict_id = raw.get("verdict_id")
+        if not isinstance(verdict_id, str) or _VERDICT_ID.fullmatch(verdict_id) is None:
+            raise _Rejected(UNRECORDED, "unrecorded_verdict")
+        stored = recorded_verdict(self._ledger, verdict_id)
+        if stored is None or stored.verdict_id != verdict_id or stored.cohort_id is None:
+            raise _Rejected(UNRECORDED, "unrecorded_verdict")
+        try:
+            registration = load_registration(self._ledger, stored.cohort_id)
+            completion = completion_event(self._ledger, stored.cohort_id)
+        except PolicyViolationError:
+            raise _Rejected(UNRECORDED, "inconsistent_registration") from None
+        candidate = (stored.evidence_scope or {}).get("candidate_id")
+        if (
+            registration is None
+            or completion is None
+            or not isinstance(candidate, str)
+            or candidate not in registration.terms.cohort.candidate_ids
+            or completion.get("verdict_ids", {}).get(candidate) != verdict_id
+            or completion.get("cohort_contract_sha256") != registration.terms.contract_sha256
+        ):
+            raise _Rejected(UNRECORDED, "unrecorded_verdict")
+        return stored, registration
+
+    def _release(
+        self,
+        raw: Mapping[str, Any],
+        approved_fields: object,
+        stored: VerdictRecord,
+        registration: Registration,
+        base: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        terms = registration.terms
+        requested = {f: raw[f] for f in RELEASABLE_FIELDS if f in raw}
+        if self._has_forbidden(requested):
+            raise _Rejected(FORBIDDEN, "forbidden_pattern_in_request")
+        trusted = release_view(stored)
+        trusted["metrics_summary"] = {
+            k: v
+            for k, v in trusted["metrics_summary"].items()
+            if k in self._summary_keys and k in terms.cohort.statistics
+        }
+        for field, value in requested.items():
+            if field == "metrics_summary":
+                # A request may show a narrower summary, never a different value.
+                if not isinstance(value, Mapping) or any(
+                    k not in stored.metrics or not _same(v, stored.metrics[k])
+                    for k, v in value.items()
+                ):
+                    raise _Rejected(MISMATCH, "value_mismatch")
+            elif field == RELEASED_AT or not _same(value, trusted[field]):
+                raise _Rejected(MISMATCH, "value_mismatch")
+        if self._policy_sha256 != registration.release_policy_sha256:
+            raise _Rejected(POLICY_CHANGED, "policy_not_frozen_approval")
+        now = self._clock()
+        if terms.release_at is not None and now < terms.release_at:
+            raise _Rejected(TOO_EARLY, "before_release_at")
+
+        permitted = [f for f in self._allowed if f in terms.cohort.release_fields]
+        if approved_fields is None:
+            fields = permitted
+        else:
+            if not isinstance(approved_fields, list) or not all(
+                isinstance(f, str) for f in approved_fields
+            ):
+                raise _Rejected(MALFORMED, "malformed_approved_fields")
+            if not set(approved_fields) <= set(permitted):
+                raise _Rejected(WIDENED, "approved_fields_widen_permissions")
+            fields = [f for f in permitted if f in approved_fields]
+
+        timestamp = stamp(now)
         released: dict[str, Any] = {}
         for field in fields:
-            if field == RELEASED_AT or field not in raw_zone_b_verdict:
-                continue
-            value = raw_zone_b_verdict[field]
-            if field == "metrics_summary" and isinstance(value, Mapping):
-                value = {k: value[k] for k in self._summary_keys if k in value}
-            released[field] = value
+            released[field] = timestamp if field == RELEASED_AT else trusted[field]
+        if self._has_forbidden(released):
+            raise _Rejected(FORBIDDEN, "forbidden_pattern_in_release")
+        if not all(_in_domain(field, value) for field, value in released.items()):
+            raise _Rejected(OUT_OF_DOMAIN, "value_out_of_domain")
 
-        base = {"actor": actor, "recipient": recipient, "purpose": purpose}
-        for field, value in released.items():
-            for pattern in self._patterns:
-                if any(_fold(pattern) in _fold(text) for text in _texts(value)):
-                    self._block(campaign_id, silo, base, field, f"forbidden_pattern:{pattern}")
-                    raise PolicyViolationError(
-                        f"release blocked: forbidden pattern {pattern!r} in field {field!r}"
-                    )
-        for field, value in released.items():
-            problem = self._shape_problem(field, value)
-            if problem is not None:
-                self._block(campaign_id, silo, base, field, problem)
-                raise PolicyViolationError(f"release blocked: field {field!r} {problem}")
-
-        cohort_id = raw_zone_b_verdict.get("cohort_id")
-        if not isinstance(cohort_id, str) or _IDENTIFIER.fullmatch(cohort_id) is None:
-            raise PolicyViolationError("a release must name the valid cohort_id it belongs to")
-        candidate_id = raw_zone_b_verdict.get("candidate_id")
-        if not isinstance(candidate_id, str) or _IDENTIFIER.fullmatch(candidate_id) is None:
-            candidate_id = None
-        timestamp = utc_now()
-        if RELEASED_AT in fields:
-            released[RELEASED_AT] = timestamp
+        candidate = str((stored.evidence_scope or {})["candidate_id"])
         payload: dict[str, Any] = {
             **base,
-            "fields": sorted(released),
+            "fields": list(released),
             "timestamp": timestamp,
-            "cohort_id": cohort_id,
-            "candidate_id": candidate_id,
+            "cohort_id": terms.cohort.cohort_id,
+            "candidate_id": candidate,
+            "verdict_id": stored.verdict_id,
             "release_policy_sha256": self._policy_sha256,
             "released": released,
             "released_sha256": canonical_json_hash(released),
         }
-        self._record(RELEASE_EVENT_TYPE, campaign_id, silo, cohort_id, payload)
+        self._record(RELEASE_EVENT_TYPE, registration, terms.cohort.cohort_id, payload)
         return dict(released)
 
     # ------------------------------------------------------------------ helpers
-    def _fields(self, approved_fields: list[str] | None) -> tuple[str, ...]:
-        if approved_fields is None:
-            return self._allowed
-        if not isinstance(approved_fields, list) or not all(
-            isinstance(f, str) for f in approved_fields
-        ):
-            raise PolicyViolationError("approved_fields must be a list of field names")
-        outside = sorted(set(approved_fields) - set(self._allowed))
-        if outside:
-            raise PolicyViolationError(f"approved_fields outside the release policy: {outside}")
-        # The release timestamp describes the release itself, so it always accompanies one.
-        return tuple(f for f in self._allowed if f in approved_fields or f == RELEASED_AT)
+    def _has_forbidden(self, values: Mapping[str, Any]) -> bool:
+        texts = [_fold(text) for value in values.values() for text in _texts(value)]
+        return any(_fold(pattern) in text for pattern in self._patterns for text in texts)
 
-    @staticmethod
-    def _scope(raw: Mapping[str, Any]) -> tuple[str, SiloId]:
-        scope = raw.get("evidence_scope")
-        if not isinstance(scope, Mapping):
-            raise PolicyViolationError("raw Zone B verdict carries no evidence_scope")
-        campaign = scope.get("campaign_id")
-        if not isinstance(campaign, str) or not campaign.strip():
-            raise PolicyViolationError("raw Zone B verdict evidence_scope lacks campaign_id")
-        try:
-            return campaign, SiloId(scope.get("silo"))
-        except ValueError as exc:
-            raise PolicyViolationError("raw Zone B verdict evidence_scope lacks a silo") from exc
-
-    def _shape_problem(self, field: str, value: object) -> str | None:
-        if field in ("cohort_id", "candidate_id"):
-            ok = isinstance(value, str) and _IDENTIFIER.fullmatch(value) is not None
-            return None if ok else "is not an identifier"
-        if field == "evidence_class":
-            return None if value in _EVIDENCE_CLASSES else "is not an EvidenceClass value"
-        if field == "decision":
-            return None if value is None or value in _DECISIONS else "is not a decision value"
-        if field == "metrics_summary":
-            if not isinstance(value, Mapping):
-                return "must be a mapping of aggregate metrics"
-            for number in value.values():
-                if number is None:
-                    continue
-                if isinstance(number, bool) or not isinstance(number, (int, float)):
-                    return "must hold only finite aggregate numbers (no series or text)"
-                if not math.isfinite(float(number)):
-                    return "must hold only finite aggregate numbers (no series or text)"
-            return None
-        return "has no release validator"
-
-    def _block(
-        self, campaign_id: str, silo: SiloId, base: Mapping[str, str], field: str, reason: str
+    def _audit_rejection(
+        self,
+        base: Mapping[str, Any],
+        reason: str,
+        stored: VerdictRecord | None,
+        registration: Registration | None,
     ) -> None:
+        """Record a refusal inside Zone B: no request values, only who, why and when."""
+        timestamp = stamp(self._clock())
         payload: dict[str, Any] = {
             **base,
-            "field": field,
             "reason": reason,
-            "timestamp": utc_now(),
+            "timestamp": timestamp,
             "release_policy_sha256": self._policy_sha256,
         }
-        self._record(BLOCKED_EVENT_TYPE, campaign_id, silo, "release_blocked", payload)
+        if stored is not None and registration is not None:
+            payload["cohort_id"] = registration.terms.cohort.cohort_id
+            payload["verdict_id"] = stored.verdict_id
+            self._record(BLOCKED_EVENT_TYPE, registration, "release_blocked", payload)
+            return
+        self._rejection_dir.mkdir(parents=True, exist_ok=True)
+        path = self._rejection_dir / f"{uuid.uuid4().hex}.json"
+        with open(path, "x", encoding="utf-8") as fh:
+            json.dump(payload, fh, sort_keys=True, ensure_ascii=False)
 
     def _record(
         self,
         event_type: str,
-        campaign_id: str,
-        silo: SiloId,
+        registration: Registration,
         node_id: str,
         payload: dict[str, Any],
     ) -> None:
-        event_id = "zbev_" + canonical_json_hash({"event_type": event_type, **payload})
-        self._ledger.append_event(
-            LedgerEvent(
-                event_id=event_id,
-                event_type=event_type,
-                timestamp=str(payload["timestamp"]),
-                actor=str(payload["actor"]),
-                node_id=node_id,
-                campaign_id=campaign_id,
-                silo=silo,
-                spec_hash=self._policy_sha256,
-                policy_version=f"release_policy:{self._policy_sha256}",
-                visibility=EVENT_VISIBILITY,
-                idempotency_key=f"{event_type}:{event_id}",
-                payload=payload,
-            )
+        terms = registration.terms
+        nonce = uuid.uuid4().hex  # every release or refusal is its own event
+        event = zone_b_event(
+            event_type,
+            node_id=node_id,
+            campaign_id=terms.campaign_id,
+            silo=terms.silo,
+            spec_hash=self._policy_sha256,
+            actor=str(payload["actor"] or RELEASE_ACTOR),
+            timestamp=str(payload["timestamp"]),
+            payload={**payload, "event_nonce": nonce},
+            idempotency_key=f"{event_type}:{nonce}",
+            correlation_id=terms.cohort.cohort_id,
+            policy_version=f"{RELEASE_POLICY_VERSION}+release_policy:{self._policy_sha256}",
         )
+        self._ledger.append_event(event)

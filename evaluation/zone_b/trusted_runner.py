@@ -1,29 +1,39 @@
 """Zone B Trusted Simulation Runner: frozen strategy code in, host-side accounting out (T2_01).
 
 05 §5 [E1 P0-05] splits protected evaluation into four functions. This module owns the
-first two:
+first two and the trusted registration both of them rely on:
 
-1. **Strategy Code** (untrusted, even in Tier B). Only code whose SHA-256 equals the frozen
-   hash runs, inside the injected sandbox (Docker Tier A: ``--network none``, read-only
-   root, no host environment). It receives an *approved view* of the evaluation bars
-   (``ts``/``symbol``/OHLCV only) and must return one ``target_position`` intent per bar.
-2. **Trusted Simulation Runner** (this host process). It owns the market clock, fills, the
-   Stage 3 primary pessimistic cost (``perp:stress/robust_1``) and NAV accounting: a
-   position decided at bar ``t`` executes at the close of bar ``t+1`` and pays the robust
-   cost on the traded notional.
+* **Frozen registration.** ``register_frozen_cohort`` records the human-approved cohort
+  contract, each candidate's code digest and the release policy digest in the Zone B ledger
+  after ``frozen_at`` and before ``evaluation_at``. Every later step resolves the contract
+  from this record, never from the caller.
+* **Strategy Code** (untrusted, even in Tier B). Before any OOS byte is read the runner checks
+  the contract against the registration, the file against the registered digest and the
+  clock against ``evaluation_at``, then atomically claims the single evaluation attempt of
+  that candidate (a failed or completed attempt is never retried). The code then runs in
+  the sandbox on an approved view (``ts``/``symbol``/OHLCV) staged in a private directory
+  under the Zone B root, so no Zone A path ever holds the bars, the signals or the logs.
+* **Causality.** A vectorised strategy sees the whole view, so the host replays it in fresh
+  sandboxes on prefixes and on future-perturbed copies of the view (05 §5 dynamic checks,
+  ``evaluation.sandbox.leakage_checks``) and quarantines any run whose past signals move.
+* **Trusted Simulation Runner** (this host process). It validates the bars against the
+  frozen instrument and full window coverage and owns the market clock, fills, the Stage 3
+  primary pessimistic cost (``perp:stress/robust_1``) and NAV accounting: a position decided
+  at bar ``t`` executes at the close of bar ``t+1`` and pays the robust cost.
 
-Strategy exceptions, stdout/stderr and invalid outputs never reach the caller: the result
-carries only ``STRATEGY_RUNTIME_ERROR_REDACTED`` and the detail is written to a Zone B
-internal audit file. Every run is appended to the Zone B ledger with the hash of its
-result, so the Trusted Judge can refuse results that were altered or never recorded.
+Strategy exceptions, stdout/stderr and replay diagnostics never reach the caller; the result
+carries only a fixed redaction token and the detail goes to a Zone B internal audit file.
+Each run is appended to the Zone B ledger with the hash of its result.
 
 This does not claim to close every side channel (05 §5): timing, failure *occurrence* and
-the aggregate metrics themselves remain information.
+the aggregate metrics remain information, and the replay checks detect only the leaks the
+finite set of cuts exercises.
 """
 
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -33,10 +43,10 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -47,57 +57,108 @@ import yaml
 from numpy.typing import NDArray
 
 from core.contracts import SiloId, ZoneId, canonical_json_hash
-from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
+from core.exceptions import (
+    AppendOnlyViolationError,
+    LookaheadViolationError,
+    PolicyViolationError,
+    ZoneAccessDeniedError,
+)
 from core.schemas import CohortContract, LedgerEvent
-from core.zones import ZonePaths
+from core.zones import ZonePaths, assert_zone_boundary
 from evaluation.sandbox.docker_runner import (
     STDERR_SNIPPET_CHARS,
     DockerTierARunner,
     SandboxExecutionResult,
     SandboxStatus,
 )
+from evaluation.sandbox.leakage_checks import audit_strategy_leakage
 from evaluation.statistics.cost_models import compute_pessimistic_cost_and_c_star
 from evaluation.statistics.nav_accounting import compute_nav_metrics
 from registry.ledger import AppendOnlyLedger
 
 __all__ = [
     "APPROVED_VIEW_COLUMNS",
+    "ATTEMPT_EVENT_TYPE",
+    "DECISION_STATISTICS",
     "ISOLATION_DOCKER",
     "ISOLATION_SUBPROCESS",
+    "LOOKAHEAD_REPLAY_ERROR",
     "MAX_ABS_TARGET_POSITION",
+    "METRICS_SUMMARY_KEYS",
     "PRIMARY_COST_MODEL",
+    "PRIMARY_ENDPOINTS",
     "REDACTED_STRATEGY_ERROR",
+    "REGISTRATION_EVENT_TYPE",
+    "RELEASABLE_FIELDS",
     "RUN_EVENT_TYPE",
+    "SELECTION_RULES",
+    "SUPPORTED_ADJUSTMENTS",
+    "SUPPORTED_STATISTICS",
     "CodeHashMismatchError",
+    "FrozenTerms",
+    "Registration",
     "RestrictedSubprocessRunner",
     "ZoneBTrustedRunner",
+    "frozen_terms",
+    "load_registration",
+    "register_frozen_cohort",
+    "require_registration",
     "require_zone_b_ledger",
+    "stamp",
+    "system_clock",
     "utc_now",
 ]
 
 REDACTED_STRATEGY_ERROR: Final = "STRATEGY_RUNTIME_ERROR_REDACTED"
+LOOKAHEAD_REPLAY_ERROR: Final = "LOOKAHEAD_REPLAY_INCONSISTENT"
 PRIMARY_COST_MODEL: Final = "perp:stress/robust_1"
 ISOLATION_DOCKER: Final = "DOCKER_TIER_A"
 ISOLATION_SUBPROCESS: Final = "RESTRICTED_SUBPROCESS"
 RUN_EVENT_TYPE: Final = "ZONE_B_STRATEGY_RUN"
+REGISTRATION_EVENT_TYPE: Final = "ZONE_B_COHORT_REGISTERED"
+ATTEMPT_EVENT_TYPE: Final = "ZONE_B_ATTEMPT_CLAIMED"
 EVENT_VISIBILITY: Final = "ZONE_B_INTERNAL"
-RUNNER_POLICY_VERSION: Final = "zone_b_trusted_runner/1.0"
+RUNNER_POLICY_VERSION: Final = "zone_b_trusted_runner/2.0"
 ENTRY_FUNCTION: Final = "compute_forecast"
 SIGNAL_COLUMN: Final = "target_position"
 # Unlevered NAV capital base: a target position is a fraction of NAV in [-1, 1].
 MAX_ABS_TARGET_POSITION: Final = 1.0
 APPROVED_VIEW_COLUMNS: Final = ("ts", "symbol", "open", "high", "low", "close", "volume")
-_REQUIRED_VIEW_COLUMNS: Final = ("ts", "close")
+SELECTION_RULES: Final = ("ALL_MEETING_CRITERIA", "BEST_BY_PRIMARY_ENDPOINT")
+PRIMARY_ENDPOINTS: Final = ("net_sharpe", "net_calmar")
+ECONOMIC_RULE: Final = "CALMAR_OR_SHARPE"
+# Every statistic the judge decides on must be pre-registered; trade_count is descriptive.
+DECISION_STATISTICS: Final = ("net_calmar", "net_sharpe", "max_drawdown")
+SUPPORTED_STATISTICS: Final = (*DECISION_STATISTICS, "trade_count")
+METRICS_SUMMARY_KEYS: Final = SUPPORTED_STATISTICS
+# Economic thresholds involve no hypothesis-test p-values, so no multiplicity adjustment
+# can be applied; any other declared adjustment is unsupported and refused.
+SUPPORTED_ADJUSTMENTS: Final = ("NONE",)
+CRITERIA_LIMITS: Final = ("min_net_calmar", "min_net_sharpe", "max_drawdown_abs")
+CRITERIA_KEYS: Final = frozenset({"economic_rule", *CRITERIA_LIMITS})
+RELEASABLE_FIELDS: Final = (
+    "cohort_id",
+    "candidate_id",
+    "evidence_class",
+    "decision",
+    "metrics_summary",
+    "released_at_utc",
+)
+DEFAULT_LEAKAGE_CUTS: Final = 3
+IDENTIFIER: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _YEAR_MS: Final = 365 * 86_400_000  # crypto trades every calendar day
 _MAX_SOURCE_BYTES: Final = 1024 * 1024
 _STDERR_TAIL_BYTES: Final = 16 * 1024
 _MAX_TIMEOUT_SEC: Final = 3_600
-_STAGE_PREFIX: Final = "quant-os-zone-b-stage-"
+_MAX_LABEL_CHARS: Final = 200
 _SIGNALS_FILE: Final = "signals.parquet"
 _META_FILE: Final = "run_meta.json"
+_STAGE_DIR: Final = "stage"
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
+_TIMESTAMP_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 _REPO_ROOT: Final = Path(__file__).resolve().parents[2]
 _DEFAULT_FACTSHEET: Final = _REPO_ROOT / "silos" / "crypto" / "factsheet.yaml"
+DEFAULT_RELEASE_POLICY: Final = _REPO_ROOT / "policies" / "release_policy.yaml"
 _SIGNAL_ERRORS: Final[tuple[type[BaseException], ...]] = (
     OSError,
     ValueError,
@@ -108,26 +169,57 @@ _SIGNAL_ERRORS: Final[tuple[type[BaseException], ...]] = (
 )
 
 Isolation = Literal["DOCKER_TIER_A", "RESTRICTED_SUBPROCESS"]
+Clock = Callable[[], datetime]
 
 
 class CodeHashMismatchError(PolicyViolationError):
     """The strategy code differs from the human-approved frozen snapshot."""
 
 
+class _ReplayFailedError(Exception):
+    """A causality replay run produced no usable signals (internal to the runner)."""
+
+
 # --------------------------------------------------------------------------------------
-# shared Zone B guards (also used by the judge and the release filter)
+# time, hashing and Zone B guards (shared with the judge and the release filter)
 # --------------------------------------------------------------------------------------
+
+
+def system_clock() -> datetime:
+    return datetime.now(UTC)
+
+
+def stamp(moment: datetime) -> str:
+    if moment.tzinfo is None:
+        raise PolicyViolationError("Zone B clocks must return timezone-aware datetimes")
+    return moment.astimezone(UTC).strftime(_TIMESTAMP_FORMAT)
 
 
 def utc_now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return stamp(system_clock())
+
+
+def parse_utc(value: object, label: str) -> datetime:
+    if not isinstance(value, str):
+        raise PolicyViolationError(f"{label} must be an ISO 8601 UTC string")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise PolicyViolationError(f"{label} is not ISO 8601") from None
+    if parsed.tzinfo is None or parsed.utcoffset() != UTC.utcoffset(None):
+        raise PolicyViolationError(f"{label} must be in UTC")
+    return parsed.astimezone(UTC)
+
+
+def _ms(moment: datetime) -> int:
+    return int(moment.timestamp() * 1000)
 
 
 def _norm(path: Path) -> str:
     return os.path.normcase(str(Path(path).resolve(strict=False)))
 
 
-def _is_within(child: str, parent: str) -> bool:
+def _within(child: str, parent: str) -> bool:
     try:
         return os.path.commonpath([child, parent]) == parent
     except ValueError:  # different drives
@@ -167,22 +259,405 @@ def _finite_or_none(value: object) -> float | None:
     return result if math.isfinite(result) else None
 
 
+def _is_redirect(st: os.stat_result) -> bool:
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & reparse)
+
+
 def _read_regular(path: Path, label: str) -> bytes:
-    """Bytes of a regular, singly linked file that is not a link or reparse point."""
+    """Bytes of a regular file that is not a link or reparse point."""
     try:
         st = os.lstat(path)
-    except OSError as exc:
-        raise PolicyViolationError(f"{label} is missing or unreadable: {path}") from exc
-    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    if (
-        stat.S_ISLNK(st.st_mode)
-        or getattr(st, "st_file_attributes", 0) & reparse
-        or not stat.S_ISREG(st.st_mode)
-    ):
+    except OSError:
+        raise PolicyViolationError(f"{label} is missing or unreadable: {path}") from None
+    if _is_redirect(st) or not stat.S_ISREG(st.st_mode):
         raise PolicyViolationError(f"{label} must be a regular file: {path}")
     if st.st_size > _MAX_SOURCE_BYTES:
         raise PolicyViolationError(f"{label} exceeds {_MAX_SOURCE_BYTES} bytes: {path}")
     return Path(path).read_bytes()
+
+
+def _label(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > _MAX_LABEL_CHARS:
+        raise PolicyViolationError(f"{name} must be a non-blank string of at most 200 chars")
+    return value
+
+
+def _real(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PolicyViolationError(f"{label} must be a real number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise PolicyViolationError(f"{label} must be finite")
+    return result
+
+
+# --------------------------------------------------------------------------------------
+# frozen cohort contract (every supported term is validated; anything else fails closed)
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FrozenTerms:
+    """The validated, supported evaluation terms of one frozen cohort contract."""
+
+    cohort: CohortContract
+    contract_sha256: str
+    campaign_id: str
+    silo: SiloId
+    symbol: str
+    tick_bp: float
+    window_start: datetime
+    window_end: datetime
+    evaluation_at: datetime
+    frozen_at: datetime
+    release_at: datetime | None
+    selection_rule: str
+    endpoint: str
+    min_calmar: float
+    min_sharpe: float
+    max_drawdown: float
+
+
+def frozen_terms(cohort: CohortContract) -> FrozenTerms:
+    if not isinstance(cohort, CohortContract):
+        raise TypeError("cohort must be a CohortContract")
+    cohort = CohortContract.model_validate(cohort.model_dump(mode="python"))
+    ids = [cohort.cohort_id, *cohort.candidate_ids]
+    if any(IDENTIFIER.fullmatch(value) is None for value in ids):
+        raise PolicyViolationError("cohort and candidate ids must be plain identifiers")
+    if not cohort.candidate_ids or len(set(cohort.candidate_ids)) != len(cohort.candidate_ids):
+        raise PolicyViolationError("cohort candidate_ids must be non-empty and unique")
+    if cohort.selection_rule not in SELECTION_RULES:
+        raise PolicyViolationError(
+            f"cohort selection_rule {cohort.selection_rule!r} is not one of {SELECTION_RULES}"
+        )
+    if cohort.primary_endpoint not in PRIMARY_ENDPOINTS:
+        raise PolicyViolationError(
+            f"cohort primary_endpoint {cohort.primary_endpoint!r} is not one of {PRIMARY_ENDPOINTS}"
+        )
+    statistics = cohort.statistics
+    if len(set(statistics)) != len(statistics) or not set(statistics) <= set(SUPPORTED_STATISTICS):
+        raise PolicyViolationError(
+            f"cohort statistics must be unique entries of {SUPPORTED_STATISTICS}"
+        )
+    needed = {*DECISION_STATISTICS, cohort.primary_endpoint}
+    if not needed <= set(statistics):
+        raise PolicyViolationError(
+            f"cohort statistics must pre-register every decision metric {sorted(needed)}"
+        )
+    if cohort.adjustment not in SUPPORTED_ADJUSTMENTS or cohort.alpha_allocation:
+        raise PolicyViolationError(
+            f"cohort adjustment must be one of {SUPPORTED_ADJUSTMENTS} with no alpha_allocation"
+        )
+    if cohort.interim_evaluation or cohort.sequential_procedure is not None:
+        raise PolicyViolationError("interim (sequential) cohort evaluation is not supported")
+    if cohort.test_count < len(cohort.candidate_ids):
+        raise PolicyViolationError("cohort test_count is below its number of candidates")
+    if len(set(cohort.release_fields)) != len(cohort.release_fields) or not set(
+        cohort.release_fields
+    ) <= set(RELEASABLE_FIELDS):
+        raise PolicyViolationError(
+            f"cohort release_fields must be unique entries of {RELEASABLE_FIELDS}"
+        )
+    criteria = cohort.criteria
+    if set(criteria) != CRITERIA_KEYS:
+        raise PolicyViolationError(
+            f"cohort criteria must pre-register exactly {sorted(CRITERIA_KEYS)}; "
+            f"got {sorted(criteria)}"
+        )
+    if criteria["economic_rule"] != ECONOMIC_RULE:
+        raise PolicyViolationError(f"cohort criteria.economic_rule must be {ECONOMIC_RULE!r}")
+    limits = {key: _real(criteria[key], f"criteria.{key}") for key in CRITERIA_LIMITS}
+    if limits["max_drawdown_abs"] < 0:
+        raise PolicyViolationError("criteria.max_drawdown_abs must be non-negative")
+
+    scope = cohort.evidence_scope
+    campaign = scope.get("campaign_id")
+    if not isinstance(campaign, str) or not campaign.strip():
+        raise PolicyViolationError("cohort evidence_scope.campaign_id is required")
+    try:
+        silo = SiloId(scope.get("silo"))
+    except ValueError:
+        raise PolicyViolationError("cohort evidence_scope.silo must be a SiloId") from None
+    symbols = scope.get("symbols")
+    if (
+        not isinstance(symbols, list)
+        or len(symbols) != 1
+        or not isinstance(symbols[0], str)
+        or IDENTIFIER.fullmatch(symbols[0]) is None
+    ):
+        raise PolicyViolationError("cohort evidence_scope.symbols must name exactly one symbol")
+
+    basis = cohort.cost_basis
+    if basis.get("cost_model") != PRIMARY_COST_MODEL:
+        raise PolicyViolationError(
+            f"Zone B evaluation uses the Stage 3 primary pessimistic cost "
+            f"{PRIMARY_COST_MODEL!r}; cohort cost_basis names {basis.get('cost_model')!r}"
+        )
+    tick = _real(basis.get("tick_bp"), "cohort cost_basis.tick_bp")
+    if tick < 0:
+        raise PolicyViolationError("cohort cost_basis.tick_bp must be non-negative")
+
+    window = cohort.evaluation_window
+    start = parse_utc(window.get("start_utc"), "evaluation_window.start_utc")
+    end = parse_utc(window.get("end_utc"), "evaluation_window.end_utc")
+    evaluation_at = parse_utc(cohort.evaluation_at, "evaluation_at")
+    frozen_at = parse_utc(cohort.frozen_at, "frozen_at")
+    release_at = None if cohort.release_at is None else parse_utc(cohort.release_at, "release_at")
+    if end <= start:
+        raise PolicyViolationError("cohort evaluation_window must end after it starts")
+    if evaluation_at < end:
+        raise PolicyViolationError("cohort evaluation_at precedes the end of its window")
+    if frozen_at > evaluation_at:
+        raise PolicyViolationError("cohort frozen_at is after its evaluation_at")
+    if release_at is not None and release_at < evaluation_at:
+        raise PolicyViolationError("cohort release_at precedes its evaluation_at")
+    return FrozenTerms(
+        cohort=cohort,
+        contract_sha256=canonical_json_hash(cohort),
+        campaign_id=campaign,
+        silo=silo,
+        symbol=symbols[0],
+        tick_bp=tick,
+        window_start=start,
+        window_end=end,
+        evaluation_at=evaluation_at,
+        frozen_at=frozen_at,
+        release_at=release_at,
+        selection_rule=cohort.selection_rule,
+        endpoint=cohort.primary_endpoint,
+        min_calmar=limits["min_net_calmar"],
+        min_sharpe=limits["min_net_sharpe"],
+        max_drawdown=limits["max_drawdown_abs"],
+    )
+
+
+# --------------------------------------------------------------------------------------
+# trusted registration and attempt claims (Zone B ledger)
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Registration:
+    terms: FrozenTerms
+    code_sha256: dict[str, str]
+    release_policy_sha256: str
+    approved_by: str
+    registered_at: datetime
+
+
+def zone_b_event(
+    event_type: str,
+    *,
+    node_id: str,
+    campaign_id: str,
+    silo: SiloId,
+    spec_hash: str,
+    actor: str,
+    timestamp: str,
+    payload: dict[str, Any],
+    idempotency_key: str,
+    correlation_id: str | None = None,
+    policy_version: str = RUNNER_POLICY_VERSION,
+) -> LedgerEvent:
+    return LedgerEvent(
+        event_id="zbev_" + canonical_json_hash({"event_type": event_type, **payload}),
+        event_type=event_type,
+        timestamp=timestamp,
+        actor=actor,
+        node_id=node_id,
+        campaign_id=campaign_id,
+        silo=silo,
+        spec_hash=spec_hash,
+        policy_version=policy_version,
+        visibility=EVENT_VISIBILITY,
+        correlation_id=correlation_id,
+        idempotency_key=idempotency_key,
+        payload=payload,
+    )
+
+
+def register_frozen_cohort(
+    zone_b_ledger: AppendOnlyLedger,
+    cohort: CohortContract,
+    *,
+    code_sha256: Mapping[str, str],
+    approved_by: str,
+    release_policy_path: Path = DEFAULT_RELEASE_POLICY,
+    clock: Clock = system_clock,
+) -> Registration:
+    """Record the human-approved frozen contract, code digests and release policy digest.
+
+    Registration must happen at or after ``frozen_at`` and strictly before
+    ``evaluation_at``. A cohort id is registered once: the same terms are idempotent,
+    different terms are refused.
+    """
+    ledger = require_zone_b_ledger(zone_b_ledger)
+    terms = frozen_terms(cohort)
+    approver = _label(approved_by, "approved_by")
+    if not isinstance(code_sha256, Mapping) or set(code_sha256) != set(terms.cohort.candidate_ids):
+        raise PolicyViolationError("code_sha256 must name exactly the cohort's candidates")
+    digests = {str(k): v for k, v in sorted(code_sha256.items())}
+    if any(not isinstance(v, str) or _SHA256.fullmatch(v) is None for v in digests.values()):
+        raise PolicyViolationError("code digests must be lowercase hex SHA-256 values")
+    policy_sha = _sha256_hex(_read_regular(Path(release_policy_path), "release policy"))
+    now = clock()
+    if now < terms.frozen_at:
+        raise PolicyViolationError("a cohort cannot be registered before its frozen_at")
+    if now >= terms.evaluation_at:
+        raise PolicyViolationError("a cohort must be registered before its evaluation_at")
+    payload: dict[str, Any] = {
+        "cohort_id": terms.cohort.cohort_id,
+        "contract": terms.cohort.model_dump(mode="json", exclude_none=False),
+        "contract_sha256": terms.contract_sha256,
+        "code_sha256": dict(digests),
+        "release_policy_sha256": policy_sha,
+        "approved_by": approver,
+    }
+    try:
+        ledger.append_event(
+            zone_b_event(
+                REGISTRATION_EVENT_TYPE,
+                node_id=terms.cohort.cohort_id,
+                campaign_id=terms.campaign_id,
+                silo=terms.silo,
+                spec_hash=terms.contract_sha256,
+                actor="zone_b.freeze_registration",
+                timestamp=stamp(now),
+                payload=payload,
+                idempotency_key=f"{REGISTRATION_EVENT_TYPE}:{terms.cohort.cohort_id}",
+            )
+        )
+    except AppendOnlyViolationError:
+        raise PolicyViolationError(
+            f"cohort {terms.cohort.cohort_id!r} is already registered with other terms"
+        ) from None
+    return require_registration(ledger, terms.cohort)
+
+
+def load_registration(ledger: AppendOnlyLedger, cohort_id: str) -> Registration | None:
+    rows = ledger.query_events(
+        table="events", filters={"event_type": REGISTRATION_EVENT_TYPE, "node_id": cohort_id}
+    )
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise PolicyViolationError(f"cohort {cohort_id!r} has conflicting registrations")
+    payload = json.loads(rows[0]["payload_json"])
+    terms = frozen_terms(CohortContract.model_validate(payload["contract"]))
+    if terms.contract_sha256 != payload["contract_sha256"] or terms.cohort.cohort_id != cohort_id:
+        raise PolicyViolationError(f"cohort {cohort_id!r} registration is inconsistent")
+    return Registration(
+        terms=terms,
+        code_sha256=dict(payload["code_sha256"]),
+        release_policy_sha256=str(payload["release_policy_sha256"]),
+        approved_by=str(payload["approved_by"]),
+        registered_at=parse_utc(rows[0]["event_timestamp_utc"], "registration timestamp"),
+    )
+
+
+def require_registration(ledger: AppendOnlyLedger, cohort: CohortContract) -> Registration:
+    """The registration of ``cohort``; its contract must be exactly the registered one."""
+    if not isinstance(cohort, CohortContract):
+        raise TypeError("cohort must be a CohortContract")
+    registration = load_registration(ledger, cohort.cohort_id)
+    if registration is None:
+        raise PolicyViolationError(
+            f"cohort {cohort.cohort_id!r} has no registered frozen contract in Zone B"
+        )
+    if canonical_json_hash(cohort) != registration.terms.contract_sha256:
+        raise PolicyViolationError("cohort contract is not the registered frozen contract")
+    return registration
+
+
+def _attempt_node(cohort_id: str, candidate_id: str) -> str:
+    return f"{cohort_id}/{candidate_id}"
+
+
+def _claim_attempt(
+    ledger: AppendOnlyLedger,
+    registration: Registration,
+    candidate_id: str,
+    run_id: str,
+    moment: datetime,
+) -> None:
+    """Atomically claim the single evaluation attempt of a candidate (no retries).
+
+    The ledger writes under an exclusive lock with a unique idempotency key; a second
+    claim carries a different run id, so it is refused even when two claims race.
+    """
+    terms = registration.terms
+    node = _attempt_node(terms.cohort.cohort_id, candidate_id)
+    payload: dict[str, Any] = {
+        "cohort_id": terms.cohort.cohort_id,
+        "candidate_id": candidate_id,
+        "run_id": run_id,
+        "strategy_sha256": registration.code_sha256[candidate_id],
+        "contract_sha256": terms.contract_sha256,
+    }
+    try:
+        ledger.append_event(
+            zone_b_event(
+                ATTEMPT_EVENT_TYPE,
+                node_id=node,
+                campaign_id=terms.campaign_id,
+                silo=terms.silo,
+                spec_hash=registration.code_sha256[candidate_id],
+                actor="zone_b.trusted_runner",
+                timestamp=stamp(moment),
+                payload=payload,
+                idempotency_key=f"{ATTEMPT_EVENT_TYPE}:{node}",
+                correlation_id=terms.cohort.cohort_id,
+            )
+        )
+    except AppendOnlyViolationError:
+        raise PolicyViolationError(
+            f"candidate {candidate_id!r} of cohort {terms.cohort.cohort_id!r} already used its "
+            "single evaluation attempt; a re-run needs a new cohort"
+        ) from None
+
+
+def claimed_run_id(ledger: AppendOnlyLedger, cohort_id: str, candidate_id: str) -> str | None:
+    rows = ledger.query_events(
+        table="events",
+        filters={
+            "event_type": ATTEMPT_EVENT_TYPE,
+            "node_id": _attempt_node(cohort_id, candidate_id),
+        },
+    )
+    if len(rows) != 1:
+        return None
+    run_id = json.loads(rows[0]["payload_json"]).get("run_id")
+    return run_id if isinstance(run_id, str) else None
+
+
+def _simulation_event(result: Mapping[str, Any], *, audit_sha256: str | None = None) -> LedgerEvent:
+    """The append-only record binding a run id to the hash of its full result."""
+    payload: dict[str, Any] = {
+        "result_sha256": canonical_json_hash(dict(result)),
+        "run_id": result["run_id"],
+        "cohort_id": result["cohort_id"],
+        "candidate_id": result["candidate_id"],
+        "cohort_contract_sha256": result["cohort_contract_sha256"],
+        "strategy_sha256": result["strategy_sha256"],
+        "isolation": result["isolation"],
+        "execution_status": result["execution_status"],
+        "audit_ref": result["audit_ref"],
+        "audit_sha256": audit_sha256,
+    }
+    return zone_b_event(
+        RUN_EVENT_TYPE,
+        node_id=str(result["run_id"]),
+        campaign_id=str(result["campaign_id"]),
+        silo=SiloId(result["silo"]),
+        spec_hash=str(result["strategy_sha256"]),
+        actor="zone_b.trusted_runner",
+        timestamp=utc_now(),
+        payload=payload,
+        idempotency_key=f"{RUN_EVENT_TYPE}:{result['run_id']}",
+        correlation_id=str(result["cohort_id"]),
+    )
 
 
 # --------------------------------------------------------------------------------------
@@ -230,10 +705,11 @@ with open(os.path.join(out_dir, "run_meta.json"), "w", encoding="utf-8") as fh:
 class RestrictedSubprocessRunner:
     """Run a strategy in a child Python process with ``env={}`` (offline test path only).
 
-    Same interface and output contract as :class:`DockerTierARunner` (``signals.parquet`` +
-    ``run_meta.json``; stdout discarded; stderr kept as a bounded tail for the caller's
-    internal audit log). It provides no network, filesystem or resource isolation, so the
-    Trusted Judge never accepts its results as evidence (``NON_ISOLATED_EXECUTION``).
+    Same output contract as the Tier A sandbox (``signals.parquet`` + ``run_meta.json``;
+    stdout discarded; stderr kept as a bounded tail for the internal audit log). The child's
+    working directory and stderr file live in the caller's private ``scratch_dir``. It
+    provides no network, filesystem or resource isolation, so the Trusted Judge never
+    accepts its results as evidence (``NON_ISOLATED_EXECUTION``).
     """
 
     def __init__(self, *, timeout_sec: int = 120) -> None:
@@ -246,15 +722,21 @@ class RestrictedSubprocessRunner:
         self.timeout_sec = timeout_sec
 
     def run_strategy(
-        self, *, data_dir: Path, strategy_file: Path, spec_file: Path, output_dir: Path
+        self,
+        *,
+        data_dir: Path,
+        strategy_file: Path,
+        spec_file: Path,
+        output_dir: Path,
+        scratch_dir: Path,
     ) -> SandboxExecutionResult:
         started = time.monotonic()
         bars = Path(data_dir) / "bars.parquet"
         for path in (bars, Path(strategy_file), Path(spec_file)):
             if not path.is_file():
                 raise PolicyViolationError(f"sandbox input is missing: {path.name}")
-        if any(Path(output_dir).iterdir()):
-            raise PolicyViolationError("output_dir must be empty before a run")
+        if any(Path(output_dir).iterdir()) or any(Path(scratch_dir).iterdir()):
+            raise PolicyViolationError("output_dir and scratch_dir must be empty before a run")
         cmd = [
             sys.executable,
             "-I",
@@ -269,24 +751,23 @@ class RestrictedSubprocessRunner:
             str(spec_file),
             str(output_dir),
         ]
-        with tempfile.TemporaryDirectory(prefix=_STAGE_PREFIX + "proc-") as scratch:
-            stderr_path = Path(scratch) / "stderr.log"
-            with open(stderr_path, "wb") as stderr:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=stderr,
-                    env={},
-                    cwd=scratch,
-                )
-                try:
-                    returncode: int | None = proc.wait(timeout=self.timeout_sec)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-                    returncode = None
-            tail = _tail(stderr_path)
+        stderr_path = Path(scratch_dir) / "stderr.log"
+        with open(stderr_path, "xb") as stderr:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+                env={},
+                cwd=scratch_dir,
+            )
+            try:
+                returncode: int | None = proc.wait(timeout=self.timeout_sec)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                returncode = None
+        tail = _tail(stderr_path)
         wall = time.monotonic() - started
         status: SandboxStatus
         if returncode is None:
@@ -300,9 +781,8 @@ class RestrictedSubprocessRunner:
             status, reason = "RUNTIME_ERROR", f"unexpected outputs {names[:10]}"
         _clear(Path(output_dir))
         snippet = f"{reason}\n{tail}"[-STDERR_SNIPPET_CHARS:]
-        return SandboxExecutionResult(
-            status, None, wall, -1 if returncode is None else returncode, snippet
-        )
+        exit_code = -1 if returncode is None else returncode
+        return SandboxExecutionResult(status, None, wall, exit_code, snippet)
 
 
 def _tail(path: Path) -> str:
@@ -322,59 +802,8 @@ def _clear(directory: Path) -> None:
 
 
 # --------------------------------------------------------------------------------------
-# cohort contract inputs
+# market data view
 # --------------------------------------------------------------------------------------
-
-
-def _parse_utc_ms(value: object, label: str) -> int:
-    if not isinstance(value, str):
-        raise PolicyViolationError(f"cohort evaluation_window.{label} must be an ISO UTC string")
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError as exc:
-        raise PolicyViolationError(f"cohort evaluation_window.{label} is not ISO 8601") from exc
-    if parsed.tzinfo is None or parsed.utcoffset() != UTC.utcoffset(None):
-        raise PolicyViolationError(f"cohort evaluation_window.{label} must be in UTC")
-    return int(parsed.timestamp() * 1000)
-
-
-def evaluation_window_ms(cohort: CohortContract) -> tuple[int, int]:
-    window = cohort.evaluation_window
-    start = _parse_utc_ms(window.get("start_utc"), "start_utc")
-    end = _parse_utc_ms(window.get("end_utc"), "end_utc")
-    if end <= start:
-        raise PolicyViolationError("cohort evaluation_window must end after it starts")
-    return start, end
-
-
-def scope_identity(cohort: CohortContract) -> tuple[str, SiloId]:
-    """``(campaign_id, silo)`` the cohort's evidence scope is registered under."""
-    scope = cohort.evidence_scope
-    campaign = scope.get("campaign_id")
-    if not isinstance(campaign, str) or not campaign.strip():
-        raise PolicyViolationError("cohort evidence_scope.campaign_id is required")
-    try:
-        silo = SiloId(scope.get("silo"))
-    except ValueError as exc:
-        raise PolicyViolationError("cohort evidence_scope.silo must be a SiloId") from exc
-    return campaign, silo
-
-
-def primary_tick_bp(cohort: CohortContract) -> float:
-    """Tick size in bp from the cohort cost basis, which must name the primary cost."""
-    basis = cohort.cost_basis
-    model = basis.get("cost_model")
-    if model != PRIMARY_COST_MODEL:
-        raise PolicyViolationError(
-            f"Zone B evaluation uses the Stage 3 primary pessimistic cost "
-            f"{PRIMARY_COST_MODEL!r}; cohort cost_basis names {model!r}"
-        )
-    tick = basis.get("tick_bp")
-    if isinstance(tick, bool) or not isinstance(tick, (int, float)):
-        raise PolicyViolationError("cohort cost_basis.tick_bp must be a real number")
-    if not math.isfinite(float(tick)) or float(tick) < 0:
-        raise PolicyViolationError("cohort cost_basis.tick_bp must be finite and non-negative")
-    return float(tick)
 
 
 def _resolve_candidate(cohort: CohortContract, candidate_id: str | None) -> str:
@@ -384,10 +813,8 @@ def _resolve_candidate(cohort: CohortContract, candidate_id: str | None) -> str:
                 "candidate_id is required when the cohort registers several candidates"
             )
         return cohort.candidate_ids[0]
-    if candidate_id not in cohort.candidate_ids:
-        raise PolicyViolationError(
-            f"candidate_id {candidate_id!r} is not registered in cohort {cohort.cohort_id!r}"
-        )
+    if not isinstance(candidate_id, str) or candidate_id not in cohort.candidate_ids:
+        raise PolicyViolationError("candidate_id is not registered in this cohort")
     return candidate_id
 
 
@@ -407,11 +834,6 @@ def _load_primary_profile(factsheet_path: Path) -> tuple[dict[str, Any], dict[st
     return factsheet, profile
 
 
-# --------------------------------------------------------------------------------------
-# market data view
-# --------------------------------------------------------------------------------------
-
-
 def _epoch_ms(series: pl.Series, label: str) -> NDArray[np.int64]:
     dtype = series.dtype
     if isinstance(dtype, pl.Datetime):
@@ -426,27 +848,35 @@ def _epoch_ms(series: pl.Series, label: str) -> NDArray[np.int64]:
 
 
 def _approved_view(
-    bars: object, window: tuple[int, int]
+    bars: object, terms: FrozenTerms
 ) -> tuple[pl.DataFrame, NDArray[np.int64], NDArray[np.float64]]:
+    """Validate the bars against the frozen instrument and window, then cut the view."""
     if not isinstance(bars, pl.DataFrame):
         raise PolicyViolationError("oos_bars_loader must return a polars DataFrame")
-    missing = [c for c in _REQUIRED_VIEW_COLUMNS if c not in bars.columns]
+    missing = [c for c in ("ts", "symbol", "close") if c not in bars.columns]
     if missing:
         raise PolicyViolationError(f"OOS bars are missing required columns {missing}")
     if bars.height < 2:
         raise PolicyViolationError("OOS evaluation needs at least two bars")
-    if "symbol" in bars.columns and bars["symbol"].n_unique() != 1:
-        raise PolicyViolationError("the Zone B runner evaluates one instrument per run")
+    symbols = bars["symbol"]
+    if symbols.dtype != pl.String or symbols.null_count() or bool((symbols != terms.symbol).any()):
+        raise PolicyViolationError("OOS bars are not the frozen instrument of the cohort")
     ts = _epoch_ms(bars["ts"], "OOS bars")
-    if np.any(np.diff(ts) <= 0):
+    steps = np.diff(ts)
+    if np.any(steps <= 0):
         raise PolicyViolationError("OOS bar timestamps must be strictly increasing")
-    start, end = window
+    if np.any(steps != steps[0]):
+        raise PolicyViolationError("OOS bars must lie on a regular grid without gaps")
+    step = int(steps[0])
+    start, end = _ms(terms.window_start), _ms(terms.window_end)
     if int(ts[0]) < start or int(ts[-1]) > end:
         raise PolicyViolationError("OOS bars fall outside the cohort evaluation_window")
+    if int(ts[0]) - start >= step or end - int(ts[-1]) >= step:
+        raise PolicyViolationError("OOS bars do not cover the whole cohort evaluation_window")
     try:
         close = bars["close"].cast(pl.Float64, strict=True)
-    except pl.exceptions.PolarsError as exc:
-        raise PolicyViolationError("OOS bar 'close' must be numeric") from exc
+    except pl.exceptions.PolarsError:
+        raise PolicyViolationError("OOS bar 'close' must be numeric") from None
     prices = close.to_numpy()
     if close.null_count() or not np.all(np.isfinite(prices)) or np.any(prices <= 0):
         raise PolicyViolationError("OOS bar 'close' must be finite and positive")
@@ -454,40 +884,19 @@ def _approved_view(
     return view, ts, prices.astype(np.float64, copy=False)
 
 
-# --------------------------------------------------------------------------------------
-# ledger record of a run
-# --------------------------------------------------------------------------------------
+def _sandbox_perspective(zone_map: Mapping[ZoneId, ZonePaths]) -> dict[ZoneId, ZonePaths]:
+    """Zone map as the Tier A runner must see it when the evaluating zone is Zone B.
 
-
-def _simulation_event(result: Mapping[str, Any], *, audit_sha256: str | None = None) -> LedgerEvent:
-    """The append-only record binding a run id to the hash of its full result."""
-    payload: dict[str, Any] = {
-        "result_sha256": canonical_json_hash(dict(result)),
-        "run_id": result["run_id"],
-        "cohort_id": result["cohort_id"],
-        "candidate_id": result["candidate_id"],
-        "cohort_contract_sha256": result["cohort_contract_sha256"],
-        "strategy_sha256": result["strategy_sha256"],
-        "isolation": result["isolation"],
-        "execution_status": result["execution_status"],
-        "audit_ref": result["audit_ref"],
-        "audit_sha256": audit_sha256,
+    ``DockerTierARunner`` treats the ``ZONE_A`` entry as the one zone whose files a sandbox
+    may mount and protects every other zone root plus all sealed vaults and secrets. For
+    protected evaluation the mountable zone is Zone B (its private stage only, never the
+    vault or secrets), so the entries swap: Zone A's root becomes protected.
+    """
+    return {
+        ZoneId.ZONE_A: zone_map[ZoneId.ZONE_B],
+        ZoneId.ZONE_B: zone_map[ZoneId.ZONE_A],
+        ZoneId.ZONE_C: zone_map[ZoneId.ZONE_C],
     }
-    return LedgerEvent(
-        event_id="zbev_" + canonical_json_hash(payload),
-        event_type=RUN_EVENT_TYPE,
-        timestamp=utc_now(),
-        actor="zone_b.trusted_runner",
-        node_id=str(result["run_id"]),
-        campaign_id=str(result["campaign_id"]),
-        silo=SiloId(result["silo"]),
-        spec_hash=str(result["strategy_sha256"]),
-        policy_version=RUNNER_POLICY_VERSION,
-        visibility=EVENT_VISIBILITY,
-        correlation_id=str(result["cohort_id"]),
-        idempotency_key=f"{RUN_EVENT_TYPE}:{result['run_id']}",
-        payload=payload,
-    )
 
 
 # --------------------------------------------------------------------------------------
@@ -505,32 +914,88 @@ class ZoneBTrustedRunner:
         docker_runner: DockerTierARunner | RestrictedSubprocessRunner,
         zone_b_ledger: AppendOnlyLedger,
         *,
+        zone_map: Mapping[ZoneId, ZonePaths] | None = None,
         factsheet_path: Path = _DEFAULT_FACTSHEET,
+        clock: Clock = system_clock,
+        leakage_cuts: int = DEFAULT_LEAKAGE_CUTS,
     ) -> None:
         if not isinstance(zone_b_paths, ZonePaths) or zone_b_paths.zone is not ZoneId.ZONE_B:
             raise ZoneAccessDeniedError("the trusted runner operates only on ZONE_B paths")
         vault = zone_b_paths.sealed_vault
         if vault is None or _norm(Path(vault_root)) != _norm(vault):
             raise ZoneAccessDeniedError("vault_root must be the Zone B sealed vault")
-        isolation: Isolation
+        if isinstance(leakage_cuts, bool) or not isinstance(leakage_cuts, int) or leakage_cuts < 1:
+            raise PolicyViolationError("leakage_cuts must be a positive integer")
+        self._ledger = require_zone_b_ledger(zone_b_ledger, zone_b_paths)
         if isinstance(docker_runner, DockerTierARunner):
-            isolation = "DOCKER_TIER_A"
+            if zone_map is None:
+                zone_map = docker_runner._zone_map
+            self._isolation: Isolation = "DOCKER_TIER_A"
         elif isinstance(docker_runner, RestrictedSubprocessRunner):
-            isolation = "RESTRICTED_SUBPROCESS"
+            if zone_map is None:
+                raise PolicyViolationError("the offline runner needs the explicit zone_map")
+            self._isolation = "RESTRICTED_SUBPROCESS"
         else:
             raise TypeError(
                 "docker_runner must be a DockerTierARunner (or the offline "
                 f"RestrictedSubprocessRunner), got {type(docker_runner).__name__}"
             )
-        self._ledger = require_zone_b_ledger(zone_b_ledger, zone_b_paths)
+        if set(zone_map) != set(ZoneId):
+            raise ZoneAccessDeniedError("zone_map must define ZONE_A, ZONE_B and ZONE_C")
+        mapped = zone_map[ZoneId.ZONE_B]
+        if _norm(mapped.root) != _norm(zone_b_paths.root) or _norm(mapped.ledger_db) != _norm(
+            zone_b_paths.ledger_db
+        ):
+            raise ZoneAccessDeniedError("zone_map does not describe these Zone B paths")
+        self._zone_map: dict[ZoneId, ZonePaths] = dict(zone_map)
         self._paths = zone_b_paths
-
         self._sandbox = docker_runner
-        self._isolation: Isolation = isolation
+        self._tier_a: DockerTierARunner | None = (
+            DockerTierARunner(docker_runner.config, zone_map=_sandbox_perspective(zone_map))
+            if isinstance(docker_runner, DockerTierARunner)
+            else None
+        )
         self._factsheet, self._primary = _load_primary_profile(factsheet_path)
+        self._clock = clock
+        self._cuts = leakage_cuts
+        self._stage_root = zone_b_paths.root / _STAGE_DIR
         self._audit_dir = zone_b_paths.root / "audit" / "strategy_runs"
-        if not _is_within(_norm(self._audit_dir), _norm(zone_b_paths.root)):
-            raise ZoneAccessDeniedError("audit directory escapes the Zone B root")
+        for path in (self._stage_root, self._audit_dir):
+            self._assert_zone_b_private(path)
+
+    # ------------------------------------------------------------------ private paths
+    def _assert_zone_b_private(self, path: Path) -> None:
+        """``path`` must be inside Zone B and unreachable from Zone A or C (05 §5)."""
+        assert_zone_boundary(ZoneId.ZONE_B, path, self._zone_map)
+        for other in (ZoneId.ZONE_A, ZoneId.ZONE_C):
+            try:
+                assert_zone_boundary(other, path, self._zone_map)
+            except ZoneAccessDeniedError:
+                continue
+            raise ZoneAccessDeniedError(f"Zone B staging path is reachable from {other.value}")
+        for protected in (self._paths.sealed_vault, self._paths.secrets_dir):
+            if protected is not None and _within(_norm(path), _norm(protected)):
+                raise ZoneAccessDeniedError("Zone B staging may not use the vault or secrets")
+
+    def _private_dir(self, path: Path) -> Path:
+        """Create (or accept) a real directory at ``path`` after checking where it lands."""
+        self._assert_zone_b_private(path)
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(path)
+        if _is_redirect(st) or not stat.S_ISDIR(st.st_mode):
+            raise ZoneAccessDeniedError("Zone B staging directory is redirected or not a directory")
+        self._assert_zone_b_private(path.resolve(strict=True))
+        return path
+
+    def _new_stage(self, run_id: str) -> Path:
+        self._private_dir(self._stage_root)
+        stage = self._stage_root / run_id
+        self._assert_zone_b_private(stage)
+        stage.mkdir(mode=0o700)  # a fresh, never reused directory per run
+        return self._private_dir(stage)
 
     # ------------------------------------------------------------------ code hash
     def verify_frozen_code_hash(self, strategy_file: Path, expected_sha256: str) -> None:
@@ -568,36 +1033,59 @@ class ZoneBTrustedRunner:
         """
         if not isinstance(cohort_contract, CohortContract):
             raise TypeError("cohort_contract must be a CohortContract")
-        cohort = CohortContract.model_validate(cohort_contract.model_dump(mode="python"))
-        candidate = _resolve_candidate(cohort, candidate_id)
-        source = self._frozen_source(strategy_file, expected_sha256)  # before any OOS read
-        campaign_id, silo = scope_identity(cohort)
-        tick_bp = primary_tick_bp(cohort)
-        window = evaluation_window_ms(cohort)
-
-        view, ts_ms, close = _approved_view(oos_bars_loader(), window)
-        run_id = f"zbrun_{uuid.uuid4().hex}"
-        stage = Path(tempfile.mkdtemp(prefix=_STAGE_PREFIX))
-        try:
-            sandbox, view_sha = self._execute(stage, view, source)
-            positions, host_detail = self._read_signals(
-                sandbox, stage / "out", expected_sha256, view_sha, ts_ms
+        registration = require_registration(self._ledger, cohort_contract)
+        terms = registration.terms
+        candidate = _resolve_candidate(terms.cohort, candidate_id)
+        frozen_sha = registration.code_sha256[candidate]
+        if expected_sha256 != frozen_sha:
+            raise CodeHashMismatchError(
+                "expected_sha256 is not the frozen digest registered for this candidate"
             )
+        source = self._frozen_source(strategy_file, frozen_sha)
+        now = self._clock()
+        if now < terms.evaluation_at:
+            raise PolicyViolationError(
+                "protected data may not be read before the cohort's evaluation_at"
+            )
+        run_id = f"zbrun_{uuid.uuid4().hex}"
+        _claim_attempt(self._ledger, registration, candidate, run_id, now)
+
+        # The private stage is created and verified before any OOS byte is read; the bars are
+        # read only after the attempt is claimed, so exactly once per candidate.
+        stage = self._new_stage(run_id)
+        replay_details: list[str] = []
+        try:
+            view, ts_ms, close = _approved_view(oos_bars_loader(), terms)
+            main = self._private_dir(stage / "main")
+            sandbox, view_sha = self._sandbox_call(main, view, source)
+            positions, host_detail = self._read_signals(
+                sandbox, main / "out", frozen_sha, view_sha, ts_ms
+            )
+            causal: bool | None = None
+            if positions is not None:
+                causal, replay_details = self._causality_replay(
+                    stage, view, positions, source, frozen_sha
+                )
         finally:
             shutil.rmtree(stage)
 
+        post_freeze = terms.window_start >= max(terms.frozen_at, registration.registered_at)
         result: dict[str, Any] = {
             "run_id": run_id,
-            "cohort_id": cohort.cohort_id,
+            "cohort_id": terms.cohort.cohort_id,
             "candidate_id": candidate,
-            "campaign_id": campaign_id,
-            "silo": silo.value,
-            "cohort_contract_sha256": canonical_json_hash(cohort),
-            "strategy_sha256": expected_sha256,
+            "campaign_id": terms.campaign_id,
+            "silo": terms.silo.value,
+            "cohort_contract_sha256": terms.contract_sha256,
+            "strategy_sha256": frozen_sha,
             "bars_view_sha256": view_sha,
             "isolation": self._isolation,
             "execution_status": "INVALID",
             "error": REDACTED_STRATEGY_ERROR,
+            "leakage_audit_passed": causal,
+            "symbol": terms.symbol,
+            "window_covered": True,
+            "post_freeze": post_freeze,
             "cost_model": PRIMARY_COST_MODEL,
             "period_start": None,
             "period_end": None,
@@ -606,31 +1094,47 @@ class ZoneBTrustedRunner:
             "account_ruined": None,
             "audit_ref": f"{run_id}.json",
         }
-        if positions is not None:
-            result.update(self._simulate(ts_ms, close, positions, tick_bp))
+        if positions is not None and causal is True:
+            result.update(self._simulate(ts_ms, close, positions, terms.tick_bp))
             result["execution_status"] = "VALID"
             result["error"] = None
-        audit_sha = self._write_audit(result, sandbox, host_detail)
+        elif positions is not None:
+            result["error"] = LOOKAHEAD_REPLAY_ERROR  # quarantined: never advances
+        audit_sha = self._write_audit(result, sandbox, host_detail, replay_details)
         self._ledger.append_event(_simulation_event(result, audit_sha256=audit_sha))
         return result
 
-    def _execute(
-        self, stage: Path, view: pl.DataFrame, source: bytes
+    def _sandbox_call(
+        self, call_dir: Path, bars: pl.DataFrame, source: bytes
     ) -> tuple[SandboxExecutionResult, str]:
-        data_dir = stage / "data"
-        output = stage / "out"
-        data_dir.mkdir()
-        output.mkdir()
+        """Stage one sandbox run inside ``call_dir`` (Zone B private) and execute it."""
+        data_dir = self._private_dir(call_dir / "data")
+        output = self._private_dir(call_dir / "out")
+        scratch = self._private_dir(call_dir / "proc")
         bars_file = data_dir / "bars.parquet"
-        view.write_parquet(bars_file)
+        bars.write_parquet(bars_file)
         view_sha = _sha256_hex(bars_file.read_bytes())
-        strategy = stage / "strategy.py"
+        strategy = call_dir / "strategy.py"
         strategy.write_bytes(source)
-        spec = stage / "spec.json"
+        spec = call_dir / "spec.json"
         spec.write_text(json.dumps({"entry_fn": ENTRY_FUNCTION}), encoding="utf-8")
-        sandbox = self._sandbox.run_strategy(
-            data_dir=data_dir, strategy_file=strategy, spec_file=spec, output_dir=output
-        )
+        if self._tier_a is not None:
+            # Mount the Zone B stage directly: Tier A's own staging would copy the bars into
+            # the ambient temp directory, which may be readable from Zone A.
+            cmd = self._tier_a.build_docker_cmd(
+                data_dir=data_dir, strategy_file=strategy, spec_file=spec, output_dir=output
+            )
+            sandbox = self._tier_a._execute(cmd, output, time.monotonic())
+        else:
+            if not isinstance(self._sandbox, RestrictedSubprocessRunner):
+                raise TypeError("offline execution needs a RestrictedSubprocessRunner")
+            sandbox = self._sandbox.run_strategy(
+                data_dir=data_dir,
+                strategy_file=strategy,
+                spec_file=spec,
+                output_dir=output,
+                scratch_dir=scratch,
+            )
         return sandbox, view_sha
 
     @staticmethod
@@ -664,6 +1168,57 @@ class ZoneBTrustedRunner:
         if np.any(np.abs(values) > MAX_ABS_TARGET_POSITION):
             return None, f"|target_position| exceeds {MAX_ABS_TARGET_POSITION}"
         return values.astype(np.float64, copy=False), "ok"
+
+    def _causality_replay(
+        self,
+        stage: Path,
+        view: pl.DataFrame,
+        main_positions: NDArray[np.float64],
+        source: bytes,
+        frozen_sha: str,
+    ) -> tuple[bool, list[str]]:
+        """Re-run the strategy on prefixes and future-perturbed views in fresh sandboxes.
+
+        A position at ``t`` must not change when bars after ``t`` are removed or perturbed
+        (05 §5 dynamic prefix-truncation / future-perturbation checks).
+        """
+        counter = itertools.count(1)
+        failures: list[str] = []
+        main_signals = pl.DataFrame({"ts": view["ts"], SIGNAL_COLUMN: main_positions})
+        full_calls = itertools.count(1)
+
+        def signal_fn(bars: pl.DataFrame) -> pl.DataFrame:
+            # The audit asks for the full view four times. The first answer is the main run
+            # and the second is a fresh run (the determinism check compares the two); later
+            # full-view answers are the main run again.
+            if bars.equals(view) and next(full_calls) != 2:
+                return main_signals.clone()
+            call_dir = self._private_dir(stage / f"replay_{next(counter)}")
+            try:
+                ts = _epoch_ms(bars["ts"], "replay bars")
+                sandbox, sha = self._sandbox_call(call_dir, bars, source)
+                positions, detail = self._read_signals(
+                    sandbox, call_dir / "out", frozen_sha, sha, ts
+                )
+            finally:
+                shutil.rmtree(call_dir)
+            if positions is None:
+                failures.append(f"{detail}\n{sandbox.stderr_snippet}")
+                raise _ReplayFailedError(detail)
+            return pl.DataFrame({"ts": bars["ts"], SIGNAL_COLUMN: positions})
+
+        try:
+            audit = audit_strategy_leakage(signal_fn, view, n_cuts=self._cuts)
+        except (
+            _ReplayFailedError,
+            LookaheadViolationError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+            pl.exceptions.PolarsError,
+        ) as exc:
+            return False, [f"replay aborted: {type(exc).__name__}: {exc}", *failures]
+        return audit.passed, [*audit.details, *failures]
 
     def _simulate(
         self,
@@ -722,7 +1277,11 @@ class ZoneBTrustedRunner:
         }
 
     def _write_audit(
-        self, result: Mapping[str, Any], sandbox: SandboxExecutionResult, host_detail: str
+        self,
+        result: Mapping[str, Any],
+        sandbox: SandboxExecutionResult,
+        host_detail: str,
+        replay_details: list[str],
     ) -> str:
         """Full diagnostics (including strategy stderr) stay in a Zone B internal file."""
         record = {
@@ -735,10 +1294,12 @@ class ZoneBTrustedRunner:
             "wall_time_sec": sandbox.wall_time_sec,
             "stderr_snippet": sandbox.stderr_snippet,
             "host_detail": host_detail,
+            "causality_replay": replay_details,
             "recorded_at_utc": utc_now(),
         }
         data = json.dumps(record, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
-        self._audit_dir.mkdir(parents=True, exist_ok=True)
+        self._private_dir(self._audit_dir.parent)
+        self._private_dir(self._audit_dir)
         path = self._audit_dir / str(result["audit_ref"])
         with open(path, "xb") as fh:
             fh.write(data)
