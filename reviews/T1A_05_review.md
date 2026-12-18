@@ -1,133 +1,127 @@
 ---
 task_id: T1A_05
-commit_sha: df6795efbca58de7b899cc3f34c92d74972528f0
-implementer_family: google
+commit_sha: 95728d583264b3870d4beabe7ce1bcecc08a74a9
+implementer_family: anthropic
 reviewer_family: openai
 reviewer_agent: codex
 reviewer_model: gpt-6.3-astra
 verdict: FAIL
-blocker_count: 1
-major_count: 4
+blocker_count: 0
+major_count: 1
 ---
 
-# T1A_05 cross-family review
+# T1A_05 cross-family review · Attempt 3
 
-**FAIL.** The real offline round promoted the supplied summary fallback to an official
-SUBMITTABLE record and wrote a candidate report. UD-04 requires this case to fail
-closed. No attestation issued.
+**FAIL.** M4 remains open. The W0 test silently drops a second static finding in
+`tools/dev_gate.py` when a function repeats the detector assignment. B1 and
+M1–M3 are resolved. No attestation issued.
 
-## B1 · The negative test bypasses a reproducible fallback promotion
+## M4 · Major · The detector exemption can suppress additional findings
 
-At `tests/pipeline/test_wq_zone_c_smoke.py:346–379`, the test discards the runner
-and supplies `is_summary_fallback=True` directly to the judge. In the actual flow,
-`adapters/genomic_wqb/headless_runner.py:256–262` passes only the response
-dictionary. The judge uses a separate keyword defaulting to false
-(`silos/worldquant/judge.py:299,365–389`). The fixture's embedded flag therefore
-does not prevent its single PASS from being treated as official.
+At `tests/pipeline/test_wq_zone_c_smoke.py:378–385,431–435`,
+`_is_gate_detector_constant` checks the filename, message and stripped source
+text at **each finding's own line**. There is no constraint on the line number,
+indentation, scope or number of exemptions. The list comprehension removes
+every matching finding.
 
-I reproduced this with a fresh temporary directory per case, the test's
-`_offline_context`, and the following inputs. The seed matches the W1 example.
+I reproduced this in a temporary tree with a Python file under each of the
+12 in-scope roots. I set the smoke module's `ROOT` to that tree and placed
+the following text at lines 58–61 of its synthetic `tools/dev_gate.py`.
+The file was scanned as source only and never imported or executed.
 
 ```python
-responses, _, _, ledger, _, runner, brain, stub = _offline_context(tmp_path)
-brain.check_response = responses["pass_6_capping_fallback"]
-seed = WQCandidateSpec("rank(ts_delta(close, 5))", {"region": "USA", "delay": 1},
-                       None, "liquidity", "w1_knowledge")
-engine = W05BaselineEngine(runner, wqb_root=stub, reports_dir=tmp_path / "reports")
-result = engine.run_round(campaign_id="offline-wq", round_num=1, extra_seeds=[seed])
-rows = ledger.query_events(table="wq_checks")
+SUBMIT_METHOD = "submit_alpha"
+def probe(client):
+    SUBMIT_METHOD = "submit_alpha"
+    getattr(client, SUBMIT_METHOD)("test")
 ```
 
-| Fixture | Round state | Ledger source | Reports |
+`audit_wqb_no_submit_static(ROOT / "tools")` returned both findings.
+
+```text
+dev_gate.py:58: string names the submission method
+dev_gate.py:60: string names the submission method
+```
+
+The full `test_w0_static_and_runtime_nosubmit_gate` **passed**. The filter
+removed both findings, leaving the indirect call unflagged. Changing the
+second variable name to `OTHER` retained its finding. A direct method call
+also failed the test in each of the 12 synthetic roots. This is a regression
+in what the smoke test can detect. I found no such extra call in the reviewed
+tree and made no live request.
+
+**Required fix.** Exempt at most the single finding for the exact top-level
+detector assignment at `tools/dev_gate.py:58`. Check the exact relative path,
+line, diagnostic and unindented source, then retain every other finding.
+Add a temporary-source regression with the original constant and a second
+identical assignment inside a function. Require the second diagnostic to
+survive and fail the gate.
+
+Root coverage itself is fixed. On this checkout the audit ran on `adapters`,
+`collaboration`, `core`, `evaluation`, `knowledge`, `registry`, `research`,
+`silos`, `skills` and `tools`. Only the line 58 detector finding appeared.
+`policies` and `scripts` had no Python files to discover. Both were detected
+and audited when populated in the temporary tree.
+
+## B1 · Resolved · Independent offline rounds
+
+I created a fresh temporary Zone C database per fixture, supplied a W1-style
+seed via `W05BaselineEngine.run_round(..., extra_seeds=[seed])` and read
+`wq_checks` directly with SQLite. Each round returned exactly one state and
+one matching check. The negative report directories contained no files.
+The positive round produced one Markdown report and its JSON companion.
+
+| Fixture | Round state and persisted status | Persisted source | Reports |
 | --- | --- | --- | ---: |
+| pass_6_capping_fallback | CHECK_UNVERIFIED | FALLBACK | 0 |
 | pending | CHECKS_PENDING | OFFICIAL | 0 |
 | error | CHECK_UNVERIFIED | UNVERIFIED | 0 |
-| pass_6_capping_fallback | SUBMITTABLE | OFFICIAL | 1 |
 | corr_blocked | CORR_BLOCKED | OFFICIAL | 0 |
 | submittable | SUBMITTABLE | OFFICIAL | 1 |
 
-The JSON report also contained a SUBMITTABLE snapshot for the fallback.
-Passing the keyword directly returned CHECK_UNVERIFIED. This demonstrates a
-pre-existing runner/judge integration defect hidden by the new test. Route that
-fix to the upstream owner. Exercise the negative payloads through independent
-rounds and assert the exact state, the mirrored status and source, and absence
-of candidate reports. Keep the failing regression until the upstream fix lands.
+Lines 673–709 now exercise the runner through the engine. The embedded fallback
+flag travels in the response. No direct judge call or keyword override remains.
 
-## M1 · No type-mismatched seed reaches validation
+## M1–M3 · Resolved
 
-At lines 316–343 the only draft contains an unknown field. It is rejected by
-the allowlist, then the runner receives an empty list. The MATRIX/VECTOR case
-only compares a JSON string to a constant. The temporary lint module at lines
-62–66 accepts every nonempty expression. A regression that accepts every
-wrongly typed registered field would pass.
+- **M1** (lines 587–656). The offline typed catalog registers
+  `anl_eps_vector`. The real runner returned exactly
+  `FIELD_TYPE_MISMATCH: ts_delta argument 1 expects MATRIX, got VECTOR`.
+  The invalid batch consumed zero slots and generated no events. Both account
+  quotas stayed at 20. I also ran both valid controls through the runner.
+  `rank(ts_delta(close, 5))` and `rank(vec_avg(anl_eps_vector))` each passed
+  lint and completed two simulations and one check.
+- **M2** (lines 220–255, 544–584). Every independent round recorded the standard
+  simulation for `alpha-1`, the consultant simulation for `alpha-2`, then one
+  consultant check for `alpha-2`. The positive JSON and check row matched.
+  The manual CLI exited 0. The same open SQLite connection saw history go
+  from empty to one `alpha-2 / research_consultant / SUBMITTED / MANUAL` row.
+  No extra BRAIN event occurred. The suite also checks UPDATE and DELETE
+  denial and both Zone A access denials.
+- **M3** (lines 388–423). The synthetic base raised the sentinel
+  `SYNTHETIC_BASE_SUBMIT_REACHED`. The guarded client and facade raised
+  `SubmitForbiddenError`. All four blocked HTTP variants on a reserved
+  `.invalid` host raised that exception with zero transport calls. A control
+  GET reached the rejecting adapter exactly once.
 
-Use a registered field with a genuine incompatible operator input type and a
-matching valid control. Exercise the real pre-simulation rejection path with
-an offline typed catalog or lint response. Assert the specific rejection,
-zero simulation calls and unchanged quota for the invalid case. If validation
-is missing upstream, report the gap and retain the regression.
+## Scope and verification
 
-## M2 · The account check and manual handoff are unverified
+Reviewed the Claude Sonnet 5.5 revision on top of `6e85157`. The two-commit
+comparison changed only the JSON and smoke module. The three-dot diff from
+`main` also included the YAML and prior review. Both diff checks were clean.
+No pipeline initializer exists. The W1 path uses the real `ModelGateway`,
+deterministic CLI runner, atom isolation check and unpatched baseline
+candidate generation. The temporary probes exited 0 and were removed.
 
-At lines 114–125 only simulations append to `brain.calls`. The `all` at lines
-301–303 therefore always succeeds over an empty sequence. My successful round
-logged just the standard and consultant simulations. A wrong-account check
-would receive the same response. Lines 299–313 check file existence and
-record a hardcoded alpha ID through the mirror, which accepts an independent
-manual record. The separate CLI test uses a different ledger and alpha.
+PowerShell 5.1 with `PYTHONUTF8=1` and `PYTHONDONTWRITEBYTECODE=1` returned
+the following results on the reviewed commit.
 
-Record each check's alias and alpha ID. Require exactly one consultant check
-on the consultant simulation's ID after the standard simulation. Match it
-against the report and `wq_checks`, then record that reported identity through
-the CLI on the same Zone C database and verify the resulting history row.
-
-## M3 · The W0 probes share a failure path and lack offline containment
-
-At lines 48–60 and 223–237 the synthetic base method delegates to the same
-HTTP path that the second probe tests. If the method override disappeared,
-the HTTP guard alone could satisfy both exception assertions. This client also
-lacks the rejecting adapter mounted at line 112 on other clients. A regression
-in HTTP blocking could send the probe to a real service host.
-
-Make the synthetic base method raise a distinct assertion if reached. Use a
-reserved invalid host and a rejecting transport for the HTTP probe. Require
-the guard exception and zero transport calls independently of the method test.
-
-## M4 · The static audit omits Python packages
-
-Lines 209–222 use a fixed list that excludes tracked Python files under
-`knowledge/` and `tools/`. A forbidden import added there would evade this
-test. Cover all in-scope Python package and executable roots under §7, using
-the repository exclusions and checking coverage so new roots cannot silently
-escape inspection.
-
-## Scope and independent verification
-
-- Reviewed the Google implementation by antigravity / gemini-4-hydrogen.
-  The branch diff from merge base `32d789b` contains only the two requested
-  fixtures and smoke module. The direct comparison with `main` at `748b7f5`
-  also reflects main-only T1B_05 work. Both diff checks exited 0. The worktree
-  started clean. Neither the pipeline initializer nor stale stub tree exists.
-- The JSON contains the seven requested payloads plus the type mismatch.
-  The YAML loader produced four KnowledgeAtom objects. Three public atoms pass
-  filtering and including the Own atom raises the isolation error.
-- The happy path uses the real gateway, budget, initialized Zone C ledger,
-  mirror, seeder, baseline with extra seeds, runner, router and judge. No
-  MagicMock or candidate generator replacement. Synthetic modules live in
-  temporary directories. The separate manual CLI, SQLite UPDATE and DELETE
-  denial, and both Zone A denial checks passed.
-- Both pinned external repositories were clean at baseline, with zero GenomicWQB
-  bytecode files. The task gate also passed its external repository check.
-
-With `PYTHONUTF8=1` and `PYTHONDONTWRITEBYTECODE=1`, I obtained the following
-results on the reviewed commit.
-
-| Command | Result | Exit |
+| Command | Output | Exit |
 | --- | --- | ---: |
-| `uv run pytest tests/pipeline/test_wq_zone_c_smoke.py -q` | 5 passed | 0 |
-| `uv run pytest tests/unit/test_wq_nosubmit.py tests/unit/test_wq_judge.py tests/unit/test_wq_w05_baseline.py tests/unit/test_wq_w1_seeder.py tests/pipeline/test_wq_zone_c_smoke.py -q` | 160 passed | 0 |
-| `uv run mypy --strict tests/pipeline/test_wq_zone_c_smoke.py` | No issues | 0 |
+| `uv run pytest tests/pipeline/test_wq_zone_c_smoke.py -q` | 9 passed in 3.18s | 0 |
+| `uv run pytest tests/unit/test_wq_nosubmit.py tests/unit/test_wq_judge.py tests/unit/test_wq_w05_baseline.py tests/unit/test_wq_w1_seeder.py tests/pipeline/test_wq_zone_c_smoke.py -q` | 207 passed in 19.43s | 0 |
+| `uv run mypy --strict tests/pipeline/test_wq_zone_c_smoke.py` | Success: no issues found in 1 source file | 0 |
 | `uv run python tools/dev_gate.py --task T1A_05` | GATE PASSED | 0 |
 
-The additional offline probe completed with exit 0 and printed the observations
-above. The fallback result violates acceptance despite the passing commands.
+The required commands do not exercise the duplicate-exemption case. Recheck
+M4 before issuing an attestation. Phase gates remain deferred to main.
