@@ -1,87 +1,179 @@
-FAIL
-blocker_count: 3
-major_count: 2
-minor_count: 0
+---
+task_id: T2_01
+commit_sha: 520d6e7f2ab47cd54745912e07490726ebc7eede
+implementer_family: openai
+reviewer_family: anthropic
+reviewer_agent: claude
+reviewer_model: claude-opus-5-5
+verdict: PASS
+blocker_count: 0
+major_count: 0
+minor_count: 3
+nit_count: 3
+---
 
-# T2_01 cross-family review — Attempt 2
+# T2_01 | Attempt 3 cross-family adversarial review
 
-Reviewed `52cac3e0fc6a0e1d718426ba948b60492b2f6572` (Anthropic implementation, OpenAI review). All probes used the unit suite's synthetic bars and disposable zone layouts. No protected market data was accessed. The original probes now meet their expected outcomes, but the following variants still succeed.
+**Verdict: PASS** · **BLOCKER: 0** · **MAJOR: 0** · **MINOR: 3** · **NIT: 3**
 
-## BLOCKER 1 — Release errors disclose embargoed decisions and excluded metrics
+Reviewed `520d6e7` (implementation by openai / codex / gpt-6.2-sol, review by anthropic / claude-opus-5-5) against the §9 Mini-Spec Amendment. All three Attempt 2 blockers and both majors are closed for every attack variant the brief names. All 22 §9.8 mutants that disable a guard were killed by in-place edits of the production files. One further mutant was equivalent. The 11 Attempt 1 findings stay closed.
 
-`evaluation/zone_b/release_filter.py:233–241,276–312`
+Three minor findings remain. Each is a residual that the §9 contract allows as written, so the implementer cannot close any of them without a spec amendment. They are escalated to the designer:
+- MINOR-1 is a lookahead strategy that knows the deterministic cut set and still reaches ADVANCE on Docker.
+- MINOR-2 is an exposure ledger that is not bound to the registration, so independence can be laundered.
+- MINOR-3 is a race between the audit sink's identity re-check and `os.open`.
 
-**Reproduction.** Register a cohort with only `candidate_id` releasable, set `release_at` to March 1 and request a completed Docker verdict on February 16. Supply only its verdict ID and a guess for `decision`, with `approved_fields=[]`. Guessing ADVANCE returned “the cohort's release_at has not been reached”. Guessing REJECT returned “requested values differ from the recorded verdict”. The same distinction identified a synthetic fixture's hidden trade count (3 versus 4). After the embargo the matching guess returned `{}` and the other raised. Even a mismatched policy digest produced different errors for matching and nonmatching requests. A caller with a verdict ID can learn a decision without authorization or a successful release event.
+The attestation is issued.
 
-**Required fix.** Check policy, embargo and permitted fields before any value comparison. Avoid comparing unapproved data to secret values, including metrics outside the permitted summary. Prefer an ID-only request with a trusted projection. Keep detailed reasons internal. Test identical observable outcomes for both guesses before release, under a wrong policy and with empty or narrowed approvals.
+All probes used the unit suite's synthetic bars and disposable zone layouts under the system temp directory. No sealed, vault or live data was read.
 
-## BLOCKER 2 — The judge uses mutable results after verifying their hashes
+## Findings
 
-`evaluation/zone_b/trusted_judge.py:213–226,367–372`
+### MINOR-1 (spec-level) — A strategy that knows the cut set can confine its lookahead between cuts and reach ADVANCE
 
-**Reproduction.** Record a fixture with Calmar 0.1 and Sharpe 0.2. Change the caller's nested Sharpe to 20.0 after the evaluation claim and before line 219. A trace hook scheduled the change without altering any production method. The result digest then differed from the claim, yet the judge stored ADVANCE and the filter released it. Independently, a dict subclass returning the recorded result on its first candidate lookup and the altered one thereafter received three lookups and produced the same outcome without tracing.
+`evaluation/zone_b/trusted_runner.py:1037–1062` (`_active_cut_coverage`), `:1383–1403` (`_causality_replay`)
 
-**Required fix.** Materialize a private, plain-data snapshot once. Verify its exact digest and use only that snapshot throughout assessment, selection, publication and resume. Add regressions for changed nested data and differing successive reads. Assert the published metrics and decision always correspond to the claimed digest.
-
-## BLOCKER 3 — The default replay misses a strategy whose entire trading period uses future prices
-
-`evaluation/zone_b/trusted_runner.py:147,1065–1068,1097–1102,1172–1221`
-
-**Reproduction.** Run the following forecast in the real Docker runner with the standard 1,080 hourly bars and default three cuts.
+**Reproduction.** §9.4 fixes the cut set as a deterministic function of the active set and `n`. A frozen strategy can therefore compute it in advance. The probe strategy keeps every bar active, so A = all 1,080 bars and the cuts are bars 0, 270, 540, 809 and 1078. At each cut bar, at the bar before it and at the last two bars of its input, it uses the causal sign `close − close.shift(1)`. Everywhere else it uses the exact future sign `close.shift(-2) − close.shift(-1)`, which applies to 1,070 of 1,080 bars.
 
 ```python
-import polars as pl
-
+CUTS = (0, 270, 540, 809, 1078)
+SAFE = sorted({j for c in CUTS for j in (c - 1, c) if j >= 0})
 def compute_forecast(b):
-    return b.select(
-        "ts",
-        pl.when(pl.int_range(pl.len()) < 120)
-        .then((pl.col("close").shift(-2) - pl.col("close").shift(-1)).sign().fill_null(0.0))
-        .otherwise(0.0)
-        .alias("target_position"),
-    )
+    n = b.height; i = pl.int_range(pl.len())
+    look = (pl.col('close').shift(-2) - pl.col('close').shift(-1)).sign()
+    causal = (pl.col('close') - pl.col('close').shift(1)).sign()
+    pos = pl.when(i.is_in(SAFE) | (i >= n - 2)).then(causal).otherwise(look).fill_null(1.0)
+    pos = pl.when(pos == 0.0).then(1.0).otherwise(pos)
+    return b.select('ts', pos.cast(pl.Float64).alias('target_position'))
 ```
 
-The audit used prefixes of 271, 541 and 810 bars. Every trade uses future prices during the first five days, before any cut. The run returned VALID, `leakage_audit_passed=True`, net Sharpe 20.1245 and ADVANCE. The full-window version was caught. This is a demonstrated blind spot of the finite sample under 05 §5.
+On the real Docker runner with the default constructor (`leakage_cuts=3`), the run returned `VALID`, `leakage_audit_passed=True` and `covered=True`, with 5 of 5 cuts active and net Sharpe 72.49. The judge's verdict was `VALID/ADVANCE`. The offline twin gave the same metrics.
 
-**Required fix.** Cover actual trading activity, including early and late decisions, in the prefix and perturbation checks. Enforce causal inputs or withhold advancement when no check exercises the active interval. Add this Docker regression with a causal control and report the coverage limits.
+The result does not depend on the implementation. Every prefix and perturbation check compares only bars at or before a cut, and the strategy is causal on exactly those bars. §9.4 and `LEAKAGE_COVERAGE_LIMITS` accept "lookahead confined strictly between cuts", and 05 §5 says only detection rates of finite tests are reported. So this is not a defect against the amendment. It is the same outcome class as Attempt 2's B3, however, and it is reached by a strategy of a few lines.
 
-## MAJOR 1 — Unresolved release requests can write audit records into Zone A
+**Required fix (designer amendment, then implementer).** Make cut placement unpredictable to the strategy. For example, add cuts drawn from a per-run Zone B secret after the main run, at a density over A that makes dense lookahead detection near certain, and record the seed in the audit and the run event. Alternatively, require a causal-by-construction strategy interface. Also update `test_active_cut_placement`, which currently pins the exact deterministic cut list. Until that lands, an `ADVANCE` depends on the human freeze approval noticing such code.
 
-`evaluation/zone_b/release_filter.py:209,343–366`
+### MINOR-2 (spec-level) — The exposure ledger is not bound to the registration, so independence can be laundered through an unrelated ledger
 
-**Reproduction.** In a fresh fixture create a Windows junction from the ledger parent's `audit/release_rejections` directory to the Zone A root. Submit an empty verdict with a canary in `purpose`. The filter refused the request but created a JSON file in Zone A. The Zone A boundary check permitted reading it and the canary was present. This probe exposed rejection metadata, not raw bars.
+`evaluation/zone_b/trusted_judge.py:194–278` (`resolve_exposure_binding`), `:366` (`exposure_ledger` parameter)
 
-**Required fix.** Use a trusted Zone B audit sink for unresolved requests. Reject redirected ancestors and destinations before creating directories or files. Test the audit parent and leaf with Zone A junctions and assert zero external writes.
+**Reproduction.** In the researcher's ledger, another cohort had already used the same scope, so T2_02 classified the cohort `HISTORICAL_PASS`. The judge over that ledger returned `HISTORICAL_PASS` with `EXPOSURE_UNVERIFIED`. A fresh, unrelated `AppendOnlyLedger` received a genuine T2_02 `preregister_cohort`, `assert_candidate_in_locked_cohort` and `classify_evidence_class` sequence, which yields `INDEPENDENT_OOS` because that ledger records no exposure history. Passed as `exposure_ledger`, it made the judge return `INDEPENDENT_OOS` with no tag.
 
-## MAJOR 2 — A nonexistent exposure reference qualifies as verified independence
+Similarly, a classification row inserted through `insert_record` with a recomputed `evidence_class:` id, with no T2_02 classify call, resolved to `INDEPENDENT_OOS`. The monotone rule holds: a forged `INDEPENDENT_OOS` row next to a genuine `HISTORICAL_PASS` row stays `HISTORICAL_PASS`. The ten §9.6 negative cases, a candidate that was not admitted, the Zone B ledger passed as the exposure ledger, and a non-ledger object all fail closed to `HISTORICAL_PASS`.
 
-`evaluation/zone_b/trusted_judge.py:447–461` and `tests/unit/test_zone_b_runner.py:196–205,1500–1532`
+The resolver implements §9.6 exactly. §9.6 just has no notion of *which* ledger is the researcher's.
 
-**Reproduction.** Use a post-registration window, Boolean false for prior exposure and `exposure_check_ref="does-not-exist"` in a fresh fixture. Both a real Docker verdict and an independent judge fixture returned INDEPENDENT_OOS. No exposure check was recorded or resolved. A blank string downgrades correctly. Any nonblank string passes the provenance test.
+**Required fix (designer amendment).** Bind the exposure ledger's identity in the Zone B registration. For example, record its path, an instance id or genesis-event hash, and the `cohorts` row hash at freeze time. The judge should then require the same ledger and row. Consider an integrity tag on T2_02 classification rows so that a recomputed public hash alone cannot mint one.
 
-**Required fix.** Resolve a trusted exposure result bound to the candidate, window and evidence scope, or require a verified registration record carrying that binding. Keep HISTORICAL_PASS when the check is absent, unrelated or unavailable pending integration with the exposure workflow. Test nonexistent and mismatched references separately.
+### MINOR-3 (spec-level) — Audit sink race between the identity re-check and `os.open`
 
-## Recheck of Attempt 1
+`evaluation/zone_b/trusted_runner.py:391–395` (`ZoneBAuditSink.write_json`)
 
-| Prior findings | Observed on the revision |
-| --- | --- |
-| B1 | With ambient temp in Zone A, all 16 observed bar and signal paths across eight Docker calls were denied to A. Temp and stage ended empty. Redirecting the stage to A stopped the loader at zero reads. The separate rejection sink remains affected above. |
-| B2 | Changed code and premature execution made zero reads. One authorized run made one read total across retries before and after judgment. A truncated load left one claim and zero run events. Retry and judgment of that claim were refused. |
-| B3 | Default releases honored the frozen fields. Empty and decision-only approvals returned exactly those projections. Ordinary premature releases and wrong policy digests were refused. See the error channel above. |
-| B4–B5 | Docker quarantined the original full-window lookahead. ETHUSDT substitution and truncated BTCUSDT coverage were refused. A fully pre-freeze Docker run yielded HISTORICAL_PASS. |
-| M1 | Synchronized judges produced one success, one refusal, one verdict and one completion. Interrupting a two-candidate evaluation after the first insert blocked partial release and altered resume. Exact resume produced two unique verdicts and one completion. Another evaluation was refused. |
-| M2–M3 | Unrecorded or substituted identifiers, negative fractional trades, malformed decisions, nested canaries and unknown approvals could not return the canary. Timing, size, errors and tainted silo metadata were omitted. No canary appeared in the checked error traces. |
-| M4–M5 | The specified policy loaded. Widened summary keys, an unknown adjustment and trade-count-only statistics were refused. |
-| M6 | Removing the position guard failed two boundary cases. Removing the drawdown guard failed one. All 18 isolated in-memory guard mutations triggered targeted pytest failures (exit 1), including the frozen policy digest check, release timing and replay checks. No implementation files were changed. |
+**Reproduction.** The probe built the release sink, then wrapped `_verify_directories` from the test side. The wrapper runs the real check, then renames `audit/release_rejections` and puts a Zone A junction in its place. `write_json` then created `<A>/<uuid>.json` containing the canary. Windows has no `O_NOFOLLOW`, and on POSIX that flag covers only the final path component. Without the race, every variant fails closed:
+- junctions to Zone A, or to another Zone B directory, on each of four chain depths before construction;
+- a junction replacing the Zone B root;
+- a parent or leaf swap after construction.
 
-## Verification
+In each of those cases the result was `ZoneAccessDeniedError` or a uniform `RELEASE_REFUSED` with no cause or context, and Zone A was unchanged. Paths over 260 characters fail closed at construction. The attack needs write access to the Zone B audit tree and a won race. For the runner's `strategy_runs` sink, the record would carry strategy stderr.
 
-- `uv run pytest tests/unit/test_zone_b_runner.py -q` exited 0 with 67 passed in 109.28s. A separate `-q -m docker -rs` run on Docker 29.7.2 exited 0 with 2 passed and 65 deselected in 35.98s. `docker ps -a` showed no `quant-os-*` containers before or after.
-- `uv run mypy --strict evaluation/zone_b tests/unit/test_zone_b_runner.py` exited 0 with no issues in five source files. `uv run python tools/dev_gate.py --task T2_01` exited 0 with `GATE PASSED`. No skips, xfails or loosened accounting tolerances were observed.
-- `git diff --name-only main...HEAD` showed the six owned files and the previous review. The implementation delta since `fbf890b` touched only the six owned files. Baseline and attempt-specific diff checks exited 0. External worktrees were clean at `59e13d6` and `2f57dd2`.
-- FAIL. Attestation withheld. No `--verify` command was run.
+**Required fix (designer amendment).**
+- On Windows, keep a handle open on every chain component without `FILE_SHARE_DELETE` for the sink's lifetime, so that no component can be renamed or replaced.
+- On POSIX, walk the chain with directory file descriptors and `openat` (`dir_fd=`, `O_NOFOLLOW|O_DIRECTORY`).
+- Add a regression test that swaps the leaf between the re-check and the open.
 
-## Attempt 1 history
+### NIT-1 — Stale comment in the release policy
 
-`51d954c` received FAIL with 5 blockers, 6 major findings and 0 minor findings. The full original report is preserved in `fbf890b:reviews/T2_01_review.md`. The table above tracks all eleven original findings.
+`policies/release_policy.yaml:14` says patterns block "any requested or released value". Requests now carry no values (§9.2); only released values are checked.
+
+### NIT-2 — A huge exact `int` refusal is a `ValueError`, not a `PolicyViolationError`
+
+`evaluation/zone_b/trusted_judge.py:127` accepts any exact `int`. A nested `10**5000` passes `_snapshot_results` and then raises `ValueError` (Python's 4,300-digit conversion limit) in `canonical_json_hash` during `_check_recorded`. Zero claims, verdicts and completions are written, so the run still fails closed. Only the exception type differs from §9.3's "refused with `PolicyViolationError`".
+
+### NIT-3 — A resumed judge with a changed exposure binding leaves an orphan verdict row
+
+On resume, `INDEPENDENT_OOS` is correctly downgraded (§9.6). The original verdict row from the interrupted run stays in `verdicts`, so the candidate has two rows. The release filter resolves only the completion event's verdict, and `test_resumed_evaluation_downgrades_changed_exposure_binding` pins this. T2_03 and T2_04 must read verdicts through the completion event, never by `(cohort_id, card_id)`.
+
+## Attempt 2 findings: reproductions and variants
+
+| Finding | Original reproduction | Variants and outcome |
+| --- | --- | --- |
+| **B1** release oracle | **Closed.** Verdicts A (ADVANCE, `trade_count` 3) and B (REJECT, 4) gave identical outcomes. | **18 refusal conditions:** embargo with `None`, `[]`, a narrowing list, a widening list or a wrong policy; after the embargo with a wrong policy, a widening to `decision`, `metrics_summary` or `released_at_utc`, an unknown field, a mixed list, a non-`str` field, a tuple, a blank, long, `str`-subclass or `None` label. **Identical across A and B:** exception type, `str`, `args`, `__cause__`/`__context__` (both `None`), traceback with ids masked, and no return value. **Spy:** `_project` was called zero times. **Audit:** 180 `ZONE_B_RELEASE_BLOCKED` events per verdict, an identical multiset after removing ids, nonce and timestamp. **Timing (idle machine):** the median of 15 calls per condition was 0.8–27 ms, and the A/B gap was within run-to-run noise (largest 6 ms, at 20.6 vs 26.6 ms). §9.2 does not claim uniform timing. |
+| **B2** judge TOCTOU | **Closed.** A `sys.settrace` hook changed the caller's Sharpe to 20 and Calmar to 50 after `_claim`, and after `_check_recorded`. The stored metrics stayed 0.2 / 0.1, the decision was REJECT and the release was 0.2. | **Refused with zero claims, verdicts and completions:** `OrderedDict` outer, `defaultdict` / `UserDict` candidate, a key that is a `str` subclass with custom `__eq__`/`__hash__`, a `float` subclass with `__float__`, a generator, a `list` subclass, a self-referential dict. **Digest mismatch:** `True` as `trade_count`, a tuple-for-list swap. **`ValueError`, zero records:** a huge int (NIT-2). |
+| **B3** lookahead coverage | **Closed.** The early and late forecasts on Docker and offline gave `INVALID`, `LOOKAHEAD_REPLAY_INCONSISTENT` and `covered=True`. | **Quarantined offline:** middle window, every 40th bar (27 active), a single bar, a single trade at the argmax of the future return, a 48-bar horizon in a mid window, `leakage_cuts=1` early and `leakage_cuts=10` middle. **Quarantined on Docker:** middle, sparse and argmax single trade. **Causal controls:** VALID. **Exception:** the cut-aware strategy reaches ADVANCE (MINOR-1). |
+| **M1** audit sink | **Closed.** A junction at the parent or leaf, before or after construction, for both sinks, left Zone A unchanged. | Every ancestor depth (0–3) to Zone A or Zone B, a Zone B root junction and paths over 260 characters fail closed. A swap between the re-check and the open succeeds (MINOR-3). |
+| **M2** exposure reference | **Closed.** `does-not-exist` gave `HISTORICAL_PASS` with `EXPOSURE_UNVERIFIED`. | Missing, mismatched and dropped-table cases, an extra `HISTORICAL_PASS` row, and a forged row next to a genuine one all fail closed. An unrelated fresh ledger, or a forged row with a recomputed id, gives `INDEPENDENT_OOS` (MINOR-2). |
+
+## §9.8 mutation-kill table (reviewer, in-place edits of the production files)
+
+Each mutant was written into the production file, then `uv run pytest tests/unit/test_zone_b_runner.py -q -x` was run, and the file was restored byte for byte. `git status` was clean afterwards. The mutants were written independently of the implementer's `ZONE_B_TEST_MUTATION` helper.
+
+| § | Mutant | Exit | First failing test |
+| --- | --- | --- | --- |
+| 9.2 | `_project` before the policy and embargo gates | 1 | `test_release_refusal_is_identical_for_secret_variants` |
+| 9.2 | refusal chained (`from _Rejected(reason)`) | 1 | same |
+| 9.2 | embargo check removed | 1 | same |
+| 9.3 | `_verdict` reads `sim_results` | 1 | `test_judge_ignores_caller_mutation_after_snapshot[claim]` |
+| 9.3 | `_assess` reads `sim_results` | 1 | same |
+| 9.3 | outer exact-type gate uses `isinstance` | 1 | `test_judge_refuses_dict_subclass_results[outer]` |
+| 9.3 | nested `freeze` gate uses `isinstance` | 1 | `test_judge_refuses_dict_subclass_results[metrics]` |
+| 9.3 | candidate-level gate uses `isinstance` | 0 | none (131 passed). Equivalent mutant: `freeze()` still refuses a dict subclass at that level with zero reads. |
+| 9.4 | active cuts dropped | 1 | `test_offline_early_window_lookahead_quarantined` |
+| 9.4 | runner coverage requirement removed | 1 | `test_flat_strategy_is_coverage_insufficient` |
+| 9.4 | `_assess` missing-coverage term removed | 1 | `test_judge_requires_active_coverage_even_with_a_passing_replay` |
+| 9.4 | the whole `_assess` coverage branch removed | 1 | `test_flat_strategy_is_coverage_insufficient` |
+| 9.4 | `covered` ignores replay completion (`and`→`or`) | 1 | `test_flat_strategy_is_coverage_insufficient` |
+| 9.5 | ancestor redirect check removed | 1 | `test_audit_sink_rejects_private_ancestor_redirect` |
+| 9.5 | per-write identity re-check removed | 1 | `test_zone_b_audit_sinks_reject_zone_a_junction[release-after-leaf]` |
+| 9.5 | `mkdir(parents=True)` | 1 | `test_audit_sink_creates_components_individually` |
+| 9.6 | `exposure_check_ref` ignored | 1 | `test_unresolved_exposure_stays_historical[wrong-reference]` |
+| 9.6 | classification rows not validated | 1 | `…[extra-historical]` |
+| 9.6 | classifications not required | 1 | `…[extra-historical]` |
+| 9.6 | admission row skipped | 1 | `…[absent-admission]` |
+| 9.6 | a `HISTORICAL_PASS` row skipped instead of failing | 1 | `…[extra-historical]` |
+| 9.6 | a `HISTORICAL_PASS` row accepted | 1 | `…[extra-historical]` |
+
+**Result:** 22 of 22 guard mutants were killed, and 1 was equivalent. No guard survives, so there is no §9.8 MAJOR.
+
+## Recheck of Attempt 1 (11 findings)
+
+All tagged regressions pass. In addition, 12 Attempt 1 guards were mutated in place:
+
+| Guard | Exit | First failing test |
+| --- | --- | --- |
+| B2 code hash | 1 | `test_frozen_code_hash_mismatch_rejected` |
+| B2 single attempt | 1 | `test_offline_early_window_lookahead_quarantined` |
+| B2 `evaluation_at` | 1 | `test_runner_verifies_registration_contract_and_time_before_oos_read` |
+| B3 frozen policy digest | 1 | `test_release_refusal_is_identical_for_secret_variants` |
+| B3 frozen `release_fields` | 1 | `test_release_refusal_is_identical_for_secret_variants` |
+| B5 window coverage | 1 | `test_runner_rejects_wrong_instrument_or_partial_window[…cover0]` |
+| B5 frozen symbol | 1 | `test_runner_rejects_wrong_instrument_or_partial_window[…frozen instrument]` |
+| M1 single evaluation | 1 | `test_judge_rejects_unregistered_or_missing_candidates_and_reevaluation` |
+| M3 forbidden patterns | 1 | `test_release_filter_rejects_forbidden_pattern_in_allowed_field[candidate_id-cand-sealed-7-True]` |
+| M6 position limit | 1 | `test_position_limit_boundary[1.000000001-INVALID]` |
+| M6 drawdown limit | 1 | `test_drawdown_limit_boundary[-0.2500001-REJECT]` |
+| B1 stage `lstat` redirect check | 0 | Equivalent for the B1 property. `_private_dir` still re-checks the resolved path, so a stage redirected into Zone A, Zone C, the vault or outside Zone B is refused before any OOS read. That case is covered by `test_redirected_stage_is_refused_before_oos_read`. |
+
+The Docker end-to-end test passes. It covers Zone-B-only staging with ambient temp watched (B1), a causal replay and quarantined lookahead (B4), a release limited to the frozen fields (B3), and `INDEPENDENT_OOS` from a resolved binding (M2, §9.6). M2, M4 and M5 are pinned by their tagged tests. No Attempt 1 finding has reopened.
+
+## Spec conformance notes
+
+- §9.2: the signature is ID-only, and refusal is a single `raise PolicyViolationError(RELEASE_REFUSED) from None` outside every `except` block (`release_filter.py:284`).
+- §9.3: `_snapshot_results` runs before `_claim`, and `sim_results` is not referenced after it.
+- §9.4: the cut set matches the definition, including clamping to `n-2`. All three checks feed `leakage_audit_passed`. Coverage is recorded in the result, the run event and the audit file.
+- §9.5: the sink is built once, components are created one at a time with `mkdir(mode=0o700)`, and every write re-checks each component's `lstat` identity.
+- §9.6: the resolver follows steps 1–5. It never raises and never writes. The claim records `exposure_binding_sha256`, and a changed binding is downgraded on resume.
+
+## Verification (actual outputs)
+
+- `uv run pytest tests/unit/test_zone_b_runner.py -q -rs` exited 0 with 131 passed in 612.85s. The run included Docker tests, had no skips and overlapped the reviewer probes.
+- `uv run pytest tests/unit/test_zone_b_runner.py -q -m docker -rs` exited 0 with 5 passed and 126 deselected in 241.74s. This ran on Docker 29.7.2.
+- `docker ps -a` showed no `quant-os-*` containers before the review, after the full run, after the Docker probes or after the Docker-only run.
+- `uv run mypy --strict evaluation/zone_b tests/unit/test_zone_b_runner.py` reported "Success: no issues found in 5 source files".
+- `uv run python tools/dev_gate.py --task T2_01` exited 0 with `GATE PASSED`. Steps 1–7 were all OK.
+- `git diff --name-only main...HEAD` lists the six owned files plus `reviews/T2_01_review.md`. The Attempt 3 delta `a20c6ae..520d6e7` touches only owned files. `git diff --check` exited 0 for both ranges.
+- The external repos were clean: `crypto_research` at `59e13d6` and `GenomicWQB` at `2f57dd2`, each with empty `git status --porcelain`.
+
+## History
+
+- **Attempt 2** (`52cac3e`, anthropic implementation, openai / gpt-6.3-astra review): FAIL with 3 BLOCKER and 2 MAJOR findings. B1 was a release error oracle, B2 a mutable-results TOCTOU in the judge, B3 an early-window lookahead blind spot, M1 a rejection sink writing into Zone A and M2 an unresolved exposure reference. The full report is at `95433ae:reviews/T2_01_review.md`.
+- **Attempt 1** (`51d954c`): FAIL with 5 BLOCKER and 6 MAJOR findings. The full report is at `fbf890b:reviews/T2_01_review.md`.
