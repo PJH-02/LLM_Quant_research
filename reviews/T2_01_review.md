@@ -1,106 +1,87 @@
 FAIL
-blocker_count: 5
-major_count: 6
+blocker_count: 3
+major_count: 2
 minor_count: 0
 
-# T2_01 cross-family review, attempt 1
+# T2_01 cross-family review — Attempt 2
 
-Reviewed `51d954c3dd33b2e6152390e32ff6248a67423cc2` (Anthropic implementation, OpenAI review) against T2_01, P2, 04 §§4–5 and 05 §§5 and 7.3 O2. All reproductions used disposable zone layouts and synthetic data from `tests/unit/test_zone_b_runner.py`. No live or sealed market data was used.
+Reviewed `52cac3e0fc6a0e1d718426ba948b60492b2f6572` (Anthropic implementation, OpenAI review). All probes used the unit suite's synthetic bars and disposable zone layouts. No protected market data was accessed. The original probes now meet their expected outcomes, but the following variants still succeed.
 
-## BLOCKER 1 — Zone A can read the staged bars and signals
+## BLOCKER 1 — Release errors disclose embargoed decisions and excluded metrics
 
-`evaluation/zone_b/trusted_runner.py:580–587,624–633` and `evaluation/sandbox/docker_runner.py:534–541,604`
+`evaluation/zone_b/release_filter.py:233–241,276–312`
 
-**Reproduction.** Set Python's `tempfile.tempdir` to the fixture's Zone A root for a Docker run of `_LONG_STRATEGY`. At entry to `_read_signals`, check `out.parent / "data" / "bars.parquet"` and `out / "signals.parquet"` using `assert_zone_boundary(ZoneId.ZONE_A, path, env.zone_map)`. Both checks succeeded and Polars read **1,080 rows from each**. The run returned VALID. Removing the directory afterward leaves a window for access. Tier A also stages a second copy under the ambient temp directory.
+**Reproduction.** Register a cohort with only `candidate_id` releasable, set `release_at` to March 1 and request a completed Docker verdict on February 16. Supply only its verdict ID and a guess for `decision`, with `approved_fields=[]`. Guessing ADVANCE returned “the cohort's release_at has not been reached”. Guessing REJECT returned “requested values differ from the recorded verdict”. The same distinction identified a synthetic fixture's hidden trade count (3 versus 4). After the embargo the matching guess returned `{}` and the other raised. Even a mismatched policy digest produced different errors for matching and nonmatching requests. A caller with a verdict ID can learn a decision without authorization or a successful release event.
 
-**Required fix.** Use controller-owned private staging for every copy, including the Docker staging step, output and stderr. Verify the resolved location and permissions before materializing any data. Reject shared, redirected and Zone A paths. Test with a Zone A temp override and verify containment during execution and cleanup on failure.
+**Required fix.** Check policy, embargo and permitted fields before any value comparison. Avoid comparing unapproved data to secret values, including metrics outside the permitted summary. Prefer an ID-only request with a trusted projection. Keep detailed reasons internal. Test identical observable outcomes for both guesses before release, under a wrong policy and with empty or narrowed approvals.
 
-## BLOCKER 2 — The runner permits retries, changed code and premature OOS reads
+## BLOCKER 2 — The judge uses mutable results after verifying their hashes
 
-`evaluation/zone_b/trusted_runner.py:571–579,613–615` and `evaluation/zone_b/trusted_judge.py:178–193,281–299`
+`evaluation/zone_b/trusted_judge.py:213–226,367–372`
 
-**Reproduction.** Run `_SHORT_STRATEGY` and then `_LONG_STRATEGY` with their respective matching hashes under the same `_cohort()` and candidate. Docker returned VALID twice with net Sharpe −24.5682 and +24.5131. Submitting only the second result produced ADVANCE. A second judge call was refused, but another runner call after judgment loaded the bars again and returned VALID. A fresh cohort with `evaluation_at="2999-01-01T00:00:00Z"` also loaded bars and returned VALID. The code correctly checks a supplied digest before loading. It does not bind that digest or the first attempt to the registered candidate.
+**Reproduction.** Record a fixture with Calmar 0.1 and Sharpe 0.2. Change the caller's nested Sharpe to 20.0 after the evaluation claim and before line 219. A trace hook scheduled the change without altering any production method. The result digest then differed from the claim, yet the judge stored ADVANCE and the filter released it. Independently, a dict subclass returning the recorded result on its first candidate lookup and the altered one thereafter received three lookups and produced the same outcome without tracing.
 
-**Required fix.** Before calling the loader, verify the frozen candidate, contract, authorized code digest and time against trusted registration. Atomically claim an attempt in the local ledger and reject unapproved repeats, including failed or completed attempts. Make the judge accept only the authorized attempt. Test loader call counts before and after judgment, including concurrent starts.
+**Required fix.** Materialize a private, plain-data snapshot once. Verify its exact digest and use only that snapshot throughout assessment, selection, publication and resume. Add regressions for changed nested data and differing successive reads. Assert the published metrics and decision always correspond to the claimed digest.
 
-## BLOCKER 3 — Release ignores the cohort's frozen permissions
+## BLOCKER 3 — The default replay misses a strategy whose entire trading period uses future prices
 
-`evaluation/zone_b/release_filter.py:131–141,163–165,180–191` and `tests/unit/test_zone_b_runner.py:147,884–896`
+`evaluation/zone_b/trusted_runner.py:147,1065–1068,1097–1102,1172–1221`
 
-**Reproduction.** The fixture authorizes cohort ID, candidate ID, evidence class and decision. Pass a genuine Docker verdict through `release_view` and the default filter. It also returned all four metrics and `released_at_utc`. The Docker test explicitly expects the extra metrics. With `approved_fields=[]` the filter still returned the precise release time. A decision-only request returned two fields.
+**Reproduction.** Run the following forecast in the real Docker runner with the standard 1,080 hourly bars and default three cuts.
 
-**Required fix.** Bind the release to the recorded contract and intersect its permissions with the policy and any caller restriction. Keep the timestamp in the audit event unconditionally and return it only if authorized. Test omitted, empty and narrowed approvals and reject attempts to widen the frozen list.
+```python
+import polars as pl
 
-## BLOCKER 4 — Future-dependent positions pass protected evaluation
+def compute_forecast(b):
+    return b.select(
+        "ts",
+        pl.when(pl.int_range(pl.len()) < 120)
+        .then((pl.col("close").shift(-2) - pl.col("close").shift(-1)).sign().fill_null(0.0))
+        .otherwise(0.0)
+        .alias("target_position"),
+    )
+```
 
-`evaluation/zone_b/trusted_runner.py:453,625,653–666,679–683`
+The audit used prefixes of 271, 541 and 810 bars. Every trade uses future prices during the first five days, before any cut. The run returned VALID, `leakage_audit_passed=True`, net Sharpe 20.1245 and ADVANCE. The full-window version was caught. This is a demonstrated blind spot of the finite sample under 05 §5.
 
-**Reproduction.** With `_bars()` in Docker, return `bars.select("ts", (pl.col("close").shift(-2) - pl.col("close").shift(-1)).sign().fill_null(0.0).alias("target_position"))`. The signal uses the exact future return direction across the simulated holding interval. The runner returned VALID with net Sharpe 74.6935 and the judge issued ADVANCE. The execution lag cannot enforce what the strategy knew when it chose its position.
+**Required fix.** Cover actual trading activity, including early and late decisions, in the prefix and perturbation checks. Enforce causal inputs or withhold advancement when no check exercises the active interval. Add this Docker regression with a causal control and report the coverage limits.
 
-**Required fix.** Enforce causal inputs or perform the 05 §5 prefix and future-perturbation replay checks before accepting vectorized results. Quarantine inconsistent runs and prevent advancement. Add a Docker regression with this signal and a causal control.
+## MAJOR 1 — Unresolved release requests can write audit records into Zone A
 
-## BLOCKER 5 — Evidence can be labeled independent for the wrong market and pre-freeze period
+`evaluation/zone_b/release_filter.py:209,343–366`
 
-`evaluation/zone_b/trusted_runner.py:438–445` and `evaluation/zone_b/trusted_judge.py:257–265,380–386`
+**Reproduction.** In a fresh fixture create a Windows junction from the ledger parent's `audit/release_rejections` directory to the Zone A root. Submit an empty verdict with a canary in `purpose`. The filter refused the request but created a JSON file in Zone A. The Zone A boundary check permitted reading it and the canary was present. This probe exposed rejection metadata, not raw bars.
 
-**Reproduction.** Use the BTCUSDT fixture contract with `frozen_at="2025-03-01T00:00:00Z"` and exposure set to Boolean false. Replace every synthetic bar's symbol with ETHUSDT. The fixture ends on February 14, before the freeze, and covers only part of the declared January–March window. Docker returned VALID. The judge issued ADVANCE and INDEPENDENT_OOS. The symbol check counts distinct values without checking membership.
+**Required fix.** Use a trusted Zone B audit sink for unresolved requests. Reject redirected ancestors and destinations before creating directories or files. Test the audit parent and leaf with Zone A junctions and assert zero external writes.
 
-**Required fix.** Validate the input against the frozen instrument and window coverage rules. Require verified eligible post-freeze observations and exposure provenance before awarding independence. Reject mismatched inputs and fail closed when eligibility is unknown. Test symbol substitution, truncated coverage and entirely pre-freeze data separately.
+## MAJOR 2 — A nonexistent exposure reference qualifies as verified independence
 
-## MAJOR 1 — A racing judge leaves duplicate verdicts
+`evaluation/zone_b/trusted_judge.py:447–461` and `tests/unit/test_zone_b_runner.py:196–205,1500–1532`
 
-`evaluation/zone_b/trusted_judge.py:179–186,207–237,411–423`
+**Reproduction.** Use a post-registration window, Boolean false for prior exposure and `exposure_check_ref="does-not-exist"` in a fresh fixture. Both a real Docker verdict and an independent judge fixture returned INDEPENDENT_OOS. No exposure check was recorded or resolved. A blank string downgrades correctly. Any nonblank string passes the provenance test.
 
-**Reproduction.** Use one recorded `_forged_result` fixture and two threads with the same cohort and ledger. Use a trace barrier at line 186 so both complete the read check before inserting. One returned successfully. The other raised `AppendOnlyViolationError` at the completion event. The ledger contained **two verdicts and one completion event**. Time-dependent verdict IDs defeated deduplication.
+**Required fix.** Resolve a trusted exposure result bound to the candidate, window and evidence scope, or require a verified registration record carrying that binding. Keep HISTORICAL_PASS when the check is absent, unrelated or unavailable pending integration with the exposure workflow. Test nonexistent and mismatched references separately.
 
-**Required fix.** Serialize the check and publication locally. Claim a unique cohort evaluation before verdict writes and publish the full batch atomically or use a recoverable append-only protocol. Verify one verdict per candidate after a race and after interruption.
+## Recheck of Attempt 1
 
-## MAJOR 2 — Unverified identifiers and metrics carry arbitrary data
+| Prior findings | Observed on the revision |
+| --- | --- |
+| B1 | With ambient temp in Zone A, all 16 observed bar and signal paths across eight Docker calls were denied to A. Temp and stage ended empty. Redirecting the stage to A stopped the loader at zero reads. The separate rejection sink remains affected above. |
+| B2 | Changed code and premature execution made zero reads. One authorized run made one read total across retries before and after judgment. A truncated load left one claim and zero run events. Retry and judgment of that claim were refused. |
+| B3 | Default releases honored the frozen fields. Empty and decision-only approvals returned exactly those projections. Ordinary premature releases and wrong policy digests were refused. See the error channel above. |
+| B4–B5 | Docker quarantined the original full-window lookahead. ETHUSDT substitution and truncated BTCUSDT coverage were refused. A fully pre-freeze Docker run yielded HISTORICAL_PASS. |
+| M1 | Synchronized judges produced one success, one refusal, one verdict and one completion. Interrupting a two-candidate evaluation after the first insert blocked partial release and altered resume. Exact resume produced two unique verdicts and one completion. Another evaluation was refused. |
+| M2–M3 | Unrecorded or substituted identifiers, negative fractional trades, malformed decisions, nested canaries and unknown approvals could not return the canary. Timing, size, errors and tainted silo metadata were omitted. No canary appeared in the checked error traces. |
+| M4–M5 | The specified policy loaded. Widened summary keys, an unknown adjustment and trade-count-only statistics were refused. |
+| M6 | Removing the position guard failed two boundary cases. Removing the drawdown guard failed one. All 18 isolated in-memory guard mutations triggered targeted pytest failures (exit 1), including the frozen policy digest check, release timing and replay checks. No implementation files were changed. |
 
-`evaluation/zone_b/release_filter.py:134–141,157–177,206–224`
+## Verification
 
-**Reproduction.** On a fresh ledger, call the filter with `_raw_verdict(candidate_id="SECRET_PRICE_IS_99999")`. The identifier passed through verbatim. A separate call returned `trade_count=-99999.125`. Neither had a recorded judgment. Shape checks alone allow substitution even when field names are valid.
+- `uv run pytest tests/unit/test_zone_b_runner.py -q` exited 0 with 67 passed in 109.28s. A separate `-q -m docker -rs` run on Docker 29.7.2 exited 0 with 2 passed and 65 deselected in 35.98s. `docker ps -a` showed no `quant-os-*` containers before or after.
+- `uv run mypy --strict evaluation/zone_b tests/unit/test_zone_b_runner.py` exited 0 with no issues in five source files. `uv run python tools/dev_gate.py --task T2_01` exited 0 with `GATE PASSED`. No skips, xfails or loosened accounting tolerances were observed.
+- `git diff --name-only main...HEAD` showed the six owned files and the previous review. The implementation delta since `fbf890b` touched only the six owned files. Baseline and attempt-specific diff checks exited 0. External worktrees were clean at `59e13d6` and `2f57dd2`.
+- FAIL. Attestation withheld. No `--verify` command was run.
 
-**Required fix.** Resolve the trusted verdict by identity, verify cohort and candidate membership, and construct the released values from that record. Reject mismatched, missing or unrecorded inputs. Enforce finite metric domains including nonnegative integral trade counts. Test mutation of a real verdict after judgment.
+## Attempt 1 history
 
-## MAJOR 3 — Filter errors expose canaries and malformed inputs bypass controlled rejection
-
-`evaluation/zone_b/release_filter.py:187–189,201–204,210–213`
-
-**Reproduction.** Request `approved_fields=["SECRET_PRICE_IS_99999"]`. The exception repeats the field name. Put that canary in `evidence_scope.silo` and format the exception chain. The underlying enum error contains the canary. A list in `decision` raises a raw unhashable-list TypeError before the blocked event is recorded.
-
-**Required fix.** Use fixed external error messages, suppress sensitive exception chains at the boundary, check scalar types before membership tests and audit rejected requests internally. Assert absence of canaries in both the exception and its formatted traceback.
-
-## MAJOR 4 — The nested policy can authorize arbitrary timing and size fields
-
-`evaluation/zone_b/release_filter.py:99–108,139–140` and `policies/release_policy.yaml:11–15`
-
-**Reproduction.** In a disposable policy copy, append `wall_time_sec`, `size` and `SECRET_PRICE_IS_99999` to `metrics_summary_keys`. Supplying numeric values for those keys released all three. Removing the extension to match T2_01 §4.1 exactly instead raised `PolicyViolationError` requiring that list.
-
-**Required fix.** Define the four permitted aggregates as the maximum set. Support the specified schema without the extension, allow only narrowing and reject unknown keys. Bind the effective policy version to the frozen approval before release.
-
-## MAJOR 5 — Unsupported preregistered statistics and adjustments silently pass
-
-`evaluation/zone_b/trusted_judge.py:98–130,317–335`
-
-**Reproduction.** Create `_cohort(statistics=["trade_count"], adjustment="UNIMPLEMENTED", release_fields=["decision"])` and evaluate its recorded passing fixture. The judge returned ADVANCE using unregistered Sharpe and Calmar. It never checked the requested adjustment.
-
-**Required fix.** Validate the supported statistical contract, including availability of the primary endpoint and all decision metrics, before evaluation. Apply the frozen adjustment or reject unsupported methods. Cover inconsistent statistics and unknown adjustments.
-
-## MAJOR 6 — The suite misses two disabled risk controls
-
-`tests/unit/test_zone_b_runner.py:191–198,371–381,647–687`, `evaluation/zone_b/trusted_runner.py:664` and `evaluation/zone_b/trusted_judge.py:328`
-
-**Reproduction.** Independently replace the position magnitude check and the drawdown limit check with `if False:` in isolated in-memory imports. Each mutant passed all **28 tests**, including Docker. The bad-output fixture fails on row count first. The economic rejection fixture already misses both profitability thresholds.
-
-**Required fix.** Use aligned, full-length signals at and just beyond both position limits. Add a profitable candidate at and just beyond the drawdown limit and assert the outcome and failure tag. Verify each mutant fails its own regression test.
-
-## Verification record
-
-- `uv run pytest tests/unit/test_zone_b_runner.py -q` exited 0 with 28 passed in 22.16s. A separate `-q -m docker -rs` run exited 0 with 2 passed, 26 deselected in 10.35s. Docker server 29.7.2. No skips or xfails observed. `docker ps -a` showed no `quant-os-*` containers before or after.
-- `uv run mypy --strict evaluation/zone_b tests/unit/test_zone_b_runner.py` exited 0 with no issues in five source files. `uv run python tools/dev_gate.py --task T2_01` exited 0 with `GATE PASSED`.
-- `git diff --name-only main...HEAD` at the reviewed commit showed the six owned files only. Baseline `git diff --check main...HEAD` exited 0 with no diagnostics. Read-only status showed clean external worktrees at `59e13d6` (one commit ahead of origin) and `2f57dd2`.
-- Required entry points and call shapes are present. Optional arguments extend the runner and filter. The judge rejects unknown selection rules and extra criteria. It supports ALL_MEETING_CRITERIA and BEST_BY_PRIMARY_ENDPOINT with economic_rule, min_net_calmar, min_net_sharpe and max_drawdown_abs. Offline runs are invalid evidence with NON_ISOLATED_EXECUTION. Only literal false selected independent status in probes of false, true, 0, "false", "UNKNOWN" and null.
-- With the shipped policy, unapproved top-level timing, size, error and canary keys and unknown nested keys were stripped. Nested objects under a numeric key and mixed-case forbidden content were rejected. Real Docker exception and log redaction passed. These checks do not establish complete side-channel isolation.
-- Targeted tests failed as expected when isolated mutations disabled digest comparison, moved an OOS read ahead of verification, returned raw stderr, removed the ledger zone check, removed trading costs, disabled result hashing, disabled both duplicate checks, accepted unknown exposure or subprocess evidence, bypassed pattern or field filtering, or suppressed the release event. The independent duplicate-verdict check still caught a repeat when only the completion-event check was removed. No production file was edited. No weakened tolerances were observed. Synthetic judge fixtures insert run events directly and do not exercise the runner.
-- **Attestation withheld.** FAIL precludes issuing or verifying an attestation.
+`51d954c` received FAIL with 5 blockers, 6 major findings and 0 minor findings. The full original report is preserved in `fbf890b:reviews/T2_01_review.md`. The table above tracks all eleven original findings.
