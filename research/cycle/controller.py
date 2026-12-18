@@ -1,0 +1,1444 @@
+"""Run the ten Zone A EVRL-Lite research steps and publish one completed cycle."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sqlite3
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+from datetime import date, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Literal, Protocol, cast
+from uuid import uuid4
+
+import numpy as np
+import polars as pl
+import yaml
+
+from adapters.crypto_legacy.bt_bridge import build_cost_model, run_legacy_backtest
+from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge
+from core.budget import BudgetManager
+from core.context_compiler import ContextCompiler, ContextItem
+from core.contracts import (
+    EvidenceStatus,
+    ExecutionStatus,
+    OwnLifecycleState,
+    VerdictDecision,
+    ZoneId,
+    canonical_json_hash,
+)
+from core.exceptions import (
+    BudgetExceededError,
+    CliQuotaExhaustedError,
+    LookaheadViolationError,
+    PolicyViolationError,
+    ZoneAccessDeniedError,
+)
+from core.file_lock import exclusive_file_lock
+from core.model_gateway import ModelGateway
+from core.prompt_compiler import PromptCompiler
+from core.schemas import (
+    EDARequest,
+    HypothesisCard,
+    LedgerEvent,
+    LessonRecord,
+    ResearchMandate,
+    VerdictRecord,
+)
+from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
+from evaluation.sandbox.docker_runner import DockerTierARunner
+from evaluation.sandbox.leakage_checks import audit_strategy_leakage
+from evaluation.statistics.cost_models import compute_pessimistic_cost_and_c_star
+from evaluation.statistics.mvs import MVSBar, run_mvs_bundle
+from evaluation.statistics.nav_accounting import compute_nav_metrics
+from evaluation.statistics.same_spec_placebo import PlaceboDiagnosticResult, run_same_spec_placebo
+from registry.ledger import AppendOnlyLedger
+from research.hypothesis.registration import (
+    RefinementLimitExceededError,
+    register_and_lock_spec,
+    resolve_mandate_policy,
+)
+from research.hypothesis.triage import DeterministicTriageEngine
+from research.knowledge.fts_store import FTSKnowledgeStore
+from research.observation.cross_eda import ALLOWED_STATISTICS
+from research.observation.eda_runner import BoundedEDARunner
+from research.observation.fixed_panels import run_fixed_monitoring
+
+from .autopsy import AutopsyAndLessonExtractor, SkillRunner, stage_reached, utc_stamp
+from .slot_allocator import FixedSlotAllocator, SlotAllocatorProtocol
+
+_ROOT = Path(__file__).resolve().parents[2]
+_STEPS = [
+    "ORIENT",
+    "OBSERVE-FIXED",
+    "OBSERVE-EXPLORE",
+    "GENERATE",
+    "TRIAGE",
+    "REGISTER",
+    "IMPLEMENT",
+    "TEST(IS)",
+    "AUTOPSY",
+    "UPDATE",
+]
+_BACKTEST = Callable[[pl.DataFrame, pl.DataFrame, pl.DataFrame, dict[str, float]], dict[str, Any]]
+_CLOCK = {"event_ms", "available_ms", "decision_ms", "execution_ms"}
+_MINUTE_MS = 60_000
+_OFFLINE_SOURCE = """import polars as pl
+
+def propose_orders(bars, params):
+    ms = pl.col("ts").dt.epoch("ms")
+    hour = (ms // 3600000) + params["sample"]
+    return bars.filter(ms % 3600000 == params["decision_minute"] * 60000).select(
+        "ts", "symbol",
+        pl.when(hour % 2 == 0).then(0.25).otherwise(-0.25).alias("target"),
+        ms.alias("event_ms"), (ms + 59999).alias("available_ms"),
+        (ms + 59999).alias("decision_ms"), (ms + 60000).alias("execution_ms"),
+    )
+"""
+_OFFLINE_RUN = """\
+import runpy
+import sys
+from dataclasses import asdict
+from pathlib import Path
+import json
+import polars as pl
+from evaluation.sandbox.leakage_checks import audit_strategy_leakage
+
+directory = Path(sys.argv[1])
+bars = pl.read_parquet(directory / "bars.parquet")
+params = json.loads((directory / "spec.json").read_text(encoding="utf-8"))["params"]
+propose = runpy.run_path(str(directory / "strategy.py"))["propose_orders"]
+propose(bars, params).write_parquet(directory / "signals.parquet")
+audit = audit_strategy_leakage(lambda frame: propose(frame, params), bars, seed=int(sys.argv[2]))
+(directory / "audit.json").write_text(json.dumps(asdict(audit)), encoding="utf-8")
+"""
+
+
+def _item(identifier: str, kind: str, content: dict[str, Any]) -> ContextItem:
+    return ContextItem(identifier, kind, ZoneId.ZONE_A, ("DEV",), content)
+
+
+def _payload(row: dict[str, Any]) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(row["payload_json"]))
+
+
+def _object_schema(properties: dict[str, Any], *required: str) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(required),
+        "additionalProperties": False,
+    }
+
+
+class _CycleLedger(AppendOnlyLedger):
+    """Use the registry APIs on a private SQLite snapshot, then publish atomically."""
+
+    def __init__(self, target: AppendOnlyLedger, connection: sqlite3.Connection) -> None:
+        super().__init__(target.db_path, target.zone)
+        self._columns = target._require_initialized()
+        self._connection = connection
+        self._journal: list[Callable[[AppendOnlyLedger], Any]] = []
+
+    @contextmanager
+    def _reader(self) -> Iterator[sqlite3.Connection]:
+        yield self._connection
+
+    @contextmanager
+    def _writer(self) -> Iterator[sqlite3.Connection]:
+        yield self._connection
+
+    def insert_record(
+        self,
+        table: str,
+        record: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> int:
+        seq_id = super().insert_record(table, record, idempotency_key=idempotency_key)
+        self._journal.append(
+            lambda ledger: ledger.insert_record(table, record, idempotency_key=idempotency_key),
+        )
+        return seq_id
+
+    def append_event(self, event: LedgerEvent) -> str:
+        event_id = super().append_event(event)
+        self._journal.append(lambda ledger: ledger.append_event(event))
+        return event_id
+
+    def publish(self, target: AppendOnlyLedger) -> None:
+        with target._writer() as connection:
+            ledger = _CycleLedger(target, connection)
+            for write in self._journal:
+                write(ledger)
+
+
+class MapUpdaterProtocol(Protocol):
+    def update_from_verdicts(
+        self,
+        verdicts: list[VerdictRecord],
+        lessons: list[LessonRecord],
+        ledger: AppendOnlyLedger,
+    ) -> dict[str, Any]: ...
+
+
+class BasicEvrlLiteMapUpdater:
+    """Record verdicts on their individual hypothesis and evidence scope."""
+
+    def update_from_verdicts(
+        self,
+        verdicts: list[VerdictRecord],
+        lessons: list[LessonRecord],
+        ledger: AppendOnlyLedger,
+    ) -> dict[str, Any]:
+        if ledger.zone is not ZoneId.ZONE_A:
+            raise ZoneAccessDeniedError("EVRL-Lite map requires a Zone A ledger")
+        count = 0
+        refs: dict[str, list[str]] = {}
+        for lesson in lessons:
+            refs.setdefault(lesson.hypothesis_version, []).append(lesson.lesson_id)
+        for verdict in verdicts:
+            scope = verdict.evidence_scope or {}
+            if scope.get("zone") != ZoneId.ZONE_A.value:
+                raise ZoneAccessDeniedError("map verdict requires Zone A evidence")
+            outcomes: dict[EvidenceStatus | None, str] = {
+                EvidenceStatus.REFUTED_IN_SCOPE: "REFUTED",
+                EvidenceStatus.INCONCLUSIVE: "REJECTED_INCONCLUSIVE",
+                EvidenceStatus.SUPPORTED_IN_SCOPE: "SUPPORTED",
+            }
+            outcome = outcomes.get(verdict.evidence_status)
+            if (
+                verdict.execution_status is not ExecutionStatus.VALID
+                or outcome is None
+                or (
+                    verdict.evidence_status is EvidenceStatus.INCONCLUSIVE
+                    and verdict.decision is not VerdictDecision.REJECT
+                )
+                or not verdict.verdict_id
+            ):
+                continue
+            version = f"{scope['card_id']}:v{scope['card_version']}"
+            ledger.insert_record(
+                "scope_verdicts",
+                {
+                    "hypothesis_version": version,
+                    "scope_json": scope,
+                    "outcome": outcome,
+                    "verdict_id": verdict.verdict_id,
+                    "root_id": scope["root_id"],
+                    "campaign_id": scope["campaign_id"],
+                    "payload_json": {
+                        "failure_tags": verdict.failure_tags,
+                        "lessons": refs.get(version, []),
+                    },
+                },
+                idempotency_key=verdict.verdict_id,
+            )
+            count += 1
+        return {"scope_verdicts": count}
+
+
+@dataclass(frozen=True)
+class _Implementation:
+    card: HypothesisCard
+    spec_hash: str
+    lock_id: str
+    code: str
+    family: str
+    metadata: dict[str, Any]
+    bars: pl.DataFrame
+    signals: pl.DataFrame | None
+    leakage_passed: bool
+
+
+@dataclass(frozen=True)
+class _Assessment:
+    implementation: _Implementation
+    verdicts: list[VerdictRecord]
+    placebo: PlaceboDiagnosticResult | None
+    trade_summary: dict[str, Any]
+    backtest_summary: dict[str, Any]
+
+
+class _ExecutionError(ValueError):
+    """An implementation did not produce data conforming to the execution contract."""
+
+
+class CycleController:
+    def __init__(
+        self,
+        *,
+        mandate: ResearchMandate,
+        ledger: AppendOnlyLedger,
+        budget_mgr: BudgetManager,
+        prompt_compiler: PromptCompiler,
+        context_compiler: ContextCompiler,
+        gateway: ModelGateway,
+        data_bridge: CryptoLegacyDataBridge,
+        knowledge_store: FTSKnowledgeStore,
+        triage_engine: DeterministicTriageEngine,
+        own_judge: OwnStage0To3Judge,
+        sandbox_runner: DockerTierARunner,
+        slot_allocator: SlotAllocatorProtocol | None = None,
+        map_updater: MapUpdaterProtocol | None = None,
+        skill_dir: Path | None = None,
+        backtest: _BACKTEST | None = None,
+        observation_bounds: tuple[str, str] | None = None,
+    ) -> None:
+        if (
+            ledger.zone is not ZoneId.ZONE_A
+            or mandate.zone is not ZoneId.ZONE_A
+            or data_bridge._allow_zone_b_sealed
+        ):
+            raise ZoneAccessDeniedError("EVRL-Lite requires a Zone A mandate and ledger")
+        self._policy = resolve_mandate_policy(mandate)
+        self.mandate = mandate
+        self.ledger = ledger
+        self._contexts = context_compiler
+        self._bridge = data_bridge
+        self._knowledge = knowledge_store
+        self._triage = triage_engine
+        self._judge = own_judge
+        self._sandbox = sandbox_runner
+        self._slots = slot_allocator if slot_allocator is not None else FixedSlotAllocator()
+        self._map = map_updater if map_updater is not None else BasicEvrlLiteMapUpdater()
+        self._skills = SkillRunner(
+            mandate, budget_mgr, prompt_compiler, context_compiler, gateway, ledger
+        )
+        self._autopsy = AutopsyAndLessonExtractor(
+            prompt_compiler,
+            context_compiler,
+            gateway,
+            skill_dir or _ROOT / "skills",
+            skill_runner=self._skills,
+        )
+        self._eda_cap = min(3, self._policy.budgets.max_eda_per_question)
+        self._eda = BoundedEDARunner(
+            data_bridge, budget_mgr, ledger, max_eda_per_question=self._eda_cap
+        )
+        self._backtest = backtest if backtest is not None else self._legacy_backtest
+        self._factsheet = yaml.safe_load(
+            (_ROOT / self._policy.cost.factsheet).read_text(encoding="utf-8")
+        )
+        self._mutex = ledger.db_path.with_suffix(".cycle.lock")
+        self._observation_window = dict(self._window("discovery"))
+        if observation_bounds is not None:
+            start, end = observation_bounds
+            lower = datetime.fromisoformat(self._observation_window["start_utc"])
+            upper = datetime.fromisoformat(self._observation_window["end_utc"])
+            if not lower <= datetime.fromisoformat(start) <= datetime.fromisoformat(end) <= upper:
+                raise PolicyViolationError("Fixed monitoring range is outside the mandate")
+            self._observation_window.update(start_utc=start, end_utc=end)
+
+    def _window(self, name: str) -> dict[str, Any]:
+        matches = [
+            window for window in self.mandate.allowed_windows if window.get("window") == name
+        ]
+        if len(matches) != 1:
+            raise PolicyViolationError(f"Expected exactly one {name} window in the mandate")
+        return matches[0]
+
+    def _event(
+        self, ledger: AppendOnlyLedger, kind: str, key: str, payload: dict[str, Any]
+    ) -> None:
+        event_id = f"evrl:{self.mandate.campaign_id}:{kind}:{key}"
+        ledger.append_event(
+            LedgerEvent(
+                event_id=event_id,
+                event_type=kind,
+                timestamp=utc_stamp(),
+                actor="cycle_controller",
+                node_id="local",
+                campaign_id=self.mandate.campaign_id,
+                silo=self.mandate.silo,
+                spec_hash=canonical_json_hash(payload),
+                policy_version=self.mandate.policy_version,
+                visibility="LOCAL",
+                idempotency_key=event_id,
+                payload=payload,
+            )
+        )
+
+    def _orient(self, cycle_idx: int, seed: int) -> tuple[dict[str, Any], list[ContextItem]]:
+        campaign = self.mandate.campaign_id
+        cells = [
+            {**_payload(row), "label": row["label"], "mechanism_family": row["mechanism_family"]}
+            for row in self.ledger.query_events(
+                table="map_cells", filters={"silo": self.mandate.silo}
+            )
+        ]
+        if cycle_idx > 0:
+            observations = self.ledger.query_events(
+                table="observations",
+                filters={
+                    "campaign_id": campaign,
+                    "cycle_id": f"{campaign}:{cycle_idx - 1}",
+                },
+            )
+            cells.extend(
+                {"observation_refs": [row["observation_id"]], "panel": _payload(row)["panel_id"]}
+                for row in observations
+                if _payload(row)["is_notable"]
+            )
+        lessons = [
+            _payload(row)
+            for row in self.ledger.query_events(table="lessons", filters={"status": "ACTIVE"})
+            if _payload(row).get("scope", {}).get("campaign_id") == campaign
+        ][-24:]
+        atom_limit = 12
+        atoms_by_id: dict[str, dict[str, Any]] = {}
+        for keyword in ("crypto", "funding", "momentum"):
+            for atom in self._knowledge.search(keyword, limit=atom_limit):
+                atoms_by_id.setdefault(atom["atom_id"], atom)
+        cells.extend(
+            {
+                "atom_id": atom["atom_id"],
+                "pool": atom["pool"],
+                "name": atom["name"],
+                "analogy": atom["is_public_literature"],
+                "body": atom["body_text"],
+                "scope": atom["evidence_scope"],
+                "provenance": atom["claim_type"],
+            }
+            for atom in list(atoms_by_id.values())[:atom_limit]
+        )
+        factsheet = _item(
+            "factsheet",
+            "POLICY",
+            {
+                "cost_basis": self._policy.cost.stage_3_primary_cost_model,
+                "profiles": self._policy.focus.profiles,
+                "dataset_ids": self.mandate.allowed_dataset_ids,
+            },
+        )
+        contexts = [factsheet]
+        for i, cell in enumerate(cells):
+            contexts.append(_item(f"cell:{i}", "ATOM", cell))
+        for lesson in lessons:
+            contexts.append(_item(lesson["lesson_id"], "DEV_LESSON", lesson))
+        pack = self._contexts.compile(
+            role="DIRECTOR",
+            task_id="orient",
+            context_mode="KNOWLEDGE",
+            candidates=contexts,
+            strict=True,
+        )
+        slots = self._slots.allocate(
+            campaign_id=campaign,
+            cycle_idx=cycle_idx,
+            seed=seed,
+            available_map_cells=cells,
+            open_contradictions=[
+                lesson for lesson in lessons if lesson.get("type") == "CONTRADICTION"
+            ],
+            lessons=lessons,
+        )
+        return (
+            {
+                "cycle_id": f"{campaign}:{cycle_idx}",
+                "cycle_idx": cycle_idx,
+                "seed": seed,
+                "slots": slots,
+                "context_snapshot_id": pack.snapshot_id,
+                "max_eda_requests": self._eda_cap,
+            },
+            [factsheet],
+        )
+
+    def _observe(self) -> list[ContextItem]:
+        window = self._observation_window
+        records = run_fixed_monitoring(
+            self._bridge,
+            _ROOT / "policies/observation_panels.yaml",
+            start_utc=window["start_utc"],
+            end_utc=window["end_utc"],
+            ledger=self.ledger,
+        )
+        return [_item(record.query_id, "OBSERVATION", asdict(record)) for record in records]
+
+    def _explore(
+        self,
+        cycle_id: str,
+        observations: list[ContextItem],
+    ) -> tuple[list[ContextItem], str]:
+        supported = sorted(
+            ALLOWED_STATISTICS.intersection(self.mandate.allowed_statistics or ALLOWED_STATISTICS)
+        )
+        if not supported:
+            return [], "NO_MANDATE_APPROVED_CROSS_EDA_STATISTIC"
+        window = self._window("discovery")
+        # The registered mandate uses *_utc; the bounded EDA API consumes start/end.
+        mandate = self.mandate.model_copy(
+            update={
+                "allowed_windows": [
+                    {
+                        **window,
+                        "start": window["start_utc"],
+                        "end": window["end_utc"],
+                        "zone_label": "DISCOVERY",
+                    }
+                ]
+            }
+        )
+        refs = [item.item_id for item in observations]
+        results: list[ContextItem] = []
+        question = self.mandate.objective
+        for attempt in range(self._eda_cap):
+            request = self._skills.run(
+                skill="eda_plan",
+                role="RESEARCHER",
+                mode="EMPIRICAL",
+                cycle_id=cycle_id,
+                inputs={"observation_refs": refs, "research_question": question},
+                items=[
+                    _item("eda-policy", "POLICY", {"statistics": supported, "window": window}),
+                    *observations,
+                    *results,
+                ],
+                artifact_schema=EDARequest.model_json_schema(),
+            )
+            parsed = EDARequest.model_validate(
+                {
+                    **request.artifact,
+                    "eda_request_id": f"{cycle_id}:eda:{attempt + 1}",
+                    "question_id": f"{cycle_id}:question",
+                    "observation_refs": refs,
+                }
+            )
+            try:
+                measured = self._eda.execute_request(
+                    parsed,
+                    mandate=mandate,
+                    current_question_attempts=attempt,
+                )
+            except (BudgetExceededError, PolicyViolationError, LookaheadViolationError):
+                return results, "EDA_REQUEST_REJECTED"
+            result = _item(parsed.eda_request_id, "EDA_RESULT", measured)
+            interpretation = self._skills.run(
+                skill="eda_interpret",
+                role="RESEARCHER",
+                mode="EMPIRICAL",
+                cycle_id=cycle_id,
+                inputs={
+                    "eda_request_ref": parsed.eda_request_id,
+                    "eda_result_ref": result.item_id,
+                    "research_question": question,
+                },
+                items=[result],
+                artifact_schema=_object_schema(
+                    {
+                        "finding": {"type": "string"},
+                        "next_action": {
+                            "enum": ["PROPOSE_CARD", "REQUEST_ONE_EDA", "DATA_GAP", "STOP_SCOPE"]
+                        },
+                    },
+                    "finding",
+                    "next_action",
+                ),
+            )
+            results.append(
+                _item(
+                    result.item_id,
+                    "EDA_RESULT",
+                    {
+                        "measured": measured,
+                        "interpretation": interpretation.artifact,
+                    },
+                )
+            )
+            action = str(interpretation.artifact["next_action"])
+            if action != "REQUEST_ONE_EDA":
+                return results, action
+        return results, "EDA_CAP_REACHED"
+
+    def _generate(
+        self,
+        plan: dict[str, Any],
+        base: list[ContextItem],
+        observations: list[ContextItem],
+    ) -> list[HypothesisCard]:
+        cards: list[HypothesisCard] = []
+        cycle_id = plan["cycle_id"]
+        for slot in plan["slots"]:
+            route = slot["route"]
+            sampling = slot["effective_route"]
+            sample = f"{cycle_id}:{slot['slot_idx']}"
+            card_id = "card_" + canonical_json_hash({"sample": sample, "seed": plan["seed"]})
+            task = _item(f"slot:{sample}", "TASK", slot)
+            evidence = [*base, task]
+            if sampling in {"R01", "OPEN_DISCOVERY"} or route == "OPEN_DISCOVERY":
+                evidence.extend(observations)
+            question = {
+                "route": sampling,
+                "policy_slot": route,
+                "sample": slot["slot_idx"],
+                "scope": self.mandate.objective,
+            }
+            if route == "OPEN_DISCOVERY":
+                question["instruction"] = (
+                    "Propose a new mechanism family if warranted (PROPOSED_NEW)."
+                )
+                discovery = self._skills.run(
+                    skill="open_discovery",
+                    role="RESEARCHER",
+                    mode="EMPIRICAL",
+                    cycle_id=cycle_id,
+                    inputs={"discovery_scope": question},
+                    items=evidence,
+                    artifact_schema=_object_schema(
+                        {"question": {"type": "string", "minLength": 1}}, "question"
+                    ),
+                )
+                question["discovery_question"] = str(discovery.artifact["question"])
+            result = self._skills.run(
+                skill="hypothesis_card",
+                role="RESEARCHER",
+                mode="KNOWLEDGE",
+                cycle_id=cycle_id,
+                card_id=card_id,
+                inputs={
+                    "research_question": question,
+                    "evidence_refs": [item.item_id for item in evidence],
+                },
+                items=evidence,
+                artifact_schema=HypothesisCard.model_json_schema(),
+            )
+            raw = result.artifact
+            parent_refs = [
+                entry["hypothesis_version"]
+                for entry in slot["context"]
+                if isinstance(entry.get("hypothesis_version"), str)
+            ]
+            root_id, parents = card_id, []
+            if (
+                route == "R06"
+                and len(raw.get("parents", [])) == 1
+                and raw["parents"][0] in parent_refs
+            ):
+                parent = raw["parents"][0].rsplit(":v", 1)[0]
+                matching = self.ledger.query_events(
+                    table="cards",
+                    filters={"campaign_id": self.mandate.campaign_id, "card_id": parent},
+                )
+                if matching:
+                    root_id, parents = matching[-1]["root_id"], [raw["parents"][0]]
+            card = HypothesisCard.model_validate(
+                {
+                    **raw,
+                    "card_id": card_id,
+                    "root_id": root_id,
+                    "parents": parents,
+                    "version": 1,
+                    "campaign_id": self.mandate.campaign_id,
+                    "silo": self.mandate.silo,
+                    "cycle_id": cycle_id,
+                    "slot": route,
+                    "sample_id": sample,
+                    "context_snapshot_id": result.snapshot_id,
+                    "model_manifest_id": result.model_id,
+                }
+            )
+            if (card.map_cell or {}).get(
+                "mechanism_family"
+            ) == "PROPOSED_NEW" and route != "OPEN_DISCOVERY":
+                raise PolicyViolationError("PROPOSED_NEW requires an OPEN_DISCOVERY slot")
+            cards.append(card)
+        return cards
+
+    def _bars(self, card: HypothesisCard) -> pl.DataFrame:
+        window = self._window("is")
+        universe = card.primary_estimand.get("symbols")
+        if (
+            not isinstance(universe, list)
+            or not universe
+            or any(not isinstance(symbol, str) or not symbol for symbol in universe)
+        ):
+            raise _ExecutionError("The registered primary estimand must declare symbols")
+        bars = self._bridge.load_bars_window(
+            "bars_1m",
+            "perp",
+            logical_window="is",
+            start_utc=window["start_utc"],
+            end_utc=window["end_utc"],
+            symbols=cast(list[str], universe),
+        ).sort("symbol", "ts")
+        if bars.height < 2:
+            raise _ExecutionError("Insufficient IS bars")
+        _, data_version = self._bridge._data_root()
+        scope = {**self._scope(card, 0), "data_version": data_version, "bars_observed": bars.height}
+        exposure_id = "is_" + canonical_json_hash(scope)
+        self.ledger.insert_record(
+            "exposures",
+            {
+                "exposure_id": exposure_id,
+                "evidence_scope_json": scope,
+                "source": "IS_EXECUTION",
+                "actor": "cycle_controller",
+            },
+            idempotency_key=exposure_id,
+        )
+        return bars
+
+    def _docker_signal(
+        self,
+        strategy: Path,
+        spec: Path,
+        work: Path,
+        bars: pl.DataFrame,
+    ) -> pl.DataFrame:
+        with TemporaryDirectory(dir=work, prefix="run-") as directory:
+            data, out = Path(directory) / "data", Path(directory) / "out"
+            data.mkdir()
+            out.mkdir()
+            bars.write_parquet(data / "bars.parquet")
+            result = self._sandbox.run_strategy(
+                data_dir=data,
+                strategy_file=strategy,
+                spec_file=spec,
+                output_dir=out,
+            )
+            if result.status != "OK" or result.signals_path is None:
+                raise _ExecutionError(f"Tier A {result.status}: {result.stderr_snippet}")
+            return pl.read_parquet(result.signals_path)
+
+    def _implement(
+        self,
+        card: HypothesisCard,
+        spec_hash: str,
+        lock_id: str,
+        *,
+        seed: int,
+        use_sandbox: bool,
+    ) -> _Implementation:
+        spec_item = _item(lock_id, "REGISTERED_SPEC", card.model_dump(mode="json"))
+        capabilities = {
+            "entry_fn": "propose_orders(bars, params)",
+            "signals": ["ts", "symbol", "target", *sorted(_CLOCK)],
+            "target": "finite signed quote notional in units of initial capital (1.0)",
+            "clock": "ts is the minute start; decision is before the next bar opens",
+            "data_columns": ["ts", "symbol", "open", "high", "low", "close", "volume"],
+            "taker_only": True,
+        }
+        result = self._skills.run(
+            skill="implement_and_debug",
+            role="ENGINEER",
+            mode="FRESH",
+            cycle_id=card.cycle_id or "",
+            card_id=card.card_id,
+            inputs={"spec_ref": lock_id, "capability_ref": "tier_a_orders_v1"},
+            items=[spec_item, _item("tier_a_orders_v1", "DATA_SCHEMA", capabilities)],
+            artifact_schema=_object_schema(
+                {"python_source": {"type": "string", "minLength": 1}}, "python_source"
+            ),
+        )
+        code = str(result.artifact["python_source"])
+        metadata: dict[str, Any] = {
+            "sandbox_mode": "DOCKER_TIER_A" if use_sandbox else "OFFLINE_ISOLATED",
+            "spec_hash": spec_hash,
+            "implementation_context_snapshot_id": result.snapshot_id,
+            "implementation_model": result.model_id,
+            "implementation_family": result.family,
+            "code_hash": canonical_json_hash({"python_source": code}),
+        }
+        bars = pl.DataFrame()
+        signals = None
+        passed = False
+        try:
+            bars = self._bars(card)
+            with TemporaryDirectory(prefix="evrl-strategy-") as directory:
+                work = Path(directory)
+                strategy, spec = work / "strategy.py", work / "spec.json"
+                strategy.write_text(code, encoding="utf-8")
+                spec.write_text(
+                    json.dumps(
+                        {
+                            "entry_fn": "propose_orders",
+                            "params": {
+                                "sample": int((card.sample_id or "0").rsplit(":", 1)[-1]),
+                                "decision_minute": card.primary_estimand.get("decision_minute", 0),
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                if use_sandbox:
+
+                    def invoke(frame: pl.DataFrame) -> pl.DataFrame:
+                        return self._docker_signal(strategy, spec, work, frame)
+
+                    signals = invoke(bars)
+                    audit = asdict(audit_strategy_leakage(invoke, bars, n_cuts=3, seed=seed))
+                else:
+                    if code != _OFFLINE_SOURCE:
+                        raise _ExecutionError(
+                            "Offline execution requires the trusted fixture strategy"
+                        )
+                    bars.write_parquet(work / "bars.parquet")
+                    env = {
+                        key: value
+                        for key, value in os.environ.items()
+                        if key.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH"}
+                    }
+                    env.update(
+                        PYTHONUTF8="1",
+                        PYTHONDONTWRITEBYTECODE="1",
+                        POLARS_MAX_THREADS="4",
+                        OMP_NUM_THREADS="2",
+                    )
+                    subprocess.run(
+                        [sys.executable, "-I", "-B", "-c", _OFFLINE_RUN, directory, str(seed)],
+                        cwd=work,
+                        env=env,
+                        check=True,
+                        timeout=90,
+                        capture_output=True,
+                        encoding="utf-8",
+                    )
+                    signals = pl.read_parquet(work / "signals.parquet")
+                    audit = json.loads((work / "audit.json").read_text(encoding="utf-8"))
+                metadata["leakage_audit"] = audit
+                passed = audit["passed"] is True
+        except FileNotFoundError as exc:
+            metadata.update(failure_tag="DATA_GAP", failure=str(exc))
+        except (
+            _ExecutionError,
+            ValueError,
+            subprocess.SubprocessError,
+            pl.exceptions.PolarsError,
+        ) as exc:
+            metadata["failure"] = str(exc)
+        return _Implementation(
+            card, spec_hash, lock_id, code, result.family, metadata, bars, signals, passed
+        )
+
+    def _legacy_backtest(
+        self,
+        bars: pl.DataFrame,
+        orders: pl.DataFrame,
+        funding: pl.DataFrame,
+        ticks: dict[str, float],
+    ) -> dict[str, Any]:
+        # The legacy bridge assumes truncated symbols delisted. Refuse that inference in live IS.
+        ends = bars.group_by("symbol").agg(pl.col("ts").max().alias("last"))
+        if ends["last"].n_unique() != 1:
+            raise _ExecutionError("Uneven IS end dates require an approved delisting contract")
+        scenario = self._policy.cost.stage_3_primary_cost_model
+        cost = build_cost_model(scenario, ticks, self._bridge._legacy_root)
+        return run_legacy_backtest(bars, orders, cost, funding)
+
+    def _failed(
+        self, impl: _Implementation, reason: str, *, tag: str = "IMPL_DEFECT"
+    ) -> _Assessment:
+        run_id = self._run_id(impl, 0)
+        verdict = VerdictRecord(
+            verdict_id=f"verdict_{run_id}",
+            run_id=run_id,
+            execution_status=ExecutionStatus.INVALID,
+            evidence_status=None,
+            decision=None,
+            policy_version=self.mandate.policy_version,
+            evidence_scope=self._scope(impl.card, 0),
+            failure_tags=[tag],
+            uncertainty={"failure": reason},
+        )
+        return _Assessment(impl, [verdict], None, {}, {})
+
+    def _scope(self, card: HypothesisCard, stage: int) -> dict[str, Any]:
+        return {
+            "zone": self.ledger.zone.value,
+            "stage": stage,
+            "card_id": card.card_id,
+            "card_version": card.version,
+            "root_id": card.root_id,
+            "campaign_id": self.mandate.campaign_id,
+            "instruments_or_universe": card.primary_estimand.get("symbols"),
+            "horizon": card.primary_estimand.get("horizon"),
+            "data_window": self._window("is"),
+            "representation": card.representation,
+            "conditions": card.activation_regime,
+            "cost_basis": self._policy.cost.stage_3_primary_cost_model,
+        }
+
+    @staticmethod
+    def _run_id(impl: _Implementation, stage: int) -> str:
+        return f"run_{impl.card.card_id}_{stage}"
+
+    @staticmethod
+    def _orders(impl: _Implementation) -> pl.DataFrame:
+        signals = impl.signals
+        if (
+            signals is None
+            or signals.is_empty()
+            or not {"ts", "symbol", "target", *_CLOCK}.issubset(signals.columns)
+        ):
+            raise _ExecutionError("Missing executable targets or market-clock evidence")
+        signal_ms = pl.col("ts").dt.epoch("ms")
+        if not isinstance(signals.schema["ts"], pl.Datetime):
+            signal_ms = pl.col("ts")
+        signals = signals.with_columns(signal_ms.cast(pl.Int64).alias("_signal_ms"))
+        bar_clock = pl.col("ts").dt.epoch("ms")
+        observed_at = (
+            pl.col("available_ms")
+            if "available_ms" in impl.bars.columns
+            else bar_clock + _MINUTE_MS - 1
+        )
+        known = impl.bars.select(
+            "symbol", bar_clock.alias("_signal_ms"), observed_at.alias("_bar_available_ms")
+        )
+        signals = signals.join(known, on=["symbol", "_signal_ms"], how="left", validate="m:1")
+        if (
+            signals.select("symbol", "_signal_ms").is_duplicated().any()
+            or signals.select(
+                pl.any_horizontal(
+                    ~pl.col("target").is_finite(),
+                    pl.col("target").abs() > 1,
+                    pl.col("event_ms") != pl.col("_signal_ms"),
+                    pl.col("decision_ms") < pl.col("_signal_ms") + _MINUTE_MS - 1,
+                    pl.col("available_ms") < pl.col("_bar_available_ms"),
+                    pl.col("_bar_available_ms").is_null(),
+                    pl.col("execution_ms") != pl.col("_signal_ms") + _MINUTE_MS,
+                )
+                .fill_null(True)
+                .any()
+            ).item()
+        ):
+            raise _ExecutionError(
+                "Orders do not satisfy the registered next-bar execution contract"
+            )
+        if signals.join(
+            known,
+            left_on=["symbol", "execution_ms"],
+            right_on=["symbol", "_signal_ms"],
+            how="anti",
+        ).height:
+            raise _ExecutionError("A declared execution minute has no corresponding bar")
+        return signals.select(
+            "symbol",
+            pl.from_epoch("_signal_ms", time_unit="ms")
+            .dt.replace_time_zone("UTC")
+            .cast(impl.bars.schema["ts"])
+            .alias("signal_ts"),
+            pl.col("target").cast(pl.Float64),
+        )
+
+    def _placebo(
+        self,
+        impl: _Implementation,
+        orders: pl.DataFrame,
+        seed: int,
+    ) -> PlaceboDiagnosticResult | None:
+        estimand = impl.card.primary_estimand
+        lookback, horizon = estimand.get("lookback_bars"), estimand.get("horizon_bars")
+        if (
+            type(lookback) is not int
+            or lookback < 0
+            or type(horizon) is not int
+            or horizon < 1
+            or estimand.get("endogenous_position") is not False
+            or impl.card.representation != "TargetPositionPolicy"
+            or orders["symbol"].n_unique() != 1
+        ):
+            return None
+        bars = impl.bars.filter(pl.col("symbol") == orders["symbol"][0])
+        available = bars.select(
+            "ts",
+            (pl.col("open").shift(-1 - horizon) / pl.col("open").shift(-1) - 1).alias("forward"),
+        )
+        aligned = orders.join(available, left_on="signal_ts", right_on="ts").sort("signal_ts")
+        aligned = aligned.drop_nulls("forward")
+        steps = aligned["signal_ts"].dt.epoch("ms").diff().drop_nulls()
+        if steps.is_empty() or steps.n_unique() != 1 or steps[0] <= 0:
+            return None
+        # The permutation index is a decision, which can be coarser than a minute bar.
+        step = int(steps[0])
+        return run_same_spec_placebo(
+            aligned["target"].to_numpy(),
+            aligned["forward"].to_numpy(),
+            endogenous_position=False,
+            unsynced_multileg=False,
+            lookback_bars=math.ceil(lookback * _MINUTE_MS / step),
+            horizon_bars=math.ceil(horizon * _MINUTE_MS / step),
+            seed=seed,
+        )
+
+    def _test(self, impl: _Implementation, seed: int) -> _Assessment:
+        card = impl.card
+        if not impl.leakage_passed:
+            return self._failed(
+                impl,
+                impl.metadata.get("failure", "Leakage checks failed"),
+                tag=impl.metadata.get("failure_tag", "IMPL_DEFECT"),
+            )
+        try:
+            orders = self._orders(impl)
+            window = self._window("is")
+            _, data_version = self._bridge._data_root()
+            funding = self._bridge.load_bars_window(
+                "funding",
+                "perp",
+                logical_window="is",
+                start_utc=window["start_utc"],
+                end_utc=window["end_utc"],
+                symbols=orders["symbol"].unique().to_list(),
+            )
+            ticks = self._bridge.load_tick_bp_table()
+            backtest = self._backtest(impl.bars, orders, funding, ticks)
+            daily_result = cast(pl.DataFrame, backtest["daily_nav"])
+            fills = cast(pl.DataFrame, backtest["fills"])
+            days = impl.bars.select(pl.col("ts").dt.date().alias("date")).unique().sort("date")
+            daily = days.join(daily_result, on="date", how="left").fill_null(0)
+            turnover = fills.group_by(
+                pl.from_epoch("t_ms", time_unit="ms").dt.date().alias("date")
+            ).agg(
+                pl.col("notional").abs().sum().alias("turnover"),
+                pl.len().alias("trades"),
+            )
+            daily = daily.join(turnover, on="date", how="left").fill_null(0)
+            gross = daily["price"] + daily["funding"]
+            weights = fills["notional"].abs() if fills.height else pl.Series([], dtype=pl.Float64)
+            weighted_tick = 0.0
+            if float(weights.sum()) > 0:
+                weighted_tick = sum(
+                    abs(notional) * ticks[symbol]
+                    for symbol, notional in fills.select("symbol", "notional").iter_rows()
+                ) / float(weights.sum())
+            order_type = str(card.cost_feasibility.basis["order_type"])
+            cost = compute_pessimistic_cost_and_c_star(
+                gross.to_numpy(),
+                daily["turnover"].to_numpy(),
+                order_type=order_type,
+                factsheet=self._factsheet,
+                tick_bp=weighted_tick,
+            )
+            if order_type == "MULTI_LEG":
+                ticks_used = fills["symbol"].replace_strict(ticks, return_dtype=pl.Float64)
+                extra = (
+                    weights
+                    * ticks_used
+                    * float(self._factsheet["cost_models"]["multi_leg"]["legging_slippage_ticks"])
+                    / 10_000
+                )
+                charges = (
+                    fills.with_columns(extra.alias("legging"))
+                    .group_by(
+                        pl.from_epoch("t_ms", time_unit="ms").dt.date().alias("date"),
+                    )
+                    .agg(pl.col("legging").sum())
+                )
+                daily = (
+                    daily.join(charges, on="date", how="left")
+                    .fill_null(0)
+                    .with_columns(
+                        (pl.col("net") - pl.col("legging")).alias("net"),
+                    )
+                )
+            measured_cost = float(gross.sum()) - float(daily["net"].sum())
+            if cost.pessimistic_cost_ratio is None or not math.isclose(
+                measured_cost,
+                cost.pessimistic_cost_ratio,
+                abs_tol=1e-9,
+            ):
+                raise _ExecutionError("Measured fills do not reconcile with pessimistic cost")
+            dates = cast(list[date], daily["date"].to_list())
+            net = daily["net"].to_numpy()
+            nav_series = np.r_[1.0, 1.0 + np.cumsum(net)]
+            nav = compute_nav_metrics(
+                nav_series,
+                np.zeros(nav_series.size),
+                periods_per_year=365,
+                period_start=str(dates[0]),
+                period_end=str(dates[-1]),
+            )
+            split = len(dates) // 2
+            folds = [(dates[0], dates[split - 1]), (dates[split], dates[-1])] if split else []
+            placebo = self._placebo(impl, orders, seed)
+        except FileNotFoundError as exc:
+            return self._failed(impl, str(exc), tag="DATA_GAP")
+        except (ValueError, KeyError, pl.exceptions.PolarsError) as exc:
+            return self._failed(impl, str(exc))
+        audit = self._skills.run(
+            skill="falsification_audit",
+            role="REVIEWER",
+            mode="BLIND_AUDIT",
+            cycle_id=card.cycle_id or "",
+            card_id=card.card_id,
+            exclude_family=impl.family,
+            inputs={"code_ref": impl.metadata["code_hash"], "spec_ref": impl.lock_id},
+            items=[
+                _item(impl.lock_id, "REGISTERED_SPEC", card.model_dump(mode="json")),
+                _item(str(impl.metadata["code_hash"]), "CODE", {"source": impl.code}),
+            ],
+            artifact_schema=_object_schema(
+                {"confirmed_defect": {"type": "boolean"}, "finding": {"type": "string"}},
+                "confirmed_defect",
+                "finding",
+            ),
+        )
+        impl.metadata.update(
+            audit_context_snapshot_id=audit.snapshot_id,
+            audit_model=audit.model_id,
+            audit_family=audit.family,
+            falsification=audit.artifact,
+            data_version=data_version,
+        )
+        verified = audit.artifact["confirmed_defect"] is False
+        mvs_bars = [
+            MVSBar(day, pnl, trades, traded)
+            for day, pnl, trades, traded in daily.select(
+                "date",
+                "net",
+                "trades",
+                "turnover",
+            ).iter_rows()
+        ]
+        verifications: list[VerdictRecord] = []
+        for stage in (0, 1, 2, 3):
+            mvs = run_mvs_bundle(
+                stage=cast(Literal[1, 2, 3], max(1, stage)),
+                pit_clock_verified=verified,
+                next_bar_execution_verified=True,
+                cost_result=cost,
+                placebo_result=placebo,
+                nav_metrics=nav,
+                bars=mvs_bars,
+                factsheet=self._factsheet,
+                folds=folds,
+                a2_regime="A2" in card.profiles,
+                a3_panel="A3" in card.profiles,
+            )
+            mvs.update(run_id=self._run_id(impl, stage), nav_cost_model=cost.method)
+            if stage >= 2:
+                mvs["evidence"] = {"sufficient": bool(fills.height)}
+            verdict = self._judge.evaluate(
+                card=card,
+                stage=stage,
+                mvs_result=mvs,
+                cost_result=cost,
+                nav_metrics=nav,
+                leakage_passed=verified,
+                mandate=self.mandate,
+            )
+            scope = {
+                **(verdict.evidence_scope or {}),
+                **self._scope(card, stage),
+                "data_version": data_version,
+            }
+            verdict = verdict.model_copy(
+                update={
+                    "evidence_scope": scope,
+                    "uncertainty": {
+                        **verdict.uncertainty,
+                        "mvs": json.loads(json.dumps(mvs, allow_nan=False)),
+                    },
+                }
+            )
+            verifications.append(verdict)
+            if verdict.decision is not VerdictDecision.ADVANCE:
+                break
+        return _Assessment(
+            impl,
+            verifications,
+            placebo,
+            {
+                "fills": fills.height,
+                "one_way_turnover": float(daily["turnover"].sum()),
+                "daily": daily.select("date", "net", "trades", "turnover")
+                .filter(
+                    pl.col("trades") > 0,
+                )
+                .with_columns(pl.col("date").cast(pl.String))
+                .tail(10)
+                .to_dicts(),
+            },
+            {
+                "nav": asdict(nav),
+                "cost": asdict(cost),
+                "placebo": asdict(placebo) if placebo else None,
+            },
+        )
+
+    def _record_assessments(
+        self,
+        staged: AppendOnlyLedger,
+        assessments: list[_Assessment],
+        cycle_id: str,
+    ) -> list[str]:
+        freeze_pending = []
+        for assessment in assessments:
+            impl = assessment.implementation
+            for verdict in assessment.verdicts:
+                stage = stage_reached(verdict)
+                staged.insert_record(
+                    "runs",
+                    {
+                        "run_id": verdict.run_id,
+                        "attempt": 1,
+                        "card_id": impl.card.card_id,
+                        "card_version": impl.card.version,
+                        "root_id": impl.card.root_id,
+                        "campaign_id": self.mandate.campaign_id,
+                        "stage": stage,
+                        "spec_hash": impl.spec_hash,
+                        "execution_status": verdict.execution_status,
+                        "policy_version": self.mandate.policy_version,
+                        "code_hash": impl.metadata["code_hash"],
+                        "payload_json": impl.metadata,
+                    },
+                    idempotency_key=verdict.run_id,
+                )
+                record_verdict(staged, verdict, card=impl.card, stage=stage)
+            final = assessment.verdicts[-1]
+            card = impl.card
+            state = lifecycle_after_verdict(final, stage=stage_reached(final))
+            if state is OwnLifecycleState.IS_EVALUATED:
+                state = OwnLifecycleState.FREEZE_PENDING
+                freeze_pending.append(card.card_id)
+            self._event(
+                staged,
+                state.value,
+                card.card_id,
+                {
+                    "card_id": card.card_id,
+                    "verdict_id": final.verdict_id,
+                    "cycle_id": cycle_id,
+                },
+            )
+        return freeze_pending
+
+    def _run(
+        self,
+        staged: _CycleLedger,
+        plan: dict[str, Any],
+        base: list[ContextItem],
+        *,
+        seed: int,
+        use_sandbox: bool,
+    ) -> dict[str, Any]:
+        cycle_id: str = plan["cycle_id"]
+        fixed = self._observe()
+        for observation in fixed:
+            staged.insert_record(
+                "observations",
+                {
+                    "observation_id": observation.item_id,
+                    "query_id": observation.item_id,
+                    "campaign_id": self.mandate.campaign_id,
+                    "cycle_id": cycle_id,
+                    "silo": self.mandate.silo,
+                    "window_json": self._observation_window,
+                    "payload_json": observation.content,
+                },
+                idempotency_key=f"{cycle_id}:{observation.item_id}",
+            )
+        explored, eda_status = self._explore(cycle_id, fixed)
+        cards = self._generate(plan, base, [*fixed, *explored])
+        decisions = self._triage.triage_batch(
+            cards,
+            mandate=self.mandate,
+            m_limit=self._policy.budgets.ready_execute_m,
+            seed=seed,
+        )
+        registered: list[tuple[HypothesisCard, str, str]] = []
+        for card, decision in zip(cards, decisions, strict=True):
+            if decision.next_lifecycle_state is not OwnLifecycleState.TRIAGED:
+                continue
+            try:
+                spec_hash, lock_id = register_and_lock_spec(
+                    card, mandate=self.mandate, ledger=staged
+                )
+            except RefinementLimitExceededError as exc:
+                self._event(staged, "REFINEMENT_LIMIT", card.card_id, {"reason": str(exc)})
+                continue
+            registered.append((card, spec_hash, lock_id))
+        implementations = [
+            self._implement(card, spec, lock, seed=seed, use_sandbox=use_sandbox)
+            for card, spec, lock in registered
+        ]
+        assessments = [self._test(impl, seed) for impl in implementations]
+        freeze = self._record_assessments(staged, assessments, cycle_id)
+        final = [assessment.verdicts[-1] for assessment in assessments]
+        run_ids = {a.implementation.card.card_id: a.verdicts[-1].run_id for a in assessments}
+        for card, decision in zip(cards, decisions, strict=True):
+            unique = int(
+                not decision.is_exact_duplicate
+                and decision.next_lifecycle_state is not OwnLifecycleState.INVALID
+            )
+            staged.insert_record(
+                "trials",
+                {
+                    "trial_id": card.card_id,
+                    "run_id": run_ids.get(card.card_id),
+                    "card_id": card.card_id,
+                    "card_version": card.version,
+                    "root_id": card.root_id,
+                    "campaign_id": self.mandate.campaign_id,
+                    "N_raw": 1,
+                    "N_unique": unique,
+                    "N_hypothesis": unique,
+                    "payload_json": {
+                        "cycle_id": cycle_id,
+                        "triage_class": decision.triage_class.value,
+                    },
+                },
+                idempotency_key=card.card_id,
+            )
+        lessons = []
+        for assessment, verdict in zip(assessments, final, strict=True):
+            impl = assessment.implementation
+            lesson = self._autopsy.run_autopsy(
+                card=impl.card,
+                verdict=verdict,
+                trade_summary=assessment.trade_summary,
+                bt_summary=assessment.backtest_summary,
+                campaign_id=self.mandate.campaign_id,
+                impl_family=impl.family,
+            )
+            staged.insert_record(
+                "lessons",
+                {
+                    "lesson_id": lesson.lesson_id,
+                    "learning_kind": lesson.learning_kind,
+                    "lesson_type": lesson.type,
+                    "hypothesis_version": lesson.hypothesis_version,
+                    "scope_json": lesson.scope,
+                    "source_runs_json": lesson.source_runs,
+                    "failed_prediction": lesson.failed_prediction,
+                    "failure_tags_json": lesson.failure_tags,
+                    "claim_type": lesson.claim_type,
+                    "status": lesson.status,
+                    "payload_json": lesson.model_dump(mode="json"),
+                },
+                idempotency_key=lesson.lesson_id,
+            )
+            lessons.append(lesson)
+        map_summary = self._map.update_from_verdicts(final, lessons, staged)
+        qualified = [
+            assessment.placebo
+            for assessment in assessments
+            if assessment.placebo is not None
+            and assessment.placebo.real_sharpe is not None
+            and assessment.placebo.placebo_p95 is not None
+        ]
+        diagnostic = bool(qualified) and not any(
+            cast(float, report.real_sharpe) > cast(float, report.placebo_p95)
+            for report in qualified
+        )
+        return {
+            "status": "COMPLETED",
+            "cycle_idx": plan["cycle_idx"],
+            "cycle_plan": plan,
+            "steps": _STEPS,
+            "candidates": len(cards),
+            "registered": len(registered),
+            "observations": len(fixed),
+            "eda_queries": len(explored),
+            "eda_status": eda_status,
+            "stage2_survivors": sum(
+                stage_reached(v) == 2 and v.decision is VerdictDecision.ADVANCE
+                for assessment in assessments
+                for v in assessment.verdicts
+            ),
+            "placebo_comparisons": len(qualified),
+            "placebo_indistinguishable": diagnostic,
+            "freeze_pending": freeze,
+            "lessons": len(lessons),
+            "map_update": map_summary,
+        }
+
+    def run_cycle(
+        self, cycle_idx: int, *, seed: int = 42, use_sandbox: bool = True
+    ) -> dict[str, Any]:
+        if type(cycle_idx) is not int or cycle_idx < 0 or type(seed) is not int or seed < 0:
+            raise ValueError("cycle_idx and seed must be non-negative integers")
+        with exclusive_file_lock(self._mutex, timeout_sec=10.0):
+            return self._run_locked(cycle_idx, seed=seed, use_sandbox=use_sandbox)
+
+    def _run_locked(self, cycle_idx: int, *, seed: int, use_sandbox: bool) -> dict[str, Any]:
+        campaign = self.mandate.campaign_id
+        cycle_id = f"{campaign}:{cycle_idx}"
+        committed = self.ledger.query_events(table="cycle_plans", filters={"cycle_id": cycle_id})
+        if committed:
+            previous = _payload(committed[0])
+            if previous["cycle_plan"]["seed"] != seed or previous["use_sandbox"] != use_sandbox:
+                raise PolicyViolationError("Completed cycle was recorded with different parameters")
+            return previous
+        plan, base = self._orient(cycle_idx, seed)
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
+            connection.row_factory = sqlite3.Row
+            with self.ledger._reader() as source:
+                source.backup(connection)
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            staged = _CycleLedger(self.ledger, connection)
+            try:
+                result = self._run(staged, plan, base, seed=seed, use_sandbox=use_sandbox)
+            except CliQuotaExhaustedError as exc:
+                paused = {
+                    "status": "PAUSED_QUOTA",
+                    "cycle_idx": cycle_idx,
+                    "cycle_plan": plan,
+                    "provider": exc.provider,
+                    "cooldown_until_utc": exc.cooldown_until_utc,
+                }
+                self._event(self.ledger, "CYCLE_PAUSED_QUOTA", uuid4().hex, paused)
+                return paused
+            result["use_sandbox"] = use_sandbox
+            previous_cycles = staged.query_events(
+                table="cycle_plans",
+                filters={"cycle_id": f"{campaign}:{cycle_idx - 1}"},
+            )
+            previous = _payload(previous_cycles[0]) if previous_cycles else {}
+            if (
+                result["stage2_survivors"] == 0
+                and result["placebo_indistinguishable"]
+                and previous.get("stage2_survivors") == 0
+                and previous.get("placebo_indistinguishable")
+            ):
+                self._event(
+                    staged,
+                    "DIAGNOSTIC_WARNING",
+                    cycle_id,
+                    {
+                        "cycle_idx": cycle_idx,
+                        "cycle_id": cycle_id,
+                        "message": "Two consecutive cycles had zero Stage 2 survivors and the measured "
+                        "same-spec alignments were within their placebo distributions.",
+                    },
+                )
+            staged.insert_record(
+                "cycle_plans",
+                {
+                    "cycle_id": cycle_id,
+                    "campaign_id": campaign,
+                    "mandate_id": self.mandate.mandate_id,
+                    "k_slots": len(plan["slots"]),
+                    "status": "COMPLETED",
+                    "payload_json": result,
+                },
+                idempotency_key=cycle_id,
+            )
+            staged.publish(self.ledger)
+            return result
+
+    def run_campaign(
+        self,
+        max_cycles: int = 2,
+        *,
+        seed: int = 42,
+        use_sandbox: bool = True,
+    ) -> list[dict[str, Any]]:
+        if type(max_cycles) is not int or max_cycles < 0:
+            raise ValueError("max_cycles must be a non-negative integer")
+        results = []
+        for cycle_idx in range(1, max_cycles + 1):
+            result = self.run_cycle(cycle_idx, seed=seed, use_sandbox=use_sandbox)
+            results.append(result)
+            if result["status"] == "PAUSED_QUOTA":
+                break
+        return results
