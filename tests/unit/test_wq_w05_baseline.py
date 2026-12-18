@@ -15,6 +15,7 @@ from adapters.genomic_wqb.headless_runner import (
     HeadlessGenomicRunner,
     WQCandidateSpec,
     WQSimOutcome,
+    _has_fallback_marker,
 )
 from adapters.genomic_wqb.module_guard import load_pure_module
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
@@ -571,3 +572,103 @@ def test_clean_official_payload_still_submittable(env: Env, extra: dict[str, Any
     assert out.tier2_result.check_snapshot.source == "OFFICIAL"
     [row] = _wq_check_rows(env)
     assert row["source"] == "OFFICIAL" and row["status"] == WQLifecycleState.SUBMITTABLE.value
+
+
+# ------------------------------------------------ UD-04 traversal robustness (no RecursionError)
+
+_DEEP = 2000
+
+
+def _deep_dict(leaf: object, depth: int = _DEEP) -> dict[str, Any]:
+    node: dict[str, Any] = {"leaf": leaf}
+    for _ in range(depth):
+        node = {"n": node}
+    return node
+
+
+def _deep_list(leaf: object, depth: int = _DEEP) -> list[Any]:
+    node: list[Any] = [leaf]
+    for _ in range(depth):
+        node = [node]
+    return node
+
+
+def _cyclic_dict(marker: bool) -> dict[str, Any]:
+    d: dict[str, Any] = {}
+    d["self"] = d
+    if marker:
+        d["is_summary_fallback"] = True
+    return d
+
+
+def _cyclic_list(marker: bool) -> list[Any]:
+    lst: list[Any] = []
+    lst.append(lst)
+    if marker:
+        lst.append({"source": "FALLBACK"})
+    return lst
+
+
+def test_marker_scan_cycles_terminate_and_detect() -> None:
+    assert _has_fallback_marker(_cyclic_dict(False)) is False
+    assert _has_fallback_marker(_cyclic_dict(True)) is True
+    assert _has_fallback_marker({"meta": _cyclic_list(False)}) is False
+    assert _has_fallback_marker({"meta": _cyclic_list(True)}) is True
+    a: dict[str, Any] = {}
+    b: dict[str, Any] = {"a": a}
+    a["b"] = b
+    a["z"] = {"fallback": "maybe"}
+    assert _has_fallback_marker(b) is True
+
+
+def test_marker_scan_shared_reference_not_mistaken_for_cycle() -> None:
+    shared = {"fallback": True}
+    assert _has_fallback_marker({"x": [shared, shared], "y": shared}) is True
+    clean = {"fallback": False}
+    assert _has_fallback_marker({"x": [clean, clean], "y": clean}) is False
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (_deep_dict({"is_summary_fallback": True}), True),
+        (_deep_dict({"source": "FALLBACK"}), True),
+        (_deep_dict({"fallback": "maybe"}), True),
+        (_deep_dict({"is_summary_fallback": False}), False),
+        (_deep_list({"source": "FALLBACK"}, 1500), True),
+        (_deep_list({"is_summary_fallback": False}, 1500), False),
+        (_deep_list({"fallback": "maybe"}, 1500), True),
+    ],
+)
+def test_marker_scan_deep_nesting_no_recursion_error(payload: object, expected: bool) -> None:
+    assert _has_fallback_marker(payload) is expected
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {**_FALLBACK_BASE, "fallback": "maybe"},
+        {**_FALLBACK_BASE, "meta": _deep_dict({"is_summary_fallback": True})},
+        {**_FALLBACK_BASE, "meta": _deep_list({"source": "FALLBACK"}, 1500)},
+        {**_FALLBACK_BASE, "meta": _cyclic_dict(True)},
+        {**_FALLBACK_BASE, "meta": _cyclic_list(True)},
+    ],
+)
+def test_run_batch_pathological_fallback_payload_fails_closed(
+    env: Env, payload: dict[str, Any]
+) -> None:
+    env.brain.check = payload
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier2_result is not None
+    assert out.tier2_result.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+    assert out.tier2_result.check_snapshot.source == "FALLBACK"
+    assert [(r["source"], r["status"]) for r in _wq_check_rows(env)] == [
+        ("FALLBACK", WQLifecycleState.CHECK_UNVERIFIED.value)
+    ]
+
+
+def test_run_batch_deep_clean_official_payload_stays_submittable(env: Env) -> None:
+    env.brain.check = {**SUBMITTABLE_CHECK, "meta": _deep_dict({"is_summary_fallback": False})}
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier2_result is not None
+    assert out.tier2_result.lifecycle_state is WQLifecycleState.SUBMITTABLE

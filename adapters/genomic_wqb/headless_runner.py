@@ -118,21 +118,37 @@ def _has_fallback_marker(node: object) -> bool:
     """Fail-closed UD-04 scan: any embedded summary-fallback marker, at any depth, wins.
 
     Only an explicit false-like literal clears a flag; truthy or ambiguous encodings
-    (``"true"``, ``1``, objects, lists) count as fallback.
+    (``"true"``, ``1``, objects, lists) count as fallback. The walk is iterative with a
+    visited-container set, so cyclic payloads and arbitrarily deep nesting terminate
+    without growing the Python call stack.
     """
-    if isinstance(node, dict):
-        for key, value in node.items():
-            name = str(key).strip().lower()
-            if name in _FALLBACK_FLAG_KEYS and not _flag_is_explicitly_false(value):
-                return True
-            if name == "fallback_reason" and not _flag_is_explicitly_false(value):
-                return True
-            if name == "source" and isinstance(value, str) and value.strip().upper() == "FALLBACK":
-                return True
-            if _has_fallback_marker(value):
-                return True
-    elif isinstance(node, list | tuple):
-        return any(_has_fallback_marker(item) for item in node)
+    stack: list[object] = [node]
+    visited: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            if id(current) in visited:
+                continue
+            visited.add(id(current))
+            for key, value in current.items():
+                name = str(key).strip().lower()
+                if name in _FALLBACK_FLAG_KEYS and not _flag_is_explicitly_false(value):
+                    return True
+                if name == "fallback_reason" and not _flag_is_explicitly_false(value):
+                    return True
+                if (
+                    name == "source"
+                    and isinstance(value, str)
+                    and value.strip().upper() == "FALLBACK"
+                ):
+                    return True
+                if isinstance(value, dict | list | tuple):
+                    stack.append(value)
+        elif isinstance(current, list | tuple):
+            if id(current) in visited:
+                continue
+            visited.add(id(current))
+            stack.extend(item for item in current if isinstance(item, dict | list | tuple))
     return False
 
 
