@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 import pytest
@@ -317,7 +318,7 @@ def test_bound_errors_and_runtime_failure_are_logged(
     assert scope["month_bucket"] == "2021-01"
 
 
-CANONICAL_WINDOWS: list[dict[str, object]] = [
+CANONICAL_WINDOWS: list[dict[str, Any]] = [
     {
         "window": "discovery",
         "start_utc": "2020-01-01T00:00:00Z",
@@ -333,7 +334,7 @@ CANONICAL_WINDOWS: list[dict[str, object]] = [
 ]
 
 
-def canonical_mandate(windows: list[dict[str, object]] | None = None) -> ResearchMandate:
+def canonical_mandate(windows: list[dict[str, Any]] | None = None) -> ResearchMandate:
     return ResearchMandate(
         mandate_id="mandate",
         campaign_id="campaign",
@@ -346,7 +347,7 @@ def canonical_mandate(windows: list[dict[str, object]] | None = None) -> Researc
     )
 
 
-def windowed(window: dict[str, object]) -> EDARequest:
+def windowed(window: dict[str, Any]) -> EDARequest:
     return request().model_copy(update={"window": window})
 
 
@@ -379,7 +380,7 @@ def test_canonical_utc_mandate_windows_accept_matching_zone_requests(
     bridge: CryptoLegacyDataBridge,
     budget: BudgetManager,
     ledger: AppendOnlyLedger,
-    window: dict[str, object],
+    window: dict[str, Any],
 ) -> None:
     runner = BoundedEDARunner(bridge, budget, ledger)
     assert runner.validate_request(
@@ -409,7 +410,7 @@ def test_canonical_utc_mandate_windows_reject_wrong_zone_or_cutoff(
     bridge: CryptoLegacyDataBridge,
     budget: BudgetManager,
     ledger: AppendOnlyLedger,
-    window: dict[str, object],
+    window: dict[str, Any],
 ) -> None:
     runner = BoundedEDARunner(bridge, budget, ledger)
     valid, reason = runner.validate_request(
@@ -437,7 +438,7 @@ def test_conflicting_malformed_or_missing_request_endpoints_fail_closed(
     bridge: CryptoLegacyDataBridge,
     budget: BudgetManager,
     ledger: AppendOnlyLedger,
-    window: dict[str, object],
+    window: dict[str, Any],
 ) -> None:
     runner = BoundedEDARunner(bridge, budget, ledger)
     valid, reason = runner.validate_request(
@@ -472,7 +473,7 @@ def test_conflicting_or_malformed_mandate_endpoints_fail_closed(
     bridge: CryptoLegacyDataBridge,
     budget: BudgetManager,
     ledger: AppendOnlyLedger,
-    mandate_window: dict[str, object],
+    mandate_window: dict[str, Any],
 ) -> None:
     runner = BoundedEDARunner(bridge, budget, ledger)
     valid, reason = runner.validate_request(
@@ -487,7 +488,7 @@ def test_equivalent_mandate_aliases_are_accepted(
     budget: BudgetManager,
     ledger: AppendOnlyLedger,
 ) -> None:
-    window: dict[str, object] = {
+    window: dict[str, Any] = {
         "window": "discovery",
         "start": "2020-01-01",
         "start_utc": "2020-01-01T00:00:00Z",
@@ -517,7 +518,7 @@ def test_window_label_maps_only_to_its_zone(
     start: str,
     end: str,
 ) -> None:
-    broad: dict[str, object] = {
+    broad: dict[str, Any] = {
         "window": label,
         "start_utc": "2020-01-01T00:00:00Z",
         "end_utc": "2024-12-31T23:59:59.999Z",
@@ -552,7 +553,7 @@ def test_unknown_window_label_never_matches(
     ledger: AppendOnlyLedger,
     label: str,
 ) -> None:
-    broad: dict[str, object] = {
+    broad: dict[str, Any] = {
         "window": label,
         "start_utc": "2020-01-01T00:00:00Z",
         "end_utc": "2024-12-31T23:59:59.999Z",
@@ -576,7 +577,7 @@ def test_explicit_zone_label_overrides_window_label(
     budget: BudgetManager,
     ledger: AppendOnlyLedger,
 ) -> None:
-    window: dict[str, object] = {
+    window: dict[str, Any] = {
         "window": "is",
         "zone_label": "DISCOVERY",
         "start_utc": "2020-01-01T00:00:00Z",
