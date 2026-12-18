@@ -1,75 +1,121 @@
 ---
 task_id: T1B_07
-commit_sha: bb043ea8baf5a12ea370bb9b917ba4ed90cf1465
+commit_sha: bff3b121a1935de242192232d947abbb4c068fd2
 implementer_family: anthropic
-reviewer_family: google
-reviewer_agent: antigravity
-reviewer_model: gemini-4-neon
+reviewer_family: openai
+reviewer_agent: codex
+reviewer_model: gpt-6.3-astra
 verdict: PASS
 blocker_count: 0
 major_count: 0
+minor_count: 0
 ---
 
-# T1B_07 Cross-Family Adversarial Code Review (Attempt 2)
+# Campaign 1 mandate hotfix review, attempt 2
 
-- **Reviewed Commit**: `bb043ea8baf5a12ea370bb9b917ba4ed90cf1465` (on top of Attempt 1 review commit `bc5fb4504ba40f063dff15643b5b0d69e75aab9d`)
-- **Branch**: `PJH/t1b-07-triage-own-judge`
-- **Implementer**: `anthropic` (`claude / claude-opus-5-5`)
-- **Reviewer**: `google` (`antigravity / gemini-4-neon`, effort `high`)
-- **Overall Assessment**: All **3 Major** findings (`MAJOR-1`..`MAJOR-3`) and all **3 Minor** hardening items (`MINOR-1`..`MINOR-3`) from Attempt 1 have been cleanly and accurately resolved with targeted regression tests and zero behavioral regressions. All mandatory verification gates (`pytest`, `mypy --strict`, `tools/dev_gate.py --task T1B_07`) and independent Python + SQLite adversarial probes pass.
+**Verdict: PASS** · **BLOCKER: 0** · **MAJOR: 0**
 
----
+BLOCKER-1 is resolved on `PJH/t1b-07-mandate-eda-align` against `main` at
+`22a0a93cf3723e86ef41eeae6859fa4f822cf9e9`. The original Discovery case
+now passes for all eight statistics with the registered UTC endpoints.
+The implementation is by Claude Sonnet 5.5 (Anthropic). Codex
+(gpt-6.3-astra, high, OpenAI) independently reviewed it.
 
-## 1. Mandatory Verification Results
+## Registered policy and runtime behavior
 
-All commands executed with `$env:PYTHONUTF8 = "1"` and `$env:PYTHONDONTWRITEBYTECODE = "1"`:
+The implementation diff adds six dataset IDs and eight statistics to
+`policies/mandates/crypto_evrl_lite_c1.yaml`. It leaves the UTC keys and
+dates intact. No runner code changes in this diff. I passed
+`resolve_mandate_policy(load_mandate_policy(path).mandate).mandate` to
+`BoundedEDARunner.validate_request`. The loaded and resolved policies
+compared equal. The serialized mandate stayed identical throughout and
+neither registered window contained `start` or `end` aliases.
 
-| Check | Command | Exit Code | Result |
-|---|---|---:|---|
-| Unit Tests | `uv run pytest tests/unit/test_triage_and_own_judge.py -q` | `0` | `23 passed in 2.16s` |
-| Strict Typing | `uv run mypy --strict research/hypothesis evaluation/own_judge.py tests/unit/test_triage_and_own_judge.py` | `0` | `Success: no issues found in 6 source files` |
-| Dev Gate | `uv run python tools/dev_gate.py --task T1B_07` | `0` | `GATE PASSED` (steps 1–7 OK, external repos clean) |
+I used a temporary Zone A `AppendOnlyLedger`, a local `BudgetManager`
+initialized with 100 EDA cells, a real `CryptoLegacyDataBridge` pointing
+at temporary paths, and the registered three-attempt limit. These checks
+exercise validation only. They make no claims about data availability or
+execution. I removed the temporary scripts and databases.
 
----
+Each adaptive `scan_response` request had a fresh request and question ID,
+one expected cell and a clock aligned to the request start. I tested
+`mean_return`, `median_return`, `t_stat_hac`, `hit_rate`, `rank_ic`,
+`dispersion`, `quantile_spread` and `cond_2x2_contrast`. The contrast
+used two conditions on volume and open. Every acceptance below returned
+exactly `(True, "")` and produced no rejection record.
 
-## 2. Attempt 1 Findings Verification
+| Request window (UTC) | Dataset coverage | Accepted |
+| --- | --- | ---: |
+| DISCOVERY, 2020-01-01 through 2021-12-31 23:59:59.999 | All seven individually | 56/56 |
+| ADAPTIVE_DEV, 2022-01-01 through 2024-12-31 23:59:59.999 | All seven individually | 56/56 |
+| Jan 1 to Jan 2 at midnight in 2021 and 2022 | `bars_1m` | 16/16 |
+| Discovery with two prior attempts | `bars_1m`, `mean_return` | 1/1 |
 
-### Resolved Majors (`major_count: 0`)
+The seven IDs were `crypto_legacy_campaign_1`, `bars_1m`, `funding`,
+`bars_1m@perp`, `funding@perp`, `open_interest` and `mark_price`.
 
-1. **[MAJOR-1] Empty `auxiliary_predictions=[]` rejection — RESOLVED**
-   - **Fix**: `research/hypothesis/card_validator.py:106-113` explicitly rejects empty/falsy `card.auxiliary_predictions` with `INVALID_CARD:AUXILIARY_STATUS`.
-   - **Verification**: Verified via unit test (`test_card_validator_rejects_empty_auxiliary_predictions`) and live probes covering both `UNRESOLVED` and `SPECIFIC` cards (`[]`, `None`), whitespace-only fields (`observable`, `expected`, `basis`, `distinguishes_from`), malformed elements (`[object()]`, raw dicts, non-iterables), and `MECHANISM_UNRESOLVED` contradiction on `SPECIFIC` cards. All fail cleanly with `INVALID_CARD:*` reasons.
+## Rejection and budget audit
 
-2. **[MAJOR-2] `record_verdict` ledger/zone/version/root_id scope enforcement — RESOLVED**
-   - **Fix**: `evaluation/own_judge.py:522-541` validates `isinstance(ledger, AppendOnlyLedger)` (`TypeError`), `isinstance(card, HypothesisCard)` (`TypeError`), missing or mismatched `evidence_scope["zone"]` vs `ledger.zone.value` (`PolicyViolationError`), and mismatched `card_id`, `stage`, `card_version`, or `root_id` (`ValueError`) before writing.
-   - **Verification**: Verified via unit test (`test_record_verdict_enforces_zone_and_card_lineage`) and live probes against real `ZONE_A`, `ZONE_B`, and `ZONE_C` SQLite ledgers. Rejections leave 0 rows written; valid `ZONE_A` inserts are idempotent and protected by SQLite `BEFORE UPDATE`/`BEFORE DELETE` append-only triggers.
+| Input | Returned with `False` |
+| --- | --- |
+| `hac` (evaluation bundle only) | EDA operation or statistic is outside the allowlist |
+| `bars_5m` | EDA dataset is outside the mandate |
+| End at 2025-01-01T00:00:00Z | EDA window reaches the Zone A cutoff |
+| End one minute beyond cutoff | EDA window reaches the Zone A cutoff |
+| Three prior attempts for the question | EDA question attempt limit reached (3) |
 
-3. **[MAJOR-3] Stage 3 Calmar-passing verdict refutation leakage — RESOLVED**
-   - **Fix**: `evaluation/own_judge.py:353` passes `refuted=status is EvidenceStatus.REFUTED_IN_SCOPE` into `_verdict(...)`.
-   - **Verification**: Verified via unit test (`test_stage3_calmar_advance_does_not_carry_refutation_fields`) and live probes: a Stage 3 Calmar-passing (`calmar=2.0`, `sharpe=0.7`, `max_drawdown=-0.25`) `SUPPORTED_IN_SCOPE + ADVANCE` verdict with Sharpe `ci_upper=0.6 < 1.0` preserves raw CI diagnostics in `verdict.uncertainty["refutation"]` while keeping `refutation_ci_upper=None` and `refutation_evidence_ref=None` (in both `VerdictRecord` and SQLite `verdicts`). True `REFUTED_IN_SCOPE + REJECT` verdicts still populate both refutation columns and create no preservation/dormant queue (`UD-01`); insufficient-evidence verdicts remain `INCONCLUSIVE + REJECT` with `None` refutation columns.
+Each control added one `REJECTED` row in `eda_requests`. The campaign,
+request and question IDs matched, the stored reason equaled the returned
+reason, and visible and evaluated cells were both zero. The budget database
+and Zone A reservation rows matched their initial snapshots after every
+control. There were zero `RESERVED` rows.
 
-### Resolved Minors
+## Regression coverage and invariants
 
-1. **[MINOR-1] Inverted NAV dates — RESOLVED** (`evaluation/own_judge.py:364-365`): `end < start` produces `ExecutionStatus.INVALID` with `"ACCOUNTING"` tag (`"NAV period_end precedes period_start"`).
-   - *Non-blocking note*: If a manually constructed NAV is simultaneously inverted and starts in OOS (e.g. `period_start="2025-06-01", period_end="2022-01-01"`), `_check_period` returns `INVALID` (`ACCOUNTING`) rather than raising `PolicyViolationError` because line 367 checks `start < low.date() or end > high.date()` rather than `min(start, end)`/`max(start, end)`. It still fails closed as `INVALID` and never evaluates or advances.
-2. **[MINOR-2] Blank `cost_result.blocked_reason` — RESOLVED** (`evaluation/own_judge.py:108-109, 378-381`): Blank strings (`""`, `"   "`, `"\t\n"`) produce `ExecutionStatus.INVALID` (`"ACCOUNTING"`), never emit an empty failure tag, and persist cleanly to SQLite `verdicts` across stages 0–3 without tripping `verdict_evidence_tags_invalid`.
-3. **[MINOR-3] Non-finite floats in invalid cards during `_log_batch` — RESOLVED** (`research/hypothesis/triage.py:684-687, 737-746`): `_json_safe` recursively replaces `NaN`, `+Inf`, and `-Inf` with distinct `{"__non_finite__": ...}` markers before `canonical_json_hash`, preventing `TRIAGE_BATCH` logging crashes while preserving deterministic hash separation.
+The added tests in `tests/unit/test_triage_and_own_judge.py` use real
+policy resolution, runner, budget and ledger instances. They check the exact
+success tuple across both windows, four distinct reasons with case-specific
+substrings, four audit rows and the last permitted attempt. They contain
+no mocks or relaxed success criteria. The test helper uses a 2021 clock for
+both windows. The independent probe also passed with clocks aligned to IS.
 
----
+The registered `crypto_evrl_lite_c1` policy retains all six evaluation
+bundles, `LOW_BREADTH_2020`, and the Zone A OOS exclusion.
+Stage 3 keeps `perp:stress/robust_1`, Calmar ≥ 2.0 or Sharpe ≥ 1.0, and
+absolute drawdown ≤ 0.25. Refutation retains a 1.0 net Sharpe effect at
+95% confidence. Budgets remain two refinements per root, three attempts
+per question, 12 batch slots and six ready executions. The diff introduces
+no preservation queue, `SIGNAL_POOL` or `LIVE_PILOT` path.
 
-## 3. Adversarial Re-Review Probe Summary
+## Verification
 
-| Probe | Scope | Result | Notes |
-|---|---|---|---|
-| **Probe 1** | MAJOR-1: Empty & malformed `auxiliary_predictions` | **PASS** | `UNRESOLVED` & `SPECIFIC` empty lists fail with `INVALID_CARD:AUXILIARY_STATUS`; `None`, whitespace fields, malformed items, and status contradictions fail cleanly. |
-| **Probe 2** | MAJOR-2: `record_verdict` zone/type/lineage & SQLite triggers | **PASS** | Non-`AppendOnlyLedger`/`HypothesisCard` -> `TypeError`; `ZONE_B`/`ZONE_C`/missing/blank zone -> `PolicyViolationError` (0 rows); mismatched `card_version`/`root_id`/`card_id`/`stage` -> `ValueError` (0 rows); `UPDATE`/`DELETE` blocked by SQLite append-only triggers. |
-| **Probe 3** | MAJOR-3: Calmar-pass vs `REFUTED_IN_SCOPE` vs `INCONCLUSIVE` | **PASS** | Calmar-pass `ADVANCE` keeps `refutation_ci_upper=None`, `refutation_evidence_ref=None`, and preserves `uncertainty["refutation"]`; true `REFUTED_IN_SCOPE` populates proof fields; insufficient evidence stays `INCONCLUSIVE + REJECT` with `None` proof fields. |
-| **Probe 4** | MINOR-1..3: Inverted dates, blank `blocked_reason`, `NaN`/`Inf` triage logging | **PASS** | All three hardening fixes verified at runtime against real SQLite ledgers (stages 0–3 and `TRIAGE_BATCH` events). |
-| **Probe 5** | Regression & Baseline Invariants | **PASS** | `UD-01` zero preservation queues, `root_id` refinement cap (`max_refinements_per_root=2`) + `SPEC_LOCKED`, P0-07 5-class triage (no score summing, random/disagreement audit), and `perp:stress/robust_1` primary cost all intact. |
+The initial worktree and index were clean. Baseline `git diff --check`
+and `git diff --check main...HEAD` produced no diagnostics. The branch
+diff is confined to the mandate, the judge test and the two T1B_07 review
+artifacts. Both external worktrees were clean at their pins,
+`crypto_research` at `59e13d6` and `GenomicWQB` at `2f57dd2`.
+The latter contained zero `.pyc` files.
 
----
+All four commands exited 0 with UTF-8 enabled and bytecode writes disabled.
 
-## 4. Verdict
+```text
+uv run pytest tests/unit/test_triage_and_own_judge.py -q
+26 passed in 7.33s
 
-- **Verdict**: `PASS` (`blocker_count: 0`, `major_count: 0`)
-- **Attestation**: Generated at `reviews/T1B_07.attest.json` via `tools/review_attest.py`.
+uv run pytest tests/unit/test_evrl_lite_cycle.py -q
+23 passed in 151.51s (0:02:31)
+
+uv run mypy --strict tests/unit/test_triage_and_own_judge.py
+Success: no issues found in 1 source file
+
+uv run python tools/dev_gate.py --task T1B_07
+[ OK ] 1. validate_dag
+[ OK ] 2. owned_paths boundary
+[ OK ] 3a. ruff check
+[ OK ] 3b. ruff format --check
+[ OK ] 4. mypy
+[ OK ] 5. forbidden path/import AST audit
+[ OK ] 6. external repos clean
+[ OK ] 7. acceptance / invariant tests
+GATE PASSED
+```

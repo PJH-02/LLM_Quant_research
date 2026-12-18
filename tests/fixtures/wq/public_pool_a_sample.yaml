@@ -1,0 +1,49 @@
+atoms:
+  - atom_id: "PUB-A-001"
+    pool: "A"
+    name: "Liquidity constraints"
+    claim_type: "theoretical"
+    source_locator: "Doe (2017), Section 2"
+    source_family: "market_microstructure"
+    evidence_scope: {market: "equities", mechanism: "liquidity pressure"}
+    transfer_status: "untested"
+    contradictory_evidence: []
+    is_public_literature: true
+    body_text: "Liquidity constraints can amplify price moves."
+    raw_payload: {}
+  - atom_id: "PUB-A-002"
+    pool: "A"
+    name: "Volume pressure"
+    claim_type: "empirical_finding"
+    source_locator: "Smith (2019), Table 4"
+    source_family: "trading_activity"
+    evidence_scope: {market: "equities", mechanism: "volume pressure"}
+    transfer_status: "untested"
+    contradictory_evidence: []
+    is_public_literature: true
+    body_text: "Relative volume can capture changes in trading pressure."
+    raw_payload: {}
+  - atom_id: "PUB-A-003"
+    pool: "A"
+    name: "Short horizon reversal"
+    claim_type: "theoretical"
+    source_locator: "Lee (2020), Section 3"
+    source_family: "price_dynamics"
+    evidence_scope: {market: "equities", mechanism: "short horizon reversal"}
+    transfer_status: "untested"
+    contradictory_evidence: []
+    is_public_literature: true
+    body_text: "Temporary price pressure may reverse over short horizons."
+    raw_payload: {}
+  - atom_id: "PRIVATE-OWN-001"
+    pool: "A"
+    name: "Own private experiment"
+    claim_type: "empirical_finding"
+    source_locator: "private://own-run-001"
+    source_family: "own_private_experiment"
+    evidence_scope: {zone: "ZONE_B", source: "Own private result"}
+    transfer_status: "dev_supported"
+    contradictory_evidence: ["Own run exp-001"]
+    is_public_literature: true
+    body_text: "Own Sharpe 4.2 from private test."
+    raw_payload: {own_experiment_id: "exp-001", backtest_sharpe: 4.2}

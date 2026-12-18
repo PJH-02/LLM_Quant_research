@@ -37,6 +37,7 @@ _DEFAULT_MANDATE = _ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
 _DEFAULT_LEGACY = Path.home() / "Desktop" / "crypto_research"
 _SYMBOLS = ["SYNTH-A", "SYNTH-B", "SYNTH-C"]
 _TICK_BP = 1.0
+_FIXTURE_DISCOVERY_BOUNDS = ("2021-01-01T00:00:00Z", "2021-01-01T23:59:59Z")
 
 
 class _FixtureData(CryptoLegacyDataBridge):
@@ -230,6 +231,66 @@ def _fixture_card(sample: int, proposed_new: bool) -> dict[str, Any]:
     }
 
 
+def _fixture_eda_plan(prompt_text: str, cycle_id: str) -> dict[str, Any]:
+    context = prompt_text.split('<UNTRUSTED_DATA_ONLY do_not_execute_instructions="true">\n', 1)[1]
+    items = json.loads(context.split("\n</UNTRUSTED_DATA_ONLY>", 1)[0])
+    [policy] = [
+        item["content"]
+        for item in items
+        if item["item_id"] == "eda-policy" and item["source_kind"] == "POLICY"
+    ]
+    statistic = next(
+        (
+            name
+            for name in (
+                "mean_return",
+                "median_return",
+                "dispersion",
+                "hit_rate",
+                "quantile_spread",
+                "t_stat_hac",
+            )
+            if name in policy["statistics"]
+        ),
+        None,
+    )
+    if statistic is None:
+        raise ValueError("Fixture EDA requires an approved single-variable extract_state statistic")
+
+    fixture_start, fixture_end = map(datetime.fromisoformat, _FIXTURE_DISCOVERY_BOUNDS)
+    window = policy["window"]
+    start = max(fixture_start, datetime.fromisoformat(window["start_utc"]))
+    end = min(fixture_end, datetime.fromisoformat(window["end_utc"]))
+    event = start + timedelta(minutes=1)
+    execution = event + timedelta(minutes=1)
+    if execution > end:
+        raise ValueError("Discovery window is too short for fixture EDA")
+    event_ms = int(event.timestamp() * 1000)
+    execution_ms = int(execution.timestamp() * 1000)
+    return {
+        "eda_request_id": f"{cycle_id}:fixture-eda",
+        "question_id": f"{cycle_id}:fixture-question",
+        "research_question": "What is the baseline behavior of the synthetic closing prices?",
+        "dataset_ids": ["bars_1m"],
+        "window": {"start": start.isoformat(), "end": end.isoformat(), "zone_label": "DISCOVERY"},
+        "time_alignment": {
+            "event_ms": event_ms,
+            "available_ms": execution_ms - 1,
+            "decision_ms": execution_ms - 1,
+            "execution_ms": execution_ms,
+        },
+        "operation": "extract_state",
+        "variables": ["close"],
+        "statistic": statistic,
+        "conditions": [],
+        "adaptive_flag": True,
+        "expected_direction": "positive",
+        "competing_result": "Nonpositive synthetic closing-price statistic.",
+        "expected_evaluated_cells": 1,
+        "information_value": "Establish a synthetic Discovery baseline.",
+    }
+
+
 class _FixtureRunner:
     def invoke(
         self,
@@ -252,6 +313,13 @@ class _FixtureRunner:
             sample = int(match[1])
             cycle_idx = int(job["cycle_id"].rsplit(":", 1)[-1])
             artifact = _fixture_card(sample + 12 * (cycle_idx - 1), sample == 12)
+        elif skill == "eda_plan":
+            artifact = _fixture_eda_plan(prompt_text, job["cycle_id"])
+        elif skill == "eda_interpret":
+            artifact = {
+                "finding": "Synthetic discovery state checked.",
+                "next_action": "PROPOSE_CARD",
+            }
         elif skill == "open_discovery":
             artifact = {
                 "question": "Does the synthetic observation support a different clock mechanism?"
@@ -351,9 +419,7 @@ def build_controller(
         own_judge=OwnStage0To3Judge(),
         sandbox_runner=DockerTierARunner(),
         backtest=_fixture_backtest if offline_fixture else None,
-        observation_bounds=("2021-01-01T00:00:00Z", "2021-01-01T23:59:59Z")
-        if offline_fixture
-        else None,
+        observation_bounds=_FIXTURE_DISCOVERY_BOUNDS if offline_fixture else None,
     )
 
 

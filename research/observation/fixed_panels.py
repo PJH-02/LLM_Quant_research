@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -20,6 +21,13 @@ from core.exceptions import PolicyViolationError
 _IS_START = datetime(2022, 1, 1, tzinfo=UTC)
 _CUTOFF = datetime(2025, 1, 1, tzinfo=UTC)
 _MILLISECOND = timedelta(milliseconds=1)
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+_UTC_TIMESTAMP = re.compile(
+    r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:[.,](?P<frac>\d+))?)?"
+    r"(?P<tz>[Zz]|[+-]00:?00(?::?00(?:[.,](?P<tzfrac>\d+))?)?)",
+    re.ASCII,
+)
+_UTC_PRECISION_ERROR = "Window timestamps must be UTC with millisecond precision or coarser"
 _RULE = "top_k_abs_z(3)"
 _MAJORS = frozenset({"BTC", "BTCUSDT", "BTC-USDT", "ETH", "ETHUSDT", "ETH-USDT"})
 _SESSION_BUCKET_COUNTS = {"utc_hour": 24, "weekday": 7, "funding_settlement": 3}
@@ -60,13 +68,28 @@ def _zone_a_ledger(ledger: LedgerProtocol) -> _ObservationLedger:
 def _utc(value: object, *, end: bool = False) -> datetime:
     if not isinstance(value, str):
         raise TypeError("Window endpoints must be ISO dates or UTC timestamps")
+    date_only = _ISO_DATE.fullmatch(value) is not None
+    if not date_only:
+        match = _UTC_TIMESTAMP.fullmatch(value)
+        if match is None:
+            raise ValueError(_UTC_PRECISION_ERROR)
+        # fromisoformat can discard digits in both fractions before we can inspect them.
+        fraction = match["frac"] or ""
+        offset_fraction = match["tzfrac"] or ""
+        if any(digit != "0" for digit in fraction[3:]) or any(
+            digit != "0" for digit in offset_fraction
+        ):
+            raise ValueError(_UTC_PRECISION_ERROR)
+        if match["tz"] == "z":
+            value = value[:-1] + "Z"
+
     timestamp = datetime.fromisoformat(value)
-    if len(value) == 10:
+    if date_only:
         timestamp = timestamp.replace(tzinfo=UTC)
         if end:
             timestamp += timedelta(days=1) - _MILLISECOND
     if timestamp.utcoffset() != timedelta(0) or timestamp.microsecond % 1000:
-        raise ValueError("Window timestamps must be UTC with millisecond precision or coarser")
+        raise ValueError(_UTC_PRECISION_ERROR)
     return timestamp
 
 

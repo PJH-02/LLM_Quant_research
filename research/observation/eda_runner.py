@@ -65,6 +65,44 @@ class _Plan:
     cells: int
 
 
+_WINDOW_ZONES = {"discovery": "DISCOVERY", "is": "ADAPTIVE_DEV"}
+
+
+def _endpoint(window: dict[str, Any], key: str, *, end: bool) -> datetime:
+    """Parse every supplied alias; an explicit null is a supplied, invalid value."""
+    supplied = [alias for alias in (key, f"{key}_utc") if alias in window]
+    if not supplied:
+        raise ValueError(f"Window requires {key} or {key}_utc")
+    values = {alias: _utc(window[alias], end=end) for alias in supplied}
+    if len(set(values.values())) != 1:
+        raise ValueError(f"Window {key} and {key}_utc disagree")
+    return values[supplied[0]]
+
+
+def _window_endpoints(window: dict[str, Any]) -> tuple[datetime, datetime]:
+    """Resolve start/start_utc and end/end_utc; aliases must name the same instant."""
+    return _endpoint(window, "start", end=False), _endpoint(window, "end", end=True)
+
+
+def _window_zone_label(window: dict[str, Any], default: str) -> str:
+    """Explicit zone_label wins; a logical window label maps to one zone; else default.
+
+    An unknown or non-string label invalidates the whole mandate entry.
+    """
+    if "zone_label" in window:
+        label = window["zone_label"]
+        if not isinstance(label, str) or label not in _ZONE_LABELS:
+            raise ValueError(f"Mandate window has an invalid zone_label: {label!r}")
+        return label
+    if "window" in window:
+        name = window["window"]
+        zone = _WINDOW_ZONES.get(name.strip().casefold()) if isinstance(name, str) else None
+        if zone is None:
+            raise ValueError(f"Mandate window has an unknown window label: {name!r}")
+        return zone
+    return default
+
+
 def _contained(req: EDARequest, mandate: ResearchMandate) -> tuple[datetime, datetime]:
     zone_label = req.window.get("zone_label")
     if (
@@ -74,7 +112,7 @@ def _contained(req: EDARequest, mandate: ResearchMandate) -> tuple[datetime, dat
     ):
         raise PolicyViolationError("EDA requires a Zone A mandate and an approved window zone")
     try:
-        start, end = _utc(req.window.get("start")), _utc(req.window.get("end"), end=True)
+        start, end = _window_endpoints(req.window)
         if start > end:
             raise ValueError("Window start follows its end")
         if end >= _CUTOFF:
@@ -85,14 +123,22 @@ def _contained(req: EDARequest, mandate: ResearchMandate) -> tuple[datetime, dat
             zone_label == "ADAPTIVE_DEV" and start < _IS_START
         ):
             raise PolicyViolationError("EDA window does not match its Campaign 1 zone")
+        # Validate every entry before deciding: a match must not hide a malformed entry.
+        matched = False
         for window in mandate.allowed_windows:
-            if window.get("zone_label", zone_label) == zone_label and (
-                _utc(window.get("start")) <= start <= end <= _utc(window.get("end"), end=True)
-            ):
-                return start, end
+            if not isinstance(window, dict):
+                raise TypeError("Mandate windows must be mappings")
+            lower, upper = _window_endpoints(window)
+            if lower > upper:
+                raise ValueError("Mandate window start follows its end")
+            entry_label = _window_zone_label(window, zone_label)
+            if entry_label == zone_label and lower <= start <= end <= upper:
+                matched = True
     except (TypeError, ValueError) as exc:
         raise PolicyViolationError(f"Invalid EDA window: {exc}") from exc
-    raise PolicyViolationError("EDA window is outside the mandate")
+    if not matched:
+        raise PolicyViolationError("EDA window is outside the mandate")
+    return start, end
 
 
 def _clock(req: EDARequest) -> None:
