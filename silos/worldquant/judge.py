@@ -72,6 +72,86 @@ def _parse_optional_bool_flag(value: Any) -> tuple[bool, bool]:
     return False, True
 
 
+def _iter_payload_dicts(root: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect root and every nested dict reached through dict values, list or tuple items.
+
+    Iterative (no recursion limit) with visited-container tracking so cyclic and shared
+    references terminate; individual check dicts inside ``checks``/``is.checks`` are included.
+    """
+    collected: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if isinstance(current, dict):
+            collected.append(current)
+            children: Any = current.values()
+        else:
+            children = current
+        for val in children:
+            if isinstance(val, (dict, list, tuple)) and id(val) not in seen:
+                stack.append(val)
+    return collected
+
+
+def _dict_has_fallback_marker(payload: dict[str, Any]) -> bool:
+    """Return True if a single payload dict carries any fallback marker."""
+    source_raw = payload.get("source")
+    if isinstance(source_raw, str) and source_raw.strip().upper() == "FALLBACK":
+        return True
+
+    for flag_key in ("is_summary_fallback", "summary_fallback", "fallback"):
+        if flag_key in payload:
+            val_true, val_malformed = _parse_optional_bool_flag(payload[flag_key])
+            if val_true or val_malformed:
+                return True
+
+    for reason_key in ("fallback_reason", "summary_fallback_reason"):
+        if reason_key in payload:
+            reason_val = payload[reason_key]
+            if reason_val is None or reason_val is False:
+                continue
+            if isinstance(reason_val, str) and not reason_val.strip():
+                continue
+            return True
+
+    return False
+
+
+def _is_summary_fallback_response(
+    check_response: dict[str, Any] | None, is_summary_fallback: Any
+) -> bool:
+    """Fail-closed detection of summary/capping fallback from kwarg or payload markers."""
+    kw_true, kw_malformed = _parse_optional_bool_flag(is_summary_fallback)
+    if kw_true or kw_malformed:
+        return True
+    if not isinstance(check_response, dict):
+        return False
+
+    return any(_dict_has_fallback_marker(ctx) for ctx in _iter_payload_dicts(check_response))
+
+
+def _has_non_official_source(check_response: dict[str, Any]) -> bool:
+    """Return True if any payload dict specifies an explicit non-OFFICIAL source."""
+    for ctx in _iter_payload_dicts(check_response):
+        if "source" not in ctx:
+            continue
+        source_raw = ctx["source"]
+        if source_raw is None:
+            continue
+        if isinstance(source_raw, str):
+            # Only an explicit OFFICIAL qualifies; blank/whitespace/unknown strings do not.
+            if source_raw.strip().upper() == "OFFICIAL":
+                continue
+            return True
+        return True
+    return False
+
+
 def _sanitize_check_numeric(value: Any) -> tuple[Any, bool]:
     """Return (sanitized_value, is_nonfinite) so NaN/Inf never reaches JSON."""
     if (
@@ -312,13 +392,16 @@ def evaluate_tier2_submission_checks(
         raise ValueError("account_alias must be a non-blank string")
 
     checked_at_utc = _utc_now()
+    effective_is_summary_fallback = _is_summary_fallback_response(
+        check_response, is_summary_fallback
+    )
 
     if check_response is None or not isinstance(check_response, dict):
         snapshot = WQCheckSnapshot(
             alpha_id=alpha_id,
             account=account_alias,
             account_role=account_role,
-            source="FALLBACK" if is_summary_fallback else "UNVERIFIED",
+            source="FALLBACK" if effective_is_summary_fallback else "UNVERIFIED",
             status=WQLifecycleState.CHECK_UNVERIFIED,
             checked_at=checked_at_utc,
             policy_version=policy_version,
@@ -360,12 +443,14 @@ def evaluate_tier2_submission_checks(
         else []
     )
 
+    has_non_official_source = _has_non_official_source(check_response)
+
     source: Literal["OFFICIAL", "FALLBACK", "UNVERIFIED"]
     lifecycle_state: _SnapshotStatus
-    if is_summary_fallback:
+    if effective_is_summary_fallback:
         source = "FALLBACK"
         lifecycle_state = WQLifecycleState.CHECK_UNVERIFIED
-    elif not parsed_checks or has_unrecognized_or_error:
+    elif has_non_official_source or not parsed_checks or has_unrecognized_or_error:
         source = "UNVERIFIED"
         lifecycle_state = WQLifecycleState.CHECK_UNVERIFIED
     elif any(res == "PENDING" for res in parsed_checks.values()):
@@ -437,7 +522,7 @@ def evaluate_tier2_submission_checks(
         "account_alias": account_alias,
         "lifecycle_state": lifecycle_state.value,
         "source": source,
-        "is_summary_fallback": is_summary_fallback,
+        "is_summary_fallback": effective_is_summary_fallback,
         "self_corr": _finite_float_or_none(self_corr),
         "prod_corr": _finite_float_or_none(prod_corr),
         "corr_failed_names": corr_failed_names,
