@@ -703,11 +703,25 @@ tasks:
       - "evaluation/candidate_report.py"
       - "evaluation/templates/candidate_report.md.j2"
       - "tests/unit/test_freeze_and_report.py"
+      - "evaluation/freeze_trust.py"
+      - "evaluation/zone_b/freeze_handoff.py"
+      - "policies/trust_anchors.yaml"
+      - "tests/unit/test_freeze_handoff.py"
     readonly_refs:
       - "evaluation/zone_b/release_filter.py"
       - "evaluation/cohort.py"
       - "03_defense_engine_v4_3_1.md"
-    acceptance_cmd: "uv run pytest tests/unit/test_freeze_and_report.py -q"
+      - "evaluation/zone_b/trusted_judge.py"
+      - "evaluation/zone_b/trusted_runner.py"
+      - "evaluation/exposure.py"
+      - "core/zones.py"
+      - "core/file_lock.py"
+      - "core/contracts.py"
+      - "core/schemas.py"
+      - "core/exceptions.py"
+      - "registry/ledger.py"
+      - "silos/crypto/factsheet.yaml"
+    acceptance_cmd: "uv run pytest tests/unit/test_freeze_and_report.py tests/unit/test_freeze_handoff.py -q"
     requires_docker: false
     requires_live_creds: false
 
@@ -730,6 +744,9 @@ tasks:
       - "evaluation/freeze.py"
       - "evaluation/zone_b/release_filter.py"
       - "04_knowledge_and_evaluation_governance_v4_3_1.md"
+      - "evaluation/freeze_trust.py"
+      - "evaluation/zone_b/freeze_handoff.py"
+      - "evaluation/candidate_report.py"
     acceptance_cmd: "uv run pytest tests/security tests/pipeline/test_o2_acceptance.py -q"
     requires_docker: true
     requires_live_creds: false
