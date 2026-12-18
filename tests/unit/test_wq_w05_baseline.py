@@ -487,3 +487,87 @@ def test_resumed_mutation_class_can_go_dormant_again(env: Env) -> None:
         env.engine.run_round(campaign_id="c1", round_num=n)
     assert env.engine._is_blocked(spec(20, directive="decay"))
     assert env.engine._is_blocked(spec(21))
+
+
+# ------------------------------------------------------------------ UD-04 fallback markers
+
+_FALLBACK_BASE: dict[str, Any] = {
+    "checks": [{"name": "LOW_SHARPE", "result": "PASS"}],
+    "required_checks": ["LOW_SHARPE"],
+}
+
+FALLBACK_PAYLOADS: list[dict[str, Any]] = [
+    {
+        **_FALLBACK_BASE,
+        "is_summary_fallback": True,
+        "source": "FALLBACK",
+        "fallback_reason": "PASS 6 capping",
+    },
+    {**_FALLBACK_BASE, "is_summary_fallback": True},
+    {**_FALLBACK_BASE, "source": "FALLBACK"},
+    {**_FALLBACK_BASE, "source": "fallback"},
+    {**_FALLBACK_BASE, "summary_fallback": "true"},
+    {**_FALLBACK_BASE, "fallback": 1},
+    {**_FALLBACK_BASE, "fallback_reason": "PASS 6 capping"},
+    {**_FALLBACK_BASE, "meta": {"is_summary_fallback": True}},
+]
+
+
+def _wq_check_rows(env: Env) -> list[dict[str, Any]]:
+    return env.ledger.query_events(table="wq_checks")
+
+
+@pytest.mark.parametrize("payload", FALLBACK_PAYLOADS)
+def test_run_batch_fallback_marker_is_check_unverified(env: Env, payload: dict[str, Any]) -> None:
+    env.brain.check = payload
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier2_result is not None
+    assert out.tier2_result.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+    assert out.tier2_result.check_snapshot.source == "FALLBACK"
+    rows = _wq_check_rows(env)
+    assert [(r["source"], r["status"]) for r in rows] == [
+        ("FALLBACK", WQLifecycleState.CHECK_UNVERIFIED.value)
+    ]
+
+
+@pytest.mark.parametrize("payload", FALLBACK_PAYLOADS)
+def test_run_round_fallback_marker_never_submittable_nor_trains(
+    env: Env, payload: dict[str, Any]
+) -> None:
+    env.brain.tier1_fail[expr(2)] = ["LOW_SHARPE"]
+    env.feed([spec(2)])
+    env.engine.run_round(campaign_id="c1", round_num=1)
+    streak_before = dict(env.engine._streak)
+    env.engine.bandit_means.clear()
+    env.engine.bandit_counts.clear()
+    env.brain.check = payload
+    env.feed([spec(3)])
+    summary = env.engine.run_round(campaign_id="c1", round_num=2)
+    assert summary["state_counts"] == {WQLifecycleState.CHECK_UNVERIFIED.value: 1}
+    assert WQLifecycleState.SUBMITTABLE.value not in summary["state_counts"]
+    assert summary["submittable_reports"] == []
+    assert summary["bandit_updates"] == 0
+    assert env.engine.bandit_means == {} and env.engine.elites == []
+    assert env.engine._streak == streak_before
+    assert not (env.reports / "wq_submittable_c1.md").exists()
+    last = _wq_check_rows(env)[-1]
+    assert last["source"] == "FALLBACK"
+    assert last["status"] == WQLifecycleState.CHECK_UNVERIFIED.value
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"source": "OFFICIAL", "is_summary_fallback": False},
+        {"source": "official", "is_summary_fallback": False, "fallback_reason": None},
+    ],
+)
+def test_clean_official_payload_still_submittable(env: Env, extra: dict[str, Any]) -> None:
+    env.brain.check = {**SUBMITTABLE_CHECK, **extra}
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier2_result is not None
+    assert out.tier2_result.lifecycle_state is WQLifecycleState.SUBMITTABLE
+    assert out.tier2_result.check_snapshot.source == "OFFICIAL"
+    [row] = _wq_check_rows(env)
+    assert row["source"] == "OFFICIAL" and row["status"] == WQLifecycleState.SUBMITTABLE.value
