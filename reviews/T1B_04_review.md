@@ -1,46 +1,54 @@
-# T1B_04 | Bounded EDA UTC window review
+# T1B_04 | Bounded EDA UTC window re-review, Attempt 2
 
-**FAIL** · `blocker_count=0` · `major_count=2`
+**FAIL** · `blocker_count=0` · `major_count=1`
 
-Reviewed `7e13292c0bfdda70e6edc677d7e8f89e45f2222e` (parent `03f5700`) against `main` at `8c2270b`.
-The implementer was Claude (anthropic). Codex (openai) performed the independent review under Orca dispatch `ctx_d54959fc0b4f`.
-The implementation diff contains only `research/observation/eda_runner.py` and `tests/unit/test_observation_eda.py`. The initial working tree was clean and `git diff --check main..HEAD` exited 0.
+Codex (openai) reviewed Claude's (anthropic) implementation at `159628a7ad11fb2c688eb74a6c7e867323f351e7` under Orca dispatch `ctx_3e8dfdd1e266`. Both original reproductions are fixed. One additional case still lets an out-of-mandate request execute.
 
-## Major 1 — A match bypasses validation of the remaining mandate
+## Major 1 — Timestamp precision loss changes the admission decision
 
-At `research/observation/eda_runner.py:116–121`, `_contained` returns on the first match. With the canonical Discovery entry and an IS entry whose `start_utc` is `"malformed"`, a Discovery request for January 1–2, 2021 returned `(True, "")` when Discovery came first. Reversing the entries rejected the same request. Execution with the bad entry last recorded `COMPLETED` and evaluated 1,304 synthetic samples.
+At `research/observation/eda_runner.py:71–79`, `_endpoint` compares aliases only after `_utc` has converted them to datetimes. That conversion can discard nonzero digits. The containment and inversion checks at lines 126–136 then use the shortened instants. This affects even a single canonical endpoint.
 
-A trailing missing endpoint or conflicting alias also passed. An inverted interval and an unknown logical label were silently skipped even before a valid entry. Existing malformed-mandate tests supply only one entry.
-
-Validate every entry before granting access. Check endpoint presence, alias agreement, lower ≤ upper and label validity independently of whether an entry matches. Defer the decision until the scan finishes. Test both orders through preflight and execution, including a malformed entry in a different zone.
-
-## Major 2 — Explicit null aliases are ignored
-
-At `research/observation/eda_runner.py:71–78`, `dict.get` and the `is not None` filter conflate absent keys and explicit nulls. This request passed schema validation and preflight, then recorded `COMPLETED` with 1,304 synthetic samples.
+Reproduce with the January 2021 synthetic fixture and the standard Discovery request from `tests/unit/test_observation_eda.py`. Use these request and mandate windows with zero previous attempts.
 
 ```json
-{"zone_label":"DISCOVERY","start":"2021-01-01","start_utc":null,"end":"2021-01-02"}
+{
+  "request_window": {"zone_label": "DISCOVERY", "start": "2021-01-01", "end": "2021-01-02"},
+  "allowed_windows": [
+    {"window": "discovery", "start_utc": "2021-01-01T00:00:00.0000001Z", "end_utc": "2021-01-02T23:59:59.999Z"}
+  ]
+}
 ```
 
-All four positions for a null alias paired with a valid counterpart passed. A mandate with `start: null` beside a valid `start_utc` also passed. The tests cover both start aliases null together, leaving the single-null case open.
+The request starts 100 ns before the mandate permits. Preflight returned `(True, '')`. Execution recorded `COMPLETED`, `data_accessed=True`, one evaluated cell and 1,304 samples. A lower bound ending in `.000001Z` correctly failed the millisecond precision check. A lower bound ending in `.001Z` correctly failed containment.
 
-Use key membership to distinguish omission from explicit null. Parse every supplied value and compare normalized instants. Add request and mandate tests for both directions on each endpoint. Both findings should produce an audited rejection before data access or reservation.
+- Pairing the same seven-digit timestamp with `start="2021-01-01"` on either the request or the mandate also completed with 1,304 samples. Putting the equivalent conflicting pair on a separate IS entry for January 1, 2022 completed in both entry orders.
+- Setting the mandate end to exact midnight with that 100 ns later start made an inverted interval appear equal. An exact-midnight point request completed with one evaluated cell and zero samples.
+- The conversion also lost a fractional offset. Adaptive Dev preflight accepted `2024-12-31T23:59:59.999-00:00:00.900` as the end, despite a nonzero offset that would place the instant past the cutoff. It rejected `-00:00:01` and `+09:00`. This cutoff probe used preflight only. No out-of-sample data was accessed.
 
-## Independent verification
+Validate each raw timestamp before any lossy conversion. Reject nonzero precision beyond milliseconds and non-UTC offsets, preserving valid date-only bounds, UTC forms and equivalent aliases. Add paired preflight and execution regressions for the synthetic cases above. Require a fresh audited rejection for each call before reservation or data access.
 
-Probes used fresh temporary SQLite databases, the synthetic January 2021 fixture and the window shapes in `crypto_evrl_lite_c1.yaml` lines 20–28. Each case used a distinct question ID. The temporary directories were cleaned up.
+## Attempt 1 regressions and compatibility
 
-- Canonical Discovery (2020–2021) and Adaptive Dev (2022–2024) returned `(True, "")`. Opposite zones, crossing the boundary, pre-2020, the exact 2025 cutoff and later requests were rejected.
-- Plain, UTC and equivalent paired keys worked. Date-only bounds resolved to midnight and 23:59:59.999 UTC. Midnight as an end alias disagreed, and .999999 precision was rejected. Blank, malformed, non-null invalid and conflicting values failed closed.
-- Mixed-case logical names mapped correctly. Standalone `oos`, `live` and non-string labels did not match. Explicit `zone_label` took precedence over both `is` and `oos` in conflicting entries. The test suite explicitly expects precedence for `is`. Legacy untagged and explicit `RECENT_OBS` windows worked.
-- All 44 rejected calls produced request, query, trial and exposure records with reasons, zero evaluated and visible cells, and no data access. Both reservation tables were empty before the two unexpected executions. Each execution subsequently reserved and settled one cell with no outstanding reservation.
+Independent PowerShell 5.1 probes used schema-validated requests with distinct IDs, temporary SQLite databases and synthetic bars. Temporary fixtures were cleaned up.
 
-## Required checks
+| Cases | Result |
+| --- | --- |
+| 13 defective IS entries before and after a matching Discovery entry | 52 rejected calls across both methods. Covered malformed dates, missing endpoints, conflicting aliases, inverted bounds, logical labels including `oos`, `live`, integer and null, and invalid explicit zones. |
+| Four single-null pairings on both request and mandate | 16 rejected calls across both methods |
+| Campaign boundaries, zone mismatches, conflicting end and microsecond precision | 18 rejected calls across both methods |
+
+Each of the 86 calls added exactly one request, query, trial and exposure with `REJECTED`, a reason, zero evaluated and visible cells, and `data_accessed=False`. Call tracing counted zero `reserve` or `_load` calls. Both reservation tables stayed empty.
+
+Eleven valid preflights passed, covering full Discovery and Adaptive Dev ranges in both orders, untagged windows, explicit `RECENT_OBS`, explicit zone precedence over `is` and `oos`, mixed case and equivalent aliases. Valid Discovery execution returned 1,304 synthetic samples. Ordinary UTC boundary checks at 2020, 2022 and 2025 held even with a broad untagged mandate.
+
+## Scope and verification
+
+The initial working tree was clean. Relative to `95e44e0256c93c85eb425a9cdafb6a2f400c0c7d`, only the runner and its unit test changed. The `main...HEAD` diff additionally contained the prior review and deleted attestation. Both diff checks exited 0. The pinned external repositories were clean at `59e13d6` and `2f57dd2`. GenomicWQB contained zero bytecode files.
 
 | Command | Result | Exit |
 | --- | --- | --- |
-| `uv run pytest tests/unit/test_observation_eda.py -q` | 50 passed in 31.80s | 0 |
+| `uv run pytest tests/unit/test_observation_eda.py -q` | 77 passed in 29.48s | 0 |
 | `uv run mypy --strict research/observation/eda_runner.py tests/unit/test_observation_eda.py` | Success: no issues found in 2 source files | 0 |
 | `uv run python tools/dev_gate.py --task T1B_04` | GATE PASSED | 0 |
 
-Both pinned external repositories were clean at their expected revisions. GenomicWQB contained zero bytecode files. The required checks passed without detecting the two failures above. The stale attestation was removed. Re-review is required after repair.
+Attestation withheld pending repair and independent re-review.
