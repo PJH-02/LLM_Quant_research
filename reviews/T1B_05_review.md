@@ -1,61 +1,59 @@
 ---
 task_id: T1B_05
-commit_sha: ca210132fefc86a97836b6095e663059aa46de9a
-implementer_family: anthropic
-reviewer_family: openai
-reviewer_agent: codex
-reviewer_model: gpt-6.3-astra
-verdict: FAIL
-blocker_count: 1
-major_count: 2
+commit_sha: b5b65bb78d7fa29596e461696185e35dd9b43028
+implementer_family: openai
+reviewer_family: google
+reviewer_agent: antigravity
+reviewer_model: gemini-4-neon
+verdict: PASS
+blocker_count: 0
+major_count: 0
 ---
 
-# T1B_05 cross-family review, attempt 2
+# T1B_05 Third-Family Adversarial Review (Attempt 3)
 
-**FAIL.** The original live regressions were fixed, but two paths still expose synthetic protected files and the leakage audit can abort on valid OHLC bars. Withhold attestation. I reviewed the four-file diff from `ff6160f` and the seven owned files at the commit above. All independent data and markers were synthetic and confined to temporary directories.
+**PASS.** All Attempt 2 findings (`B1`, `M7`, `M6`, and the Docker digest length gap) are resolved cleanly without regressing Attempt 1 or Attempt 2 security, isolation, output-validation, bounded-memory, or exact-comparison invariants. Reviewed the Attempt 3 diff (`787a905303d54ee2714e5b545514bec81b3dea8f..b5b65bb78d7fa29596e461696185e35dd9b43028`) and all seven owned files at `b5b65bb78d7fa29596e461696185e35dd9b43028`. All independent probes used synthetic data isolated in temporary directories under `%TEMP%`, which were removed after verification.
 
-## Blocker
+## Resolution Verification
 
-**B1. Staging accepts a second name for a protected file.** In `evaluation/sandbox/docker_runner.py:273–287,536–573,593–607`, the component and resolved-path checks reject redirects. A hard link is a regular file. The pre-open and post-open identity checks agree even when another name for that file is in a protected zone.
+1. **BLOCKER B1 — Hard-linked regular input rejection (`st_nlink != 1`) [RESOLVED]**
+   - `evaluation/sandbox/docker_runner.py:273-295,546-550` enforces `_require_single_link` (`st.st_nlink != 1` raises `ZoneAccessDeniedError`) in `_checked` (via pre-open `os.lstat`) and twice in `_copy_regular` (pre-open `os.lstat` and post-open `os.fstat(fd)` alongside `(st_dev, st_ino)` identity checks).
+   - Independently verified on Windows with real `os.link` hard links to both synthetic Zone B files and clean files for all three inputs (`bars.parquet`, `strategy.py`, `spec.json`): both `build_docker_cmd` (raises `ZoneAccessDeniedError`) and `run_strategy` (returns `POLICY_DENIED`, `signals_path=None`, empty `output_dir`) reject every hard-linked input.
+   - Independently verified TOCTOU open-handle re-checking (`os.fstat(fd).st_nlink == 2` injected during `os.open`) across all three inputs (`bars.parquet`, `strategy.py`, `spec.json`): every case returns `POLICY_DENIED` and removes its temporary staging directory.
+   - Independently verified in a live Docker container that sibling `sealed/`, `secrets/`, and a Windows directory junction `junc/` pointing to synthetic Zone C remain invisible (`/input` exposes only `data/bars.parquet`, `strategy.py`, and `spec.json`).
 
-I used the temporary zone map and wrote 12 synthetic rows under its Zone B root. The original data directory returned POLICY_DENIED before Docker. An otherwise clean directory with a hard link named `bars.parquet` to that same file passed. Windows reported `samefile=True` and a link count of 2. A live `run_strategy` returned OK, exit 0, and the returned timestamp and close columns exactly matched the protected fixture. This requires a preexisting alias or someone able to create one on the same volume. The container did not create the alias.
+2. **MAJOR M7 — `build_docker_cmd` populated writable output mount [RESOLVED]**
+   - `evaluation/sandbox/docker_runner.py:595-600,707-710,907` enforces `_require_empty_output` (raising `PolicyViolationError`) in `build_docker_cmd` as well as early in `run_strategy`.
+   - Independently verified with clean inputs and `out/secrets/probe.txt`, `out/.env`, and `out/empty_sub/`: `build_docker_cmd` raises `PolicyViolationError` before returning argv, `run_strategy` returns `POLICY_DENIED`, and all preexisting contents survive untouched.
 
-Reject multiply linked regular inputs in the common source validator and check link count again on the open handle before copying. Cover bars, strategy and spec through both public entry points. Keep the existing junction and sibling tests.
+3. **MAJOR M6 — OHLC perturbation bounds, mixed numeric dtypes, and aggregate audit preservation [RESOLVED]**
+   - `evaluation/sandbox/leakage_checks.py:296-449,599-606` falls back from `_row_bump` to an order-preserving bounded remap (`_remap_row`) on a representable shared grid (`_shared_price_grid`, `_perturb_mixed_prices`) when a uniform translation has no room or when OHLC columns have mixed numeric dtypes, and catches future-perturbation exceptions inside `audit_strategy_leakage` so an incomplete future check fails closed (`future_perturbation_passed=False`, `passed=False`, explicit `future_perturbation: INCOMPLETE` detail) without discarding an already-detected prefix failure.
+   - Independently verified both causal (`close.shift(1)` -> `passed=True`) and lookahead (`close.shift(-1)` -> `passed=False`, no exception) strategies across:
+     - `UInt8 (0, 102, 103, 255)` and `UInt8 (0, 0, 255, 255)`
+     - `Int8 (0, 102, 103, 127)` and `Int8 (-128, -1, 0, 127)`
+     - `Int64 (-2**63, 0, 1, 2**63 - 1)`
+     - Mixed `Int64` O/H/L + `Float64` `close` (`101, 102, 103.0, 104` and fractional `102.5`)
+     - Mixed `Decimal(25, 2)` + `Float64`, `Decimal(25, 2)` + `Decimal(25, 4)`, `Float32` + `Float64`, and `UInt64(2**63 + 100)` + `Int64`
+   - Confirmed across seeds `(42, 7, 123, 999)` that prefix rows (`ts <= cut`) remain bit-identical, column dtypes are unchanged, every future row changes, and `low <= min(open, close) <= max(open, close) <= high` holds on every perturbed future row.
+   - Confirmed on non-OHLCV bars and on an impossible shared grid (`Decimal(2, 2)` + `Int64` at `0`) that `audit_strategy_leakage` preserves `prefix_truncation: FAILED`, records `future_perturbation: INCOMPLETE`, and fails closed for both lookahead and causal strategies.
 
-## Major findings
+4. **Minor — Docker digest length validation [RESOLVED]**
+   - `evaluation/sandbox/docker_runner.py:120` validates exact hex digest lengths for `sha256` (64), `sha384` (96), and `sha512` (128).
+   - Verified `img@sha256:<32-hex>`, `<63-hex>`, `<65-hex>`, `sha384:<64-hex>`, `sha512:<96-hex>`, and `md5:<32-hex>` all raise `PolicyViolationError`, while valid 64/96/128-hex references are accepted.
 
-**M7. Direct command construction permits a populated writable output mount.** `docker_runner.py:585–590,697–700,725–734,895–896` enforces the empty-output rule only on the high-level run path. With clean input and a synthetic `out/secrets/probe.txt`, `run_strategy` returned POLICY_DENIED. Calling `build_docker_cmd` on the same paths succeeded. Running that exact argv exited 0 and the resulting `marker_visible` column was true after the strategy read the synthetic marker. The whole directory was mounted read-write. The probe left the marker intact.
+## Non-Blocking Minor Observation
 
-Call the empty-output check in the builder too, keeping the early check in the runner. Add a command test with a nested marker, verify denial before launch, and verify the original contents survive.
+- `evaluation/sandbox/docker_runner.py:120` accepts uppercase hex characters (`[0-9a-fA-F]`) in digest references, whereas Docker Desktop `29.7.2` (`docker image inspect -- img@sha256:<64-UPPER>`) rejects uppercase digests with `invalid checksum digest format` (exit 1). This is non-blocking because `--` separates options from `image_tag` and Docker fails closed.
 
-**M6. Perturbation can discard an already detected prefix failure by raising.** In `evaluation/sandbox/leakage_checks.py:296–312,363–374,507–510`, a common additive shift has no room when low is zero and high is the dtype maximum. The shared-dtype check also rejects ordinary mixed numeric prices. With timestamps 1 through 12, repeat each row below and return `ts` with `close.shift(-1)`. Prefix at cut 6 failed correctly in every case. The aggregate audit raised ValueError for the first three cases instead of returning the required `passed=False` (task §5.3).
+## Independent Verification & Regression Baseline
 
-| Price types | Low, open, close, high | Aggregate result |
+Host: Windows 11 with Docker Desktop `29.7.2`, `PYTHONUTF8=1`, `PYTHONDONTWRITEBYTECODE=1`, full live Docker (0 skipped).
+
+| Check | Result | Exit Code |
 | --- | --- | --- |
-| UInt8 | 0, 102, 103, 255 | No room for a shift |
-| Int8 | 0, 102, 103, 127 | No room for a nonnegative shift |
-| Int64 with Float64 close | 101, 102, 103, 104 | Mixed dtypes rejected |
-| Int64 control | 101, 102, 103, 104 | Returned false |
+| Independent adversarial probe suite (`B1`, `M7`, `M6`, digest, live container cgroups/EROFS/siblings) | All probes passed | `0` |
+| `uv run pytest tests/invariants/test_tier_a_sandbox.py -q` | `148 passed in 76.37s` (0 skipped) | `0` |
+| `uv run mypy --strict evaluation/sandbox/ tests/invariants/test_tier_a_sandbox.py` | `Success: no issues found in 5 source files` | `0` |
+| `uv run python tools/dev_gate.py --task T1B_05` | `GATE PASSED` (all 8 stages including external repos clean) | `0` |
 
-Use a bounded order-preserving remap when a translation cannot fit, with representable values for each column. Preserve the prefix and original dtypes. Test both causal and next-close strategies on these rows. If a future check cannot run, preserve the failed prefix verdict and explicitly report the incomplete check.
-
-## Minor validation gap
-
-`docker_runner.py:117–122,164–171` accepted `img@sha256:` followed by 32 lowercase hex digits. Local `docker image inspect` rejected it with “invalid checksum digest length” (exit 1). Validate the length for the digest algorithm. The tested option-like operands were rejected and the image followed `--`.
-
-## Independent verification
-
-Windows with Docker Desktop 29.7.2, UTF-8 enabled, bytecode writes disabled, no Docker skips. Baseline status, baseline diff check and the implementation range diff check were clean.
-
-| Command | Result | Exit |
-| --- | --- | --- |
-| `uv run pytest tests/invariants/test_tier_a_sandbox.py -q` | 130 passed in 78.26 s | 0 |
-| `uv run mypy --strict evaluation/sandbox/ tests/invariants/test_tier_a_sandbox.py` | 5 source files clean | 0 |
-| `uv run python tools/dev_gate.py --task T1B_05` | GATE PASSED, including external repository checks | 0 |
-
-- **Path and mount checks.** Direct Zone B/C, configured secrets and sealed vault, standalone protected segments, nested and ancestor junctions, and a redirected strategy path were denied. The builder rejected polluted data and nested redirects. Host symlink creation was unavailable (WinError 1314). Live container-created symlinks exercised output handling. With protected siblings, the only input files were `data/bars.parquet`, `strategy.py` and `spec.json`. Marker reads failed. No staging directories remained after success or failure.
-- **M1 and isolation.** All 31 independent invalid configuration cases raised PolicyViolationError before argv construction, including booleans, zero and negative memory, excess limits, options, whitespace and controls. The live default process ran as UID 10001 with only loopback, no synthetic host secrets, 3221225472 bytes of memory, zero swap, two CPUs and 128 PIDs. All four write probes returned EROFS. The live socket and URL tests passed. Text I/O used UTF-8.
-- **M2.** A signal symlink to metadata returned POLICY_DENIED (exit 0). A directory with a child link followed by an exception returned RUNTIME_ERROR (exit 1). Valid parquet with 1,500-level metadata or 65,551-byte metadata returned RUNTIME_ERROR (exit 0). Each result included a diagnostic and no signal path. Each output directory was empty and the outside sentinel was unchanged.
-- **M3.** Popen discards stdout and a reader drains stderr to a 16 KiB tail. At 2 and 12 MiB per stream the traced host Python peaks were 270,315 and 270,297 bytes. Both returned 4,000 characters ending with the marker. The 12-second timeout reported forced removal exit 0 and `container_removed=True`. At 256 MiB the memory probe returned OOM_KILLED, exit 137. Both discarded partial output.
-- **M4 and M5.** All-null Int64 timestamps with next-close signals failed live and raised explicit validation errors in both checks and the aggregate audit. An extra truncated row at timestamp 7 failed at cut 6. Sparse causal orders passed. Int64 and Decimal(25,5) differences between 2**54 and 2**54 + 1 failed determinism at zero tolerance, prefix and future comparisons with a reported gap of one.
-- **M6 controls.** Decimal(25,5) volume of 18014398509481985.00001 kept its exact prefix and dtype. Int8 and UInt8 volumes 100 through 111 changed without overflow. Equal prices at 127 and narrow ranges 254–255, 0–1 and 100–101 maintained ordered OHLC on every future row.
+- **Live container isolation baseline**: verified UID/GID `10001`, `--network none` (only `lo` interface; socket and urllib blocked), `--read-only` (`EROFS` on `/`, `/app`, `/input/data`, `/input/strategy.py`), cgroups (`memory.max=3221225472`, `memory.swap.max=0`, `cpu.max=200000 100000`, `pids.max=128`), scrubbed host env allowlist with zero leaked host secrets, malformed outputs returning diagnostic non-OK results (`signals_path=None`, output dir emptied), bounded stderr memory under 32 MiB log streams, OOM exit `137`, timeout forced removal (`container_removed=True`), null `ts` rejection, exact `2**54`/`2**54+1` Int64 and Decimal comparisons, and zero leftover Tier A containers or temporary staging directories.
