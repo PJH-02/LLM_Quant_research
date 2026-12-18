@@ -72,6 +72,38 @@ def _parse_optional_bool_flag(value: Any) -> tuple[bool, bool]:
     return False, True
 
 
+def _is_summary_fallback_response(
+    check_response: dict[str, Any] | None, is_summary_fallback: Any
+) -> bool:
+    """Fail-closed detection of summary/capping fallback from kwarg or payload markers."""
+    kw_true, kw_malformed = _parse_optional_bool_flag(is_summary_fallback)
+    if kw_true or kw_malformed:
+        return True
+    if not isinstance(check_response, dict):
+        return False
+
+    source_raw = check_response.get("source")
+    if isinstance(source_raw, str) and source_raw.strip().upper() == "FALLBACK":
+        return True
+
+    for flag_key in ("is_summary_fallback", "summary_fallback", "fallback"):
+        if flag_key in check_response:
+            val_true, val_malformed = _parse_optional_bool_flag(check_response[flag_key])
+            if val_true or val_malformed:
+                return True
+
+    for reason_key in ("fallback_reason", "summary_fallback_reason"):
+        if reason_key in check_response:
+            reason_val = check_response[reason_key]
+            if reason_val is None or reason_val is False:
+                continue
+            if isinstance(reason_val, str) and not reason_val.strip():
+                continue
+            return True
+
+    return False
+
+
 def _sanitize_check_numeric(value: Any) -> tuple[Any, bool]:
     """Return (sanitized_value, is_nonfinite) so NaN/Inf never reaches JSON."""
     if (
@@ -312,13 +344,16 @@ def evaluate_tier2_submission_checks(
         raise ValueError("account_alias must be a non-blank string")
 
     checked_at_utc = _utc_now()
+    effective_is_summary_fallback = _is_summary_fallback_response(
+        check_response, is_summary_fallback
+    )
 
     if check_response is None or not isinstance(check_response, dict):
         snapshot = WQCheckSnapshot(
             alpha_id=alpha_id,
             account=account_alias,
             account_role=account_role,
-            source="FALLBACK" if is_summary_fallback else "UNVERIFIED",
+            source="FALLBACK" if effective_is_summary_fallback else "UNVERIFIED",
             status=WQLifecycleState.CHECK_UNVERIFIED,
             checked_at=checked_at_utc,
             policy_version=policy_version,
@@ -362,7 +397,7 @@ def evaluate_tier2_submission_checks(
 
     source: Literal["OFFICIAL", "FALLBACK", "UNVERIFIED"]
     lifecycle_state: _SnapshotStatus
-    if is_summary_fallback:
+    if effective_is_summary_fallback:
         source = "FALLBACK"
         lifecycle_state = WQLifecycleState.CHECK_UNVERIFIED
     elif not parsed_checks or has_unrecognized_or_error:
@@ -437,7 +472,7 @@ def evaluate_tier2_submission_checks(
         "account_alias": account_alias,
         "lifecycle_state": lifecycle_state.value,
         "source": source,
-        "is_summary_fallback": is_summary_fallback,
+        "is_summary_fallback": effective_is_summary_fallback,
         "self_corr": _finite_float_or_none(self_corr),
         "prod_corr": _finite_float_or_none(prod_corr),
         "corr_failed_names": corr_failed_names,

@@ -644,3 +644,94 @@ def test_manual_submit_cli_default_zones_config_works_outside_repo_root(tmp_path
 
     assert _DEFAULT_ZONES_CONFIG.is_absolute()
     assert _DEFAULT_ZONES_CONFIG.exists()
+
+
+def test_embedded_fallback_markers_fail_closed_without_kwarg() -> None:
+    base_checks = [{"name": "LOW_SHARPE", "result": "PASS"}]
+    base_required = ["LOW_SHARPE"]
+
+    fallback_payloads: list[dict[str, object]] = [
+        {"is_summary_fallback": True, "checks": base_checks, "required_checks": base_required},
+        {"source": "FALLBACK", "checks": base_checks, "required_checks": base_required},
+        {"source": "fallback", "checks": base_checks, "required_checks": base_required},
+        {"summary_fallback": "true", "checks": base_checks, "required_checks": base_required},
+        {"fallback": 1, "checks": base_checks, "required_checks": base_required},
+        {"fallback": "1", "checks": base_checks, "required_checks": base_required},
+        {"is_summary_fallback": "yes", "checks": base_checks, "required_checks": base_required},
+        {
+            "is_summary_fallback": ["capping"],
+            "checks": base_checks,
+            "required_checks": base_required,
+        },
+        {
+            "summary_fallback": {"reason": "capping"},
+            "checks": base_checks,
+            "required_checks": base_required,
+        },
+        {
+            "fallback_reason": "PASS 6 capping",
+            "checks": base_checks,
+            "required_checks": base_required,
+        },
+        {
+            "summary_fallback_reason": "capping",
+            "checks": base_checks,
+            "required_checks": base_required,
+        },
+        {
+            "fallback_reason": ["capping"],
+            "checks": base_checks,
+            "required_checks": base_required,
+        },
+    ]
+
+    for idx, payload in enumerate(fallback_payloads):
+        res = evaluate_tier2_submission_checks(
+            f"alpha_embedded_fb_{idx}",
+            "wq_rc_main",
+            "research_consultant",
+            payload,
+        )
+        assert res.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+        assert res.check_snapshot.status is WQLifecycleState.CHECK_UNVERIFIED
+        assert res.check_snapshot.source == "FALLBACK"
+        assert res.report_summary["is_summary_fallback"] is True
+
+    # Truthy non-bool kwarg also fails closed to FALLBACK + CHECK_UNVERIFIED.
+    clean_payload: dict[str, object] = {
+        "source": "OFFICIAL",
+        "is_summary_fallback": False,
+        "checks": base_checks,
+        "required_checks": base_required,
+    }
+    res_kwarg_truthy = evaluate_tier2_submission_checks(
+        "alpha_kwarg_truthy",
+        "wq_rc_main",
+        "research_consultant",
+        clean_payload,
+        is_summary_fallback="true",  # type: ignore[arg-type]
+    )
+    assert res_kwarg_truthy.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+    assert res_kwarg_truthy.check_snapshot.source == "FALLBACK"
+
+    # Control check: clean official PASS payload still becomes SUBMITTABLE.
+    res_official = evaluate_tier2_submission_checks(
+        "alpha_clean_official",
+        "wq_rc_main",
+        "research_consultant",
+        clean_payload,
+    )
+    assert res_official.lifecycle_state is WQLifecycleState.SUBMITTABLE
+    assert res_official.check_snapshot.source == "OFFICIAL"
+    assert res_official.report_summary["is_summary_fallback"] is False
+
+    # Control check: clean PASS payload without source/is_summary_fallback keys also becomes SUBMITTABLE.
+    res_official_minimal = evaluate_tier2_submission_checks(
+        "alpha_clean_official_minimal",
+        "wq_rc_main",
+        "research_consultant",
+        {"checks": base_checks, "required_checks": base_required},
+    )
+    assert res_official_minimal.lifecycle_state is WQLifecycleState.SUBMITTABLE
+    assert res_official_minimal.check_snapshot.source == "OFFICIAL"
+    assert res_official_minimal.report_summary["is_summary_fallback"] is False
