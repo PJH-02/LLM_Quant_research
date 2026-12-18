@@ -1,0 +1,21 @@
+schema_version: "1.0"
+# Zone B -> Zone A release whitelist (04 §4-5, 05 §5 [E1 P0-05]); schema of T2_01 §4.1.
+# A release returns policy fields ∩ the cohort's frozen release_fields ∩ caller approval.
+# This file's SHA-256 is bound to each cohort at registration: editing it blocks releases
+# of already registered cohorts (a policy change is a new cohort, 04 §5).
+allowed_release_fields:
+  - cohort_id
+  - candidate_id
+  - evidence_class
+  - decision
+  - metrics_summary      # 사전등록 aggregate 지표만 (net_calmar, net_sharpe, max_drawdown, trade_count)
+  - released_at_utc
+# Optional key `metrics_summary_keys` may only narrow those four aggregates.
+# Case-insensitive substrings that block a release when found in any requested or released value.
+forbidden_patterns:
+  - "raw_bars"
+  - "traceback"
+  - "sealed"
+  - "stdout"
+  - "stderr"
+  - "G:/QuantResearch_ZoneB_Vault"

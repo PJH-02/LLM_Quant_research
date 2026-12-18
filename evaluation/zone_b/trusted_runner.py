@@ -1,0 +1,1492 @@
+"""Zone B Trusted Simulation Runner: frozen strategy code in, host-side accounting out (T2_01).
+
+05 §5 [E1 P0-05] splits protected evaluation into four functions. This module owns the
+first two and the trusted registration both of them rely on:
+
+* **Frozen registration.** ``register_frozen_cohort`` records the human-approved cohort
+  contract, each candidate's code digest and the release policy digest in the Zone B ledger
+  after ``frozen_at`` and before ``evaluation_at``. Every later step resolves the contract
+  from this record, never from the caller.
+* **Strategy Code** (untrusted, even in Tier B). Before any OOS byte is read the runner checks
+  the contract against the registration, the file against the registered digest and the
+  clock against ``evaluation_at``, then atomically claims the single evaluation attempt of
+  that candidate (a failed or completed attempt is never retried). The code then runs in
+  the sandbox on an approved view (``ts``/``symbol``/OHLCV) staged in a private directory
+  under the Zone B root, so no Zone A path ever holds the bars, the signals or the logs.
+* **Causality.** A vectorised strategy sees the whole view, so the host replays it in fresh
+  sandboxes on prefixes and on future-perturbed copies of the view (05 §5 dynamic checks,
+  ``evaluation.sandbox.leakage_checks``) and quarantines any run whose past signals move.
+* **Trusted Simulation Runner** (this host process). It validates the bars against the
+  frozen instrument and full window coverage and owns the market clock, fills, the Stage 3
+  primary pessimistic cost (``perp:stress/robust_1``) and NAV accounting: a position decided
+  at bar ``t`` executes at the close of bar ``t+1`` and pays the robust cost.
+
+Strategy exceptions, stdout/stderr and replay diagnostics never reach the caller; the result
+carries only a fixed redaction token and the detail goes to a Zone B internal audit file.
+Each run is appended to the Zone B ledger with the hash of its result.
+
+This does not claim to close every side channel (05 §5): timing, failure *occurrence* and
+the aggregate metrics remain information, and the replay checks detect only the leaks the
+finite set of cuts exercises.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Final, Literal
+
+import numpy as np
+import polars as pl
+import yaml
+from numpy.typing import NDArray
+
+from core.contracts import SiloId, ZoneId, canonical_json_hash
+from core.exceptions import (
+    AppendOnlyViolationError,
+    LookaheadViolationError,
+    PolicyViolationError,
+    ZoneAccessDeniedError,
+)
+from core.schemas import CohortContract, LedgerEvent
+from core.zones import ZonePaths, assert_zone_boundary
+from evaluation.sandbox.docker_runner import (
+    STDERR_SNIPPET_CHARS,
+    DockerTierARunner,
+    SandboxExecutionResult,
+    SandboxStatus,
+)
+from evaluation.sandbox.leakage_checks import (
+    _default_cuts,
+    audit_strategy_leakage,
+    run_future_perturbation_test,
+    run_prefix_truncation_test,
+)
+from evaluation.statistics.cost_models import compute_pessimistic_cost_and_c_star
+from evaluation.statistics.nav_accounting import compute_nav_metrics
+from registry.ledger import AppendOnlyLedger
+
+__all__ = [
+    "APPROVED_VIEW_COLUMNS",
+    "ATTEMPT_EVENT_TYPE",
+    "DECISION_STATISTICS",
+    "ISOLATION_DOCKER",
+    "ISOLATION_SUBPROCESS",
+    "LEAKAGE_COVERAGE_LIMITS",
+    "LOOKAHEAD_COVERAGE_INSUFFICIENT",
+    "LOOKAHEAD_REPLAY_ERROR",
+    "MAX_ABS_TARGET_POSITION",
+    "METRICS_SUMMARY_KEYS",
+    "PRIMARY_COST_MODEL",
+    "PRIMARY_ENDPOINTS",
+    "REDACTED_STRATEGY_ERROR",
+    "REGISTRATION_EVENT_TYPE",
+    "RELEASABLE_FIELDS",
+    "RUN_EVENT_TYPE",
+    "SELECTION_RULES",
+    "SUPPORTED_ADJUSTMENTS",
+    "SUPPORTED_STATISTICS",
+    "CodeHashMismatchError",
+    "FrozenTerms",
+    "Registration",
+    "RestrictedSubprocessRunner",
+    "ZoneBAuditSink",
+    "ZoneBTrustedRunner",
+    "frozen_terms",
+    "load_registration",
+    "register_frozen_cohort",
+    "require_registration",
+    "require_zone_b_ledger",
+    "stamp",
+    "system_clock",
+    "utc_now",
+]
+
+REDACTED_STRATEGY_ERROR: Final = "STRATEGY_RUNTIME_ERROR_REDACTED"
+LOOKAHEAD_REPLAY_ERROR: Final = "LOOKAHEAD_REPLAY_INCONSISTENT"
+LOOKAHEAD_COVERAGE_INSUFFICIENT: Final = "LOOKAHEAD_COVERAGE_INSUFFICIENT"
+AUDIT_WRITE_FAILED: Final = "ZONE_B_AUDIT_WRITE_FAILED"
+LEAKAGE_COVERAGE_LIMITS: Final = (
+    "Finite replay checks exercise positions at or shortly before listed cuts. "
+    "Lookahead strictly between cuts can go undetected, so passing does not prove causality."
+)
+PRIMARY_COST_MODEL: Final = "perp:stress/robust_1"
+ISOLATION_DOCKER: Final = "DOCKER_TIER_A"
+ISOLATION_SUBPROCESS: Final = "RESTRICTED_SUBPROCESS"
+RUN_EVENT_TYPE: Final = "ZONE_B_STRATEGY_RUN"
+REGISTRATION_EVENT_TYPE: Final = "ZONE_B_COHORT_REGISTERED"
+ATTEMPT_EVENT_TYPE: Final = "ZONE_B_ATTEMPT_CLAIMED"
+EVENT_VISIBILITY: Final = "ZONE_B_INTERNAL"
+RUNNER_POLICY_VERSION: Final = "zone_b_trusted_runner/2.0"
+ENTRY_FUNCTION: Final = "compute_forecast"
+SIGNAL_COLUMN: Final = "target_position"
+# Unlevered NAV capital base: a target position is a fraction of NAV in [-1, 1].
+MAX_ABS_TARGET_POSITION: Final = 1.0
+APPROVED_VIEW_COLUMNS: Final = ("ts", "symbol", "open", "high", "low", "close", "volume")
+SELECTION_RULES: Final = ("ALL_MEETING_CRITERIA", "BEST_BY_PRIMARY_ENDPOINT")
+PRIMARY_ENDPOINTS: Final = ("net_sharpe", "net_calmar")
+ECONOMIC_RULE: Final = "CALMAR_OR_SHARPE"
+# Every statistic the judge decides on must be pre-registered; trade_count is descriptive.
+DECISION_STATISTICS: Final = ("net_calmar", "net_sharpe", "max_drawdown")
+SUPPORTED_STATISTICS: Final = (*DECISION_STATISTICS, "trade_count")
+METRICS_SUMMARY_KEYS: Final = SUPPORTED_STATISTICS
+# Economic thresholds involve no hypothesis-test p-values, so no multiplicity adjustment
+# can be applied; any other declared adjustment is unsupported and refused.
+SUPPORTED_ADJUSTMENTS: Final = ("NONE",)
+CRITERIA_LIMITS: Final = ("min_net_calmar", "min_net_sharpe", "max_drawdown_abs")
+CRITERIA_KEYS: Final = frozenset({"economic_rule", *CRITERIA_LIMITS})
+RELEASABLE_FIELDS: Final = (
+    "cohort_id",
+    "candidate_id",
+    "evidence_class",
+    "decision",
+    "metrics_summary",
+    "released_at_utc",
+)
+DEFAULT_LEAKAGE_CUTS: Final = 3
+IDENTIFIER: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+_YEAR_MS: Final = 365 * 86_400_000  # crypto trades every calendar day
+_MAX_SOURCE_BYTES: Final = 1024 * 1024
+_STDERR_TAIL_BYTES: Final = 16 * 1024
+_MAX_TIMEOUT_SEC: Final = 3_600
+_MAX_LABEL_CHARS: Final = 200
+_SIGNALS_FILE: Final = "signals.parquet"
+_META_FILE: Final = "run_meta.json"
+_STAGE_DIR: Final = "stage"
+_SHA256: Final = re.compile(r"[0-9a-f]{64}")
+_TIMESTAMP_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
+_REPO_ROOT: Final = Path(__file__).resolve().parents[2]
+_DEFAULT_FACTSHEET: Final = _REPO_ROOT / "silos" / "crypto" / "factsheet.yaml"
+DEFAULT_RELEASE_POLICY: Final = _REPO_ROOT / "policies" / "release_policy.yaml"
+_SIGNAL_ERRORS: Final[tuple[type[BaseException], ...]] = (
+    OSError,
+    ValueError,
+    TypeError,
+    pl.exceptions.PolarsError,
+    pl.exceptions.PanicException,
+    PolicyViolationError,  # raised by _epoch_ms for a malformed 'ts' column
+)
+
+Isolation = Literal["DOCKER_TIER_A", "RESTRICTED_SUBPROCESS"]
+Clock = Callable[[], datetime]
+
+
+class CodeHashMismatchError(PolicyViolationError):
+    """The strategy code differs from the human-approved frozen snapshot."""
+
+
+class _ReplayFailedError(Exception):
+    """A causality replay run produced no usable signals (internal to the runner)."""
+
+
+# --------------------------------------------------------------------------------------
+# time, hashing and Zone B guards (shared with the judge and the release filter)
+# --------------------------------------------------------------------------------------
+
+
+def system_clock() -> datetime:
+    return datetime.now(UTC)
+
+
+def stamp(moment: datetime) -> str:
+    if moment.tzinfo is None:
+        raise PolicyViolationError("Zone B clocks must return timezone-aware datetimes")
+    return moment.astimezone(UTC).strftime(_TIMESTAMP_FORMAT)
+
+
+def utc_now() -> str:
+    return stamp(system_clock())
+
+
+def parse_utc(value: object, label: str) -> datetime:
+    if not isinstance(value, str):
+        raise PolicyViolationError(f"{label} must be an ISO 8601 UTC string")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise PolicyViolationError(f"{label} is not ISO 8601") from None
+    if parsed.tzinfo is None or parsed.utcoffset() != UTC.utcoffset(None):
+        raise PolicyViolationError(f"{label} must be in UTC")
+    return parsed.astimezone(UTC)
+
+
+def _ms(moment: datetime) -> int:
+    return int(moment.timestamp() * 1000)
+
+
+def _norm(path: Path) -> str:
+    return os.path.normcase(str(Path(path).resolve(strict=False)))
+
+
+def _within(child: str, parent: str) -> bool:
+    try:
+        return os.path.commonpath([child, parent]) == parent
+    except ValueError:  # different drives
+        return False
+
+
+def require_zone_b_ledger(
+    ledger: object, zone_b_paths: ZonePaths | None = None
+) -> AppendOnlyLedger:
+    """Return ``ledger`` only if it is the Zone B ledger (and, if given, this zone's file)."""
+    if not isinstance(ledger, AppendOnlyLedger):
+        raise TypeError(f"zone_b_ledger must be an AppendOnlyLedger, got {type(ledger).__name__}")
+    if ledger.zone is not ZoneId.ZONE_B:
+        raise ZoneAccessDeniedError(
+            f"zone_mismatch: Zone B evaluation records only to a ZONE_B ledger, "
+            f"not {ledger.zone.value}"
+        )
+    if zone_b_paths is not None and _norm(ledger.db_path) != _norm(zone_b_paths.ledger_db):
+        raise ZoneAccessDeniedError(
+            "zone_mismatch: zone_b_ledger is not the configured Zone B ledger file"
+        )
+    return ledger
+
+
+def _utc_date(epoch_ms: int) -> str:
+    return datetime.fromtimestamp(epoch_ms / 1000, UTC).date().isoformat()
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _finite_or_none(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
+def _is_redirect(st: os.stat_result) -> bool:
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & reparse)
+
+
+def _lexical(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _assert_zone_b_private(path: Path, zone_map: dict[ZoneId, ZonePaths]) -> None:
+    paths = zone_map[ZoneId.ZONE_B]
+    for normalize in (_lexical, _norm):
+        target = normalize(path)
+        if not _within(target, normalize(paths.root)):
+            raise ZoneAccessDeniedError("private filesystem path is outside Zone B")
+        for zone in (ZoneId.ZONE_A, ZoneId.ZONE_C):
+            if _within(target, normalize(zone_map[zone].root)):
+                raise ZoneAccessDeniedError("private filesystem path overlaps Zone A or C")
+        for protected in (paths.sealed_vault, paths.vault_dir, paths.secrets_dir):
+            if protected is not None and _within(target, normalize(protected)):
+                raise ZoneAccessDeniedError("private filesystem path overlaps the vault or secrets")
+    assert_zone_boundary(ZoneId.ZONE_B, path, zone_map)
+
+
+class ZoneBAuditSink:
+    """Write audit records through a fixed, verified private directory chain."""
+
+    def __init__(
+        self,
+        *,
+        zone_b_paths: ZonePaths,
+        zone_map: Mapping[ZoneId, ZonePaths],
+        relative: tuple[str, ...],
+    ) -> None:
+        if (
+            not isinstance(zone_b_paths, ZonePaths)
+            or zone_b_paths.zone is not ZoneId.ZONE_B
+            or set(zone_map) != set(ZoneId)
+        ):
+            raise ZoneAccessDeniedError("the audit sink needs the complete Zone B layout")
+        mapped = zone_map[ZoneId.ZONE_B]
+        try:
+            if (
+                not isinstance(mapped, ZonePaths)
+                or mapped.zone is not ZoneId.ZONE_B
+                or any(
+                    normalize(left) != normalize(right)
+                    for left, right in (
+                        (mapped.root, zone_b_paths.root),
+                        (mapped.ledger_db, zone_b_paths.ledger_db),
+                    )
+                    for normalize in (_lexical, _norm)
+                )
+            ):
+                raise ZoneAccessDeniedError("the audit sink layout disagrees with Zone B")
+        except (OSError, RuntimeError) as exc:
+            raise ZoneAccessDeniedError("cannot resolve the Zone B audit layout") from exc
+        if not relative or any(
+            not part or part in (".", "..") or re.fullmatch(r"[a-zA-Z0-9_.-]+", part) is None
+            for part in relative
+        ):
+            raise ZoneAccessDeniedError("the audit sink requires relative directory components")
+        layout = dict(zone_map)
+        layout[ZoneId.ZONE_B] = zone_b_paths
+        leaf = Path(os.path.abspath(zone_b_paths.root))
+        chain = [leaf]
+        for component in relative:
+            leaf /= component
+            chain.append(leaf)
+        try:
+            self._identities = tuple(
+                (path, self._prepare_directory(path, layout)) for path in chain
+            )
+            self._leaf = leaf.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ZoneAccessDeniedError("cannot prepare the Zone B audit directory") from exc
+
+    @staticmethod
+    def _prepare_directory(path: Path, layout: dict[ZoneId, ZonePaths]) -> tuple[int, int]:
+        try:
+            state = os.lstat(path)
+        except FileNotFoundError:
+            _assert_zone_b_private(path, layout)
+            try:
+                path.mkdir(mode=0o700)
+            except FileExistsError:
+                # Another sink may have created this same component.
+                pass
+            state = os.lstat(path)
+        if _is_redirect(state) or not stat.S_ISDIR(state.st_mode):
+            raise ZoneAccessDeniedError("redirected or non-directory audit path")
+        _assert_zone_b_private(path, layout)
+        _assert_zone_b_private(path.resolve(strict=True), layout)
+        return state.st_dev, state.st_ino
+
+    def _verify_directories(self) -> None:
+        for path, identity in self._identities:
+            state = os.lstat(path)
+            if (
+                _is_redirect(state)
+                or not stat.S_ISDIR(state.st_mode)
+                or (state.st_dev, state.st_ino) != identity
+            ):
+                raise ZoneAccessDeniedError("Zone B audit directory changed")
+
+    def write_json(self, payload: Mapping[str, Any]) -> str:
+        data = json.dumps(
+            dict(payload),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            self._verify_directories()
+            descriptor = os.open(self._leaf / f"{uuid.uuid4().hex}.json", flags, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(data)
+        except OSError as exc:
+            raise ZoneAccessDeniedError("cannot write the Zone B audit record") from exc
+        return _sha256_hex(data)
+
+
+def _read_regular(path: Path, label: str) -> bytes:
+    """Bytes of a regular file that is not a link or reparse point."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise PolicyViolationError(f"{label} is missing or unreadable: {path}") from None
+    if _is_redirect(st) or not stat.S_ISREG(st.st_mode):
+        raise PolicyViolationError(f"{label} must be a regular file: {path}")
+    if st.st_size > _MAX_SOURCE_BYTES:
+        raise PolicyViolationError(f"{label} exceeds {_MAX_SOURCE_BYTES} bytes: {path}")
+    return Path(path).read_bytes()
+
+
+def _label(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > _MAX_LABEL_CHARS:
+        raise PolicyViolationError(f"{name} must be a non-blank string of at most 200 chars")
+    return value
+
+
+def _real(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PolicyViolationError(f"{label} must be a real number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise PolicyViolationError(f"{label} must be finite")
+    return result
+
+
+# --------------------------------------------------------------------------------------
+# frozen cohort contract (every supported term is validated; anything else fails closed)
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FrozenTerms:
+    """The validated, supported evaluation terms of one frozen cohort contract."""
+
+    cohort: CohortContract
+    contract_sha256: str
+    campaign_id: str
+    silo: SiloId
+    symbol: str
+    tick_bp: float
+    window_start: datetime
+    window_end: datetime
+    evaluation_at: datetime
+    frozen_at: datetime
+    release_at: datetime | None
+    selection_rule: str
+    endpoint: str
+    min_calmar: float
+    min_sharpe: float
+    max_drawdown: float
+
+
+def frozen_terms(cohort: CohortContract) -> FrozenTerms:
+    if not isinstance(cohort, CohortContract):
+        raise TypeError("cohort must be a CohortContract")
+    cohort = CohortContract.model_validate(cohort.model_dump(mode="python"))
+    ids = [cohort.cohort_id, *cohort.candidate_ids]
+    if any(IDENTIFIER.fullmatch(value) is None for value in ids):
+        raise PolicyViolationError("cohort and candidate ids must be plain identifiers")
+    if not cohort.candidate_ids or len(set(cohort.candidate_ids)) != len(cohort.candidate_ids):
+        raise PolicyViolationError("cohort candidate_ids must be non-empty and unique")
+    if cohort.selection_rule not in SELECTION_RULES:
+        raise PolicyViolationError(
+            f"cohort selection_rule {cohort.selection_rule!r} is not one of {SELECTION_RULES}"
+        )
+    if cohort.primary_endpoint not in PRIMARY_ENDPOINTS:
+        raise PolicyViolationError(
+            f"cohort primary_endpoint {cohort.primary_endpoint!r} is not one of {PRIMARY_ENDPOINTS}"
+        )
+    statistics = cohort.statistics
+    if len(set(statistics)) != len(statistics) or not set(statistics) <= set(SUPPORTED_STATISTICS):
+        raise PolicyViolationError(
+            f"cohort statistics must be unique entries of {SUPPORTED_STATISTICS}"
+        )
+    needed = {*DECISION_STATISTICS, cohort.primary_endpoint}
+    if not needed <= set(statistics):
+        raise PolicyViolationError(
+            f"cohort statistics must pre-register every decision metric {sorted(needed)}"
+        )
+    if cohort.adjustment not in SUPPORTED_ADJUSTMENTS or cohort.alpha_allocation:
+        raise PolicyViolationError(
+            f"cohort adjustment must be one of {SUPPORTED_ADJUSTMENTS} with no alpha_allocation"
+        )
+    if cohort.interim_evaluation or cohort.sequential_procedure is not None:
+        raise PolicyViolationError("interim (sequential) cohort evaluation is not supported")
+    if cohort.test_count < len(cohort.candidate_ids):
+        raise PolicyViolationError("cohort test_count is below its number of candidates")
+    if len(set(cohort.release_fields)) != len(cohort.release_fields) or not set(
+        cohort.release_fields
+    ) <= set(RELEASABLE_FIELDS):
+        raise PolicyViolationError(
+            f"cohort release_fields must be unique entries of {RELEASABLE_FIELDS}"
+        )
+    criteria = cohort.criteria
+    if set(criteria) != CRITERIA_KEYS:
+        raise PolicyViolationError(
+            f"cohort criteria must pre-register exactly {sorted(CRITERIA_KEYS)}; "
+            f"got {sorted(criteria)}"
+        )
+    if criteria["economic_rule"] != ECONOMIC_RULE:
+        raise PolicyViolationError(f"cohort criteria.economic_rule must be {ECONOMIC_RULE!r}")
+    limits = {key: _real(criteria[key], f"criteria.{key}") for key in CRITERIA_LIMITS}
+    if limits["max_drawdown_abs"] < 0:
+        raise PolicyViolationError("criteria.max_drawdown_abs must be non-negative")
+
+    scope = cohort.evidence_scope
+    campaign = scope.get("campaign_id")
+    if not isinstance(campaign, str) or not campaign.strip():
+        raise PolicyViolationError("cohort evidence_scope.campaign_id is required")
+    try:
+        silo = SiloId(scope.get("silo"))
+    except ValueError:
+        raise PolicyViolationError("cohort evidence_scope.silo must be a SiloId") from None
+    symbols = scope.get("symbols")
+    if (
+        not isinstance(symbols, list)
+        or len(symbols) != 1
+        or not isinstance(symbols[0], str)
+        or IDENTIFIER.fullmatch(symbols[0]) is None
+    ):
+        raise PolicyViolationError("cohort evidence_scope.symbols must name exactly one symbol")
+
+    basis = cohort.cost_basis
+    if basis.get("cost_model") != PRIMARY_COST_MODEL:
+        raise PolicyViolationError(
+            f"Zone B evaluation uses the Stage 3 primary pessimistic cost "
+            f"{PRIMARY_COST_MODEL!r}; cohort cost_basis names {basis.get('cost_model')!r}"
+        )
+    tick = _real(basis.get("tick_bp"), "cohort cost_basis.tick_bp")
+    if tick < 0:
+        raise PolicyViolationError("cohort cost_basis.tick_bp must be non-negative")
+
+    window = cohort.evaluation_window
+    start = parse_utc(window.get("start_utc"), "evaluation_window.start_utc")
+    end = parse_utc(window.get("end_utc"), "evaluation_window.end_utc")
+    evaluation_at = parse_utc(cohort.evaluation_at, "evaluation_at")
+    frozen_at = parse_utc(cohort.frozen_at, "frozen_at")
+    release_at = None if cohort.release_at is None else parse_utc(cohort.release_at, "release_at")
+    if end <= start:
+        raise PolicyViolationError("cohort evaluation_window must end after it starts")
+    if evaluation_at < end:
+        raise PolicyViolationError("cohort evaluation_at precedes the end of its window")
+    if frozen_at > evaluation_at:
+        raise PolicyViolationError("cohort frozen_at is after its evaluation_at")
+    if release_at is not None and release_at < evaluation_at:
+        raise PolicyViolationError("cohort release_at precedes its evaluation_at")
+    return FrozenTerms(
+        cohort=cohort,
+        contract_sha256=canonical_json_hash(cohort),
+        campaign_id=campaign,
+        silo=silo,
+        symbol=symbols[0],
+        tick_bp=tick,
+        window_start=start,
+        window_end=end,
+        evaluation_at=evaluation_at,
+        frozen_at=frozen_at,
+        release_at=release_at,
+        selection_rule=cohort.selection_rule,
+        endpoint=cohort.primary_endpoint,
+        min_calmar=limits["min_net_calmar"],
+        min_sharpe=limits["min_net_sharpe"],
+        max_drawdown=limits["max_drawdown_abs"],
+    )
+
+
+# --------------------------------------------------------------------------------------
+# trusted registration and attempt claims (Zone B ledger)
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Registration:
+    terms: FrozenTerms
+    code_sha256: dict[str, str]
+    release_policy_sha256: str
+    approved_by: str
+    registered_at: datetime
+
+
+def zone_b_event(
+    event_type: str,
+    *,
+    node_id: str,
+    campaign_id: str,
+    silo: SiloId,
+    spec_hash: str,
+    actor: str,
+    timestamp: str,
+    payload: dict[str, Any],
+    idempotency_key: str,
+    correlation_id: str | None = None,
+    policy_version: str = RUNNER_POLICY_VERSION,
+) -> LedgerEvent:
+    return LedgerEvent(
+        event_id="zbev_" + canonical_json_hash({"event_type": event_type, **payload}),
+        event_type=event_type,
+        timestamp=timestamp,
+        actor=actor,
+        node_id=node_id,
+        campaign_id=campaign_id,
+        silo=silo,
+        spec_hash=spec_hash,
+        policy_version=policy_version,
+        visibility=EVENT_VISIBILITY,
+        correlation_id=correlation_id,
+        idempotency_key=idempotency_key,
+        payload=payload,
+    )
+
+
+def register_frozen_cohort(
+    zone_b_ledger: AppendOnlyLedger,
+    cohort: CohortContract,
+    *,
+    code_sha256: Mapping[str, str],
+    approved_by: str,
+    release_policy_path: Path = DEFAULT_RELEASE_POLICY,
+    clock: Clock = system_clock,
+) -> Registration:
+    """Record the human-approved frozen contract, code digests and release policy digest.
+
+    Registration must happen at or after ``frozen_at`` and strictly before
+    ``evaluation_at``. A cohort id is registered once: the same terms are idempotent,
+    different terms are refused.
+    """
+    ledger = require_zone_b_ledger(zone_b_ledger)
+    terms = frozen_terms(cohort)
+    approver = _label(approved_by, "approved_by")
+    if not isinstance(code_sha256, Mapping) or set(code_sha256) != set(terms.cohort.candidate_ids):
+        raise PolicyViolationError("code_sha256 must name exactly the cohort's candidates")
+    digests = {str(k): v for k, v in sorted(code_sha256.items())}
+    if any(not isinstance(v, str) or _SHA256.fullmatch(v) is None for v in digests.values()):
+        raise PolicyViolationError("code digests must be lowercase hex SHA-256 values")
+    policy_sha = _sha256_hex(_read_regular(Path(release_policy_path), "release policy"))
+    now = clock()
+    if now < terms.frozen_at:
+        raise PolicyViolationError("a cohort cannot be registered before its frozen_at")
+    if now >= terms.evaluation_at:
+        raise PolicyViolationError("a cohort must be registered before its evaluation_at")
+    payload: dict[str, Any] = {
+        "cohort_id": terms.cohort.cohort_id,
+        "contract": terms.cohort.model_dump(mode="json", exclude_none=False),
+        "contract_sha256": terms.contract_sha256,
+        "code_sha256": dict(digests),
+        "release_policy_sha256": policy_sha,
+        "approved_by": approver,
+    }
+    try:
+        ledger.append_event(
+            zone_b_event(
+                REGISTRATION_EVENT_TYPE,
+                node_id=terms.cohort.cohort_id,
+                campaign_id=terms.campaign_id,
+                silo=terms.silo,
+                spec_hash=terms.contract_sha256,
+                actor="zone_b.freeze_registration",
+                timestamp=stamp(now),
+                payload=payload,
+                idempotency_key=f"{REGISTRATION_EVENT_TYPE}:{terms.cohort.cohort_id}",
+            )
+        )
+    except AppendOnlyViolationError:
+        raise PolicyViolationError(
+            f"cohort {terms.cohort.cohort_id!r} is already registered with other terms"
+        ) from None
+    return require_registration(ledger, terms.cohort)
+
+
+def load_registration(ledger: AppendOnlyLedger, cohort_id: str) -> Registration | None:
+    rows = ledger.query_events(
+        table="events", filters={"event_type": REGISTRATION_EVENT_TYPE, "node_id": cohort_id}
+    )
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise PolicyViolationError(f"cohort {cohort_id!r} has conflicting registrations")
+    payload = json.loads(rows[0]["payload_json"])
+    terms = frozen_terms(CohortContract.model_validate(payload["contract"]))
+    if terms.contract_sha256 != payload["contract_sha256"] or terms.cohort.cohort_id != cohort_id:
+        raise PolicyViolationError(f"cohort {cohort_id!r} registration is inconsistent")
+    return Registration(
+        terms=terms,
+        code_sha256=dict(payload["code_sha256"]),
+        release_policy_sha256=str(payload["release_policy_sha256"]),
+        approved_by=str(payload["approved_by"]),
+        registered_at=parse_utc(rows[0]["event_timestamp_utc"], "registration timestamp"),
+    )
+
+
+def require_registration(ledger: AppendOnlyLedger, cohort: CohortContract) -> Registration:
+    """The registration of ``cohort``; its contract must be exactly the registered one."""
+    if not isinstance(cohort, CohortContract):
+        raise TypeError("cohort must be a CohortContract")
+    registration = load_registration(ledger, cohort.cohort_id)
+    if registration is None:
+        raise PolicyViolationError(
+            f"cohort {cohort.cohort_id!r} has no registered frozen contract in Zone B"
+        )
+    if canonical_json_hash(cohort) != registration.terms.contract_sha256:
+        raise PolicyViolationError("cohort contract is not the registered frozen contract")
+    return registration
+
+
+def _attempt_node(cohort_id: str, candidate_id: str) -> str:
+    return f"{cohort_id}/{candidate_id}"
+
+
+def _claim_attempt(
+    ledger: AppendOnlyLedger,
+    registration: Registration,
+    candidate_id: str,
+    run_id: str,
+    moment: datetime,
+) -> None:
+    """Atomically claim the single evaluation attempt of a candidate (no retries).
+
+    The ledger writes under an exclusive lock with a unique idempotency key; a second
+    claim carries a different run id, so it is refused even when two claims race.
+    """
+    terms = registration.terms
+    node = _attempt_node(terms.cohort.cohort_id, candidate_id)
+    payload: dict[str, Any] = {
+        "cohort_id": terms.cohort.cohort_id,
+        "candidate_id": candidate_id,
+        "run_id": run_id,
+        "strategy_sha256": registration.code_sha256[candidate_id],
+        "contract_sha256": terms.contract_sha256,
+    }
+    try:
+        ledger.append_event(
+            zone_b_event(
+                ATTEMPT_EVENT_TYPE,
+                node_id=node,
+                campaign_id=terms.campaign_id,
+                silo=terms.silo,
+                spec_hash=registration.code_sha256[candidate_id],
+                actor="zone_b.trusted_runner",
+                timestamp=stamp(moment),
+                payload=payload,
+                idempotency_key=f"{ATTEMPT_EVENT_TYPE}:{node}",
+                correlation_id=terms.cohort.cohort_id,
+            )
+        )
+    except AppendOnlyViolationError:
+        raise PolicyViolationError(
+            f"candidate {candidate_id!r} of cohort {terms.cohort.cohort_id!r} already used its "
+            "single evaluation attempt; a re-run needs a new cohort"
+        ) from None
+
+
+def claimed_run_id(ledger: AppendOnlyLedger, cohort_id: str, candidate_id: str) -> str | None:
+    rows = ledger.query_events(
+        table="events",
+        filters={
+            "event_type": ATTEMPT_EVENT_TYPE,
+            "node_id": _attempt_node(cohort_id, candidate_id),
+        },
+    )
+    if len(rows) != 1:
+        return None
+    run_id = json.loads(rows[0]["payload_json"]).get("run_id")
+    return run_id if isinstance(run_id, str) else None
+
+
+def _simulation_event(result: Mapping[str, Any], *, audit_sha256: str | None = None) -> LedgerEvent:
+    """The append-only record binding a run id to the hash of its full result."""
+    payload: dict[str, Any] = {
+        "result_sha256": canonical_json_hash(dict(result)),
+        "run_id": result["run_id"],
+        "cohort_id": result["cohort_id"],
+        "candidate_id": result["candidate_id"],
+        "cohort_contract_sha256": result["cohort_contract_sha256"],
+        "strategy_sha256": result["strategy_sha256"],
+        "isolation": result["isolation"],
+        "execution_status": result["execution_status"],
+        "leakage_coverage": result["leakage_coverage"],
+        "audit_ref": result["audit_ref"],
+        "audit_sha256": audit_sha256,
+    }
+    return zone_b_event(
+        RUN_EVENT_TYPE,
+        node_id=str(result["run_id"]),
+        campaign_id=str(result["campaign_id"]),
+        silo=SiloId(result["silo"]),
+        spec_hash=str(result["strategy_sha256"]),
+        actor="zone_b.trusted_runner",
+        timestamp=utc_now(),
+        payload=payload,
+        idempotency_key=f"{RUN_EVENT_TYPE}:{result['run_id']}",
+        correlation_id=str(result["cohort_id"]),
+    )
+
+
+# --------------------------------------------------------------------------------------
+# offline sandbox: restricted subprocess (06 fallback; not an isolation boundary)
+# --------------------------------------------------------------------------------------
+
+# Runs in a child started with an EMPTY environment. It sets only fixed, non-secret runtime
+# values (the CPU architecture polars needs to import, thread caps) before strategy import.
+_HARNESS: Final = r"""
+import hashlib, importlib.util, json, os, sys
+os.environ.update({
+    "PROCESSOR_ARCHITECTURE": sys.argv[1],
+    "POLARS_MAX_THREADS": "4",
+    "OMP_NUM_THREADS": "2",
+    "PYTHONDONTWRITEBYTECODE": "1",
+})
+sys.dont_write_bytecode = True
+bars_path, strategy_path, spec_path, out_dir = sys.argv[2:6]
+
+def _sha(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+strategy_sha = _sha(strategy_path)
+bars_sha = _sha(bars_path)
+with open(spec_path, encoding="utf-8") as fh:
+    spec = json.load(fh)
+import polars as pl
+bars = pl.read_parquet(bars_path)
+module_spec = importlib.util.spec_from_file_location("zone_b_strategy", strategy_path)
+module = importlib.util.module_from_spec(module_spec)
+module_spec.loader.exec_module(module)
+signals = getattr(module, spec["entry_fn"])(bars)
+if not isinstance(signals, pl.DataFrame) or "ts" not in signals.columns:
+    raise TypeError("strategy must return a polars DataFrame with a 'ts' column")
+partial = os.path.join(out_dir, ".signals.parquet.partial")
+signals.write_parquet(partial)
+os.replace(partial, os.path.join(out_dir, "signals.parquet"))
+meta = {"status": "OK", "strategy_sha256": strategy_sha, "bars_sha256": bars_sha}
+with open(os.path.join(out_dir, "run_meta.json"), "w", encoding="utf-8") as fh:
+    json.dump(meta, fh)
+"""
+
+
+class RestrictedSubprocessRunner:
+    """Run a strategy in a child Python process with ``env={}`` (offline test path only).
+
+    Same output contract as the Tier A sandbox (``signals.parquet`` + ``run_meta.json``;
+    stdout discarded; stderr kept as a bounded tail for the internal audit log). The child's
+    working directory and stderr file live in the caller's private ``scratch_dir``. It
+    provides no network, filesystem or resource isolation, so the Trusted Judge never
+    accepts its results as evidence (``NON_ISOLATED_EXECUTION``).
+    """
+
+    def __init__(self, *, timeout_sec: int = 120) -> None:
+        if (
+            isinstance(timeout_sec, bool)
+            or not isinstance(timeout_sec, int)
+            or not 0 < timeout_sec <= _MAX_TIMEOUT_SEC
+        ):
+            raise PolicyViolationError(f"timeout_sec must be an int in 1..{_MAX_TIMEOUT_SEC}")
+        self.timeout_sec = timeout_sec
+
+    def run_strategy(
+        self,
+        *,
+        data_dir: Path,
+        strategy_file: Path,
+        spec_file: Path,
+        output_dir: Path,
+        scratch_dir: Path,
+    ) -> SandboxExecutionResult:
+        started = time.monotonic()
+        bars = Path(data_dir) / "bars.parquet"
+        for path in (bars, Path(strategy_file), Path(spec_file)):
+            if not path.is_file():
+                raise PolicyViolationError(f"sandbox input is missing: {path.name}")
+        if any(Path(output_dir).iterdir()) or any(Path(scratch_dir).iterdir()):
+            raise PolicyViolationError("output_dir and scratch_dir must be empty before a run")
+        cmd = [
+            sys.executable,
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
+            _HARNESS,
+            platform.machine(),
+            str(bars),
+            str(strategy_file),
+            str(spec_file),
+            str(output_dir),
+        ]
+        stderr_path = Path(scratch_dir) / "stderr.log"
+        with open(stderr_path, "xb") as stderr:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+                env={},
+                cwd=scratch_dir,
+            )
+            try:
+                returncode: int | None = proc.wait(timeout=self.timeout_sec)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                returncode = None
+        tail = _tail(stderr_path)
+        wall = time.monotonic() - started
+        status: SandboxStatus
+        if returncode is None:
+            status, reason = "TIMEOUT", f"timed out after {self.timeout_sec}s"
+        elif returncode != 0:
+            status, reason = "RUNTIME_ERROR", f"strategy process exited with code {returncode}"
+        else:
+            names = sorted(p.name for p in Path(output_dir).iterdir())
+            if names == sorted((_META_FILE, _SIGNALS_FILE)):
+                return SandboxExecutionResult("OK", Path(output_dir) / _SIGNALS_FILE, wall, 0, tail)
+            status, reason = "RUNTIME_ERROR", f"unexpected outputs {names[:10]}"
+        _clear(Path(output_dir))
+        snippet = f"{reason}\n{tail}"[-STDERR_SNIPPET_CHARS:]
+        exit_code = -1 if returncode is None else returncode
+        return SandboxExecutionResult(status, None, wall, exit_code, snippet)
+
+
+def _tail(path: Path) -> str:
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        fh.seek(max(0, fh.tell() - _STDERR_TAIL_BYTES))
+        data = fh.read()
+    return data.decode("utf-8", errors="replace")[-STDERR_SNIPPET_CHARS:]
+
+
+def _clear(directory: Path) -> None:
+    for child in directory.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+# --------------------------------------------------------------------------------------
+# market data view
+# --------------------------------------------------------------------------------------
+
+
+def _resolve_candidate(cohort: CohortContract, candidate_id: str | None) -> str:
+    if candidate_id is None:
+        if len(cohort.candidate_ids) != 1:
+            raise PolicyViolationError(
+                "candidate_id is required when the cohort registers several candidates"
+            )
+        return cohort.candidate_ids[0]
+    if not isinstance(candidate_id, str) or candidate_id not in cohort.candidate_ids:
+        raise PolicyViolationError("candidate_id is not registered in this cohort")
+    return candidate_id
+
+
+def _load_primary_profile(factsheet_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    factsheet = yaml.safe_load(Path(factsheet_path).read_text(encoding="utf-8"))
+    if not isinstance(factsheet, dict) or not isinstance(factsheet.get("cost_models"), dict):
+        raise PolicyViolationError(f"invalid cost factsheet: {factsheet_path}")
+    profile = factsheet["cost_models"].get(factsheet.get("stage_3_primary"))
+    if not isinstance(profile, dict) or profile.get("scenario") != PRIMARY_COST_MODEL:
+        raise PolicyViolationError(
+            f"factsheet stage_3_primary must be the {PRIMARY_COST_MODEL!r} profile"
+        )
+    for key in ("one_way_fee_bp", "one_way_slippage_ticks"):
+        value = profile.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            raise PolicyViolationError(f"factsheet primary profile needs non-negative {key}")
+    return factsheet, profile
+
+
+def _epoch_ms(series: pl.Series, label: str) -> NDArray[np.int64]:
+    dtype = series.dtype
+    if isinstance(dtype, pl.Datetime):
+        values = series.dt.epoch("ms")
+    elif dtype.is_integer():
+        values = series.cast(pl.Int64)
+    else:
+        raise PolicyViolationError(f"{label} 'ts' must be Datetime or integer epoch ms")
+    if values.null_count():
+        raise PolicyViolationError(f"{label} 'ts' contains null timestamps")
+    return values.to_numpy().astype(np.int64, copy=False)
+
+
+def _approved_view(
+    bars: object, terms: FrozenTerms
+) -> tuple[pl.DataFrame, NDArray[np.int64], NDArray[np.float64]]:
+    """Validate the bars against the frozen instrument and window, then cut the view."""
+    if not isinstance(bars, pl.DataFrame):
+        raise PolicyViolationError("oos_bars_loader must return a polars DataFrame")
+    missing = [c for c in ("ts", "symbol", "close") if c not in bars.columns]
+    if missing:
+        raise PolicyViolationError(f"OOS bars are missing required columns {missing}")
+    if bars.height < 2:
+        raise PolicyViolationError("OOS evaluation needs at least two bars")
+    symbols = bars["symbol"]
+    if symbols.dtype != pl.String or symbols.null_count() or bool((symbols != terms.symbol).any()):
+        raise PolicyViolationError("OOS bars are not the frozen instrument of the cohort")
+    ts = _epoch_ms(bars["ts"], "OOS bars")
+    steps = np.diff(ts)
+    if np.any(steps <= 0):
+        raise PolicyViolationError("OOS bar timestamps must be strictly increasing")
+    if np.any(steps != steps[0]):
+        raise PolicyViolationError("OOS bars must lie on a regular grid without gaps")
+    step = int(steps[0])
+    start, end = _ms(terms.window_start), _ms(terms.window_end)
+    if int(ts[0]) < start or int(ts[-1]) > end:
+        raise PolicyViolationError("OOS bars fall outside the cohort evaluation_window")
+    if int(ts[0]) - start >= step or end - int(ts[-1]) >= step:
+        raise PolicyViolationError("OOS bars do not cover the whole cohort evaluation_window")
+    try:
+        close = bars["close"].cast(pl.Float64, strict=True)
+    except pl.exceptions.PolarsError:
+        raise PolicyViolationError("OOS bar 'close' must be numeric") from None
+    prices = close.to_numpy()
+    if close.null_count() or not np.all(np.isfinite(prices)) or np.any(prices <= 0):
+        raise PolicyViolationError("OOS bar 'close' must be finite and positive")
+    view = bars.select([c for c in APPROVED_VIEW_COLUMNS if c in bars.columns])
+    return view, ts, prices.astype(np.float64, copy=False)
+
+
+def _sandbox_perspective(zone_map: Mapping[ZoneId, ZonePaths]) -> dict[ZoneId, ZonePaths]:
+    """Zone map as the Tier A runner must see it when the evaluating zone is Zone B.
+
+    ``DockerTierARunner`` treats the ``ZONE_A`` entry as the one zone whose files a sandbox
+    may mount and protects every other zone root plus all sealed vaults and secrets. For
+    protected evaluation the mountable zone is Zone B (its private stage only, never the
+    vault or secrets), so the entries swap: Zone A's root becomes protected.
+    """
+    return {
+        ZoneId.ZONE_A: zone_map[ZoneId.ZONE_B],
+        ZoneId.ZONE_B: zone_map[ZoneId.ZONE_A],
+        ZoneId.ZONE_C: zone_map[ZoneId.ZONE_C],
+    }
+
+
+def _active_cut_coverage(
+    ts_ms: NDArray[np.int64], positions: NDArray[np.float64] | None, leakage_cuts: int
+) -> dict[str, Any]:
+    active = np.flatnonzero(positions != 0.0) if positions is not None else np.array([], dtype=int)
+    cuts = set(_default_cuts(ts_ms, leakage_cuts))
+    first = last = None
+    active_cuts: list[int] = []
+    if active.size:
+        first, last = int(ts_ms[active[0]]), int(ts_ms[active[-1]])
+        quantiles = max(3, leakage_cuts)
+        indices = {int(active[0]), int(active[-1])}
+        indices.update(
+            int(active[round(j * (active.size - 1) / (quantiles + 1))])
+            for j in range(1, quantiles + 1)
+        )
+        cuts.update(int(ts_ms[min(index, ts_ms.size - 2)]) for index in indices)
+        active_cuts = sorted(cut for cut in cuts if first <= cut <= last)
+    return {
+        "active_bar_count": int(active.size),
+        "first_active_ts_ms": first,
+        "last_active_ts_ms": last,
+        "cuts_ms": sorted(cuts),
+        "active_cuts_ms": active_cuts,
+        "covered": False,
+        "limits": LEAKAGE_COVERAGE_LIMITS,
+    }
+
+
+# --------------------------------------------------------------------------------------
+# runner
+# --------------------------------------------------------------------------------------
+
+
+class ZoneBTrustedRunner:
+    """Execute frozen strategy code in a sandbox and account for it on the Zone B host."""
+
+    def __init__(
+        self,
+        zone_b_paths: ZonePaths,
+        vault_root: Path,
+        docker_runner: DockerTierARunner | RestrictedSubprocessRunner,
+        zone_b_ledger: AppendOnlyLedger,
+        *,
+        zone_map: Mapping[ZoneId, ZonePaths] | None = None,
+        factsheet_path: Path = _DEFAULT_FACTSHEET,
+        clock: Clock = system_clock,
+        leakage_cuts: int = DEFAULT_LEAKAGE_CUTS,
+    ) -> None:
+        if not isinstance(zone_b_paths, ZonePaths) or zone_b_paths.zone is not ZoneId.ZONE_B:
+            raise ZoneAccessDeniedError("the trusted runner operates only on ZONE_B paths")
+        vault = zone_b_paths.sealed_vault
+        if vault is None or _norm(Path(vault_root)) != _norm(vault):
+            raise ZoneAccessDeniedError("vault_root must be the Zone B sealed vault")
+        if isinstance(leakage_cuts, bool) or not isinstance(leakage_cuts, int) or leakage_cuts < 1:
+            raise PolicyViolationError("leakage_cuts must be a positive integer")
+        self._ledger = require_zone_b_ledger(zone_b_ledger, zone_b_paths)
+        if isinstance(docker_runner, DockerTierARunner):
+            if zone_map is None:
+                zone_map = docker_runner._zone_map
+            self._isolation: Isolation = "DOCKER_TIER_A"
+        elif isinstance(docker_runner, RestrictedSubprocessRunner):
+            if zone_map is None:
+                raise PolicyViolationError("the offline runner needs the explicit zone_map")
+            self._isolation = "RESTRICTED_SUBPROCESS"
+        else:
+            raise TypeError(
+                "docker_runner must be a DockerTierARunner (or the offline "
+                f"RestrictedSubprocessRunner), got {type(docker_runner).__name__}"
+            )
+        if set(zone_map) != set(ZoneId):
+            raise ZoneAccessDeniedError("zone_map must define ZONE_A, ZONE_B and ZONE_C")
+        mapped = zone_map[ZoneId.ZONE_B]
+        if _norm(mapped.root) != _norm(zone_b_paths.root) or _norm(mapped.ledger_db) != _norm(
+            zone_b_paths.ledger_db
+        ):
+            raise ZoneAccessDeniedError("zone_map does not describe these Zone B paths")
+        self._zone_map: dict[ZoneId, ZonePaths] = dict(zone_map)
+        self._zone_map[ZoneId.ZONE_B] = zone_b_paths
+        self._sandbox = docker_runner
+        self._tier_a: DockerTierARunner | None = (
+            DockerTierARunner(docker_runner.config, zone_map=_sandbox_perspective(self._zone_map))
+            if isinstance(docker_runner, DockerTierARunner)
+            else None
+        )
+        self._factsheet, self._primary = _load_primary_profile(factsheet_path)
+        self._clock = clock
+        self._cuts = leakage_cuts
+        self._stage_root = zone_b_paths.root / _STAGE_DIR
+        self._assert_zone_b_private(self._stage_root)
+        self._audit_sink = ZoneBAuditSink(
+            zone_b_paths=zone_b_paths, zone_map=zone_map, relative=("audit", "strategy_runs")
+        )
+
+    # ------------------------------------------------------------------ private paths
+    def _assert_zone_b_private(self, path: Path) -> None:
+        """``path`` must be inside Zone B and unreachable from Zone A or C (05 §5)."""
+        _assert_zone_b_private(path, self._zone_map)
+
+    def _private_dir(self, path: Path) -> Path:
+        """Create (or accept) a real directory at ``path`` after checking where it lands."""
+        self._assert_zone_b_private(path)
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(path)
+        if _is_redirect(st) or not stat.S_ISDIR(st.st_mode):
+            raise ZoneAccessDeniedError("Zone B staging directory is redirected or not a directory")
+        self._assert_zone_b_private(path.resolve(strict=True))
+        return path
+
+    def _new_stage(self, run_id: str) -> Path:
+        self._private_dir(self._stage_root)
+        stage = self._stage_root / run_id
+        self._assert_zone_b_private(stage)
+        stage.mkdir(mode=0o700)  # a fresh, never reused directory per run
+        return self._private_dir(stage)
+
+    # ------------------------------------------------------------------ code hash
+    def verify_frozen_code_hash(self, strategy_file: Path, expected_sha256: str) -> None:
+        self._frozen_source(strategy_file, expected_sha256)
+
+    @staticmethod
+    def _frozen_source(strategy_file: Path, expected_sha256: str) -> bytes:
+        if not isinstance(expected_sha256, str) or _SHA256.fullmatch(expected_sha256) is None:
+            raise PolicyViolationError("expected_sha256 must be a lowercase hex SHA-256 digest")
+        source = _read_regular(Path(strategy_file), "strategy_file")
+        actual = _sha256_hex(source)
+        if actual != expected_sha256:
+            raise CodeHashMismatchError(
+                f"strategy code hash {actual[:12]} differs from the frozen hash "
+                f"{expected_sha256[:12]}; changed code needs a new freeze and cohort"
+            )
+        return source
+
+    # ------------------------------------------------------------------ run
+    def run_isolated_strategy(
+        self,
+        *,
+        strategy_file: Path,
+        expected_sha256: str,
+        cohort_contract: CohortContract,
+        oos_bars_loader: Callable[[], pl.DataFrame],
+        candidate_id: str | None = None,
+    ) -> dict[str, Any]:
+        """4계층 실행:
+        1. Strategy Code는 Docker(--network none --read-only) 안에서 승인된 view 데이터만 받아
+           신호/포지션 의도만 생성.
+        2. Trusted Simulation Runner가 Zone B 호스트에서 시계/체결/비관비용(perp:stress/robust_1)
+           /NAV 회계 직접 계산.
+        3. 전략 코드의 예외/로그/stdout은 Zone B 내부 감사 로그에만 남기고 호출자에게 원문 미반환.
+        """
+        if not isinstance(cohort_contract, CohortContract):
+            raise TypeError("cohort_contract must be a CohortContract")
+        registration = require_registration(self._ledger, cohort_contract)
+        terms = registration.terms
+        candidate = _resolve_candidate(terms.cohort, candidate_id)
+        frozen_sha = registration.code_sha256[candidate]
+        if expected_sha256 != frozen_sha:
+            raise CodeHashMismatchError(
+                "expected_sha256 is not the frozen digest registered for this candidate"
+            )
+        source = self._frozen_source(strategy_file, frozen_sha)
+        now = self._clock()
+        if now < terms.evaluation_at:
+            raise PolicyViolationError(
+                "protected data may not be read before the cohort's evaluation_at"
+            )
+        run_id = f"zbrun_{uuid.uuid4().hex}"
+        _claim_attempt(self._ledger, registration, candidate, run_id, now)
+
+        # The private stage is created and verified before any OOS byte is read; the bars are
+        # read only after the attempt is claimed, so exactly once per candidate.
+        stage = self._new_stage(run_id)
+        replay_details: list[str] = []
+        try:
+            view, ts_ms, close = _approved_view(oos_bars_loader(), terms)
+            main = self._private_dir(stage / "main")
+            sandbox, view_sha = self._sandbox_call(main, view, source)
+            positions, host_detail = self._read_signals(
+                sandbox, main / "out", frozen_sha, view_sha, ts_ms
+            )
+            coverage = _active_cut_coverage(ts_ms, positions, self._cuts)
+            causal: bool | None = None
+            if positions is not None:
+                causal, replay_details = self._causality_replay(
+                    stage, view, positions, source, frozen_sha, coverage
+                )
+        finally:
+            shutil.rmtree(stage)
+
+        post_freeze = terms.window_start >= max(terms.frozen_at, registration.registered_at)
+        result: dict[str, Any] = {
+            "run_id": run_id,
+            "cohort_id": terms.cohort.cohort_id,
+            "candidate_id": candidate,
+            "campaign_id": terms.campaign_id,
+            "silo": terms.silo.value,
+            "cohort_contract_sha256": terms.contract_sha256,
+            "strategy_sha256": frozen_sha,
+            "bars_view_sha256": view_sha,
+            "isolation": self._isolation,
+            "execution_status": "INVALID",
+            "error": REDACTED_STRATEGY_ERROR,
+            "leakage_audit_passed": causal,
+            "leakage_coverage": coverage,
+            "symbol": terms.symbol,
+            "window_covered": True,
+            "post_freeze": post_freeze,
+            "cost_model": PRIMARY_COST_MODEL,
+            "period_start": None,
+            "period_end": None,
+            "metrics": {},
+            "short_sample_warning": None,
+            "account_ruined": None,
+            "audit_ref": None,
+        }
+        if positions is not None and coverage["covered"] is not True:
+            result["error"] = LOOKAHEAD_COVERAGE_INSUFFICIENT
+        elif positions is not None and causal is True:
+            result.update(self._simulate(ts_ms, close, positions, terms.tick_bp))
+            result["execution_status"] = "VALID"
+            result["error"] = None
+        elif positions is not None:
+            result["error"] = LOOKAHEAD_REPLAY_ERROR  # quarantined: never advances
+        audit_sha = None
+        try:
+            audit_sha = self._write_audit(result, sandbox, host_detail, replay_details)
+            result["audit_ref"] = audit_sha  # the sink assigns the filename independently
+        except (ZoneAccessDeniedError, TypeError, ValueError):
+            result.update(
+                execution_status="INVALID",
+                error=AUDIT_WRITE_FAILED,
+                metrics={},
+                period_start=None,
+                period_end=None,
+                short_sample_warning=None,
+                account_ruined=None,
+            )
+        self._ledger.append_event(_simulation_event(result, audit_sha256=audit_sha))
+        return result
+
+    def _sandbox_call(
+        self, call_dir: Path, bars: pl.DataFrame, source: bytes
+    ) -> tuple[SandboxExecutionResult, str]:
+        """Stage one sandbox run inside ``call_dir`` (Zone B private) and execute it."""
+        data_dir = self._private_dir(call_dir / "data")
+        output = self._private_dir(call_dir / "out")
+        scratch = self._private_dir(call_dir / "proc")
+        bars_file = data_dir / "bars.parquet"
+        bars.write_parquet(bars_file)
+        view_sha = _sha256_hex(bars_file.read_bytes())
+        strategy = call_dir / "strategy.py"
+        strategy.write_bytes(source)
+        spec = call_dir / "spec.json"
+        spec.write_text(json.dumps({"entry_fn": ENTRY_FUNCTION}), encoding="utf-8")
+        if self._tier_a is not None:
+            # Mount the Zone B stage directly: Tier A's own staging would copy the bars into
+            # the ambient temp directory, which may be readable from Zone A.
+            cmd = self._tier_a.build_docker_cmd(
+                data_dir=data_dir, strategy_file=strategy, spec_file=spec, output_dir=output
+            )
+            sandbox = self._tier_a._execute(cmd, output, time.monotonic())
+        else:
+            if not isinstance(self._sandbox, RestrictedSubprocessRunner):
+                raise TypeError("offline execution needs a RestrictedSubprocessRunner")
+            sandbox = self._sandbox.run_strategy(
+                data_dir=data_dir,
+                strategy_file=strategy,
+                spec_file=spec,
+                output_dir=output,
+                scratch_dir=scratch,
+            )
+        return sandbox, view_sha
+
+    @staticmethod
+    def _read_signals(
+        sandbox: SandboxExecutionResult,
+        output: Path,
+        expected_sha256: str,
+        view_sha: str,
+        ts_ms: NDArray[np.int64],
+    ) -> tuple[NDArray[np.float64] | None, str]:
+        """Target positions, or ``None`` plus an internal-only reason the output is unusable."""
+        if sandbox.status != "OK" or sandbox.signals_path is None:
+            return None, f"sandbox status {sandbox.status} (exit {sandbox.exit_code})"
+        meta = json.loads((output / _META_FILE).read_text(encoding="utf-8"))
+        if not isinstance(meta, dict) or meta.get("strategy_sha256") != expected_sha256:
+            raise CodeHashMismatchError("the sandbox executed code other than the frozen hash")
+        if meta.get("bars_sha256") != view_sha:
+            raise PolicyViolationError("the sandbox read bars other than the approved view")
+        try:
+            signals = pl.read_parquet(sandbox.signals_path, columns=["ts", SIGNAL_COLUMN])
+            signals = signals.sort("ts")
+            signal_ts = _epoch_ms(signals["ts"], "signals")
+            positions = signals[SIGNAL_COLUMN].cast(pl.Float64, strict=True)
+        except _SIGNAL_ERRORS as exc:
+            return None, f"unusable strategy output: {type(exc).__name__}: {exc}"
+        if signals.height != ts_ms.size or not np.array_equal(signal_ts, ts_ms):
+            return None, "signal timestamps do not match the approved bars one-to-one"
+        values = positions.to_numpy()
+        if positions.null_count() or not np.all(np.isfinite(values)):
+            return None, "target_position contains null or non-finite values"
+        if np.any(np.abs(values) > MAX_ABS_TARGET_POSITION):
+            return None, f"|target_position| exceeds {MAX_ABS_TARGET_POSITION}"
+        return values.astype(np.float64, copy=False), "ok"
+
+    def _causality_replay(
+        self,
+        stage: Path,
+        view: pl.DataFrame,
+        main_positions: NDArray[np.float64],
+        source: bytes,
+        frozen_sha: str,
+        coverage: dict[str, Any],
+    ) -> tuple[bool, list[str]]:
+        """Re-run the strategy on prefixes and future-perturbed views in fresh sandboxes.
+
+        A position at ``t`` must not change when bars after ``t`` are removed or perturbed
+        (05 §5 dynamic prefix-truncation / future-perturbation checks).
+        """
+        counter = itertools.count(1)
+        failures: list[str] = []
+        main_signals = pl.DataFrame({"ts": view["ts"], SIGNAL_COLUMN: main_positions})
+        full_calls = itertools.count(1)
+
+        def signal_fn(bars: pl.DataFrame) -> pl.DataFrame:
+            # The audit asks for the full view four times. The first answer is the main run
+            # and the second is a fresh run (the determinism check compares the two); later
+            # full-view answers are the main run again.
+            if bars.equals(view) and next(full_calls) != 2:
+                return main_signals.clone()
+            call_dir = self._private_dir(stage / f"replay_{next(counter)}")
+            try:
+                ts = _epoch_ms(bars["ts"], "replay bars")
+                sandbox, sha = self._sandbox_call(call_dir, bars, source)
+                positions, detail = self._read_signals(
+                    sandbox, call_dir / "out", frozen_sha, sha, ts
+                )
+            finally:
+                shutil.rmtree(call_dir)
+            if positions is None:
+                failures.append(f"{detail}\n{sandbox.stderr_snippet}")
+                raise _ReplayFailedError(detail)
+            return pl.DataFrame({"ts": bars["ts"], SIGNAL_COLUMN: positions})
+
+        try:
+            audit = audit_strategy_leakage(signal_fn, view, n_cuts=self._cuts)
+            prefix_ok, prefix_detail = run_prefix_truncation_test(
+                signal_fn, view, coverage["cuts_ms"]
+            )
+            future_ok, future_detail = run_future_perturbation_test(
+                signal_fn, view, coverage["cuts_ms"], seed=42
+            )
+        except (
+            _ReplayFailedError,
+            LookaheadViolationError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+            pl.exceptions.PolarsError,
+        ) as exc:
+            return False, [f"replay aborted: {type(exc).__name__}: {exc}", *failures]
+        coverage["covered"] = bool(coverage["active_cuts_ms"]) and not any(
+            "INCOMPLETE" in detail for detail in (prefix_detail, future_detail)
+        )
+        return audit.passed and prefix_ok and future_ok, [
+            *audit.details,
+            prefix_detail,
+            future_detail,
+            *failures,
+        ]
+
+    def _simulate(
+        self,
+        ts_ms: NDArray[np.int64],
+        close: NDArray[np.float64],
+        positions: NDArray[np.float64],
+        tick_bp: float,
+    ) -> dict[str, Any]:
+        """Host-side clock, fills, robust_1 cost and NAV (decide at t, execute at t+1 close)."""
+        rate_bp = float(self._primary["one_way_fee_bp"]) + tick_bp * float(
+            self._primary["one_way_slippage_ticks"]
+        )
+        executed = np.concatenate([[0.0], positions[:-1]])
+        returns = close[1:] / close[:-1] - 1.0
+        gross = executed[:-1] * returns
+        traded = np.abs(np.diff(executed))
+        net = gross - traded * (rate_bp / 10_000.0)
+        nav = np.concatenate([[1.0], np.cumprod(1.0 + net)])
+        ruined = np.flatnonzero(nav <= 0.0)
+        last = int(ruined[0]) if ruined.size else nav.size - 1  # a wiped-out account stops
+        nav = nav[: last + 1]
+        gross, traded = gross[:last], traded[:last]
+
+        period_start = _utc_date(int(ts_ms[0]))
+        period_end = _utc_date(int(ts_ms[last]))
+        bar_ms = float(np.median(np.diff(ts_ms)))
+        nav_metrics = compute_nav_metrics(
+            nav,
+            np.zeros_like(nav),
+            periods_per_year=_YEAR_MS / bar_ms,
+            period_start=period_start,
+            period_end=period_end,
+        )
+        cost = compute_pessimistic_cost_and_c_star(
+            gross, traded, order_type="TAKER", factsheet=self._factsheet, tick_bp=tick_bp
+        )
+        if cost.method != PRIMARY_COST_MODEL or cost.blocked_reason is not None:
+            raise PolicyViolationError(f"primary cost model unavailable ({cost.method!r})")
+        metrics = {
+            "net_calmar": _finite_or_none(nav_metrics.calmar),
+            "net_sharpe": _finite_or_none(nav_metrics.sharpe_annualized),
+            "max_drawdown": _finite_or_none(nav_metrics.max_drawdown),
+            "trade_count": float(np.count_nonzero(traded)),
+            "net_cagr": _finite_or_none(nav_metrics.cagr),
+            "total_return": _finite_or_none(nav_metrics.total_return),
+            "pessimistic_cost_ratio": _finite_or_none(cost.pessimistic_cost_ratio),
+            "zero_fee_info_ratio": _finite_or_none(cost.zero_fee_info_ratio),
+            "c_star_one_way_bp": _finite_or_none(cost.c_star_one_way_bp),
+        }
+        return {
+            "period_start": (
+                period_start
+                if int(ts_ms[0]) % 86_400_000 == 0
+                else stamp(datetime.fromtimestamp(int(ts_ms[0]) / 1000, UTC))
+            ),
+            "period_end": period_end,
+            "metrics": metrics,
+            "short_sample_warning": bool(nav_metrics.short_sample_warning),
+            "account_ruined": bool(ruined.size),
+        }
+
+    def _write_audit(
+        self,
+        result: Mapping[str, Any],
+        sandbox: SandboxExecutionResult,
+        host_detail: str,
+        replay_details: list[str],
+    ) -> str:
+        """Full diagnostics (including strategy stderr) stay in a Zone B internal file."""
+        record = {
+            "run_id": result["run_id"],
+            "cohort_id": result["cohort_id"],
+            "candidate_id": result["candidate_id"],
+            "isolation": result["isolation"],
+            "sandbox_status": sandbox.status,
+            "exit_code": sandbox.exit_code,
+            "wall_time_sec": sandbox.wall_time_sec,
+            "stderr_snippet": sandbox.stderr_snippet,
+            "host_detail": host_detail,
+            "causality_replay": replay_details,
+            "leakage_coverage": result["leakage_coverage"],
+            "recorded_at_utc": utc_now(),
+        }
+        return self._audit_sink.write_json(record)
