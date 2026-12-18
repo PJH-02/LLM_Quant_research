@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import sqlite3
 from pathlib import Path
@@ -375,14 +376,48 @@ def _discover_python_roots() -> set[str]:
     return roots
 
 
-def _is_gate_detector_constant(finding: str) -> bool:
-    """Tolerate only ``tools/dev_gate.py``'s own detector constant naming the blocked method."""
+_GATE_DETECTOR_LINE = 58
+_GATE_DETECTOR_MESSAGE = "string names the submission method"
+
+
+def _is_gate_detector_constant(finding: str, root: Path) -> bool:
+    """Match only ``tools/dev_gate.py``'s top-level detector assignment at its pinned line."""
     location, _, message = finding.partition(": ")
     path, _, line = location.rpartition(":")
-    if path != "dev_gate.py" or message != "string names the submission method":
+    if path != "dev_gate.py" or message != _GATE_DETECTOR_MESSAGE or not line.isdigit():
         return False
-    source = (ROOT / "tools" / path).read_text(encoding="utf-8").splitlines()
-    return source[int(line) - 1].strip() == f'SUBMIT_METHOD = "{_SUBMIT_METHOD}"'
+    if int(line) != _GATE_DETECTOR_LINE:
+        return False
+    text = (root / "tools" / path).read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if len(lines) < _GATE_DETECTOR_LINE:
+        return False
+    if lines[_GATE_DETECTOR_LINE - 1] != f'SUBMIT_METHOD = "{_SUBMIT_METHOD}"':
+        return False
+    return any(
+        isinstance(node, ast.Assign) and node.lineno == _GATE_DETECTOR_LINE
+        for node in ast.parse(text).body
+    )
+
+
+def _filter_gate_detector(findings: list[str], root: Path) -> list[str]:
+    """Exempt at most one finding; every other finding must survive."""
+    matches = [f for f in findings if _is_gate_detector_constant(f, root)]
+    if len(matches) != 1:
+        return findings
+    remaining = list(findings)
+    remaining.remove(matches[0])
+    return remaining
+
+
+def _audit_roots(root: Path, directories: list[str]) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    for directory in directories:
+        findings = audit_wqb_no_submit_static(root / directory)
+        if directory == "tools":
+            findings = _filter_gate_detector(findings, root)
+        result[directory] = findings
+    return result
 
 
 def _probe_method_level_block(tmp_path: Path) -> None:
@@ -428,13 +463,45 @@ def test_w0_static_and_runtime_nosubmit_gate(tmp_path: Path) -> None:
     assert _REQUIRED_PY_ROOTS <= discovered, sorted(_REQUIRED_PY_ROOTS - discovered)
     assert discovered <= set(_SCOPE_ROOTS), sorted(discovered - set(_SCOPE_ROOTS))
     assert not list(ROOT.glob("*.py")), "top-level python files escape the no-submit audit"
-    for directory in sorted(discovered):
-        findings = audit_wqb_no_submit_static(ROOT / directory)
-        if directory == "tools":
-            findings = [f for f in findings if not _is_gate_detector_constant(f)]
+    for directory, findings in _audit_roots(ROOT, sorted(discovered)).items():
         assert findings == [], directory
     _probe_method_level_block(tmp_path)
     _probe_http_level_block(tmp_path)
+
+
+def _synthetic_gate_tree(tmp_path: Path, tail: str) -> Path:
+    tree = tmp_path / "synthetic_tree"
+    pad = "\n".join(f"# pad {i}" for i in range(_GATE_DETECTOR_LINE - 1))
+    _write(
+        tree / "tools" / "dev_gate.py",
+        pad + f'\nSUBMIT_METHOD = "{_SUBMIT_METHOD}"\n' + tail,
+    )
+    return tree
+
+
+def test_gate_detector_exemption_is_pinned_to_single_top_level_line(tmp_path: Path) -> None:
+    detector = f'SUBMIT_METHOD = "{_SUBMIT_METHOD}"'
+    only = _synthetic_gate_tree(tmp_path / "only", "")
+    assert _audit_roots(only, ["tools"])["tools"] == []
+    tail = f'def probe(client):\n    {detector}\n    getattr(client, SUBMIT_METHOD)("t")\n'
+    dup = _synthetic_gate_tree(tmp_path / "dup", tail)
+    raw = audit_wqb_no_submit_static(dup / "tools")
+    assert [f.split(": ")[0] for f in raw] == ["dev_gate.py:58", "dev_gate.py:60"]
+    survivors = _audit_roots(dup, ["tools"])["tools"]
+    assert [f.split(": ")[0] for f in survivors] == ["dev_gate.py:60"]
+    moved = tmp_path / "moved"
+    _write(moved / "tools" / "dev_gate.py", f"\n{detector}\n")
+    assert _audit_roots(moved, ["tools"])["tools"] != []
+    nested = tmp_path / "nested"
+    _write(nested / "tools" / "sub" / "dev_gate.py", "\n" * 57 + detector + "\n")
+    assert _audit_roots(nested, ["tools"])["tools"] != []
+    indented = _synthetic_gate_tree(tmp_path / "ind", "")
+    gate = indented / "tools" / "dev_gate.py"
+    lines = gate.read_text(encoding="utf-8").splitlines()
+    lines[57] = " " + lines[57]
+    lines[0] = "if True:"
+    gate.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert _audit_roots(indented, ["tools"])["tools"] != []
 
 
 _ZONE_FILES = ("zone_a", "zone_b", "zone_c")
