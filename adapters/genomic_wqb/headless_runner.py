@@ -102,6 +102,56 @@ def _normalize_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
     return {k: (_parse_numeric_string(v) if k in _METRIC_KEYS else v) for k, v in metrics.items()}
 
 
+_FALLBACK_FLAG_KEYS = frozenset({"is_summary_fallback", "summary_fallback", "fallback"})
+_FALLBACK_FALSE_LITERALS = frozenset({"false", "0", "no", "off", "none", "null", ""})
+
+
+def _flag_is_explicitly_false(value: object) -> bool:
+    if value is None or value is False:
+        return True
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return value == 0
+    return isinstance(value, str) and value.strip().lower() in _FALLBACK_FALSE_LITERALS
+
+
+def _has_fallback_marker(node: object) -> bool:
+    """Fail-closed UD-04 scan: any embedded summary-fallback marker, at any depth, wins.
+
+    Only an explicit false-like literal clears a flag; truthy or ambiguous encodings
+    (``"true"``, ``1``, objects, lists) count as fallback. The walk is iterative with a
+    visited-container set, so cyclic payloads and arbitrarily deep nesting terminate
+    without growing the Python call stack.
+    """
+    stack: list[object] = [node]
+    visited: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            if id(current) in visited:
+                continue
+            visited.add(id(current))
+            for key, value in current.items():
+                name = str(key).strip().lower()
+                if name in _FALLBACK_FLAG_KEYS and not _flag_is_explicitly_false(value):
+                    return True
+                if name == "fallback_reason" and not _flag_is_explicitly_false(value):
+                    return True
+                if (
+                    name == "source"
+                    and isinstance(value, str)
+                    and value.strip().upper() == "FALLBACK"
+                ):
+                    return True
+                if isinstance(value, dict | list | tuple):
+                    stack.append(value)
+        elif isinstance(current, list | tuple):
+            if id(current) in visited:
+                continue
+            visited.add(id(current))
+            stack.extend(item for item in current if isinstance(item, dict | list | tuple))
+    return False
+
+
 def _bucket(harvest: dict[str, Any], name: str) -> list[Any]:
     status = harvest.get("is_status")
     items = status.get(name) if isinstance(status, dict) else None
@@ -259,6 +309,7 @@ class HeadlessGenomicRunner:
             rc_alias,
             "research_consultant",
             check if isinstance(check, dict) else None,
+            is_summary_fallback=_has_fallback_marker(check),
         )
         self._mirror.record_evaluation(result, cost_calls=_TIER2_CALLS, sim_slots_used=1)
         return result, 1

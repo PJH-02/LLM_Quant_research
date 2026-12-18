@@ -15,6 +15,7 @@ from adapters.genomic_wqb.headless_runner import (
     HeadlessGenomicRunner,
     WQCandidateSpec,
     WQSimOutcome,
+    _has_fallback_marker,
 )
 from adapters.genomic_wqb.module_guard import load_pure_module
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
@@ -487,3 +488,187 @@ def test_resumed_mutation_class_can_go_dormant_again(env: Env) -> None:
         env.engine.run_round(campaign_id="c1", round_num=n)
     assert env.engine._is_blocked(spec(20, directive="decay"))
     assert env.engine._is_blocked(spec(21))
+
+
+# ------------------------------------------------------------------ UD-04 fallback markers
+
+_FALLBACK_BASE: dict[str, Any] = {
+    "checks": [{"name": "LOW_SHARPE", "result": "PASS"}],
+    "required_checks": ["LOW_SHARPE"],
+}
+
+FALLBACK_PAYLOADS: list[dict[str, Any]] = [
+    {
+        **_FALLBACK_BASE,
+        "is_summary_fallback": True,
+        "source": "FALLBACK",
+        "fallback_reason": "PASS 6 capping",
+    },
+    {**_FALLBACK_BASE, "is_summary_fallback": True},
+    {**_FALLBACK_BASE, "source": "FALLBACK"},
+    {**_FALLBACK_BASE, "source": "fallback"},
+    {**_FALLBACK_BASE, "summary_fallback": "true"},
+    {**_FALLBACK_BASE, "fallback": 1},
+    {**_FALLBACK_BASE, "fallback_reason": "PASS 6 capping"},
+    {**_FALLBACK_BASE, "meta": {"is_summary_fallback": True}},
+]
+
+
+def _wq_check_rows(env: Env) -> list[dict[str, Any]]:
+    return env.ledger.query_events(table="wq_checks")
+
+
+@pytest.mark.parametrize("payload", FALLBACK_PAYLOADS)
+def test_run_batch_fallback_marker_is_check_unverified(env: Env, payload: dict[str, Any]) -> None:
+    env.brain.check = payload
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier2_result is not None
+    assert out.tier2_result.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+    assert out.tier2_result.check_snapshot.source == "FALLBACK"
+    rows = _wq_check_rows(env)
+    assert [(r["source"], r["status"]) for r in rows] == [
+        ("FALLBACK", WQLifecycleState.CHECK_UNVERIFIED.value)
+    ]
+
+
+@pytest.mark.parametrize("payload", FALLBACK_PAYLOADS)
+def test_run_round_fallback_marker_never_submittable_nor_trains(
+    env: Env, payload: dict[str, Any]
+) -> None:
+    env.brain.tier1_fail[expr(2)] = ["LOW_SHARPE"]
+    env.feed([spec(2)])
+    env.engine.run_round(campaign_id="c1", round_num=1)
+    streak_before = dict(env.engine._streak)
+    env.engine.bandit_means.clear()
+    env.engine.bandit_counts.clear()
+    env.brain.check = payload
+    env.feed([spec(3)])
+    summary = env.engine.run_round(campaign_id="c1", round_num=2)
+    assert summary["state_counts"] == {WQLifecycleState.CHECK_UNVERIFIED.value: 1}
+    assert WQLifecycleState.SUBMITTABLE.value not in summary["state_counts"]
+    assert summary["submittable_reports"] == []
+    assert summary["bandit_updates"] == 0
+    assert env.engine.bandit_means == {} and env.engine.elites == []
+    assert env.engine._streak == streak_before
+    assert not (env.reports / "wq_submittable_c1.md").exists()
+    last = _wq_check_rows(env)[-1]
+    assert last["source"] == "FALLBACK"
+    assert last["status"] == WQLifecycleState.CHECK_UNVERIFIED.value
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"source": "OFFICIAL", "is_summary_fallback": False},
+        {"source": "official", "is_summary_fallback": False, "fallback_reason": None},
+    ],
+)
+def test_clean_official_payload_still_submittable(env: Env, extra: dict[str, Any]) -> None:
+    env.brain.check = {**SUBMITTABLE_CHECK, **extra}
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier2_result is not None
+    assert out.tier2_result.lifecycle_state is WQLifecycleState.SUBMITTABLE
+    assert out.tier2_result.check_snapshot.source == "OFFICIAL"
+    [row] = _wq_check_rows(env)
+    assert row["source"] == "OFFICIAL" and row["status"] == WQLifecycleState.SUBMITTABLE.value
+
+
+# ------------------------------------------------ UD-04 traversal robustness (no RecursionError)
+
+_DEEP = 2000
+
+
+def _deep_dict(leaf: object, depth: int = _DEEP) -> dict[str, Any]:
+    node: dict[str, Any] = {"leaf": leaf}
+    for _ in range(depth):
+        node = {"n": node}
+    return node
+
+
+def _deep_list(leaf: object, depth: int = _DEEP) -> list[Any]:
+    node: list[Any] = [leaf]
+    for _ in range(depth):
+        node = [node]
+    return node
+
+
+def _cyclic_dict(marker: bool) -> dict[str, Any]:
+    d: dict[str, Any] = {}
+    d["self"] = d
+    if marker:
+        d["is_summary_fallback"] = True
+    return d
+
+
+def _cyclic_list(marker: bool) -> list[Any]:
+    lst: list[Any] = []
+    lst.append(lst)
+    if marker:
+        lst.append({"source": "FALLBACK"})
+    return lst
+
+
+def test_marker_scan_cycles_terminate_and_detect() -> None:
+    assert _has_fallback_marker(_cyclic_dict(False)) is False
+    assert _has_fallback_marker(_cyclic_dict(True)) is True
+    assert _has_fallback_marker({"meta": _cyclic_list(False)}) is False
+    assert _has_fallback_marker({"meta": _cyclic_list(True)}) is True
+    a: dict[str, Any] = {}
+    b: dict[str, Any] = {"a": a}
+    a["b"] = b
+    a["z"] = {"fallback": "maybe"}
+    assert _has_fallback_marker(b) is True
+
+
+def test_marker_scan_shared_reference_not_mistaken_for_cycle() -> None:
+    shared = {"fallback": True}
+    assert _has_fallback_marker({"x": [shared, shared], "y": shared}) is True
+    clean = {"fallback": False}
+    assert _has_fallback_marker({"x": [clean, clean], "y": clean}) is False
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (_deep_dict({"is_summary_fallback": True}), True),
+        (_deep_dict({"source": "FALLBACK"}), True),
+        (_deep_dict({"fallback": "maybe"}), True),
+        (_deep_dict({"is_summary_fallback": False}), False),
+        (_deep_list({"source": "FALLBACK"}, 1500), True),
+        (_deep_list({"is_summary_fallback": False}, 1500), False),
+        (_deep_list({"fallback": "maybe"}, 1500), True),
+    ],
+)
+def test_marker_scan_deep_nesting_no_recursion_error(payload: object, expected: bool) -> None:
+    assert _has_fallback_marker(payload) is expected
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {**_FALLBACK_BASE, "fallback": "maybe"},
+        {**_FALLBACK_BASE, "meta": _deep_dict({"is_summary_fallback": True})},
+        {**_FALLBACK_BASE, "meta": _deep_list({"source": "FALLBACK"}, 1500)},
+        {**_FALLBACK_BASE, "meta": _cyclic_dict(True)},
+        {**_FALLBACK_BASE, "meta": _cyclic_list(True)},
+    ],
+)
+def test_run_batch_pathological_fallback_payload_fails_closed(
+    env: Env, payload: dict[str, Any]
+) -> None:
+    env.brain.check = payload
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier2_result is not None
+    assert out.tier2_result.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+    assert out.tier2_result.check_snapshot.source == "FALLBACK"
+    assert [(r["source"], r["status"]) for r in _wq_check_rows(env)] == [
+        ("FALLBACK", WQLifecycleState.CHECK_UNVERIFIED.value)
+    ]
+
+
+def test_run_batch_deep_clean_official_payload_stays_submittable(env: Env) -> None:
+    env.brain.check = {**SUBMITTABLE_CHECK, "meta": _deep_dict({"is_summary_fallback": False})}
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier2_result is not None
+    assert out.tier2_result.lifecycle_state is WQLifecycleState.SUBMITTABLE

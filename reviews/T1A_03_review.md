@@ -1,6 +1,6 @@
 ---
 task_id: T1A_03
-commit_sha: 3da2fd448125309ae6e74e438639cc3454d5d9db
+commit_sha: aff0551824ba235c1decad0992482af3e67c8721
 implementer_family: anthropic
 reviewer_family: google
 reviewer_agent: antigravity
@@ -10,65 +10,57 @@ blocker_count: 0
 major_count: 0
 ---
 
-# T1A_03 Cross-Family Adversarial Re-Review (Attempt 2)
+# Cross-Family Adversarial Re-Review — T1A_03 UD-04 Fallback Forwarding Hotfix (Attempt 2)
 
-- **Task**: `T1A_03` — GenomicWQB W0.5 Headless 0-LLM GA Baseline Runner
-- **Reviewed Commit**: `3da2fd448125309ae6e74e438639cc3454d5d9db` (`PJH/t1a-03-wq-w05-baseline`, prior FAIL review at `1659255fa0c134d3ad1e5f961ff9decc91784474`)
-- **Implementer**: `anthropic` (`claude / claude-sonnet-5-5`)
-- **Reviewer**: `google` (`antigravity / gemini-4-neon`, effort `high`)
-- **Verdict**: **PASS** (`0` Blocker, `0` Major, `0` Minor)
+## Review Summary
+- **Target**: `T1A_03` UD-04 fallback forwarding hotfix (`adapters/genomic_wqb/headless_runner.py`, `tests/unit/test_wq_w05_baseline.py`)
+- **Commit Reviewed**: `aff0551824ba235c1decad0992482af3e67c8721` on branch `PJH/t1a-03-ud04-fallback-fix` (on top of Attempt 1 review commit `85bb3f888408688a1661fae118378c5111cdf048`)
+- **Implementer**: `claude / claude-sonnet-5-5` (`anthropic`)
+- **Reviewer**: `antigravity / gemini-4-neon` (`google`, `effort: high`)
+- **Verdict**: **PASS** (`blocker_count: 0`, `major_count: 0`)
 
----
-
-## 1. Mandatory Verification Commands
-
-All commands ran in PowerShell 5.1 with `$env:PYTHONUTF8 = "1"` and `$env:PYTHONDONTWRITEBYTECODE = "1"`:
-
-| Command | Result |
-|---|---|
-| `uv run pytest tests/unit/test_wq_w05_baseline.py -q` | PASS (`25 passed in 16.32s`) |
-| `uv run mypy --strict adapters/genomic_wqb/headless_runner.py silos/worldquant/w05_baseline.py tests/unit/test_wq_w05_baseline.py` | PASS (`Success: no issues found in 3 source files`) |
-| `uv run python tools/dev_gate.py --task T1A_03` | PASS (`GATE PASSED`, all 7 checks OK) |
+All Attempt 1 findings (`MAJOR-1` and `MINOR-1`) are fully resolved. `_has_fallback_marker` is now completely iterative with an explicit stack and `visited: set[int]` container-id tracking, eliminating `RecursionError` on cyclic dicts/lists and arbitrarily deep nesting while preserving exact graph reachability for shared non-cyclic container references. End-to-end Tier-2 evaluation (`_tier2`, `run_batch`, `run_round`) fails closed on all fallback/ambiguous payloads—recording `("FALLBACK", "CHECK_UNVERIFIED")` in Zone C `wq_checks` with zero `SUBMITTABLE` promotion, zero report emission, and zero bandit/streak updates—while clean official `PASS` payloads continue to reach `SUBMITTABLE` with zero false positives.
 
 ---
 
-## 2. Attempt 1 Finding Resolution Verification
+## Attempt 1 Finding Resolution
 
-All Attempt 1 findings (1 Blocker, 2 Major, 2 actionable Minor items) were verified via source inspection and live Python adversarial probes executed in `$env:TEMP`:
+### [MAJOR-1] Unbounded Recursion & Missing Cycle Detection in `_has_fallback_marker` — **RESOLVED**
+- **Location**: `adapters/genomic_wqb/headless_runner.py:117-152` (`_has_fallback_marker`)
+- **Verification**:
+  - Replaced recursive traversal with an iterative `while stack:` loop using `stack: list[object] = [node]` and `visited: set[int] = set()` guarding `dict`, `list`, and `tuple` containers by `id(current)`.
+  - Static AST inspection of `_has_fallback_marker` confirmed `0` self-calls / zero recursion.
+  - Independent runtime probes (executed in `$env:TEMP`, cleaned up afterwards) verified:
+    - **Cyclic dicts**: clean self-referential dict -> `False`; cyclic dict with fallback marker reachable after the cyclic reference (`d["loop"] = d; d["is_summary_fallback"] = True`) -> `True`; mutual cycle `a <-> b` with marker in `a` -> `True` from both entry points.
+    - **Cyclic lists & tuples**: clean cyclic list -> `False`; cyclic list with `{"fallback_reason": "PASS 6 capping"}` -> `True`; tuple containing cyclic lists -> terminates and detects accurately.
+    - **Deep nesting (zero `RecursionError`)**: 2,500-level nested `dict`, 2,000-level nested `list`, 2,000-level nested `tuple`, and 2,400-level mixed `dict`/`list`/`tuple` payloads return `True` for embedded fallback markers and `False` for explicit-false clean payloads.
+    - **Shared non-cyclic container references (DAG / diamond references)**: repeated references to a clean container in sibling paths (tested in both orderings) never mask or skip sibling branches containing fallback markers; repeated references to a fallback-bearing container return `True`.
+    - **Ambiguous & edge flag encodings**: `"maybe"`, `1`, `-1`, `0.5`, `float("nan")`, `float("inf")`, `"true"`, `"TRUE"`, `"yes"`, `[]`, `{}`, `object()`, `True`, non-empty `fallback_reason`, case/whitespace-variant keys (`"  IS_SUMMARY_FALLBACK "`, `"SOURCE"`), case-insensitive `source="  fallback  "`, and non-dict root `[{"is_summary_fallback": True}]` all return `True`.
+    - **Explicit false encodings**: `None`, `False`, `0`, `0.0`, `"false"`, `"FALSE"`, `"  False  "`, `"0"`, `"no"`, `"off"`, `"none"`, `"null"`, `""`, `"   "` with `source="OFFICIAL"` all return `False` (zero false positives).
+    - **End-to-end `_tier2` / `run_batch` / `run_round`**: pathological payloads (`"maybe"`, `NaN`, 2,500-deep dict, 2,000-deep list, cyclic dict/list with marker, diamond shared-ref with marker, non-dict list with marker) all fail closed to `CHECK_UNVERIFIED` with `source="FALLBACK"`, `wq_checks` row `("FALLBACK", "CHECK_UNVERIFIED")`, `submittable_reports=[]`, `bandit_updates=0`, and failure streak untouched. Realistic clean official `PASS` payloads (including 2,500-deep clean `meta` and clean cyclic `meta`) reach `SUBMITTABLE` with `source="OFFICIAL"`.
 
-### [BLOCKER-1] Real `GenomicWQB` `WqbApiClient.harvest_alpha` Return Contract — **RESOLVED**
-- **Fix Verified**: `adapters/genomic_wqb/headless_runner.py` (`_METRIC_KEYS`, `_parse_numeric_string`, `_normalize_metrics`, `_bucket`, `_check_names`, `_failed_check_names`, `_tier1`) and `tests/unit/test_wq_w05_baseline.py`.
-- **Probe Evidence**:
-  - String-serialized metrics (`"sharpe": "1.95"`, `"fitness": "1.35"`, `"returns": "0.12"`, `"turnover": "0.28"`, `"drawdown": "0.04"`) + clean `is_status` — including an end-to-end probe invoking the real `WqbApiClient.harvest_alpha` parser on a realistic BRAIN `/alphas/{id}` JSON payload — cleanly advance to `METRIC_CHECKED`, route to Tier-2 RC `check_alpha`, and reach `SUBMITTABLE`.
-  - Invalid/non-finite metric values (`"NaN"`, `"nan"`, `"inf"`, `"-inf"`, `""`, `"   "`, `"abc"`, `True`, `False`, `None`) fail closed at Tier-1 (`CHECKS_FAIL`) with `tier2_result is None` and `0` Tier-2 RC slots consumed.
-  - `is_status["fail"]` with dict items, string items, and mixed items across both float and string metrics blocks at Tier-1 (`CHECKS_FAIL`), spends `0` Tier-2 RC calls, and accurately normalizes `failed_checks`.
-  - `is_status["error"]` and `is_status["pending"]` fail closed at Tier-1 (`"error"` marker in `tier1_metrics`, `0` Tier-2 RC calls, not cached), produce `bandit_updates == 0`, leave `bandit_means == {}` and `elites == []`, and preserve an active 4-failure streak intact.
-
-### [MAJOR-1] `CHECKS_PENDING` & `UNVERIFIABLE_WITHOUT_SUBMIT` Excluded From Learning & Streaks — **RESOLVED**
-- **Fix Verified**: `silos/worldquant/w05_baseline.py` (`_UNLEARNABLE`, `run_round`).
-- **Probe Evidence**:
-  - With an active 4-failure streak (`("LOW_SHARPE|random", 4)`), Tier-2 returning `CHECKS_PENDING`, item-level `submit_only=True` (`UNVERIFIABLE_WITHOUT_SUBMIT`), and top-level `requires_submit_only_check=True` (`UNVERIFIABLE_WITHOUT_SUBMIT`) all yield `summary["bandit_updates"] == 0`, `bandit_means == {}`, `elites == []`, and preserve the exact 4-failure streak (subsequent single `LOW_SHARPE` failure ticks to 5 and marks the family dormant).
-
-### [MAJOR-2] `_assert_guarded` Exact-Class Check — **RESOLVED**
-- **Fix Verified**: `adapters/genomic_wqb/headless_runner.py` (`type(client) is not SafeWqbSessionFacade`).
-- **Probe Evidence**:
-  - A `class SubclassFacade(SafeWqbSessionFacade)` overriding `__init__` (skipping `_is_hardened_client`) and adding `submit_alpha` raises `PolicyViolationError` before any `submit_simulation` call and with `0` rows in `reservation_ledger`.
-  - Plain `MagicMock` with spoofed `_nosubmit_guarded = True` is likewise rejected with `PolicyViolationError` and `0` budget reservations.
-
-### [MINOR-1 & MINOR-2] — **RESOLVED**
-- **MINOR-1**: Per-family dormant mutation class tracking (`_dormant_classes` + per-`(check|mutation_class)` streak) confirmed: family dormant under `'random'` resumes under `'decay'`, stays open at 4 failures under `'decay'`, marks `'decay'` dormant on the 5th failure while keeping `'random'` blocked and `'smoothing'` open.
-- **MINOR-2**: Empty/whitespace `progress_url` (`""`, `"   "`, `"\t\n"`, `"RATE_LIMITED"`, `None`) rejected as `_SimFailure` before `client.poll(...)` (`0` poll calls), cancelling the budget reservation cleanly (`[('CANCELLED', 1)]`).
+### [MINOR-1] Test Coverage Gap for Ambiguous Strings and Traversal Edge Cases — **RESOLVED**
+- **Location**: `tests/unit/test_wq_w05_baseline.py:577-674`
+- **Verification**:
+  - Added dedicated regression tests covering cyclic dicts/lists (clean and fallback-bearing, plus mutual cycle `a <-> b` with `"maybe"`), shared non-cyclic references, deep nesting (`_deep_dict` at depth 2,000 and `_deep_list` at depth 1,500 for both fallback and clean payloads), end-to-end `run_batch` pathological fallback fail-closed behavior (`"maybe"`, deep dict/list, cyclic dict/list), and end-to-end `run_batch` deep clean official `SUBMITTABLE` preservation.
 
 ---
 
-## 3. Regression Baseline Summary
+## Focused Attempt 2 Audit Checklist
 
-| Check | Status |
-|---|---|
-| W0 `ForbiddenImportFinder` installed on `sys.meta_path`; `genomic_wqb_ext.server.{app,worker,submit_push,superalpha}` blocked | PASS |
-| Zero occurrences of `"submit_alpha"` or `/alphas/.../submit` in `headless_runner.py` & `w05_baseline.py` | PASS |
-| Mid-simulation exception cancels budget lease (`reservation_ledger` = `[('CANCELLED', 1)]`, `0` leaked `RESERVED`) | PASS |
-| 2-tier routing (`standard` -> `research_consultant`) and Zone C `WQZoneCLedgerMirror` (`wq_checks=5`, `WQ_EVALUATION` events=5) | PASS |
-| Canonical key isolates `region`, `universe`, `delay`, `decay`, `neutralization` (`6/6` unique); cache hit gives `cache_hit=True, sim_slots_consumed=0, tier2_result=None` | PASS |
-| `campaign_id` traversal payloads (`../../evil`, `..\\..\\evil`, `a/b/c`, `..`) remain strictly inside `reports_dir` | PASS |
-| External read-only repos spotless: `GenomicWQB` `git status --porcelain` empty & `0` `.pyc` files; `crypto_research` `git status --porcelain` empty | PASS |
+| # | Check | Result | Evidence |
+|---|-------|--------|----------|
+| 1 | Iterative `_has_fallback_marker` with `visited` cycle guard and zero recursion | **PASS** | Inspected `adapters/genomic_wqb/headless_runner.py:117-152` and verified `0` self-calls via AST probe; cyclic dicts/lists, mutual cycles, 2,000–2,500 deep dict/list/tuple/mixed nesting, and shared DAG references all pass without `RecursionError`. |
+| 2 | Ambiguous flag values & case-insensitive `source="FALLBACK"` fail closed; explicit false values have zero false positives | **PASS** | Verified `"maybe"`, `1`, `NaN`, `Inf`, `"true"`, `[]`, `{}`, `fallback_reason`, case/whitespace-variant keys/values return `True`; explicit false literals with `source="OFFICIAL"` return `False`. |
+| 3 | End-to-end `_tier2` / `run_batch` / `run_round` UD-04 invariants | **PASS** | Confirmed fallback/ambiguous payloads write `("FALLBACK", "CHECK_UNVERIFIED")` in `wq_checks`, emit `0` `submittable_reports`, and record `0` bandit/streak updates; realistic clean official `PASS` payloads reach `SUBMITTABLE` with `("OFFICIAL", "SUBMITTABLE")`. |
+| 4 | Regression tests in `tests/unit/test_wq_w05_baseline.py` | **PASS** | Confirmed unit + end-to-end tests cover cyclic dicts/lists, deep nesting (>=1,500–2,000 levels), `"maybe"`, shared references, and `run_batch`. |
+| 5 | Diff scope hygiene (`main..aff0551824ba235c1decad0992482af3e67c8721`) | **PASS** | `git diff --name-status main..aff0551824ba235c1decad0992482af3e67c8721` touches strictly `M adapters/genomic_wqb/headless_runner.py`, `M tests/unit/test_wq_w05_baseline.py`, `M reviews/T1A_03_review.md`, and `D reviews/T1A_03.attest.json`. |
+| 6 | External pinned repositories clean & zero `.pyc` | **PASS** | `crypto_research` (`59e13d6`) clean; `GenomicWQB` (`2f57dd2`) clean with `0` `.pyc` files. |
+
+---
+
+## Mandatory Verification Command Results
+- `uv run pytest tests/unit/test_wq_w05_baseline.py -q` -> **exit 0** (`59 passed in 9.25s`)
+- `uv run mypy --strict adapters/genomic_wqb/headless_runner.py tests/unit/test_wq_w05_baseline.py` -> **exit 0** (`Success: no issues found in 2 source files`)
+- `uv run python tools/dev_gate.py --task T1A_03` -> **exit 0** (`GATE PASSED` across all 7 checks)
+- Cross-family attestation: generated and verified via `tools/review_attest.py` (`implementer_family=anthropic`, `reviewer_family=google`, `--base-ref main`).
