@@ -388,15 +388,31 @@ def _is_gate_detector_constant(finding: str, root: Path) -> bool:
         return False
     if int(line) != _GATE_DETECTOR_LINE:
         return False
+    # read_text normalizes \r\n and \r to \n, matching ast's physical line numbering.
+    # Split on \n only: splitlines() also breaks on \f, \v, \x85, \u2028 and \u2029.
     text = (root / "tools" / path).read_text(encoding="utf-8")
-    lines = text.splitlines()
+    lines = text.split("\n")
     if len(lines) < _GATE_DETECTOR_LINE:
         return False
     if lines[_GATE_DETECTOR_LINE - 1] != f'SUBMIT_METHOD = "{_SUBMIT_METHOD}"':
         return False
-    return any(
-        isinstance(node, ast.Assign) and node.lineno == _GATE_DETECTOR_LINE
-        for node in ast.parse(text).body
+    intersecting = [
+        stmt
+        for stmt in ast.parse(text).body
+        if stmt.lineno <= _GATE_DETECTOR_LINE <= (stmt.end_lineno or stmt.lineno)
+    ]
+    if len(intersecting) != 1:
+        return False
+    stmt = intersecting[0]
+    return (
+        isinstance(stmt, ast.Assign)
+        and stmt.lineno == _GATE_DETECTOR_LINE
+        and stmt.end_lineno == _GATE_DETECTOR_LINE
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id == "SUBMIT_METHOD"
+        and isinstance(stmt.value, ast.Constant)
+        and stmt.value.value == _SUBMIT_METHOD
     )
 
 
@@ -502,6 +518,83 @@ def test_gate_detector_exemption_is_pinned_to_single_top_level_line(tmp_path: Pa
     lines[0] = "if True:"
     gate.write_text("\n".join(lines) + "\n", encoding="utf-8")
     assert _audit_roots(indented, ["tools"])["tools"] != []
+
+
+_NON_NEWLINE_BREAKS = ("\f", "\u2028", "\v", "\x85", "\u2029")
+
+
+def _gate_tree_from_source(tmp_path: Path, source: str) -> Path:
+    tree = tmp_path / "synthetic_tree"
+    _write(tree / "tools" / "dev_gate.py", source)
+    return tree
+
+
+@pytest.mark.parametrize("sep", _NON_NEWLINE_BREAKS)
+def test_gate_detector_exemption_rejects_comment_line_shift(tmp_path: Path, sep: str) -> None:
+    """A separator inside a comment must not shift the detector text onto physical line 58."""
+    source = (
+        "\n" * 56
+        + f'#{sep}SUBMIT_METHOD = "{_SUBMIT_METHOD}"\n'
+        + f'OTHER = "{_SUBMIT_METHOD}"\n'
+        + "def probe(client):\n"
+        + '    getattr(client, OTHER)("test")\n'
+    )
+    tree = _gate_tree_from_source(tmp_path, source)
+    physical = (tree / "tools" / "dev_gate.py").read_text(encoding="utf-8").split("\n")
+    assert physical[_GATE_DETECTOR_LINE - 1] == f'OTHER = "{_SUBMIT_METHOD}"'
+    raw = audit_wqb_no_submit_static(tree / "tools")
+    assert [f.split(": ")[0] for f in raw] == ["dev_gate.py:58"]
+    assert not _is_gate_detector_constant(raw[0], tree)
+    assert _audit_roots(tree, ["tools"])["tools"] == raw
+
+
+@pytest.mark.parametrize("sep", ("\f", "\u2028"))
+def test_gate_detector_exemption_rejects_same_line_suffix(tmp_path: Path, sep: str) -> None:
+    """Extra code on the detector's physical line must keep the finding alive."""
+    source = (
+        "\n" * 57
+        + f'SUBMIT_METHOD = "{_SUBMIT_METHOD}"{sep}; getattr(client, SUBMIT_METHOD)("test")\n'
+    )
+    tree = _gate_tree_from_source(tmp_path, source)
+    text = (tree / "tools" / "dev_gate.py").read_text(encoding="utf-8")
+    if sep == "\f":  # form feed is legal whitespace: the line holds two top-level statements
+        stmts = [
+            s
+            for s in ast.parse(text).body
+            if s.lineno <= _GATE_DETECTOR_LINE <= (s.end_lineno or s.lineno)
+        ]
+        assert len(stmts) == 2
+    else:  # U+2028 is not legal outside comments and strings: the source cannot parse
+        with pytest.raises(SyntaxError):
+            ast.parse(text)
+    raw = audit_wqb_no_submit_static(tree / "tools")
+    assert raw, "control: the auditor must flag the synthetic line"
+    assert all(not _is_gate_detector_constant(f, tree) for f in raw)
+    assert _audit_roots(tree, ["tools"])["tools"] == raw
+
+
+def test_gate_detector_exemption_rejects_other_ast_on_line_58(tmp_path: Path) -> None:
+    """Exact line text is not enough: the sole top-level statement must be the detector."""
+    detector = f'SUBMIT_METHOD = "{_SUBMIT_METHOD}"'
+    wrapped = _gate_tree_from_source(
+        tmp_path / "wrapped", "\n" * 56 + "OTHER = dict(\n" + detector + "\n)\n"
+    )
+    wrapped_text = (wrapped / "tools" / "dev_gate.py").read_text(encoding="utf-8")
+    assert wrapped_text.split("\n")[_GATE_DETECTOR_LINE - 1] == detector
+    raw = audit_wqb_no_submit_static(wrapped / "tools")
+    assert raw, "control: the auditor must flag the wrapped string"
+    assert all(not _is_gate_detector_constant(f, wrapped) for f in raw)
+    assert _audit_roots(wrapped, ["tools"])["tools"] == raw
+    annotated = _gate_tree_from_source(
+        tmp_path / "annotated", "\n" * 57 + f'SUBMIT_METHOD: str = "{_SUBMIT_METHOD}"\n'
+    )
+    raw = audit_wqb_no_submit_static(annotated / "tools")
+    assert raw, "control: the auditor must flag the annotated assignment"
+    assert _audit_roots(annotated, ["tools"])["tools"] == raw
+    crlf = tmp_path / "crlf" / "tools" / "dev_gate.py"
+    crlf.parent.mkdir(parents=True)
+    crlf.write_bytes(("\r\n" * 57 + detector + "\r\n").encode("utf-8"))
+    assert _audit_roots(tmp_path / "crlf", ["tools"])["tools"] == []
 
 
 _ZONE_FILES = ("zone_a", "zone_b", "zone_c")
