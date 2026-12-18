@@ -1,142 +1,147 @@
-FAIL
-blocker_count: 5
-major_count: 6
-minor_count: 1
+---
+task_id: T2_03
+implementer_family: openai
+reviewer_family: anthropic
+reviewer_agent: claude
+reviewer_model: claude-opus-5-5
+verdict: FAIL
+blocker_count: 0
+major_count: 2
+minor_count: 3
+---
+# T2_03 Attempt 3 · Cross-family review
 
-# T2_03 Attempt 2 · Cross-family review
+FAIL · blocker_count 0 · major_count 2 · minor_count 3
 
-Reviewed `9970e05734a229abc99dc584a85f9fc5ce68b591` against `main` at `a736faab7da0cd5afd454fffd9f28980d77cbd08`. Implementer family anthropic, reviewer family openai. Attestation withheld.
+I reviewed `fe8914a` on `PJH-02/t2-03-freeze-report` against `main`. The implementer is openai (codex / gpt-6.2-sol) and the reviewer is anthropic (claude / claude-opus-5-5). The spec is `plans/tasks/T2_03_freeze_workflow_and_candidate_report.md` with §10 as binding. No attestation was issued because major_count is not 0.
 
-The tests and gate passed. All four leads reproduced. The ID check is reached, but removing it leaves all six substitution tests green. Reproductions used scratch copies outside the worktree, temporary SQLite ledgers, the test module's synthetic simulation records and the real judge and release filter. No market data was used.
+**Summary.** The Attempt 3 design closes every Attempt 2 BLOCKER. I re-ran each Attempt 2 reproduction and 25 B2–B5 variants of them against the unmodified code. Every variant was refused with the specified code before any write, and the controls that should succeed did succeed. The new trust chain is sound: Ed25519 human authorization, a signed Zone B handoff, a recomputed disposition, and the report-side recheck. The Zone A modules never opened a Zone B path during a full approve, finalize and report run. The release-time checks are UD-01/UD-03/UD-04-clean, the cost rule holds, the repository trust anchors fail closed, and the Docker end-to-end path works. dev_gate, mypy --strict and all 123 tests pass.
 
-## Attempt 1 disposition
+The task still fails the §10.10 test-strength contract. 13 guards can be disabled one at a time with every test that asserts their code staying green. For 10 of them I also ran the full non-Docker suite, and it stayed green. Separately, the named B4 regression test does not reproduce B4. With the decisive IS-identity comparison removed, the exact Attempt 2 B4 attack produces a Candidate Report showing Sharpe 777 while all 122 non-Docker tests pass. The production code behaves correctly on every input I tried. The defects are in what the tests pin down, which is the exact failure mode §10.10 was written to stop (A2 M6).
 
-| Item | Attempt 2 result |
-|---|---|
-| B1 | Partial. Unicode and registration matching work. The first snapshot can still be substituted. See B4. |
-| B2 | Partial. An invented release alone fails. A genuine rejection can still produce a report. See B2, B3 and M2. |
-| B3 | Partial. Explicit class conflicts fail. The classification can predate the bundle. See B3 and M2. |
-| B4 | Partial. Substituting the OOS dictionary fails. The workflow reads private records and accepts arbitrary nested report data. See B1 and M3. |
-| M1 | Partial. The pending version and evaluation deadline are checked. Stage, chronology and report identity remain incomplete. See B3, B5 and M1. |
-| M2 | Closed for competing finalizations. A local lock and a verdict-independent key protect one outcome. Publication has a separate race. See M5. |
-| M3 | Primary policy and reference flags fixed. Execution and fill strings still have limited validation. See cost observations below. |
-| M4 | Partial. Three IS metrics are compared and headings alone fail. See M3 and M4. |
-| M5 | Closed for available inputs. The fixture preserves IS seed 473 and run ID. No OOS seed is exposed by the approved projection. |
-| M6 | Partial. The earlier field substitutions now have assertions. Guard mutations still survive. See M6. |
-| m1 | Partial. Ordinary nested mutators raise, but base container methods still mutate the snapshot. See m1. |
-| m2 | Partial. Distinct paths and no-clobber checks work. Concurrent publication and second-write recovery fail. See M5. |
+## Attempt 2 findings: how each was closed
 
-## BLOCKER B1 · Zone A requires direct access to the private Zone B ledger
-
-`evaluation/freeze.py:315-325,337-344,417-459,494-516,706-707`, `evaluation/candidate_report.py:213-219`, `core/zones.py:306-329`, `evaluation/zone_b/release_filter.py:325-357`
-
-**Reproduction.** With the fixture zone map, `assert_zone_boundary(ZoneId.ZONE_A, env.ledger_b.db_path, env.zone_map)` raised `ZoneAccessDeniedError`. The same workflow read registration, release events, completion and verdicts there. With `release_fields=["decision"]`, the filter returned only `{"decision":"ADVANCE"}`. Zone A also stored the private release event and verdict IDs. The lookup never checks intended recipient or purpose. The specified call forms without a B handle fail closed, so ordinary Zone A callers cannot complete the task under the P2 §3 boundary.
-
-**Required fix.** Keep private verification inside Zone B. Supply an authenticated, policy-approved handoff binding the intended recipient, purpose, freeze, candidate, cohort, outcome and exact projection. Verify it from Zone A without database access or copying private identifiers. Preserve fail-closed behavior and test with Zone A denied access to the B path.
-
-## BLOCKER B2 · A rejected verdict can become a Candidate Report
-
-`evaluation/freeze.py:461-487`, `evaluation/candidate_report.py:219-240`, `tests/unit/test_freeze_and_report.py:684-708`
-
-**Reproduction.** Freeze the normal card and evaluate with `net_calmar=0.1, net_sharpe=0.1`. The actual release said `REJECT`. Instead of finalizing, append one worker-authored `LIVE_PILOT_READY` event with that release, its digest, genuine release and verdict IDs, card/cohort IDs, bundle hash, class, `decision="REJECT"` and `to_state="LIVE_PILOT_READY"`. Both report files were created and one NEXT_RESEARCH was recorded. Verification discards the event envelope and trusts the payload's destination. The existing forged-event test omits the release entirely.
-
-**Required fix.** Derive eligibility from the authenticated Stage 4 pass and usable class on both paths. Require an authorized finalized transition with matching event type, actor provenance, identity, state, decision and reason. Reject contradictory, withheld or failed outcomes before writing anything. Test a complete contradictory event with an authentic release.
-
-## BLOCKER B3 · The approved bundle can postdate its evidence or even its evaluation
-
-`evaluation/freeze.py:394-414,435-459,561-567,659-681,805-808`, `evaluation/cohort.py:191-235`, `tests/unit/test_freeze_and_report.py:56,302-326,902-921`
-
-**Reproduction.** The classification recorded a Dec 31, 2024 freeze and Jan 1, 2025 minimum event. Set the workflow clock to Feb 1, inside the Jan 1–Feb 14 window and before the Feb 15 evaluation deadline. Finalization and reporting accepted INDEPENDENT_OOS. The default fixture already freezes exactly at the minimum, while T2_02 requires a strictly earlier freeze. In a separate case, calling `evaluate()` before `freeze()` still allowed readiness and reporting. The ordinary fixture timestamped readiness Jan 1 for a Feb 16 release. The class lookup checks only policy hash and label.
-
-**Required fix.** Bind the actual approved snapshot and freeze time to the locked scope, classification inputs, evaluation and release. Require a verified pre-evaluation freeze and prospective chronology for independent evidence. Where historical evaluation is permitted, require a consistent historical classification and warning. Reject stale or impossible sequences. Use a progressing clock and cover equality, mid-window freeze and evaluation before approval.
-
-## BLOCKER B4 · A matching registration does not authenticate the approved snapshot
-
-`evaluation/freeze.py:346-391,549-557,623-643`, `tests/unit/test_freeze_and_report.py:558-565,614-644`
-
-**Reproduction.** In two fresh fixtures with the same registered contract and code, copy the first fixture's FROZEN payload into the second as its only freeze. Set thresholds to `{"fake":0}`, recompute the bundle digest, set sibling `is_evidence.metrics.net_sharpe=777` and use the public actor string `own.freeze_workflow`. The second ledger's verdict still said 1.3. With report Sharpe 777, finalization returned LIVE_PILOT_READY and reporting succeeded. The existing test adds a duplicate, so uniqueness masks this case. Separately, registering and supplying the same name `worker` succeeded. This latter result requires registration access and shows the dependency on the registration writer.
-
-**Required fix.** Require trusted human authorization bound to the exact snapshot, card version, policy and IS evidence identity. Verify the stored fields against the approved digest and re-read the authoritative IS records. A matching actor string and self-computed hash cannot establish provenance. Test replacement as the sole record.
-
-## BLOCKER B5 · Missing trial accounting and a non-Stage-3 run pass the IS gate
-
-`evaluation/freeze.py:741-790`, `tests/unit/test_freeze_and_report.py:330-390,925-957`, `03_defense_engine_v4_3_1.md:132-133`
-
-**Reproduction.** In separate fixtures, change only the referenced run's stage to 2 while leaving the verdict at 3, or omit the trials row from an otherwise valid Stage 3 run. Both cases froze, reached LIVE_PILOT_READY and wrote reports. The latter reported `trials="UNKNOWN"`. Section 6.3 treats missing trial records as a hard defect.
-
-**Required fix.** Check run stage and identity against the verdict and pending candidate. Require complete, attributable trial accounting before approval and verify it on consumption. Add independent negative tests for both inputs.
-
-## MAJOR M1 · Report identity can change after freeze
-
-`evaluation/candidate_report.py:220-226,271-280`, `evaluation/freeze.py:632-642`
-
-**Reproduction.** Finalize version 1, then report with `case.card.model_copy(update={"version":2})`. The report succeeded for version 2. Changing version, root, parents, cycle, campaign or context snapshot individually left `compute_spec_hash` unchanged. The report draws lineage from the caller.
-
-**Required fix.** Bind the complete versioned card identity and lineage to the approval and use the recorded values for output. Check each caller field independently, including fields outside the spec hash.
-
-## MAJOR M2 · Narrow releases let caller input change the recorded evidence
-
-`evaluation/freeze.py:270-275,450-459,664-681`, `evaluation/zone_b/release_filter.py:325-357`
-
-**Reproduction.** With only `decision` released, a valid ADVANCE plus caller class NOT_EVALUATED recorded REJECTED with EVIDENCE_NOT_EVALUATED. An INVALID simulation released `{"decision":null}` and caller class INDEPENDENT_OOS was recorded on the rejection. With `approved_fields=[]` the real filter returned `{}`. Finalization raised FreezeApprovalError and wrote no rejection, unlike the other withheld-decision case.
-
-**Required fix.** Resolve usability and effective disposition in the trusted handoff, including when class or decision is withheld. Refuse caller contradictions and distinguish a verified empty projection from an invented one. Preserve separate UD-01 evidence statuses in the authorized record without disclosing withheld details. Test each projection and conflicting class.
-
-## MAJOR M3 · Required report evidence is missing or unverifiable
-
-`evaluation/candidate_report.py:57-63,87-145,160-190,270-312`, `tests/unit/test_freeze_and_report.py:201-218,1006-1033`, `03_defense_engine_v4_3_1.md:133`
-
-**Reproduction.** On the normal passing fixture with parity absent, supply numeric ES 777, yearly returns `{"2022":111.0}` and sizing overlay `{"name":"x","raw_bars":["UNRELEASED_MARKER"]}`. All three values appeared in Markdown. The report contained no manifest or reproduction method. The overlay is caller data, so this demonstrates unvalidated content, not evidence of an actual private data transfer. Only drawdown, Calmar and Sharpe are compared to IS records.
-
-**Required fix.** Validate nested schemas and bind figures to recorded evidence or approved aggregates. Include manifest, reproduction instructions, trial and exposure context, uncertainty and correction limits, with explicit unavailable values where permitted. Reject extra payload fields. Test numeric substitutions, nested omissions and both output formats.
-
-## MAJOR M4 · A historical warning can be invisible to the reader
-
-`evaluation/candidate_report.py:314-328,401-419`, `tests/unit/test_freeze_and_report.py:1163-1189`
-
-**Reproduction.** Render a historical report whose template begins with a visible “Independent OOS pass” and puts `{{ historical_pass_banner }}` in an HTML comment before the normal section loop. The report was accepted. An independent report with a HISTORICAL_PASS header and a duplicate performance heading also passed. Substring positions cannot establish visible, unique content.
-
-**Required fix.** Generate the authoritative class and warning in a fixed visible header and constrain the body template. Verify exactly one section per required field and reject contradictory labels. Test hidden warnings and duplicate headings.
-
-## MAJOR M5 · Publication can leave an extra pair or a permanently incomplete lifecycle
-
-`evaluation/candidate_report.py:241-242,343-398`, `tests/unit/test_freeze_and_report.py:1225-1233,1290-1310`
-
-**Reproduction.** Start two reports for the same ready card at `a.md` and `b.md`, synchronizing both immediately before appending REPORTED. One returned `b.md`, the other raised PolicyViolationError. Both Markdown and JSON pairs remained with one REPORTED and one NEXT_RESEARCH. Separately, raise OSError only on NEXT_RESEARCH. The ledger retained one REPORTED and zero NEXT_RESEARCH. Retrying at a new path failed as already recorded.
-
-**Required fix.** Serialize the check and publication per local card. Associate cleanup with the actual winning path and digest. Commit both transitions atomically or allow an idempotent retry to verify and finish an incomplete publication. Test both schedules and all remaining files.
-
-## MAJOR M6 · The tests accept disabled validation checks
-
-`tests/unit/test_freeze_and_report.py:428-435,484-526,614-644,684-708,791-848,886-922,961-985,1106-1137,1192-1222`
-
-**Reproduction.** Remove only `or value != expected` at `evaluation/freeze.py:280`. The six substitution tests exited 0 with 6 passed and 63 deselected. Both wrong-ID tests normally reach the check. The digest lookup still rejects their input. The opposing classes in the concurrency test also encounter the class disagreement check before competing for the lock.
-
-For a broader check, I instrumented every Python `if` whose first body statement is `raise` in the two modules. The scratch baseline passed all 69 tests. Of 92 such guards, 57 triggered. For each triggered guard I disabled only that guard and reran the tests that had triggered it, stopping at the first failure. **41 mutations caused a test failure and 16 survived**. This measures whole guards, not every term of a compound expression or every exception handler.
-
-| Result | `evaluation/freeze.py` lines | `evaluation/candidate_report.py` lines |
+| A2 item | Attempt 3 status | Evidence (all run against `fe8914a`, scratch ledgers only) |
 |---|---|---|
-| Disabled individually, affected tests exited 0 | 195, 213, 274, 280, 283, 286, 293, 410, 514, 531, 669, 730, 741 | 94, 138, 216 |
-| Never raised in the baseline | 156, 172, 178, 185, 192, 234, 239, 243, 291, 316, 342, 356, 360, 373, 382, 404, 442, 450, 454, 474, 479, 484, 502, 537, 539, 559, 660, 733, 738, 754, 788 | 174, 227, 408, 418 |
+| B1 Zone A reads the Zone B ledger | **Closed** | `freeze.py`, `candidate_report.py` and `freeze_trust.py` import nothing from `evaluation.zone_b` and take no Zone B handle. A `sys.addaudithook` probe over approve → finalize → report recorded **0** `open`/`sqlite3.connect`/listdir events under the Zone B root. `assert_zone_boundary(ZONE_A, b.db_path)` raises. Zone B inputs or outputs passed to Zone A fail with `F_ZONE`. The producer uses only T2_01 public names (no `_reader`), and neither test file imports `test_zone_b_runner`. The handoff carries no `zbverdict_`/`zbrun_`/release or claim IDs, only an HMAC commitment. |
+| B2 rejected verdict becomes a report | **Closed** | Refused with `R_OUTCOME` before any write: (a) a forged `OWN_OOS_OUTCOME` with correct key and actor, `to_state=LIVE_PILOT_READY`, `decision=ADVANCE` and an authentic REJECT handoff; (b) a forged row that embeds *another* freeze's authentic READY handoff. A handoff re-signed with an unpinned key fails with `A_HANDOFF_SIGNATURE`. An INVALID handoff finalizes as `INVALID`, after which reporting fails with `R_OUTCOME`. |
+| B3 bundle can postdate evidence or evaluation | **Closed** | Prospective cohort with F==W0 → `F_CHRONO`, A==W0 → `F_CHRONO_PROSPECTIVE`, mid-window → `F_CHRONO_PROSPECTIVE`. Each of these → `F_CHRONO_OUTCOME`: E<EA, a handoff issued after the finalize clock, R<F, and a window that differs from the cohort. UNKNOWN-exposure cohort with INDEPENDENT → `F_CLASS_CONTRADICTION`. A<pending → `F_CHRONO`. Report clock earlier than the outcome → `R_OUTCOME`. Controls succeed: S==F; historical cohort after the window with the banner; prospective INDEPENDENT. |
+| B4 snapshot or approver not authenticated | **Closed in code, not pinned by tests (see MAJOR 2)** | Copying the sole FROZEN record to a ledger whose only difference is metrics (Sharpe 777), run seed, or trial N_raw → `F_IS_DRIFT` each time. Thresholds faked with a recomputed digest → `F_AUTH_BINDING`. Registered approver id with a foreign key → `F_AUTH_SIGNATURE`. Reserved names are rejected: `human:worker`, `own.freeze_workflow`, `zone_b.x`, `GPT-6`, `Opus` and a full-width `Ｃｌａｕｄｅ`. Residual trust-root issue: MINOR 3. |
+| B5 trial accounting and stage | **Closed** | Each case fails alone with its own code: run stage 2 → `F_IS_STAGE`; run and verdict both stage 2 → `F_IS_VERDICT`; INVALID run → `F_IS_RUN`; `N_hypothesis=0` → `F_TRIALS_UNATTRIBUTABLE`; foreign `card_id` → `F_TRIALS_UNATTRIBUTABLE`; trial for another run → `F_TRIALS_MISSING`; orphan family trial → `F_TRIALS_UNATTRIBUTABLE`; INCONCLUSIVE IS verdict → `F_IS_VERDICT`; calmar `"UNKNOWN"` → `F_IS_METRICS`; foreign `root_id` → `F_IS_VERDICT`. |
+| M1 report identity can change | **Closed** | All nine identity fields (version, root, parents, cycle, campaign, context snapshot, model manifest, sample, slot) each fail with `R_CARD_IDENTITY` and the field attribute, and the full card digest is also compared. Lineage output comes from the FROZEN card JSON. |
+| M2 narrow releases | **Closed** | Real producer, filter and runner with `release_fields` = `[]`, `["decision"]`, `["evidence_class"]` and `[cohort_id, candidate_id, released_at_utc, metrics_summary]`: the disposition always comes from the signed governance fields. A signed `{}` is accepted; an unsigned `{}` is refused. |
+| M3 report evidence | **Closed in behavior, guards unpinned (see MAJOR 1)** | Caller numbers and extra fields fail with `R_SCHEMA`. Metrics, uncertainty, trials, manifest, seed, data manifest and the reproduction command all come from the records. `oos_seed` is `UNKNOWN`. |
+| M4 invisible warning | **Closed** | Python writes the fixed header. The template is pinned by `TEMPLATE_SHA256`. Rendering rejects comments, `<details>`/`<div>`/`<span>`/`<style>`, duplicate or extra `#`/`##` headings, a second banner, and stray `INDEPENDENT_OOS`. Coordinator decision 4 holds: in a historical report `INDEPENDENT_OOS` may appear exactly once, inside the single pinned banner line. Case variants: NIT 1. |
+| M5 publication race and resume | **Closed for the specified schedules** | Barrier race → one pair of files, one REPORTED, one NEXT_RESEARCH. OSError on NEXT_RESEARCH, then a retry at another path → no new file and NEXT_RESEARCH 1. My extra probe: OSError on REPORTED → no files left behind, and the retry publishes. A forged REPORTED row is trusted on resume: MINOR 1. |
+| M6 tests accept disabled checks | **Not closed** | MAJOR 1 and MAJOR 2. |
+| m1 base-class mutation | **Closed** | `MappingProxyType` and tuple, deep frozen. `dict.clear`, `dict.__setitem__` and `list.append` all raise `TypeError`, and the digest is unchanged. |
+| Cost observation (A1 M3 / A2) | **Closed** | `"0% fee"` as order type or fill policy → `F_COST_TERM_UNRECOGNIZED`. Zero fee as primary → `F_COST_ZERO_PRIMARY`. Fee 11 or ticks 3 → `F_COST_PRIMARY`. A missing required item → `F_COST_MISSING`. Optional metadata is recorded as `UNAVAILABLE`. |
 
-**Required fix.** Isolate each reachable rejection from downstream checks and assert the specific refusal and absence of side effects. Examples include an otherwise matching prohibited approver, a valid cost object with just the model changed, wrong IDs tested at the validator, a missing classification with its specific error, an otherwise valid failing IS verdict, gross below zero with net zero, and an actual rejected outcome passed to reporting. Exercise complete conflicting records, malformed inputs, both ledger roles and release commitments. Remove or justify unreachable guards. Rerun individual mutations.
+### Coordinator decisions (audited fail-closed)
 
-## MINOR m1 · The snapshot's nested containers still accept base-class writes
+1. **H_VERDICT card_version.** The producer requires an integer `card_version` in the recorded verdict scope that equals both the signed card version and the cohort `evidence_scope.card_version`. The real judge copies the cohort scope into the verdict scope (`trusted_judge.py:677-686`). Missing, `None` or `2` → `H_VERDICT`, with no change to Zone A, Zone B or files (`test_producer_rejects_unbound_stage4_card_version`). The cohort-versus-verdict comparison is redundant with that copy, so removing it is an equivalent mutant (H10).
+2. **Release refusal and recovery.** H_AUTH, H_REG, H_CHRONO and H_VERDICT all refuse before the filter is called. On refusal the only Zone B write is the filter's own `ZONE_B_RELEASE_BLOCKED` audit. The recovery path re-derives the projection, compares it byte for byte with the recorded `released` and `released_sha256`, then appends the handoff once. A second issue returns the same stored envelope without a new release (`test_release_commit_recovers_after_handoff_append_failure`). The recovery-mismatch guards themselves are untested: see MAJOR 1.
+3. **Signed fixture plus real integration.** The historical-ready unit tests use test-signed handoffs. The real restricted runner, judge, filter and producer chain yields `INVALID`/`NOT_EVALUATED` with `NON_ISOLATED_EXECUTION` and can never report. `test_docker_runner_to_candidate_report` covers the ready path end to end.
+4. **Banner.** Verified as described in the M4 row above.
 
-`evaluation/freeze.py:90-123,146-150`, `tests/unit/test_freeze_and_report.py:1237-1258`
+## MAJOR 1 · 13 guard mutants survive the §10.10 contract
 
-**Reproduction.** On a returned bundle, `dict.clear(bundle.thresholds)` and `list.append(bundle.universe,"BAD")` succeeded and changed its digest. This affects the in-memory object. The stored ledger copy remains separate.
+`evaluation/freeze_trust.py:280,297` · `evaluation/candidate_report.py:326,339,342,347,513` · `evaluation/zone_b/freeze_handoff.py:230,246,249,302,375,398`
 
-**Required fix.** Use immutable internal containers or defensive copies with explicit canonical serialization. Test mutation through base methods as well as normal instance methods.
+**Method.** I worked in scratch copies of `fe8914a` (`git archive`). I enumerated every `if …: raise` in the four modules with `ast`, 82 sites in all. 13 are defensive `TypeError`/`ValueError` raises with no guard code. For each of the other 69, I replaced only that `If.test` with `False` and ran the named §10.10/`GUARD_TESTS` test(s) for its code. If a mutant survived, I ran every test function whose source asserts that code.
 
-## Scope and verification
+- 47 were killed by their named test.
+- 9 survived their named test but were killed by another test that asserts the same code (MINOR 2).
+- **13 survived every test that asserts their code.** For 10 of them I also ran the full non-Docker suite, and each run passed (`122 passed, 1 deselected`). The 10 are `freeze_trust.py:280` and `:297`, `candidate_report.py:326`, `:339`, `:342`, `:347` and `:513`, and `freeze_handoff.py:230`, `:246` and `:249`. I did not finish full-suite runs for `freeze_handoff.py:302`, `:375` and `:398`.
 
-- The keyword-only clock supports deterministic tests. The extra B handle is operationally mandatory and addressed in B1. The tests import private helpers from `tests/unit/test_zone_b_runner.py` via `tests/unit/test_freeze_and_report.py:52,143-155,221-275`. Collection worked. They construct simulation records directly, so the tests exercise the judge and filter without proving a full runner execution. Prefer shared test fixtures. Keep OOS seed UNKNOWN unless authorized evidence supplies it.
-- The fixture froze `perp:stress/robust_1` at 10 bp round trip and two ticks with zero fees informational only and decision-ineligible. `evaluation/freeze.py:230-235,258-266` also accepted `"0% fee"` as an order type and fill string. Missing keys became UNKNOWN and reporting succeeded. Validate recognized execution terms and distinguish unavailable metadata from a missing mandatory cost. No zero-only primary was observed.
-- No reactivation queue, live deployment, pilot tracking, external ACK or BRAIN submission was found in the change. The effective rejection reason is generic for non-ADVANCE. It does not by itself establish whether the private verdict was inconclusive or refuted. The evidence and reporting defects above prevent UD-01/UD-03 acceptance.
-- `uv run pytest tests/unit/test_freeze_and_report.py -q` exited 0 with `69 passed in 57.19s`.
-- `uv run mypy --strict evaluation/freeze.py evaluation/candidate_report.py tests/unit/test_freeze_and_report.py` exited 0 with `Success: no issues found in 3 source files`.
-- `uv run python tools/dev_gate.py --task T2_03` exited 0 with `GATE PASSED`. All displayed checks were OK.
-- The scratch pytest runs outside project configuration emitted five unknown Docker mark warnings. An exploratory combined mutation had 2 failures and 67 passes. The table uses separate single-guard reruns.
-- Before review edits, `git status --porcelain` was empty and `git diff --check main...HEAD` exited 0 without diagnostics. `git diff --name-only main...HEAD` listed the four owned paths and the prior review. Read-only Git checks showed clean external working trees at `59e13d6` (one commit ahead of origin/main) and `2f57dd2`.
-- FAIL. No attestation generated or verified.
+The implementer's "64 killed" counts the 64 `raise …(code=…)` statements. It does not cover the `if …: raise ValueError` guards inside `try` blocks that map to a code, and those are guards under §10.10 ("각 `if ...: raise`").
+
+| Site | Guard (code) | Input that only this guard catches (unmodified code refuses it correctly) |
+|---|---|---|
+| `freeze_trust.py:280` | 64 KiB anchor limit (`T_ANCHOR_SCHEMA`) | 70 KB anchors file with a valid YAML prefix. Disabling the guard truncates the read and the file is accepted. |
+| `freeze_trust.py:297` | anchor row keys and value types (`T_ANCHOR_SCHEMA`) | a `human_approvers` row with an extra `role` key |
+| `candidate_report.py:326` | `factor_betas` keys limited to declared factors (`R_SCHEMA`), required by §10.7 | `factor_betas={"ETH": 0.5}` on a card that declares only `BTC` |
+| `candidate_report.py:339` | recorded `stress_episodes` must be an object (`R_SCHEMA`) | verdict metrics `stress_episodes: []`. Disabled, this raises an uncaught `AttributeError`. |
+| `candidate_report.py:342` | yearly keys must be `YYYY` (`R_SCHEMA`) | `yearly_returns: {"FY24": 0.1}` |
+| `candidate_report.py:347` | \|net exposure\| ≤ gross (`R_SCHEMA`) | `net_exposure: 0.9`, `gross_exposure: 0.5` |
+| `candidate_report.py:513` | exactly one `OWN_OOS_OUTCOME` (`R_OUTCOME`), required by §10.3 | two outcome rows (disabled: the first is taken), or none (disabled: uncaught `IndexError`) |
+| `freeze_handoff.py:230` | release policy unchanged on recovery (`H_RELEASE`) | release policy file edited between the release commit and recovery |
+| `freeze_handoff.py:246` | exactly one matching release (`H_RELEASE`) | a second release recorded for the same recipient, purpose and verdict |
+| `freeze_handoff.py:249` | re-derived projection matches the recorded release byte for byte (`H_RELEASE`), coordinator decision 2 | a recorded release whose `released` or `released_sha256` differs from the replay |
+| `freeze_handoff.py:302` | the lock must exist before issuing (`H_KEY`) | a key provisioned without its lock file |
+| `freeze_handoff.py:375` | claim present and bound to the registered contract (`H_CHRONO`) | a claim whose `cohort_contract_sha256` differs. A missing claim is also caught by the `TypeError` handler, so that case alone is equivalent. |
+| `freeze_handoff.py:398` | completion present, matching claim and contract (`H_VERDICT`) | a completion whose `claim_id` or contract differs. A missing completion is equivalent for the same reason. |
+
+I ran the unmodified code on the first eight inputs: every one was refused with the listed code. The guards work; nothing pins them.
+
+**Reproduction.** In a scratch copy, set the `If.test` at any listed line to `False`, then run `pytest -m "not docker"` on the tests that assert that code, for example `tests/unit/test_freeze_handoff.py::test_anchor_unknown_key_rejected`, `::test_anchor_bad_public_key_length_rejected` and `::test_anchor_bad_approver_id_rejected` for `freeze_trust.py:280`. They exit 0.
+
+**Required fix.** For each listed guard, add a test that violates only that condition from a valid fixture and asserts the exact `code` plus unchanged Zone A/Zone B rows and files (§10.10 (a)–(c)). For the producer-recovery guards, build the prior release with the public `ReleaseFilter` (`approved_fields` narrowed, or called twice) or edit the policy file between calls. Where a guard is truly unreachable or equivalent (the `None` branches at `:375` and `:398`), remove it or note why, as §10.10 requires. Then rerun single-guard mutations.
+
+## MAJOR 2 · The named B4 test does not reproduce B4; other decisive checks are unpinned
+
+`tests/unit/test_freeze_and_report.py:540-559`, `evaluation/freeze.py:730-735`; also `evaluation/zone_b/freeze_handoff.py:154-163`, `evaluation/freeze_trust.py:447-476`, `evaluation/freeze.py:769`
+
+The §10.10 table names `test_sole_frozen_record_copied_from_other_ledger_rejected` as the **B4 reproduction** for `F_IS_DRIFT`. The A2 B4 attack copied the sole FROZEN record into a ledger whose IS evidence differs (Sharpe 777). This test instead builds the second ledger with `pending_id="different-pending"`. That makes it caught by the secondary `pending_event_id` comparison, and the `is_evidence` identity comparison that actually stops B4 is never tested.
+
+**Reproduction.** In a scratch copy, delete only `or evidence.identity != plain(approved["is_evidence"])` (`freeze.py:732`). The full non-Docker suite still passes (`122 passed, 1 deselected`). With that mutant, the A2 attack succeeds: case A approves; case B is identical except metrics Sharpe 777; A's FROZEN payload is appended to B as `own_freeze:card-own:1`; `B.finalize(bundle, A.handoff())` returns `LIVE_PILOT_READY`; B's report has `performance_index_metrics.sharpe == 777.0`. Unmodified, the same script raises `F_IS_DRIFT`.
+
+Helper-level mutations of other decisive checks also left the full suite green (`122 passed`). None of these is exploitable on its own, because a later layer still holds, but each fix rests on an unpinned condition:
+- Removing the producer's human-signature check (`freeze_handoff.py:156`). The only H_AUTH test changes the bundle digest. Zone A's `read_frozen` still verifies the signature.
+- Making `_valid_projection` always true (`freeze_trust.py:447`). No test signs a projection that contradicts the governance fields or carries out-of-domain `metrics_summary`.
+- Removing the projection ⊆ `cohort.release_fields` check at finalize (`freeze.py:769`).
+- Removing the `authorization_digest` binding at finalize (`freeze.py:761`).
+
+Equivalent mutants, not findings: H10 (the cohort-scope `card_version` comparison, redundant because the judge copies the scope); H16 and H17 (at finalize, the INDEPENDENT pre-window check and `A < E`, which are implied by the approval and consumption chronology `A < EA ≤ E` and `max(A, F) < W0`); H14 (the full card digest at report, harmless because output comes from the recorded card).
+
+**Required fix.** Make the named B4 test the A2 reproduction: same pending id, run, verdict and trial IDs, and only the IS metrics changed. Keep the pending-id variant as a separate test. Add single-condition tests for: a producer authorization with a valid shape but a forged signature (`H_AUTH`); a signed handoff whose projection contradicts `decision`/`evidence_class` or carries out-of-domain metrics (`A_HANDOFF_DOMAIN`); and a signed projection with a field outside `release_fields` (`F_AUTH_BINDING`).
+
+## MINOR 1 · Resuming publication trusts any REPORTED row with the report actor
+
+`evaluation/candidate_report.py:543-559`
+
+**Reproduction.** On a ready card, append a `REPORTED` event with `actor=own.candidate_report`, an arbitrary idempotency key (`forged-reported`), and paths and digests of attacker files whose content claims `Evidence class: INDEPENDENT_OOS` on a HISTORICAL card. Calling `build_candidate_report` returns `attacker.md` and appends NEXT_RESEARCH. This requires Zone A ledger write access and a card that is already validly ready, so no rejected or unready candidate is affected. It is the same envelope-trust pattern that §10.3 closed for `OWN_OOS_OUTCOME`.
+
+**Required fix.** On resume, require `idempotency_key == own_reported:{card_id}:{version}`, `policy_version`, `node_id`, campaign and silo. Run `check_rendering` on the recorded Markdown with the outcome's class, then return it.
+
+## MINOR 2 · One code spans several guard bundles; GUARD_TESTS covers one site
+
+`evaluation/freeze.py:571-582,685,693-725,757-770,860,955` · `evaluation/freeze_trust.py:256,332` · `evaluation/zone_b/freeze_handoff.py:407`
+
+§10.10 says "하나의 code는 하나의 guard 조건 묶음에만 쓴다", and `GUARD_TESTS` maps each code to one test. `F_AUTH_BINDING` is raised for six different conditions: request cohort binding, FROZEN record binding, handoff-to-freeze binding, payload shape, expected-payload equality, and CLI shape. Other examples are `F_FROZEN_NOT_UNIQUE` (absent vs. duplicate), `T_ANCHOR_DUPLICATE` (YAML key vs. identifier/key), `T_ANCHOR_SCHEMA` and `H_VERDICT`. Nine of these guard mutants survive their `GUARD_TESTS` test and are killed only by other tests that assert the same code. `F_COST_ZERO_PRIMARY` also fires when the reference column is missing or mislabelled (`freeze.py:191-199`), which is not a zero-fee-primary condition.
+
+**Required fix.** Split these into distinct codes, or let `GUARD_TESTS` map a code to every isolating test and extend the meta-test so that each raise site has one.
+
+## MINOR 3 · The trust root is chosen by the caller and is not recorded (spec-level)
+
+`evaluation/freeze.py:839`, `evaluation/candidate_report.py:632`, `evaluation/zone_b/freeze_handoff.py:287`
+
+§10.1.1 requires every API to accept `trust_anchors_path`, and the implementation follows that. Any Zone A caller can therefore pass its own anchors file. My probe did that with self-generated "human" and "Zone B" keys, and the full FROZEN → LIVE_PILOT_READY → REPORTED → NEXT_RESEARCH chain completed with no pinned key involved. The repository file is empty and fails closed: `F_AUTH_APPROVER` and `A_HANDOFF_SIGNATURE` were both confirmed. No ledger row records which anchors file or digest was used, so the substitution is visible only by re-verifying the stored signatures against the pinned file.
+
+**Required fix (design follow-up, for Opus 5.5 medium / T2_04).** Record `trust_anchors_sha256` in FROZEN, OWN_OOS_OUTCOME and REPORTED, and have the report path require it to match the pinned `policies/trust_anchors.yaml` outside tests. Alternatively, restrict non-default paths to an explicit test-only seam. I did not count this against the implementer: it follows the spec as written.
+
+## NIT 1 · The class-label check is case-sensitive
+
+`evaluation/candidate_report.py:475-477`. Caller free text such as `known_limitations` or `exposure_notes` can contain "Independent OOS confirmed" in a HISTORICAL report. It renders inside a JSON code block, after the fixed banner. A case- and separator-insensitive check would close this.
+
+## Checks without findings
+
+- **Crypto.** The checks use Ed25519 from `cryptography`. Signatures cover the full canonical payload: `canonical_bytes` uses the same JSON rules as `canonical_json_hash` (sorted keys, compact, `ensure_ascii=False`, `allow_nan=False`). Every §10.2 field is signed, and `authorization_is_bound` enforces exactly `AUTH_FIELDS`. Every handoff payload field is signed, and an exact key set is required. Base64 must be canonical. Human and handoff keys cannot overlap: reuse fails with `T_ANCHOR_DUPLICATE`. A human-signed handoff fails with `A_HANDOFF_SIGNATURE`. An authorization cannot be used as a handoff (different schema and key set), and a handoff cannot move to another card, version, cohort or freeze, because it carries `authorization_digest`, `bundle_digest` and card identity. FROZEN is one per card version, and OWN_OOS_OUTCOME is one per card version with a verdict-independent key.
+- **Keys.** No private key, PEM or passphrase is committed. `git ls-files` shows no `.pem`/`.key`/secret files, and the diff contains only the test literal `test-only`. The CLI refuses non-TTY input (`F_CLI_TTY`), keys inside the repository or a zone (`F_CLI_KEY_PATH`), and unencrypted PEM (`F_CLI_KEY_ENCRYPTION`). It reads the password only through `getpass`. The handoff key is created inside `zone_b.secrets_dir` and never overwritten (`H_KEY`). The producer loads only a key that is pinned in the anchors.
+- **Worker or LLM approval.** `RESERVED_ACTOR_TOKENS` rejects the listed tokens in the slug or the NFKC-casefolded display name. Probes rejected `human:worker`, `human:own.freeze_workflow`, `human:zone_b.x`, `GPT-6`, `Opus`, `zone_b.freeze_handoff` and `Claude Reviewer`. `"LLM"`, `"AI"` and `""` fail with `F_AUTH_APPROVER`. The `Claudette` token is accepted, as the spec intends. Workers run non-interactively and cannot sign through the CLI. The caller-chosen trust root is the remaining gap (MINOR 3).
+- **UD-01.** A REJECTED outcome keeps `evidence_status` (INCONCLUSIVE vs. REFUTED_IN_SCOPE) and its reason. No queue, pool, dormant or near-miss state exists.
+- **UD-03.** Only `LIVE_PILOT_READY`, `REJECTED`, `INVALID` and `BLOCKED_EXECUTION` are returned. The event sequence ends `REPORTED → NEXT_RESEARCH`. Grepping the diff for SHADOW_ONLY, LIVE_PILOT, LIVE_CANDIDATE, EXPORT_PENDING, kill, netting and submit found nothing.
+- **UD-04.** There is no BRAIN or WQ submission path.
+- **Cost rule.** `perp:stress/robust_1` at 10 bp round trip and 2 ticks is the primary. `perp:stress/base` is the base. The zero fee (`perp:base/base`) appears only as the `reference` column with `decision_eligible: false`, `informational_only: true` and the label `REFERENCE_ONLY_NOT_DECISION_ELIGIBLE`, and it is rejected as primary or base. Maker is blocked by the factsheet capability flag.
+- **Template.** `candidate_report.md.j2` emits each section as a JSON code block. JSON lines always start with whitespace plus a quote, brace, bracket or digit, so caller text cannot close the code fence or add a heading.
+
+## Verification (actual outputs)
+
+- `uv run pytest tests/unit/test_freeze_and_report.py tests/unit/test_freeze_handoff.py -q` → `123 passed in 401.68s (0:06:41)`. This run includes the Docker-marked test.
+- `uv run pytest tests/unit/test_freeze_handoff.py::test_docker_runner_to_candidate_report -m docker -v` → `1 passed in 98.57s`, with a real `DockerTierARunner`, judge, filter, producer and a prospective INDEPENDENT_OOS cohort, through to a report with no `HISTORICAL_PASS`. Afterwards `docker ps -a --filter name=quant-os` printed nothing.
+- `uv run mypy --strict evaluation/freeze.py evaluation/candidate_report.py evaluation/freeze_trust.py evaluation/zone_b/freeze_handoff.py tests/unit/test_freeze_and_report.py tests/unit/test_freeze_handoff.py` → `Success: no issues found in 6 source files`, exit 0.
+- `uv run python tools/dev_gate.py --task T2_03` → all eight checks `[ OK ]`, `GATE PASSED`, exit 0.
+- `git diff --check main...HEAD` → exit 0, no output. `git diff --name-only main...HEAD` → the eight owned paths plus `reviews/T2_03_review.md`.
+- External repositories (read-only `git status`/`rev-parse`): `crypto_research` at `59e13d6`, clean; `GenomicWQB` at `2f57dd2`, clean.
+- Mutation method: I disabled one guard at a time and recorded which tests killed it (82 `if…raise` sites plus 22 helper-level mutations). Helper mutations killed by a test: H1 signature always valid, H2 authorization always bound, H4/H5 outcome match, H8 to_state check, H9 family attribution, H11 approved card version, H12 banner count, H20 expected payload, H21 resume digest, H22 IS stage.
+- All probes and mutations ran on scratch copies or temporary ledgers outside the worktree. The worktree's tracked files were never modified, and `git status --porcelain` was empty before this review was written.
