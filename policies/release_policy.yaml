@@ -1,0 +1,24 @@
+schema_version: "1.0"
+# Zone B -> Zone A release whitelist (04 §4-5, 05 §5 [E1 P0-05]).
+# Only these top-level fields can leave Zone B; everything else is stripped.
+allowed_release_fields:
+  - cohort_id
+  - candidate_id
+  - evidence_class
+  - decision
+  - metrics_summary      # 사전등록 aggregate 지표만 (net_calmar, net_sharpe, max_drawdown, trade_count)
+  - released_at_utc
+# Keys allowed inside metrics_summary; any other key is stripped.
+metrics_summary_keys:
+  - net_calmar
+  - net_sharpe
+  - max_drawdown
+  - trade_count
+# Case-insensitive substrings that block a release when found in any released value.
+forbidden_patterns:
+  - "raw_bars"
+  - "traceback"
+  - "sealed"
+  - "stdout"
+  - "stderr"
+  - "G:/QuantResearch_ZoneB_Vault"
