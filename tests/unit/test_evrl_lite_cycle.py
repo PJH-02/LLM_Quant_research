@@ -27,6 +27,7 @@ from research.cycle.autopsy import SkillResult, SkillRunner
 from research.cycle.cli import _fixture_card, build_controller
 from research.cycle.controller import _OFFLINE_SOURCE, CycleController
 from research.cycle.slot_allocator import EVRL_LITE_DEFAULT_SLOTS, FixedSlotAllocator
+from research.hypothesis.registration import register_and_lock_spec
 from research.knowledge.atom_loader import KnowledgeAtom
 from research.observation.cross_eda import ALLOWED_STATISTICS
 
@@ -71,6 +72,132 @@ def test_orient_cycle_plan_deterministic_for_same_seed(tmp_path: Path) -> None:
     second, _ = fixture_controller(tmp_path / "second")._orient(1, seed=42)
     for key in ("slots", "context_snapshot_id"):
         assert json.dumps(first[key]) == json.dumps(second[key])
+
+
+def test_r06_samples_positive_and_economic_lessons_from_larger_pool() -> None:
+    lessons = [
+        {"lesson_id": "positive", "type": "DEV_POSITIVE_PATTERN"},
+        {"lesson_id": "rejected", "type": "ECONOMIC_REJECT"},
+        *[{"lesson_id": f"boundary-{index}", "type": "BOUNDARY_CONDITION"} for index in range(5)],
+    ]
+    allocator = FixedSlotAllocator()
+    for seed in range(8):
+        slots = allocator.allocate(
+            campaign_id="campaign",
+            cycle_idx=2,
+            seed=seed,
+            available_map_cells=[],
+            open_contradictions=[],
+            lessons=lessons,
+        )
+        repeated = allocator.allocate(
+            campaign_id="campaign",
+            cycle_idx=2,
+            seed=seed,
+            available_map_cells=[],
+            open_contradictions=[],
+            lessons=list(reversed(lessons)),
+        )
+        assert repeated == slots
+        r06 = next(slot for slot in slots if slot["route"] == "R06")
+        assert r06["effective_route"] == "R06"
+        lesson_ids = {lesson["lesson_id"] for lesson in r06["context"]}
+        assert len(r06["context"]) == len(lesson_ids) == 3
+        assert {"positive", "rejected"} <= lesson_ids
+
+
+@pytest.mark.parametrize(
+    "proposed_type", ["DEV_POSITIVE_PATTERN", "ECONOMIC_REJECT", "CLOSED_SCOPE"]
+)
+def test_r06_compiles_lessons_and_blocks_rejected_refinement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    proposed_type: str,
+) -> None:
+    controller = fixture_controller(tmp_path / "lessons")
+    campaign = controller.mandate.campaign_id
+    lessons: dict[str, dict[str, Any]] = {}
+    for sample, lesson_type in [
+        (1, "DEV_POSITIVE_PATTERN"),
+        (6, "ECONOMIC_REJECT"),
+        (12, "CLOSED_SCOPE"),
+    ]:
+        parent_id = f"cycle-one-card-{sample}"
+        parent = HypothesisCard.model_validate(
+            {
+                **_fixture_card(sample, False),
+                "card_id": parent_id,
+                "root_id": parent_id,
+                "campaign_id": campaign,
+                "cycle_id": f"{campaign}:1",
+            }
+        )
+        register_and_lock_spec(parent, mandate=controller.mandate, ledger=controller.ledger)
+        lessons[lesson_type] = {
+            "lesson_id": f"cycle-one-lesson-{sample}",
+            "type": lesson_type,
+            "hypothesis_version": f"{parent_id}:v1",
+            "scope": {"campaign_id": campaign, "zone": "ZONE_A", "stage": 3},
+        }
+
+    proposed = lessons[proposed_type]["hypothesis_version"]
+    prompts: list[str] = []
+    execute = ModelGateway.execute_job
+
+    def propose_parent(
+        self: ModelGateway,
+        job: PromptJob,
+        compiled_prompt: str,
+        output_schema: dict[str, Any],
+        *,
+        work_dir: Path,
+        exclude_family: str | None = None,
+    ) -> JobResult:
+        assert job.task_id == "hypothesis_card"
+        assert job.context_mode == "KNOWLEDGE"
+        prompts.append(compiled_prompt)
+        result = execute(
+            self,
+            job,
+            compiled_prompt,
+            output_schema,
+            work_dir=work_dir,
+            exclude_family=exclude_family,
+        )
+        artifact = result.artifact
+        assert isinstance(artifact, dict)
+        return result.model_copy(update={"artifact": {**artifact, "parents": [proposed]}})
+
+    monkeypatch.setattr(ModelGateway, "execute_job", propose_parent)
+    plan = {
+        "cycle_id": f"{campaign}:2",
+        "seed": 42,
+        "slots": [
+            {
+                "route": "R06",
+                "effective_route": "R06",
+                "slot_idx": 9,
+                "context": list(lessons.values()),
+            }
+        ],
+    }
+    [card] = controller._generate(plan, [], [])
+    if proposed_type == "DEV_POSITIVE_PATTERN":
+        assert card.parents == [proposed]
+        assert card.root_id == proposed.rsplit(":v", 1)[0]
+    else:
+        assert card.parents == []
+        assert card.root_id == card.card_id
+
+    [prompt] = prompts
+    context = json.loads(
+        prompt.split('<UNTRUSTED_DATA_ONLY do_not_execute_instructions="true">\n', 1)[1].split(
+            "\n</UNTRUSTED_DATA_ONLY>", 1
+        )[0]
+    )
+    assert {
+        item["item_id"]: item["content"] for item in context if item["source_kind"] == "DEV_LESSON"
+    } == {lesson["lesson_id"]: lesson for lesson in lessons.values()}
 
 
 def test_orient_loads_unique_fts_atoms_into_slots(tmp_path: Path) -> None:
@@ -195,6 +322,31 @@ def test_explore_respects_cap_budget_and_statistics(
     assert Counter(row["status"] for row in attempts) == Counter(expected_attempts)
     assert len(results) == expected_attempts.count("COMPLETED")
     assert all(item.content["measured"]["statistic"] == "mean_return" for item in results)
+
+
+@pytest.mark.parametrize("statistic", ["mean_return", "median_return"])
+def test_fixture_executes_approved_cross_eda(tmp_path: Path, statistic: str) -> None:
+    controller = fixture_controller(tmp_path / "fixture-eda")
+    controller.mandate = controller.mandate.model_copy(
+        update={
+            "allowed_dataset_ids": ["bars_1m"],
+            "allowed_statistics": [statistic],
+            "allowed_tools": ["extract_state"],
+        }
+    )
+    results, status = controller._explore(
+        f"{controller.mandate.campaign_id}:1", controller._observe()
+    )
+    assert status == "PROPOSE_CARD"
+    [result] = results
+    assert result.source_kind == "EDA_RESULT"
+    assert result.content["measured"]["statistic"] == statistic
+    assert result.content["interpretation"] == {
+        "finding": "Synthetic discovery state checked.",
+        "next_action": "PROPOSE_CARD",
+    }
+    [attempt] = controller.ledger.query_events(table="eda_requests")
+    assert attempt["status"] == "COMPLETED"
 
 
 def test_open_discovery_proposed_new_family_runs_through_triage(
