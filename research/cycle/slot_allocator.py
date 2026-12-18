@@ -86,7 +86,7 @@ class FixedSlotAllocator:
             pool = pools[route]
             effective = route if pool else _FALLBACK.get(route, route)
             if not pool:
-                pool = pools.get(effective, [])
+                pool = pools["R02_R03" if effective == "R03" else effective]
             for _ in range(count):
                 slots.append(
                     {

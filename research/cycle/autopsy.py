@@ -306,7 +306,13 @@ class AutopsyAndLessonExtractor:
                 LessonType.CONTRADICTION,
             }
             proposed = LessonType(learned.get("type", category.value))
-            if category is LessonType.DEV_POSITIVE_PATTERN and proposed in additional_categories:
+            if verdict.execution_status is ExecutionStatus.VALID and (
+                (
+                    category in {LessonType.DEV_POSITIVE_PATTERN, LessonType.ECONOMIC_REJECT}
+                    and proposed in additional_categories
+                )
+                or (category is LessonType.CLOSED_SCOPE and proposed is LessonType.CONTRADICTION)
+            ):
                 category = proposed
         explanation = learned.get("supported_competing_explanation")
         if explanation not in {item.id for item in card.competing_explanations}:

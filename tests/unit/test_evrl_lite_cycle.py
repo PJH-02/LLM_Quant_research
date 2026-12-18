@@ -10,8 +10,9 @@ import subprocess
 import sys
 from collections import Counter
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import polars as pl
 import pytest
@@ -22,9 +23,12 @@ from core.model_gateway import ModelGateway
 from core.schemas import HypothesisCard, JobResult, PromptJob, VerdictRecord
 from evaluation.own_judge import OwnStage0To3Judge
 from evaluation.sandbox.docker_runner import DockerTierARunner, SandboxExecutionResult
+from research.cycle.autopsy import SkillResult, SkillRunner
 from research.cycle.cli import _fixture_card, build_controller
 from research.cycle.controller import _OFFLINE_SOURCE, CycleController
 from research.cycle.slot_allocator import EVRL_LITE_DEFAULT_SLOTS, FixedSlotAllocator
+from research.knowledge.atom_loader import KnowledgeAtom
+from research.observation.cross_eda import ALLOWED_STATISTICS
 
 ROOT = Path(__file__).resolve().parents[2]
 MANDATE = ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
@@ -67,6 +71,130 @@ def test_orient_cycle_plan_deterministic_for_same_seed(tmp_path: Path) -> None:
     second, _ = fixture_controller(tmp_path / "second")._orient(1, seed=42)
     for key in ("slots", "context_snapshot_id"):
         assert json.dumps(first[key]) == json.dumps(second[key])
+
+
+def test_orient_loads_unique_fts_atoms_into_slots(tmp_path: Path) -> None:
+    controller = fixture_controller(tmp_path / "knowledge")
+    before, _ = controller._orient(1, seed=42)
+    entries: list[tuple[str, Literal["A", "C"], str]] = [
+        ("liquidity", "A", "Crypto funding liquidity"),
+        ("carry", "C", "Perpetual funding carry"),
+        ("trend", "A", "Price momentum"),
+    ]
+    atoms = [
+        KnowledgeAtom(
+            atom_id=atom_id,
+            pool=pool,
+            name=name,
+            claim_type="theoretical",
+            source_locator="fixture",
+            source_family="fixture",
+            evidence_scope={},
+            transfer_status="untested",
+            contradictory_evidence=[],
+            is_public_literature=False,
+            body_text=name,
+            raw_payload={},
+        )
+        for atom_id, pool, name in entries
+    ]
+    assert controller._knowledge.index_atoms(
+        atoms, source_path=Path("knowledge/atoms/evrl_orient_fixture.yaml")
+    ) == len(atoms)
+    plan, _ = controller._orient(1, seed=42)
+    assert plan["context_snapshot_id"] != before["context_snapshot_id"]
+    for slot in plan["slots"]:
+        if slot["route"] == "R02_R03":
+            assert Counter(item["atom_id"] for item in slot["context"]) == Counter(
+                atom.atom_id for atom in atoms
+            )
+    repeated, _ = controller._orient(1, seed=42)
+    assert repeated == plan
+
+
+def test_r03_fallback_uses_pool_a_and_c_context() -> None:
+    atoms = [
+        {"atom_id": "mechanism", "pool": "A"},
+        {"atom_id": "discovery", "pool": "C"},
+    ]
+    slots = FixedSlotAllocator().allocate(
+        campaign_id="campaign",
+        cycle_idx=1,
+        seed=42,
+        available_map_cells=atoms,
+        open_contradictions=[],
+        lessons=[],
+    )
+    fallback_slots = [slot for slot in slots if slot["route"] in {"R01", "R04", "R05"}]
+    assert Counter(slot["route"] for slot in fallback_slots) == {"R01": 3, "R04": 2, "R05": 1}
+    for slot in fallback_slots:
+        assert slot["effective_route"] == "R03"
+        assert sorted(item["atom_id"] for item in slot["context"]) == ["discovery", "mechanism"]
+
+
+@pytest.mark.parametrize(
+    ("allowed_statistics", "reservations", "expected_status", "expected_attempts"),
+    [
+        (["mean_return"], [1, 1, 1], "EDA_CAP_REACHED", ["COMPLETED"] * 3),
+        (["mean_return"], [1, 0], "EDA_REQUEST_REJECTED", ["COMPLETED", "REJECTED"]),
+        ([], [1, 1, 1], "EDA_CAP_REACHED", ["COMPLETED"] * 3),
+    ],
+    ids=["cap", "budget-rejection", "empty-statistics"],
+)
+def test_explore_respects_cap_budget_and_statistics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed_statistics: list[str],
+    reservations: list[int],
+    expected_status: str,
+    expected_attempts: list[str],
+) -> None:
+    controller = fixture_controller(tmp_path / "eda")
+    controller.mandate = controller.mandate.model_copy(
+        update={"allowed_statistics": allowed_statistics, "allowed_dataset_ids": ["bars_1m"]}
+    )
+    start = "2021-01-01T00:00:00Z"
+    event_ms = int(datetime.fromisoformat(start).timestamp() * 1000)
+    cells = iter(reservations)
+
+    def skill_response(self: SkillRunner, *, skill: str, **kwargs: Any) -> SkillResult:
+        if skill == "eda_plan":
+            policy = kwargs["items"][0].content
+            assert policy["statistics"] == (allowed_statistics or sorted(ALLOWED_STATISTICS))
+            artifact = {
+                "research_question": "What is the mean return in the discovery window?",
+                "dataset_ids": ["bars_1m"],
+                "window": {
+                    "start": start,
+                    "end": "2021-01-01T03:00:00Z",
+                    "zone_label": "DISCOVERY",
+                },
+                "time_alignment": {
+                    "event_ms": event_ms,
+                    "available_ms": event_ms,
+                    "decision_ms": event_ms,
+                    "execution_ms": event_ms + 60_000,
+                },
+                "operation": "extract_state",
+                "variables": ["return"],
+                "statistic": "mean_return",
+                "expected_direction": "positive",
+                "competing_result": "nonpositive mean return",
+                "expected_evaluated_cells": next(cells),
+                "information_value": "Estimate the discovery baseline.",
+            }
+        else:
+            assert skill == "eda_interpret"
+            artifact = {"finding": "Discovery baseline measured.", "next_action": "REQUEST_ONE_EDA"}
+        return SkillResult(artifact, "fixture-snapshot", "fixture/researcher", "openai")
+
+    monkeypatch.setattr(SkillRunner, "run", skill_response)
+    results, status = controller._explore(f"{controller.mandate.campaign_id}:1", [])
+    attempts = controller.ledger.query_events(table="eda_requests")
+    assert status == expected_status
+    assert Counter(row["status"] for row in attempts) == Counter(expected_attempts)
+    assert len(results) == expected_attempts.count("COMPLETED")
+    assert all(item.content["measured"]["statistic"] == "mean_return" for item in results)
 
 
 def test_open_discovery_proposed_new_family_runs_through_triage(
@@ -204,6 +332,75 @@ def test_stage_one_autopsy_uses_structured_lesson_without_model(tmp_path: Path) 
     )
     assert lesson.type is LessonType.DATA_GAP
     assert controller.ledger.query_events(filters={"event_type": "MODEL_CLI_INVOCATION"}) == []
+
+
+@pytest.mark.parametrize(
+    ("evidence_status", "failure_tags", "proposed_type", "expected_type"),
+    [
+        (
+            EvidenceStatus.INCONCLUSIVE,
+            ["ECONOMIC_THRESHOLD_NOT_MET"],
+            LessonType.MECHANISM_EVIDENCE,
+            LessonType.MECHANISM_EVIDENCE,
+        ),
+        (
+            EvidenceStatus.INCONCLUSIVE,
+            ["INSUFFICIENT_EVIDENCE"],
+            LessonType.MECHANISM_EVIDENCE,
+            LessonType.EVIDENCE_GAP,
+        ),
+        (EvidenceStatus.REFUTED_IN_SCOPE, [], LessonType.CONTRADICTION, LessonType.CONTRADICTION),
+        (
+            EvidenceStatus.REFUTED_IN_SCOPE,
+            [],
+            LessonType.MECHANISM_EVIDENCE,
+            LessonType.CLOSED_SCOPE,
+        ),
+    ],
+    ids=["economic-reject", "insufficient-evidence", "contradiction", "closed-scope"],
+)
+def test_stage_three_autopsy_respects_verdict_categories(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    evidence_status: EvidenceStatus,
+    failure_tags: list[str],
+    proposed_type: LessonType,
+    expected_type: LessonType,
+) -> None:
+    controller = fixture_controller(tmp_path / "autopsy")
+
+    def skill_response(self: SkillRunner, *, skill: str, **kwargs: Any) -> SkillResult:
+        assert skill == "symmetric_autopsy"
+        return SkillResult(
+            {
+                "type": proposed_type.value,
+                "failed_prediction": "primary",
+                "supported_competing_explanation": "CE1",
+            },
+            "fixture-snapshot",
+            "fixture/reviewer",
+            "google",
+        )
+
+    monkeypatch.setattr(SkillRunner, "run", skill_response)
+    refuted = evidence_status is EvidenceStatus.REFUTED_IN_SCOPE
+    lesson = controller._autopsy.run_autopsy(
+        card=HypothesisCard.model_validate(_fixture_card(1, False)),
+        verdict=VerdictRecord(
+            execution_status=ExecutionStatus.VALID,
+            evidence_status=evidence_status,
+            decision=VerdictDecision.REJECT,
+            failure_tags=failure_tags,
+            evidence_scope={"zone": ZoneId.ZONE_A.value, "stage": 3},
+            refutation_ci_upper=-0.01 if refuted else None,
+            refutation_evidence_ref="fixture-run" if refuted else None,
+        ),
+        trade_summary={},
+        bt_summary={},
+        campaign_id=controller.mandate.campaign_id,
+    )
+    assert lesson.type is expected_type
+    assert lesson.failure_tags == failure_tags
 
 
 def test_tier_a_execution_metadata_and_freeze_pending(

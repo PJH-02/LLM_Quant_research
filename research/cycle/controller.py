@@ -34,6 +34,7 @@ from core.contracts import (
     canonical_json_hash,
 )
 from core.exceptions import (
+    BudgetExceededError,
     CliQuotaExhaustedError,
     LookaheadViolationError,
     PolicyViolationError,
@@ -390,6 +391,11 @@ class CycleController:
             for row in self.ledger.query_events(table="lessons", filters={"status": "ACTIVE"})
             if _payload(row).get("scope", {}).get("campaign_id") == campaign
         ][-24:]
+        atom_limit = 12
+        atoms_by_id: dict[str, dict[str, Any]] = {}
+        for keyword in ("crypto", "funding", "momentum"):
+            for atom in self._knowledge.search(keyword, limit=atom_limit):
+                atoms_by_id.setdefault(atom["atom_id"], atom)
         cells.extend(
             {
                 "atom_id": atom["atom_id"],
@@ -400,7 +406,7 @@ class CycleController:
                 "scope": atom["evidence_scope"],
                 "provenance": atom["claim_type"],
             }
-            for atom in self._knowledge.search("crypto OR funding OR momentum", limit=12)
+            for atom in list(atoms_by_id.values())[:atom_limit]
         )
         factsheet = _item(
             "factsheet",
@@ -461,7 +467,9 @@ class CycleController:
         cycle_id: str,
         observations: list[ContextItem],
     ) -> tuple[list[ContextItem], str]:
-        supported = sorted(ALLOWED_STATISTICS.intersection(self.mandate.allowed_statistics))
+        supported = sorted(
+            ALLOWED_STATISTICS.intersection(self.mandate.allowed_statistics or ALLOWED_STATISTICS)
+        )
         if not supported:
             return [], "NO_MANDATE_APPROVED_CROSS_EDA_STATISTIC"
         window = self._window("discovery")
@@ -509,7 +517,7 @@ class CycleController:
                     mandate=mandate,
                     current_question_attempts=attempt,
                 )
-            except (PolicyViolationError, LookaheadViolationError):
+            except (BudgetExceededError, PolicyViolationError, LookaheadViolationError):
                 return results, "EDA_REQUEST_REJECTED"
             result = _item(parsed.eda_request_id, "EDA_RESULT", measured)
             interpretation = self._skills.run(
