@@ -1,0 +1,13 @@
+{
+  "tier1_passing": {
+    "simulation": {"status": "COMPLETE", "alpha": {"id": "offline-alpha-001"}},
+    "harvest": {"metrics": {"Sharpe": 1.8, "Turnover": 0.3, "Return": 0.1, "Fitness": 1.2, "Drawdown": 0.05}, "is_status": {"pass": [{"name": "LOW_SHARPE"}], "fail": [], "error": [], "pending": [], "warning": []}}
+  },
+  "pending": {"checks": [{"name": "LOW_SHARPE", "result": "PENDING"}], "required_checks": ["LOW_SHARPE"]},
+  "error": {"checks": [{"name": "LOW_SHARPE", "result": "ERROR"}], "required_checks": ["LOW_SHARPE"]},
+  "pass_6_capping_fallback": {"checks": [{"name": "LOW_SHARPE", "result": "PASS"}], "required_checks": ["LOW_SHARPE"], "is_summary_fallback": true},
+  "corr_blocked": {"checks": [{"name": "SELF_CORR", "result": "CORR_TOO_HIGH", "blocked_ids": ["offline-alpha-blocker"]}], "required_checks": ["SELF_CORR"]},
+  "submittable": {"checks": [{"name": "LOW_SHARPE", "result": "PASS"}, {"name": "SELF_CORR", "result": "PASS"}], "required_checks": ["LOW_SHARPE", "SELF_CORR"], "region": "USA", "universe": "TOP3000", "delay": 1, "sharpe": 1.8, "settings": {"neutralization": "INDUSTRY"}, "response_ids": ["offline-check-001"]},
+  "unregistered_field_error": {"field": "unknown_field_xyz", "error": "UNREGISTERED_FIELD", "syntax_valid": false},
+  "type_mismatch_error": {"field": "volume", "expected_type": "MATRIX", "actual_type": "VECTOR", "error": "FIELD_TYPE_MISMATCH", "syntax_valid": false}
+}
