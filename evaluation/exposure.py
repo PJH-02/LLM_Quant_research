@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, time
@@ -13,6 +14,7 @@ from pydantic import JsonValue
 
 from core.contracts import SiloId, ZoneId, canonical_json_hash
 from core.exceptions import PolicyViolationError
+from core.file_lock import exclusive_file_lock
 from core.schemas import LedgerEvent
 from registry.ledger import AppendOnlyLedger
 
@@ -57,7 +59,8 @@ def _month(value: str) -> str:
     return value
 
 
-def _scope_time(value: object, *, end: bool = False) -> datetime | None:
+def scope_time(value: object, *, end: bool = False, allow_date: bool = True) -> datetime | None:
+    """Parse a UTC scope bound, including an inclusive date-only end."""
     if not isinstance(value, str):
         return None
     try:
@@ -66,17 +69,107 @@ def _scope_time(value: object, *, end: bool = False) -> datetime | None:
         return None
     if point.tzinfo is not None:
         return point.astimezone(UTC)
-    if len(value) == 10:
+    if allow_date and len(value) == 10:
         return datetime.combine(point.date(), time.max if end else time.min, UTC)
     return None
 
 
-def _known_terms(value: object) -> set[str]:
+def known_scope_terms(value: object) -> set[str]:
+    """Normalize a scope dimension when its full set of terms is known."""
     if not isinstance(value, list) or any(
         not isinstance(item, str) or item.strip().upper() in {"", "UNKNOWN", "*"} for item in value
     ):
         return set()
     return {item.strip().casefold() for item in value}
+
+
+def _windows_overlap(scope: dict[str, Any], seen: dict[str, Any]) -> bool:
+    start = scope_time(scope.get("start_utc"))
+    end = scope_time(scope.get("end_utc"), end=True)
+    seen_start = scope_time(seen.get("start_utc"))
+    seen_end = scope_time(seen.get("end_utc"), end=True)
+    bucket = seen.get("month_bucket")
+    if (
+        isinstance(bucket, str)
+        and start is not None
+        and end is not None
+        and _MONTH_PATTERN.fullmatch(bucket)
+        and not start.strftime("%Y-%m") <= bucket <= end.strftime("%Y-%m")
+    ):
+        return False
+    return not (
+        (start and seen_end and start > seen_end) or (end and seen_start and end < seen_start)
+    )
+
+
+def evidence_scopes_overlap(scope: dict[str, Any], seen: dict[str, Any]) -> bool:
+    """Return whether the scopes could share market observations."""
+    for dimension in ("markets", "instruments"):
+        requested = known_scope_terms(scope.get(dimension))
+        observed = known_scope_terms(seen.get(dimension))
+        if requested and observed and requested.isdisjoint(observed):
+            return False
+    # Unequal instrument-set hashes cannot establish that two sets are disjoint.
+    return _windows_overlap(scope, seen)
+
+
+def _mandate_context(connection: sqlite3.Connection, mandate_id: str) -> sqlite3.Row:
+    mandate: sqlite3.Row | None = connection.execute(
+        "SELECT campaign_id, silo, policy_version, created_at_utc FROM mandates "
+        "WHERE mandate_id = ? ORDER BY seq_id DESC LIMIT 1",
+        (mandate_id,),
+    ).fetchone()
+    if mandate is None:
+        raise HumanDirectionRequiredError(f"Local mandate {mandate_id!r} does not exist")
+    campaign_id = mandate["campaign_id"]
+    if not isinstance(campaign_id, str) or not campaign_id.strip():
+        raise HumanDirectionRequiredError(f"Local mandate {mandate_id!r} has no campaign")
+    return mandate
+
+
+def _ledger_time(value: object) -> datetime:
+    timestamp = scope_time(value, allow_date=False)
+    if timestamp is None:
+        raise HumanDirectionRequiredError(
+            "A local mandate or evaluation record lacks a valid UTC time"
+        )
+    return timestamp
+
+
+def _latest_mandate_evaluation(
+    connection: sqlite3.Connection, mandate_id: str, since: datetime
+) -> datetime:
+    rows = connection.execute(
+        """
+        SELECT v.created_at_utc, v.decided_at_utc
+        FROM verdicts AS v LEFT JOIN cohorts AS c ON c.cohort_id = v.cohort_id
+        WHERE json_extract(v.payload_json, '$.mandate_id') = :mandate
+           OR json_extract(v.payload_json, '$.evidence_scope.mandate_id') = :mandate
+           OR json_extract(c.evidence_scope_json, '$.mandate_id') = :mandate
+        UNION ALL
+        SELECT e.created_at_utc, e.exposed_at_utc
+        FROM exposures AS e LEFT JOIN cohorts AS c ON c.cohort_id = e.cohort_id
+        WHERE upper(e.source) IN ('RELEASE', 'EVALUATION_RELEASE')
+          AND (
+              json_extract(e.payload_json, '$.mandate_id') = :mandate
+              OR json_extract(e.evidence_scope_json, '$.mandate_id') = :mandate
+              OR json_extract(c.evidence_scope_json, '$.mandate_id') = :mandate
+              OR EXISTS (
+                  SELECT 1 FROM json_each(e.payload_json, '$.artifact_refs') WHERE value = :mandate
+              )
+          )
+        UNION ALL
+        SELECT created_at_utc, event_timestamp_utc
+        FROM events
+        WHERE upper(event_type) IN ('RELEASE', 'EVALUATION_RELEASE')
+          AND (correlation_id = :mandate OR json_extract(payload_json, '$.mandate_id') = :mandate)
+        """,
+        {"mandate": mandate_id},
+    )
+    return max(
+        (_ledger_time(value) for row in rows for value in row if value is not None),
+        default=since,
+    )
 
 
 @dataclass(frozen=True)
@@ -85,33 +178,6 @@ class _Exposure:
     scope: dict[str, Any]
     parents: list[str]
     warnings: set[str]
-
-    def overlaps(self, scope: dict[str, Any]) -> bool:
-        for dimension in ("markets", "instruments"):
-            ours = _known_terms(scope.get(dimension))
-            seen = _known_terms(self.scope.get(dimension))
-            if ours and seen and ours.isdisjoint(seen):
-                return False
-        # Unequal instrument-set hashes cannot establish that two sets are disjoint.
-        return self.overlaps_window(scope)
-
-    def overlaps_window(self, scope: dict[str, Any]) -> bool:
-        start = _scope_time(scope.get("start_utc"))
-        end = _scope_time(scope.get("end_utc"), end=True)
-        seen_start = _scope_time(self.scope.get("start_utc"))
-        seen_end = _scope_time(self.scope.get("end_utc"), end=True)
-        bucket = self.scope.get("month_bucket")
-        if (
-            isinstance(bucket, str)
-            and start is not None
-            and end is not None
-            and _MONTH_PATTERN.fullmatch(bucket)
-            and not start.strftime("%Y-%m") <= bucket <= end.strftime("%Y-%m")
-        ):
-            return False
-        return not (
-            (start and seen_end and start > seen_end) or (end and seen_start and end < seen_start)
-        )
 
 
 @dataclass
@@ -197,9 +263,20 @@ class ExposureGraph:
             "payload_json": payload,
         }
         exposure_id = canonical_json_hash(record)
-        self._ledger.insert_record(
-            "exposures", {"exposure_id": exposure_id, **record}, idempotency_key=exposure_id
-        )
+        # Keep the first observed timestamp when the same manifest is retried.
+        with exclusive_file_lock(self._ledger.db_path.with_suffix(".manifest.lock")):
+            if not self._ledger.query_events(
+                table="exposures", filters={"exposure_id": exposure_id}, limit=1
+            ):
+                self._ledger.insert_record(
+                    "exposures",
+                    {
+                        "exposure_id": exposure_id,
+                        "exposed_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                        **record,
+                    },
+                    idempotency_key=exposure_id,
+                )
         return exposure_id
 
     def record_human_direction(
@@ -207,13 +284,7 @@ class ExposureGraph:
     ) -> str:
         """Record the human decision and the releases it took into account."""
         with self._ledger._reader() as connection:
-            mandate = connection.execute(
-                "SELECT campaign_id, silo, policy_version FROM mandates "
-                "WHERE mandate_id = ? ORDER BY seq_id DESC LIMIT 1",
-                (mandate_id,),
-            ).fetchone()
-        if mandate is None:
-            raise HumanDirectionRequiredError(f"Local mandate {mandate_id!r} does not exist")
+            mandate = _mandate_context(connection, mandate_id)
         _require_id(rationale, "rationale")
         payload: dict[str, JsonValue] = {
             "mandate_id": mandate_id,
@@ -227,6 +298,7 @@ class ExposureGraph:
                 "campaign_id": mandate["campaign_id"],
                 "silo": mandate["silo"],
                 "policy_version": mandate["policy_version"],
+                "mandate_recorded_at_utc": mandate["created_at_utc"],
                 "spec_hash": spec_hash,
             }
         )
@@ -279,10 +351,34 @@ class ExposureGraph:
         """Require local human direction when the mandate ID changes."""
         if new_mandate_id == prev_mandate_id:
             return
-        if has_human_direction_event and self._ledger.query_events(
-            filters={"event_type": "human_direction", "correlation_id": new_mandate_id}, limit=1
-        ):
-            return
+        if has_human_direction_event:
+            with self._ledger._reader() as connection:
+                previous = _mandate_context(connection, prev_mandate_id)
+                target = _mandate_context(connection, new_mandate_id)
+                direction = connection.execute(
+                    "SELECT created_at_utc, event_timestamp_utc FROM events "
+                    "WHERE event_type = 'human_direction' AND correlation_id = ? "
+                    "AND campaign_id = ? AND silo = ? AND policy_version = ? "
+                    "ORDER BY seq_id DESC LIMIT 1",
+                    (
+                        new_mandate_id,
+                        target["campaign_id"],
+                        target["silo"],
+                        target["policy_version"],
+                    ),
+                ).fetchone()
+                if direction is not None:
+                    # Require both the event time and durable ledger time to postdate the prior evidence.
+                    recorded = _ledger_time(direction["created_at_utc"])
+                    stated = _ledger_time(direction["event_timestamp_utc"])
+                    previous_start = _ledger_time(previous["created_at_utc"])
+                    cutoff = max(
+                        previous_start,
+                        _ledger_time(target["created_at_utc"]),
+                        _latest_mandate_evaluation(connection, prev_mandate_id, previous_start),
+                    )
+                    if min(recorded, stated) > cutoff:
+                        return
         raise HumanDirectionRequiredError(f"Mandate {new_mandate_id!r} requires human_direction")
 
     def _snapshot(self) -> _LineageSnapshot:
@@ -356,9 +452,10 @@ class ExposureGraph:
                 artifact_exposures[row["correlation_id"]].update(release_ids)
         return _LineageSnapshot(exposures, artifact_parents, artifact_exposures, release_exposures)
 
-    def _scope_exposure(
+    def scope_exposure(
         self, scope: dict[str, Any], candidate_ids: list[str]
     ) -> tuple[bool, list[str]]:
+        """Report possible graph exposure and recent observation months to exclude."""
         snapshot = self._snapshot()
         _, warnings = snapshot.walk(candidate_ids)
         exposed = _UNKNOWN in warnings
@@ -374,9 +471,9 @@ class ExposureGraph:
                 and (family is None or family == scope.get("mechanism_family"))
                 and isinstance(bucket, str)
                 and _MONTH_PATTERN.fullmatch(bucket)
-                and exposure.overlaps_window(scope)
+                and _windows_overlap(scope, exposure.scope)
             ):
                 excluded_months.add(bucket)
-            elif exposure.overlaps(scope):
+            elif evidence_scopes_overlap(scope, exposure.scope):
                 exposed = True
         return exposed or bool(excluded_months), sorted(excluded_months)

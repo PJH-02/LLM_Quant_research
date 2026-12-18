@@ -5,12 +5,19 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
+from pydantic import JsonValue
+
 from core.budget import BudgetManager
 from core.contracts import EvidenceClass, canonical_json_hash
 from core.exceptions import AppendOnlyViolationError, PolicyViolationError
 from core.file_lock import exclusive_file_lock
 from core.schemas import BudgetDelta, BudgetRequest, CohortContract
-from evaluation.exposure import ExposureGraph, _known_terms, _scope_time
+from evaluation.exposure import (
+    ExposureGraph,
+    evidence_scopes_overlap,
+    known_scope_terms,
+    scope_time,
+)
 from registry.ledger import APPEND_ONLY_MESSAGE, AppendOnlyLedger
 
 _BUDGET_METADATA = "evidence_budget_is_not_fdr_control"
@@ -22,24 +29,32 @@ class CohortMutationError(PolicyViolationError):
     """A candidate or policy conflicts with the locked cohort."""
 
 
+def _campaign_id(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise CohortMutationError("Evidence scope needs an explicit campaign_id")
+    return value
+
+
 class LocalCohortManager:
     def __init__(self, ledger: AppendOnlyLedger, budget_mgr: BudgetManager) -> None:
         self._ledger = ledger
         self._budget = budget_mgr
         self._access_lock = ledger.db_path.with_suffix(".cohort.lock")
+        self._install_cohort_guards()
 
     def preregister_cohort(self, contract: CohortContract) -> str:
         """Lock the candidate list, policy and evidence scope in one local record."""
         contract = CohortContract.model_validate(contract.model_dump())
         scope = contract.evidence_scope
-        start = _scope_time(scope.get("start_utc"))
-        end = _scope_time(scope.get("end_utc"), end=True)
+        _campaign_id(scope.get("campaign_id"))
+        start = scope_time(scope.get("start_utc"))
+        end = scope_time(scope.get("end_utc"), end=True)
         if (
             start is None
             or end is None
             or start > end
-            or not _known_terms(scope.get("markets"))
-            or not _known_terms(scope.get("instruments"))
+            or not known_scope_terms(scope.get("markets"))
+            or not known_scope_terms(scope.get("instruments"))
         ):
             raise CohortMutationError(
                 "Evidence scope needs a valid UTC interval, markets and instruments"
@@ -54,7 +69,6 @@ class LocalCohortManager:
             contract.evaluation_at
         ):
             raise CohortMutationError("The cohort must be frozen before evaluation")
-        self._install_cohort_guards()
         payload = contract.model_dump(mode="json", exclude={"evidence_scope"})
         payload.update({"policy_hash": canonical_json_hash(contract), _BUDGET_METADATA: True})
         try:
@@ -109,9 +123,7 @@ class LocalCohortManager:
         ):
             raise CohortMutationError(f"Candidate or policy is outside locked cohort {cohort_id!r}")
         scope = json.loads(cohort["evidence_scope_json"])
-        campaign_id = scope.get("campaign_id", "default")
-        if not isinstance(campaign_id, str) or not campaign_id.strip():
-            raise CohortMutationError("Evidence scope has an invalid campaign_id")
+        campaign_id = _campaign_id(scope.get("campaign_id"))
         access_id = "cohort_access:" + canonical_json_hash(
             {"cohort_id": cohort_id, "card_id": card_id}
         )
@@ -167,55 +179,92 @@ class LocalCohortManager:
     ) -> EvidenceClass:
         """Return and record the evidence class supported by the local exposure history."""
         policy_hash = canonical_json_hash(cohort)
-        locked = self._ledger.query_events(
+        rows = self._ledger.query_events(
             table="cohorts", filters={"cohort_id": cohort.cohort_id}, limit=1
         )
-        if locked and json.loads(locked[0]["payload_json"]).get("policy_hash") != policy_hash:
+        if not rows:
+            raise CohortMutationError(f"Unknown frozen cohort {cohort.cohort_id!r}")
+        locked = rows[0]
+        if json.loads(locked["payload_json"]).get("policy_hash") != policy_hash:
             raise CohortMutationError(f"Cohort {cohort.cohort_id!r} is already locked")
 
         scope = cohort.evidence_scope
-        exposed, excluded_months = exposure_graph._scope_exposure(scope, cohort.candidate_ids)
-        start = _scope_time(scope.get("start_utc"))
-        end = _scope_time(scope.get("end_utc"), end=True)
-        frozen = _scope_time(frozen_at_utc)
-        minimum = _scope_time(data_min_event_utc)
-        captured = _scope_time(prospective_captured_utc)
-        if (
+        start = scope_time(scope.get("start_utc"))
+        end = scope_time(scope.get("end_utc"), end=True)
+        frozen = scope_time(frozen_at_utc, allow_date=False)
+        minimum = scope_time(data_min_event_utc, allow_date=False)
+        captured = scope_time(prospective_captured_utc, allow_date=False)
+        registered = scope_time(locked["created_at_utc"], allow_date=False)
+        prospective = (
             scope.get("window_exposed_before_evaluation") is False
-            and not exposed
-            and _known_terms(scope.get("markets"))
-            and _known_terms(scope.get("instruments"))
+            and bool(known_scope_terms(scope.get("markets")))
+            and bool(known_scope_terms(scope.get("instruments")))
             and frozen is not None
-            and frozen == _scope_time(cohort.frozen_at)
+            and frozen == scope_time(locked["frozen_at_utc"], allow_date=False)
+            and registered is not None
             and minimum is not None
             and captured is not None
+            and registered <= minimum
             and frozen < minimum <= captured
             and start is not None
             and end is not None
             and start <= minimum <= end
-        ):
-            evidence_class = EvidenceClass.INDEPENDENT_OOS
-        else:
-            evidence_class = EvidenceClass.HISTORICAL_PASS
-        payload = {
-            "evidence_class": evidence_class.value,
-            _BUDGET_METADATA: True,
-            "policy_hash": policy_hash,
-            "frozen_at_utc": frozen_at_utc,
-            "data_min_event_utc": data_min_event_utc,
-            "prospective_captured_utc": prospective_captured_utc,
-            "prospective_excluded_months": excluded_months,
-        }
-        record = {
-            "cohort_id": cohort.cohort_id,
-            "source": _CLASSIFICATION,
-            "evidence_scope_json": {**scope, "data_accessed": False},
-            "payload_json": payload,
-        }
-        classification_id = "evidence_class:" + canonical_json_hash(record)
-        self._ledger.insert_record(
-            "exposures",
-            {"exposure_id": classification_id, **record},
-            idempotency_key=classification_id,
         )
+        # Serialize admission and classification across local managers to close the
+        # gap between checking prior use of a scope and recording a new decision.
+        with exclusive_file_lock(self._access_lock):
+            exposed, excluded_months = exposure_graph.scope_exposure(scope, cohort.candidate_ids)
+            prior_use = self._scope_used_by_other_cohort(cohort.cohort_id, scope)
+            evidence_class = EvidenceClass.HISTORICAL_PASS
+            if prospective and not exposed and not prior_use:
+                evidence_class = EvidenceClass.INDEPENDENT_OOS
+            record = {
+                "cohort_id": cohort.cohort_id,
+                "source": _CLASSIFICATION,
+                "evidence_scope_json": {**scope, "data_accessed": False},
+                "payload_json": {
+                    "evidence_class": evidence_class.value,
+                    _BUDGET_METADATA: True,
+                    "policy_hash": policy_hash,
+                    "frozen_at_utc": frozen_at_utc,
+                    "registered_at_utc": locked["created_at_utc"],
+                    "data_min_event_utc": data_min_event_utc,
+                    "prospective_captured_utc": prospective_captured_utc,
+                    "prospective_excluded_months": excluded_months,
+                    "prior_cohort_scope_used": prior_use,
+                },
+            }
+            classification_id = "evidence_class:" + canonical_json_hash(record)
+            self._ledger.insert_record(
+                "exposures",
+                {"exposure_id": classification_id, **record},
+                idempotency_key=classification_id,
+            )
         return evidence_class
+
+    def _scope_used_by_other_cohort(self, cohort_id: str, scope: dict[str, JsonValue]) -> bool:
+        with self._ledger._reader() as connection:
+            rows = connection.execute(
+                """
+                SELECT c.evidence_scope_json
+                FROM cohorts AS c
+                WHERE c.cohort_id <> ?
+                  AND (
+                    EXISTS (
+                        SELECT 1 FROM exposures AS e
+                        WHERE e.cohort_id = c.cohort_id AND e.source IN (?, ?)
+                    )
+                    OR EXISTS (SELECT 1 FROM verdicts AS v WHERE v.cohort_id = c.cohort_id)
+                    OR EXISTS (
+                        SELECT 1 FROM runs AS r
+                        WHERE r.stage = 4 AND json_extract(r.payload_json, '$.cohort_id') = c.cohort_id
+                    )
+                  )
+                """,
+                (cohort_id, _CANDIDATE_ACCESS, _CLASSIFICATION),
+            )
+            for row in rows:
+                previous = json.loads(row["evidence_scope_json"])
+                if not isinstance(previous, dict) or evidence_scopes_overlap(scope, previous):
+                    return True
+        return False
