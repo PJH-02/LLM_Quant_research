@@ -1,1319 +1,1420 @@
-"""T2_03: human freeze, OOS finalization and Candidate Report against the real Zone A/B chain.
-
-Every case builds the chain the production code verifies: a locked and classified cohort
-(T2_02), a Zone B registration (the human authorization), a recorded Stage 3 run, a Zone B
-judge verdict and a Release Filter release. Nothing is hand-built where the boundary under
-test would be bypassed.
-"""
+"""Freeze approval, ledger provenance and Candidate Report acceptance."""
 
 from __future__ import annotations
 
-import copy
-import dataclasses
+import base64
 import hashlib
 import json
-import pickle
-import threading
-import uuid
-from collections.abc import Callable
+import sqlite3
+import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import FrozenInstanceError, dataclass, replace
 from pathlib import Path
-from typing import Any
+from threading import Barrier
+from typing import Any, Literal, cast
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from core.contracts import EvidenceClass, OwnLifecycleState, ZoneId, canonical_json_hash
-from core.exceptions import PolicyViolationError, SchemaValidationError
+import evaluation.candidate_report as reporting
+from core.budget import BudgetManager
+from core.contracts import OwnLifecycleState, ZoneId, canonical_json_hash
+from core.exceptions import ZoneAccessDeniedError
 from core.schemas import CohortContract, HypothesisCard, LedgerEvent
-from core.zones import load_zone_config
+from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
+from evaluation import freeze
 from evaluation.candidate_report import (
-    HISTORICAL_PASS_BANNER,
+    HISTORICAL_BANNER,
     REQUIRED_REPORT_FIELDS,
+    CandidateReportInputs,
+    SchemaValidationError,
     build_candidate_report,
+    check_rendering,
 )
 from evaluation.cohort import LocalCohortManager
 from evaluation.freeze import (
-    FREEZE_ACTOR,
+    OUTCOME_EVENT_TYPE,
     FreezeApprovalError,
     FreezeWorkflow,
     FrozenBundle13,
-    bundle_hash,
+    append_card_event,
+    build_freeze_authorization_request,
+    bundle_digest,
     bundle_plain,
+    ledger_payload,
+    outcome_key,
     validate_cost_policy,
 )
-from evaluation.zone_b import REDACTED_STRATEGY_ERROR
-from evaluation.zone_b import trusted_runner as runner_module
-from evaluation.zone_b.trusted_runner import register_frozen_cohort
-from registry import ledger as ledger_module
+from evaluation.freeze_trust import (
+    HANDOFF_PURPOSE,
+    HANDOFF_RECIPIENT,
+    HANDOFF_SCHEMA,
+    HumanFreezeAuthorization,
+    plain,
+    sign_freeze_authorization,
+    sign_handoff,
+    utc_time,
+)
 from registry.ledger import AppendOnlyLedger
 from research.hypothesis.registration import compute_spec_hash
-from tests.unit import test_zone_b_runner as zb
 
 ROOT = Path(__file__).resolve().parents[2]
-TEMPLATE = ROOT / "evaluation" / "templates" / "candidate_report.md.j2"
-FREEZE_AT = "2025-01-01T00:00:00Z"
-PENDING_AT = "2024-12-30T00:00:00Z"
-APPROVER = "pi-approval-desk"
-CARD_ID = "card-a"
-CANARY = "UNRELEASED_MARKER"
-FORBIDDEN_STATES = {"SHADOW_ONLY", "LIVE_PILOT", "LIVE_CANDIDATE", "EXPORT_PENDING"}
-IS_METRICS: dict[str, Any] = {
-    "net_sharpe": 1.3,
-    "net_calmar": 1.9,
-    "net_cagr": 0.2,
+POLICY = ROOT / "policies" / "release_policy.yaml"
+APPROVER = "human:researcher"
+CARD_ID = "card-own"
+COHORT_ID = "cohort-own"
+PENDING = "2034-12-20T00:00:00Z"
+SIGNED = "2034-12-25T00:00:00Z"
+FROZEN = "2034-12-29T00:00:00Z"
+APPROVED = "2034-12-29T12:00:00Z"
+REGISTERED = "2034-12-30T00:00:00Z"
+START = "2035-01-01T00:00:00Z"
+END = "2035-01-31T00:00:00Z"
+EVALUATED = "2035-02-01T00:00:00Z"
+ISSUED = "2035-02-02T00:00:00Z"
+FINALIZED = "2035-02-03T00:00:00Z"
+REPORTED = "2035-02-04T00:00:00Z"
+
+STRATEGY = """import polars as pl
+
+def compute_forecast(bars):
+    return bars.select("ts", pl.lit(0.5).alias("target_position"))
+"""
+METRICS = {
     "max_drawdown": -0.12,
-    "total_return": 0.3,
+    "calmar": 1.8,
+    "sharpe": 1.3,
+    "gross_exposure": 0.5,
+    "net_exposure": 0.3,
+    "stress_episodes": {"2022-11": -0.05},
+    "yearly_returns": {"2024": 0.12},
 }
-IS_SEED = 473
-
-
-@pytest.fixture
-def env(tmp_path_factory: pytest.TempPathFactory) -> zb._Env:
-    root = tmp_path_factory.mktemp("ws")
-    zone_map = load_zone_config(zb._ZONES_YAML, override_root=root / "zones")
-    for paths in zone_map.values():
-        paths.root.mkdir(parents=True)
-    zone_b = zone_map[ZoneId.ZONE_B]
-    assert zone_b.sealed_vault is not None
-    zone_b.sealed_vault.mkdir()
-    ledger_b = AppendOnlyLedger(zone_b.ledger_db, ZoneId.ZONE_B)
-    ledger_b.initialize()
-    ledger_a = AppendOnlyLedger(zone_map[ZoneId.ZONE_A].ledger_db, ZoneId.ZONE_A)
-    ledger_a.initialize()
-    return zb._Env(root, zone_map, zone_b, zone_b.sealed_vault, ledger_b, ledger_a)
-
-
-def _card(card_id: str = CARD_ID, **overrides: Any) -> HypothesisCard:
-    payload: dict[str, Any] = {
-        "card_id": card_id,
-        "version": 1,
-        "root_id": f"root_{card_id}",
-        "campaign_id": "crypto_c1",
-        "silo": "CR",
-        "entry_mode": "DATA_DRIVEN",
-        "lane": "L1",
-        "representation": "TargetPositionPolicy",
-        "mechanism_claim": "UNRESOLVED",
-        "primary_estimand": {"target": "next 4h return", "metric": "net_sharpe_annualized"},
-        "minimal_trade_representation": "long BTCUSDT perp for 4h",
-        "auxiliary_predictions": [],
-        "competing_explanations": [{"id": "CE1", "text": "snooping", "kind": "NON_MECHANISM"}],
-        "falsification": "net Sharpe CI upper bound below 1.0",
-        "cost_feasibility": {
-            "method": "UNCONDITIONAL",
-            "provenance": "ASSUMPTION",
-            "basis": {"order_type": "TAKER", "fill_policy": "NEXT_BAR_OPEN"},
-        },
-        "data_requirements": [
-            {
-                "dataset": "binance_perp_1h",
-                "fields": ["close"],
-                "availability_status": "PIT_VERIFIED",
-            }
-        ],
-        "activation_regime": "ALWAYS_ON",
-        "complexity": "C0",
-    }
-    payload.update(overrides)
-    return HypothesisCard.model_validate(payload)
+INPUTS = CandidateReportInputs(
+    hedge_leg_margin_constraints=[],
+    known_limitations=["The selected sample is short."],
+    exposure_notes="UNKNOWN",
+    factor_betas="UNKNOWN",
+)
 
 
 @dataclass
 class Case:
-    env: zb._Env
-    mp: pytest.MonkeyPatch
+    root: Path
+    layout: dict[ZoneId, ZonePaths]
+    a: AppendOnlyLedger
+    b: AppendOnlyLedger
+    manager: LocalCohortManager
     card: HypothesisCard
     cohort: CohortContract
-    manager: LocalCohortManager
     strategy: Path
-    code_hash: str
-    workflow: FreezeWorkflow
-    now: str = FREEZE_AT
+    anchors: Path
+    key: Ed25519PrivateKey
+    human: Ed25519PrivateKey
+    release_policy: Path
+    at: str = APPROVED
 
-    def freeze(self, approver: str = APPROVER) -> FrozenBundle13:
-        return self.workflow.approve_freeze(
+    def workflow(self) -> FreezeWorkflow:
+        return FreezeWorkflow(
+            self.a, self.manager, trust_anchors_path=self.anchors, clock=lambda: utc_time(self.at)
+        )
+
+    def request(self, *, approver: str = APPROVER, signed_at: str = SIGNED) -> dict[str, Any]:
+        return build_freeze_authorization_request(
+            zone_a_ledger=self.a,
             card=self.card,
             strategy_file=self.strategy,
             cohort_contract=self.cohort,
-            human_approver=approver,
+            release_policy_path=self.release_policy,
+            approver_id=approver,
+            signed_at_utc=signed_at,
         )
 
-    def evaluate(self, *, bundle: FrozenBundle13 | None = None, **sim: Any) -> dict[str, Any]:
-        """Run the Zone B judge on a recorded simulation result and return the filtered release."""
-        env = self.env
-        result = _sim_result(env, self.cohort, CARD_ID, self.code_hash, **sim)
-        verdicts = zb._judge(env).evaluate_cohort(
-            cohort=self.cohort,
-            sim_results={CARD_ID: result},
-            zone_b_ledger=env.ledger_b,
-            exposure_ledger=env.ledger_a,
+    def approve(self, auth: HumanFreezeAuthorization | None = None) -> FrozenBundle13:
+        if auth is None:
+            auth = sign_freeze_authorization(self.request(), self.human, APPROVER)
+        return self.workflow().approve_freeze(
+            card=self.card,
+            strategy_file=self.strategy,
+            cohort_contract=self.cohort,
+            authorization=auth,
+            release_policy_path=self.release_policy,
         )
-        return zb._filter(env).filter_and_record_release(
-            verdict_id=zb._verdict_id(verdicts[CARD_ID]), recipient="r", purpose="p"
+
+    def record(self) -> dict[str, Any]:
+        return ledger_payload(self.a.query_events(filters={"event_type": "FROZEN"})[0])
+
+    def handoff(self, **changes: Any) -> dict[str, Any]:
+        record = self.record()
+        auth = record["authorization"]
+        data = auth["payload"]
+        projection = changes.pop(
+            "released_projection", {"decision": "ADVANCE", "evidence_class": "HISTORICAL_PASS"}
         )
+        payload = {
+            "schema": HANDOFF_SCHEMA,
+            "recipient": HANDOFF_RECIPIENT,
+            "purpose": HANDOFF_PURPOSE,
+            "issued_at_utc": ISSUED,
+            "bundle_digest": record["bundle_digest"],
+            "authorization_digest": canonical_json_hash(auth),
+            "card_id": CARD_ID,
+            "card_version": 1,
+            "card_identity_digest": data["card_identity_digest"],
+            "cohort_id": COHORT_ID,
+            "cohort_policy_sha256": data["cohort_policy_sha256"],
+            "release_policy_sha256": data["release_policy_sha256"],
+            "chronology": {
+                "frozen_at_utc": self.cohort.frozen_at,
+                "registered_at_utc": REGISTERED,
+                "evaluated_at_utc": EVALUATED,
+                "window_start_utc": START,
+                "window_end_utc": END,
+            },
+            "stage": 4,
+            "execution_status": "VALID",
+            "evidence_status": "SUPPORTED_IN_SCOPE",
+            "decision": "ADVANCE",
+            "reason_codes": [],
+            "evidence_class": "HISTORICAL_PASS",
+            "effective_disposition": "LIVE_PILOT_READY",
+            "released_projection": projection,
+            "released_sha256": canonical_json_hash(projection),
+            "zone_b_commitment": "a" * 64,
+            **changes,
+        }
+        return sign_handoff(payload, self.key)
 
     def finalize(
-        self, bundle: FrozenBundle13, release: dict[str, Any], klass: EvidenceClass
+        self, bundle: FrozenBundle13, handoff: dict[str, Any] | None = None
     ) -> OwnLifecycleState:
-        return self.workflow.finalize_oos_and_mark_ready(
-            frozen_bundle=bundle, filtered_release=release, evidence_class=klass
+        self.at = FINALIZED
+        return self.workflow().finalize_oos_and_mark_ready(
+            frozen_bundle=bundle, handoff=handoff or self.handoff()
         )
 
-    def events(self, event_type: str) -> list[dict[str, Any]]:
-        return self.env.ledger_a.query_events(filters={"event_type": event_type})
+    def ready(self) -> FrozenBundle13:
+        bundle = self.approve()
+        assert self.finalize(bundle) is OwnLifecycleState.LIVE_PILOT_READY
+        return bundle
 
     def report(
         self,
         bundle: FrozenBundle13,
-        release: dict[str, Any],
-        klass: EvidenceClass,
-        out: Path,
         *,
-        risk_items: dict[str, Any] | None = None,
-        parity: dict[str, Any] | None = None,
-        template: Path = TEMPLATE,
         card: HypothesisCard | None = None,
-        is_summary: dict[str, Any] | None = None,
+        name: str = "report.md",
+        inputs: CandidateReportInputs = INPUTS,
     ) -> Path:
         return build_candidate_report(
+            zone_a_ledger=self.a,
             card=card or self.card,
             frozen_bundle=bundle,
-            is_summary=is_summary if is_summary is not None else self.is_summary(),
-            oos_release=release,
-            evidence_class=klass,
-            risk_items=risk_items if risk_items is not None else risk_items_ok(),
-            parity_report=parity,
-            template_path=template,
-            out_md_path=out,
-            ledger=self.env.ledger_a,
-            zone_b_ledger=self.env.ledger_b,
+            report_inputs=inputs,
+            parity_report=None,
+            trust_anchors_path=self.anchors,
+            out_md_path=self.root / name,
+            clock=lambda: utc_time(REPORTED),
         )
 
-    def is_summary(self) -> dict[str, Any]:
-        (row,) = self.events("FROZEN")
-        summary = json.loads(row["payload_json"])["is_evidence"]
-        assert isinstance(summary, dict)
-        return summary
+    def state(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+        return (
+            self.a.query_events(),
+            self.b.query_events(),
+            sorted(path.name for path in self.root.iterdir()),
+        )
 
 
-def risk_items_ok() -> dict[str, Any]:
-    return {
-        "performance_index_metrics": {
-            "max_drawdown": -0.12,
-            "calmar": 1.9,
-            "sharpe": 1.3,
-            "es": -0.03,
-            "recovery_period": 14,
-        },
-        "yearly_and_stress_episode_table": {
-            "yearly": {"2022": 0.11, "2023": 0.07},
-            "stress_episodes": [{"episode": "2022-LUNA", "return": -0.04}],
-        },
-        "exposures_and_factor_betas": {"gross": 1.0, "net": 0.5, "factor_beta": "UNKNOWN"},
-        "hedge_leg_margin_constraints": "NONE",
-        "sizing_overlay": "NONE",
-        "known_limitations": ["single instrument"],
-    }
-
-
-def _sim_result(
-    env: zb._Env, cohort: CohortContract, candidate: str, code_hash: str, **forged: Any
-) -> dict[str, Any]:
-    """A simulation result recorded as the trusted runner records one (cf. zb._forged_result)."""
-    net_calmar = forged.pop("net_calmar", 5.0)
-    net_sharpe = forged.pop("net_sharpe", 3.0)
-    max_drawdown = forged.pop("max_drawdown", -0.05)
-    execution_status = forged.pop("execution_status", "VALID")
-    assert not forged
-    valid = execution_status == "VALID"
-    registration = runner_module.load_registration(env.ledger_b, cohort.cohort_id)
-    assert registration is not None
-    run_id = f"zbrun_{uuid.uuid4().hex}"
-    runner_module._claim_attempt(env.ledger_b, registration, candidate, run_id, zb._RUN_AT)
-    result: dict[str, Any] = {
-        "run_id": run_id,
-        "cohort_id": cohort.cohort_id,
-        "candidate_id": candidate,
-        "campaign_id": "crypto_c1",
-        "silo": "CR",
-        "cohort_contract_sha256": canonical_json_hash(cohort),
-        "strategy_sha256": code_hash,
-        "bars_view_sha256": "b" * 64,
-        "isolation": "DOCKER_TIER_A",
-        "execution_status": execution_status,
-        "error": None if valid else REDACTED_STRATEGY_ERROR,
-        "leakage_audit_passed": True if valid else None,
-        "leakage_coverage": {"covered": True},
-        "symbol": "BTCUSDT",
-        "window_covered": True,
-        "post_freeze": True,
-        "cost_model": "perp:stress/robust_1",
-        "period_start": "2025-01-01",
-        "period_end": "2025-02-14",
-        "metrics": (
-            {
-                "net_calmar": net_calmar,
-                "net_sharpe": net_sharpe,
-                "max_drawdown": max_drawdown,
-                "trade_count": 3.0,
-                "net_cagr": 0.4,
-                "total_return": 0.05,
-                "pessimistic_cost_ratio": 0.0018,
-                "zero_fee_info_ratio": 0.0003,
-                "c_star_one_way_bp": 12.5,
-            }
-            if valid
-            else {}
-        ),
-        "short_sample_warning": False if valid else None,
-        "account_ruined": False if valid else None,
-        "audit_ref": "forged.json",
-    }
-    env.ledger_b.append_event(runner_module._simulation_event(result))
-    return result
-
-
-def _make_case(
-    env: zb._Env,
-    mp: pytest.MonkeyPatch,
+def make_case(
+    root: Path,
     *,
-    independent: bool = True,
-    classify: bool = True,
+    exposed: bool | str = True,
+    frozen_at: str = FROZEN,
+    evaluation_at: str = EVALUATED,
     release_fields: list[str] | None = None,
-    card: HypothesisCard | None = None,
+    scope_version: int | None | Literal["missing"] = 1,
+    pending_id: str = "pending",
+    stage3: dict[str, Any] | None = None,
+    policy: Path = POLICY,
+    producer_key: bool = False,
+    shared_keys: tuple[Ed25519PrivateKey, Ed25519PrivateKey] | None = None,
 ) -> Case:
-    """A cohort locked, admitted, classified and registered with a recorded Stage 3 pass."""
-    scope = zb._unexposed_scope(
-        **({} if independent else {"window_exposed_before_evaluation": True})
-    )
-    changes: dict[str, Any] = {"evidence_scope": scope}
-    if release_fields is not None:
-        changes["release_fields"] = release_fields
-    cohort = zb._cohort(candidates=(CARD_ID,), **changes)
-    card = card or _card()
-    strategy_dir = env.root / "frozen"
-    strategy_dir.mkdir(parents=True, exist_ok=True)
-    strategy = strategy_dir / "strategy.py"
-    strategy.write_text("def compute_forecast(df):\n    return df\n", encoding="utf-8")
-    code_hash = hashlib.sha256(strategy.read_bytes()).hexdigest()
+    from evaluation.zone_b.freeze_handoff import provision_handoff_key
+    from tests.unit.test_freeze_handoff import anchor_data, write_anchors
 
-    if classify and independent:
-        manager = zb._record_local_exposure(env, mp, cohort)
-    else:
-        manager = zb._local_exposure_manager(env)
-        with mp.context() as clock:
-            clock.setattr(ledger_module, "_utc_now", lambda: runner_module.stamp(zb._REGISTER_AT))
-            manager.preregister_cohort(cohort)
-        for candidate in cohort.candidate_ids:
-            manager.assert_candidate_in_locked_cohort(
-                cohort.cohort_id, candidate, canonical_json_hash(cohort)
-            )
-        if classify:
-            assert zb._classify_local(env, manager, cohort) is EvidenceClass.HISTORICAL_PASS
-    register_frozen_cohort(
-        env.ledger_b,
-        cohort,
-        code_sha256={CARD_ID: code_hash},
-        approved_by=APPROVER,
-        release_policy_path=zb._RELEASE_POLICY,
-        clock=lambda: zb._REGISTER_AT,
+    layout = load_zone_config(ROOT / "policies" / "zones.yaml", override_root=root / "zones")
+    for zone in layout.values():
+        zone.root.mkdir(parents=True)
+    b_paths = layout[ZoneId.ZONE_B]
+    assert b_paths.sealed_vault is not None
+    b_paths.sealed_vault.mkdir()
+    a = AppendOnlyLedger(layout[ZoneId.ZONE_A].ledger_db, ZoneId.ZONE_A)
+    b = AppendOnlyLedger(b_paths.ledger_db, ZoneId.ZONE_B)
+    a.initialize()
+    b.initialize()
+    budget = BudgetManager(root / "budget.sqlite", ROOT / "policies" / "budget_defaults.yaml", a)
+    manager = LocalCohortManager(a, budget)
+    card = HypothesisCard.model_validate(
+        {
+            "card_id": CARD_ID,
+            "version": 1,
+            "root_id": "root-own",
+            "campaign_id": "crypto_c1",
+            "cycle_id": "cycle-1",
+            "parents": ["parent-1"],
+            "context_snapshot_id": "context-1",
+            "silo": "CR",
+            "entry_mode": "DATA_DRIVEN",
+            "lane": "L1",
+            "representation": "TargetPositionPolicy",
+            "mechanism_claim": "UNRESOLVED",
+            "primary_estimand": {"metric": "net_sharpe", "benchmark": "BTC"},
+            "minimal_trade_representation": "long BTCUSDT perp",
+            "auxiliary_predictions": [],
+            "competing_explanations": [{"id": "CE1", "text": "snooping", "kind": "NON_MECHANISM"}],
+            "falsification": "net Sharpe interval below threshold",
+            "cost_feasibility": {
+                "method": "UNCONDITIONAL",
+                "provenance": "ASSUMPTION",
+                "basis": {
+                    "execution_mode": "taker",
+                    "order_type": "TAKER",
+                    "fill_policy": "NEXT_BAR_CLOSE",
+                },
+            },
+            "data_requirements": [{"dataset": "synthetic", "availability_status": "PIT_VERIFIED"}],
+            "activation_regime": "ALWAYS_ON",
+            "complexity": "C0",
+        }
     )
-    _record_stage3(env, card, code_hash)
-    workflow = FreezeWorkflow(
-        env.ledger_a, manager, zone_b_ledger=env.ledger_b, clock=lambda: FREEZE_AT
+    scope: dict[str, Any] = {
+        "start_utc": START,
+        "end_utc": END,
+        "markets": ["perp"],
+        "instruments": ["BTCUSDT"],
+        "symbols": ["BTCUSDT"],
+        "campaign_id": card.campaign_id,
+        "silo": "CR",
+        "window_exposed_before_evaluation": exposed,
+    }
+    if exposed is False:
+        scope["exposure_check_ref"] = COHORT_ID
+    if scope_version != "missing":
+        scope["card_version"] = scope_version
+    cohort = CohortContract.model_validate(
+        {
+            "cohort_id": COHORT_ID,
+            "evidence_scope": scope,
+            "candidate_ids": [CARD_ID],
+            "selection_rule": "ALL_MEETING_CRITERIA",
+            "evaluation_at": evaluation_at,
+            "evaluation_window": {"start_utc": START, "end_utc": END},
+            "purpose": "OOS",
+            "cost_basis": {"cost_model": "perp:stress/robust_1", "tick_bp": 1.0},
+            "statistics": ["net_sharpe", "net_calmar", "max_drawdown", "trade_count"],
+            "criteria": {
+                "economic_rule": "CALMAR_OR_SHARPE",
+                "min_net_calmar": 0.1,
+                "min_net_sharpe": 0.1,
+                "max_drawdown_abs": 0.35,
+            },
+            "primary_endpoint": "net_sharpe",
+            "test_count": 1,
+            "adjustment": "NONE",
+            "release_at": ISSUED,
+            "release_fields": ["decision", "evidence_class"]
+            if release_fields is None
+            else release_fields,
+            "reporting_rule": "approved aggregates",
+            "frozen_at": frozen_at,
+        }
     )
-    return Case(env, mp, card, cohort, manager, strategy, code_hash, workflow)
+    manager.preregister_cohort(cohort)
+    strategy = layout[ZoneId.ZONE_A].root / "strategy.py"
+    strategy.write_text(STRATEGY, encoding="utf-8")
+    key, human = shared_keys or (Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate())
+    data = anchor_data(key, human)
+    if producer_key:
+        public = provision_handoff_key(b_paths)
+        digest = hashlib.sha256(base64.b64decode(public)).hexdigest()
+        data["zone_b_handoff_keys"] = [{"key_id": f"zbh-{digest[:16]}", "public_key_b64": public}]
+    anchors = write_anchors(root / "anchors.yaml", data)
+    case = Case(root, layout, a, b, manager, card, cohort, strategy, anchors, key, human, policy)
+    _record_stage3(case, pending_id, **(stage3 or {}))
+    return case
 
 
 def _record_stage3(
-    env: zb._Env, card: HypothesisCard, code_hash: str, *, pending: bool = True
+    case: Case,
+    pending_id: str,
+    *,
+    run: dict[str, Any] | None = None,
+    verdict: dict[str, Any] | None = None,
+    trial: dict[str, Any] | None = None,
+    metrics: dict[str, Any] | None = None,
+    has_trial: bool = True,
+    has_pending: bool = True,
+    family_orphan: bool = False,
 ) -> None:
-    ledger = env.ledger_a
-    run_id = f"run_{card.card_id}_1"
-    ledger.insert_record(
+    card = case.card
+    identity = {
+        "card_id": CARD_ID,
+        "card_version": card.version,
+        "root_id": card.root_id,
+        "campaign_id": card.campaign_id,
+    }
+    spec = compute_spec_hash(card)
+    case.a.insert_record(
         "runs",
         {
-            "run_id": run_id,
+            **identity,
+            "run_id": "is-run",
             "attempt": 1,
-            "card_id": card.card_id,
-            "card_version": card.version,
-            "root_id": card.root_id,
-            "campaign_id": card.campaign_id,
             "stage": 3,
-            "spec_hash": compute_spec_hash(card),
-            "code_hash": code_hash,
-            "seed": IS_SEED,
+            "spec_hash": spec,
+            "code_hash": hashlib.sha256(case.strategy.read_bytes()).hexdigest(),
             "execution_status": "VALID",
+            "seed": 473,
+            "data_manifest_id": "synthetic-manifest",
+            **(run or {}),
         },
     )
-    verdict_id = f"verdict_{card.card_id}_s3"
-    ledger.insert_record(
+    case.a.insert_record(
         "verdicts",
         {
-            "verdict_id": verdict_id,
-            "run_id": run_id,
-            "card_id": card.card_id,
-            "card_version": card.version,
-            "root_id": card.root_id,
-            "campaign_id": card.campaign_id,
+            **identity,
+            "verdict_id": "is-verdict",
+            "run_id": "is-run",
             "stage": 3,
             "execution_status": "VALID",
             "evidence_status": "SUPPORTED_IN_SCOPE",
             "decision": "ADVANCE",
             "payload_json": {
-                "metrics": IS_METRICS,
-                "uncertainty": {"short_sample_warning": False},
+                "metrics": METRICS if metrics is None else metrics,
+                "uncertainty": {"short_sample": False},
             },
+            **(verdict or {}),
         },
     )
-    ledger.insert_record(
-        "trials",
-        {
-            "trial_id": f"trial_{card.card_id}",
-            "run_id": run_id,
-            "card_id": card.card_id,
-            "N_raw": 12,
-            "N_unique": 9,
-            "N_hypothesis": 3,
-        },
-    )
-    if pending:
-        _append_event(
-            ledger,
-            "FREEZE_PENDING",
-            f"pending:{card.card_id}",
-            {"card_id": card.card_id, "verdict_id": verdict_id, "cycle_id": "cycle_001"},
-            actor="cycle_controller",
-            at=PENDING_AT,
-        )
-
-
-def _append_event(
-    ledger: AppendOnlyLedger,
-    event_type: str,
-    key: str,
-    payload: dict[str, Any],
-    *,
-    actor: str,
-    at: str,
-    spec_hash: str | None = None,
-) -> None:
-    ledger.append_event(
-        LedgerEvent.model_validate(
+    if has_trial:
+        case.a.insert_record(
+            "trials",
             {
-                "event_id": key,
-                "event_type": event_type,
-                "timestamp": at,
-                "actor": actor,
-                "node_id": str(payload["card_id"]),
-                "campaign_id": "crypto_c1",
-                "silo": "CR",
-                "spec_hash": spec_hash or canonical_json_hash(payload),
-                "policy_version": "test",
-                "visibility": "LOCAL",
-                "idempotency_key": key,
-                "payload": payload,
-            }
+                **identity,
+                "trial_id": "one-trial",
+                "run_id": "is-run",
+                "N_raw": 5,
+                "N_unique": 4,
+                "N_hypothesis": 2,
+                **(trial or {}),
+            },
         )
-    )
+    if family_orphan:
+        case.a.insert_record(
+            "trials",
+            {
+                **identity,
+                "trial_id": "orphan-trial",
+                "run_id": None,
+                "N_raw": 1,
+                "N_unique": 1,
+                "N_hypothesis": 1,
+            },
+        )
+    if has_pending:
+        append_card_event(
+            case.a,
+            card,
+            event_type="FREEZE_PENDING",
+            key=pending_id,
+            at=PENDING,
+            payload={"card_id": CARD_ID, "card_version": card.version, "verdict_id": "is-verdict"},
+        )
 
 
-def _terminal_events(case: Case) -> list[dict[str, Any]]:
-    return case.events("LIVE_PILOT_READY") + case.events("REJECTED")
+@pytest.fixture
+def case(tmp_path_factory: pytest.TempPathFactory) -> Case:
+    return make_case(tmp_path_factory.mktemp("freeze-workspace"))
 
 
-# ---------------------------------------------------------------------------------- the happy path
-def test_freeze_requires_human_approver_and_locks_13_items(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    case = _make_case(env, monkeypatch)
-    for approver in ("", "  ", "LLM", "ai", "AI"):
-        with pytest.raises(FreezeApprovalError):
-            case.freeze(approver)
-    assert case.events("FROZEN") == []
-
-    bundle = case.freeze()
-    contract = case.cohort
+def test_freeze_requires_human_approver_and_locks_13_items(case: Case) -> None:
+    bundle = case.approve()
+    assert len(bundle_plain(bundle)) == 17
+    assert bundle.frozen_at_utc == FROZEN
     assert bundle.approved_by_human == APPROVER
-    assert bundle.spec_hash == compute_spec_hash(case.card)
-    assert bundle.code_hash == case.code_hash
-    assert bundle.universe == ["BTCUSDT"]
-    assert bundle.thresholds == contract.criteria and bundle.thresholds
-    assert bundle.windows["evaluation_window"] == contract.evaluation_window
-    assert bundle.windows["evaluation_at"] == contract.evaluation_at
-    assert bundle.family_and_trials["test_count"] == contract.test_count
-    assert bundle.family_and_trials["candidate_ids"] == [CARD_ID]
-    assert bundle.release_rule["release_fields"] == contract.release_fields
-    assert bundle.estimands["primary_endpoint"] == contract.primary_endpoint
-    assert bundle.owner_and_cohort_id == f"owner={APPROVER};cohort_id={contract.cohort_id}"
-    assert bundle.frozen_at_utc == FREEZE_AT
-    assert bundle.benchmark == "NONE"
-    assert bundle.knowledge_and_peer_snapshot == "NONE"
-    assert bundle.feature_pipeline_hash == canonical_json_hash(
-        {"data_requirements": [dict(i) for i in case.card.data_requirements]}
+    assert bundle.seed_and_env["is_seed"] == 473
+    assert bundle.thresholds == case.cohort.criteria
+    assert bundle.family_and_trials["trials"]["trial_ids"] == ("one-trial",)
+    assert bundle.costs_and_fill_policy["unavailable_metadata"] == (
+        "venue_fee_tier",
+        "funding_source",
+        "tick_size_source",
     )
-    (row,) = case.events("FROZEN")
-    stored = json.loads(row["payload_json"])
-    assert stored["bundle"] == bundle_plain(bundle)
-    assert stored["bundle_hash"] == bundle_hash(bundle)
-    assert stored["human_approver"] == APPROVER
-    with pytest.raises(FreezeApprovalError):  # a candidate freezes once
-        case.freeze()
+    for name in bundle.costs_and_fill_policy["unavailable_metadata"]:
+        assert bundle.costs_and_fill_policy[name] == "UNAVAILABLE"
+    assert bundle.costs_and_fill_policy["primary"]["round_trip_fee_bp"] == 10.0
+    assert bundle.costs_and_fill_policy["primary"]["round_trip_slippage_ticks"] == 2.0
 
 
-def test_freeze_records_costs_and_recorded_seed(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """MAJOR 3 and MAJOR 5: policy costs with zero fees as a reference only; the IS seed kept."""
-    bundle = _make_case(env, monkeypatch).freeze()
-    costs = bundle.costs_and_fill_policy
-    assert costs["cost_model"] == "perp:stress/robust_1"
-    assert costs["primary_pessimistic"]["round_trip_fee_bp"] == 10.0
-    assert costs["primary_pessimistic"]["round_trip_slippage_ticks"] == 2.0
-    assert costs["base"]["scenario"] == "perp:stress/base"
-    assert costs["zero_fee_reference"]["informational_only"] is True
-    assert costs["zero_fee_reference"]["decision_eligible"] is False
-    assert costs["execution_mode"] == "TAKER" and costs["fill_policy"] == "NEXT_BAR_OPEN"
-    assert bundle.seed_and_env["is_seed"] == IS_SEED
-    assert bundle.seed_and_env["is_run_id"] == f"run_{CARD_ID}_1"
-    assert bundle.seed_and_env["oos_seed"] == "UNKNOWN"
+def test_snapshot_base_class_mutation_blocked(case: Case) -> None:
+    bundle = case.approve()
+    digest = bundle_digest(bundle)
+    with pytest.raises(TypeError):
+        dict.clear(cast(dict[str, Any], bundle.thresholds))
+    with pytest.raises(TypeError):
+        dict.__setitem__(cast(dict[str, Any], bundle.thresholds), "x", 5)
+    with pytest.raises(TypeError):
+        list.append(cast(list[str], bundle.universe), "x")
+    with pytest.raises(TypeError):
+        bundle.family_and_trials["trials"]["N_raw"] = 999
+    with pytest.raises(FrozenInstanceError):
+        bundle.thresholds = {}  # type: ignore[misc]
+    external = {"nested": {"x": [1]}}
+    copy = replace(bundle, thresholds=external)
+    new_digest = bundle_digest(copy)
+    external["nested"]["x"].append(2)
+    assert bundle_digest(bundle) == digest
+    assert bundle_digest(copy) == new_digest
 
 
-def test_cost_policy_rejects_missing_swapped_and_zero_only_costs(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    good = copy.deepcopy(dict(_make_case(env, monkeypatch).freeze().costs_and_fill_policy))
-    validate_cost_policy(good)
-    zero_only = {"cost_model": "0% fee", "tick_bp": 1.0, "execution_mode": "TAKER"}
-    swapped = {**good, "primary_pessimistic": good["zero_fee_reference"]}
-    cheap = {
-        **good,
-        "primary_pessimistic": {**good["primary_pessimistic"], "round_trip_fee_bp": 0.0},
-    }
-    one_tick = {
-        **good,
-        "primary_pessimistic": {**good["primary_pessimistic"], "round_trip_slippage_ticks": 1.0},
-    }
-    unlabeled = {
-        **good,
-        "zero_fee_reference": {**good["zero_fee_reference"], "decision_eligible": True},
-    }
-    no_base = {k: v for k, v in good.items() if k != "base"}
-    no_mode = {**good, "execution_mode": ""}
-    for bad in (zero_only, swapped, cheap, one_tick, unlabeled, no_base, no_mode):
-        with pytest.raises(FreezeApprovalError):
-            validate_cost_policy(bad)
+def test_freeze_rejects_unregistered_key_signature(case: Case) -> None:
+    auth = sign_freeze_authorization(case.request(), Ed25519PrivateKey.generate(), APPROVER)
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.approve(auth)
+    assert exc.value.code == "F_AUTH_SIGNATURE"
+    assert case.state() == before
 
 
-def test_cohort_with_zero_fee_basis_cannot_be_registered_or_frozen(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    bad = zb._cohort(
-        candidates=(CARD_ID,),
-        evidence_scope=zb._unexposed_scope(),
-        cost_basis={"cost_model": "0% fee", "tick_bp": 1.0},
+@pytest.mark.parametrize("approver", ["human:someone-else", "", "LLM", "AI"])
+def test_freeze_rejects_unregistered_approver_id(case: Case, approver: str) -> None:
+    auth = sign_freeze_authorization(case.request(approver=approver), case.human, approver)
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.approve(auth)
+    assert exc.value.code == "F_AUTH_APPROVER"
+    assert case.state() == before
+
+
+def test_freeze_rejects_authorization_for_other_snapshot(case: Case) -> None:
+    # Change only the approved threshold snapshot and recompute its commitments.
+    legitimate = case.approve()
+    other_root = case.root / "other"
+    other_root.mkdir()
+    other = make_case(other_root, shared_keys=(case.key, case.human))
+    request = other.request()
+    altered = replace(legitimate, thresholds={**legitimate.thresholds, "min_net_calmar": 12.5})
+    unsealed = bundle_plain(altered)
+    del unsealed["approved_by_human"], unsealed["frozen_at_utc"]
+    request.update(
+        bundle_digest=bundle_digest(altered), snapshot_digest=canonical_json_hash(unsealed)
     )
-    with pytest.raises(PolicyViolationError):
-        register_frozen_cohort(
-            env.ledger_b,
-            bad,
-            code_sha256={CARD_ID: "a" * 64},
-            approved_by=APPROVER,
-            release_policy_path=zb._RELEASE_POLICY,
-            clock=lambda: zb._REGISTER_AT,
+    before = other.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        other.approve(sign_freeze_authorization(request, other.human, APPROVER))
+    assert exc.value.code == "F_AUTH_BINDING"
+    assert other.state() == before
+
+
+def test_freeze_second_approval_rejected(case: Case) -> None:
+    auth = sign_freeze_authorization(case.request(), case.human, APPROVER)
+    case.approve(auth)
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.approve(auth)
+    assert exc.value.code == "F_ALREADY_FROZEN"
+    assert case.state() == before
+
+
+def test_consumption_rejects_duplicate_frozen_records(case: Case) -> None:
+    bundle = case.approve()
+    append_card_event(
+        case.a, case.card, event_type="FROZEN", key="duplicate", at=APPROVED, payload=case.record()
+    )
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.finalize(bundle)
+    assert exc.value.code == "F_FROZEN_NOT_UNIQUE"
+    assert case.state() == before
+
+
+def test_sole_frozen_record_copied_from_other_ledger_rejected(case: Case) -> None:
+    bundle = case.approve()
+    other_root = case.root / "other"
+    other_root.mkdir()
+    other = make_case(
+        other_root, pending_id="different-pending", shared_keys=(case.key, case.human)
+    )
+    append_card_event(
+        other.a,
+        other.card,
+        event_type="FROZEN",
+        key=f"own_freeze:{CARD_ID}:1",
+        at=APPROVED,
+        payload=case.record(),
+    )
+    before = other.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        other.finalize(bundle, case.handoff())
+    assert exc.value.code == "F_IS_DRIFT"
+    assert other.state() == before
+
+
+def test_freeze_rejects_signature_after_cohort_frozen_at(case: Case) -> None:
+    auth = sign_freeze_authorization(case.request(signed_at=APPROVED), case.human, APPROVER)
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.approve(auth)
+    assert exc.value.code == "F_CHRONO"
+    assert case.state() == before
+
+
+def test_prospective_cohort_freeze_at_window_start_rejected(tmp_path: Path) -> None:
+    case = make_case(tmp_path, exposed=False, frozen_at=START)
+    case.at = START
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.approve()
+    assert exc.value.code == "F_CHRONO_PROSPECTIVE"
+    assert not case.a.query_events(filters={"event_type": "FROZEN"})
+    assert case.state() == before
+
+
+@pytest.mark.parametrize("at", [START, "2035-01-11T00:00:00Z"])
+def test_prospective_cohort_mid_window_freeze_rejected(tmp_path: Path, at: str) -> None:
+    case = make_case(tmp_path, exposed=False)
+    case.at = at
+    assert case.request()["signed_at_utc"] == SIGNED
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.approve()
+    assert exc.value.code == "F_CHRONO_PROSPECTIVE"
+    assert case.state() == before
+
+
+def test_historical_cohort_with_independent_handoff_rejected(case: Case) -> None:
+    bundle = case.approve()
+    handoff = case.handoff(evidence_class="INDEPENDENT_OOS", released_projection={})
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.finalize(bundle, handoff)
+    assert exc.value.code == "F_CLASS_CONTRADICTION"
+    assert case.state() == before
+
+
+def _ill_timed(case: Case, at: str) -> dict[str, Any]:
+    chronology = case.handoff()["payload"]["chronology"]
+    chronology["evaluated_at_utc"] = at
+    return case.handoff(chronology=chronology)
+
+
+def test_evaluation_before_freeze_rejected(case: Case) -> None:
+    bundle = case.approve()
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.finalize(bundle, _ill_timed(case, FROZEN))
+    assert exc.value.code == "F_CHRONO_OUTCOME"
+    assert case.state() == before
+
+
+def test_evaluation_equal_to_freeze_rejected(case: Case) -> None:
+    bundle = case.approve()
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.finalize(bundle, _ill_timed(case, APPROVED))
+    assert exc.value.code == "F_CHRONO_OUTCOME"
+    assert case.state() == before
+
+
+def test_second_outcome_with_other_handoff_rejected(case: Case) -> None:
+    bundle = case.ready()
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.finalize(bundle, case.handoff(zone_b_commitment="b" * 64))
+    assert exc.value.code == "F_OUTCOME_CONFLICT"
+    assert case.state() == before
+
+
+def test_wrong_ledger_role_refused(case: Case) -> None:
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        FreezeWorkflow(case.b, case.manager, trust_anchors_path=case.anchors)
+    assert exc.value.code == "F_ZONE"
+    assert case.state() == before
+
+
+def test_sign_cli_rejects_noninteractive_input(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        freeze._sign_request(
+            case.root / "request.json", case.root / "key.pem", case.root / "signed.json"
         )
+    assert exc.value.code == "F_CLI_TTY"
+    assert case.state() == before
+
+
+def test_sign_cli_rejects_key_inside_repository(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        freeze._sign_request(
+            case.root / "request.json", ROOT / "key.pem", case.root / "signed.json"
+        )
+    assert exc.value.code == "F_CLI_KEY_PATH"
+    assert case.state() == before
+
+
+def test_sign_cli_rejects_unencrypted_key(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    key = case.root / "key.pem"
+    key.write_bytes(case.human.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        freeze._sign_request(case.root / "request.json", key, case.root / "signed.json")
+    assert exc.value.code == "F_CLI_KEY_ENCRYPTION"
+    assert case.state() == before
+
+
+def test_freeze_requires_single_pending_record(tmp_path: Path) -> None:
+    case = make_case(tmp_path, stage3={"has_pending": False})
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.request()
+    assert exc.value.code == "F_PENDING"
+    assert case.state() == before
+
+
+def test_freeze_rejects_failing_is_verdict(tmp_path: Path) -> None:
+    case = make_case(tmp_path, stage3={"verdict": {"decision": "REJECT"}})
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.request()
+    assert exc.value.code == "F_IS_VERDICT"
+    assert case.state() == before
+
+
+def test_freeze_rejects_run_not_bound_to_code(tmp_path: Path) -> None:
+    case = make_case(tmp_path, stage3={"run": {"code_hash": "0" * 64}})
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.request()
+    assert exc.value.code == "F_IS_RUN"
+    assert case.state() == before
+
+
+def test_freeze_rejects_run_id_mismatch(tmp_path: Path) -> None:
+    case = make_case(tmp_path, stage3={"verdict": {"run_id": "missing-is-run"}})
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.request()
+    assert exc.value.code == "F_IS_RUN"
+    assert case.state() == before
+
+
+def test_freeze_rejects_stage2_run_with_stage3_verdict(tmp_path: Path) -> None:
+    case = make_case(tmp_path, stage3={"run": {"stage": 2}})
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.request()
+    assert exc.value.code == "F_IS_STAGE"
+    assert case.state() == before
+
+
+def test_freeze_rejects_missing_trials(tmp_path: Path) -> None:
+    case = make_case(tmp_path, stage3={"has_trial": False})
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.request()
+    assert exc.value.code == "F_TRIALS_MISSING"
+    assert case.state() == before
+
+
+def test_freeze_rejects_unattributable_trial_row(tmp_path: Path) -> None:
+    case = make_case(tmp_path, stage3={"trial": {"card_version": 2}})
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.request()
+    assert exc.value.code == "F_TRIALS_UNATTRIBUTABLE"
+    assert case.state() == before
+
+
+def test_freeze_rejects_unattributable_family_trial(tmp_path: Path) -> None:
+    case = make_case(tmp_path, stage3={"family_orphan": True})
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.request()
+    assert exc.value.code == "F_TRIALS_UNATTRIBUTABLE"
+    assert case.state() == before
+
+
+def test_freeze_rejects_missing_is_metrics(tmp_path: Path) -> None:
+    case = make_case(
+        tmp_path,
+        stage3={"metrics": {key: value for key, value in METRICS.items() if key != "sharpe"}},
+    )
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.request()
+    assert exc.value.code == "F_IS_METRICS"
+    assert case.state() == before
+
+
+def test_cost_missing_primary_fee_rejected(case: Case) -> None:
+    costs = plain(case.approve().costs_and_fill_policy)
+    del costs["primary"]["round_trip_fee_bp"]
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        validate_cost_policy(costs)
+    assert exc.value.code == "F_COST_MISSING"
+    assert case.state() == before
+
+
+def test_cost_primary_scenario_swapped_rejected(case: Case) -> None:
+    costs = plain(case.approve().costs_and_fill_policy)
+    costs["primary"]["scenario"] = "perp:stress/base"
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        validate_cost_policy(costs)
+    assert exc.value.code == "F_COST_PRIMARY"
+    assert case.state() == before
+
+
+def test_cost_zero_fee_order_type_rejected(case: Case) -> None:
+    costs = plain(case.approve().costs_and_fill_policy)
+    costs["order_type"] = "0% fee"
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        validate_cost_policy(costs)
+    assert exc.value.code == "F_COST_TERM_UNRECOGNIZED"
+    assert case.state() == before
+
+
+def test_cost_zero_fee_as_primary_rejected(case: Case) -> None:
+    costs = plain(case.approve().costs_and_fill_policy)
+    costs["primary"]["scenario"] = "perp:base/base"
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        validate_cost_policy(costs)
+    assert exc.value.code == "F_COST_ZERO_PRIMARY"
+    assert case.state() == before
+
+
+def test_cost_maker_without_capability_rejected(case: Case) -> None:
+    costs = plain(case.approve().costs_and_fill_policy)
+    costs["execution_mode"] = "maker"
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        validate_cost_policy(costs)
+    assert exc.value.code == "F_COST_CAPABILITY"
+    assert case.state() == before
+
+
+def rejected(case: Case, status: str = "INCONCLUSIVE") -> dict[str, Any]:
+    return case.handoff(
+        evidence_status=status,
+        decision="REJECT",
+        effective_disposition="REJECTED",
+        reason_codes=["ECONOMIC_THRESHOLD_NOT_MET"],
+        released_projection={"decision": "REJECT", "evidence_class": "HISTORICAL_PASS"},
+    )
+
+
+def test_report_rejects_forged_ready_event_with_authentic_release(case: Case) -> None:
+    bundle = case.approve()
+    handoff = rejected(case)
+    payload = {
+        "card_id": CARD_ID,
+        "card_version": case.card.version,
+        "cohort_id": COHORT_ID,
+        "bundle_digest": bundle_digest(bundle),
+        "from_state": "FROZEN",
+        "via_state": "OOS_EVALUATED",
+        "to_state": "LIVE_PILOT_READY",
+        "decision": "REJECT",
+        "evidence_status": "INCONCLUSIVE",
+        "evidence_class": "HISTORICAL_PASS",
+        "reason": ["ECONOMIC_THRESHOLD_NOT_MET"],
+        "handoff": handoff,
+        "handoff_digest": canonical_json_hash(handoff),
+    }
+    append_card_event(
+        case.a,
+        case.card,
+        event_type=OUTCOME_EVENT_TYPE,
+        key=outcome_key(case.card),
+        at=FINALIZED,
+        payload=payload,
+    )
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_OUTCOME"
+    assert case.state() == before
+
+
+def test_report_rejects_actual_rejected_outcome(case: Case) -> None:
+    bundle = case.approve()
+    assert case.finalize(bundle, rejected(case)) is OwnLifecycleState.REJECTED
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_OUTCOME"
+    assert case.state() == before
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("version", 2),
+        ("root_id", "different-root"),
+        ("parents", ["different-parent"]),
+        ("cycle_id", "different-cycle"),
+        ("campaign_id", "different-campaign"),
+        ("context_snapshot_id", "different-context"),
+        ("model_manifest_id", "different-model"),
+        ("sample_id", "different-sample"),
+        ("slot", 3),
+    ],
+)
+def test_report_rejects_card_version_change(case: Case, field: str, value: Any) -> None:
+    bundle = case.ready()
+    modified = case.card.model_copy(update={field: value})
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle, card=modified)
+    assert exc.value.code == "R_CARD_IDENTITY"
+    assert exc.value.field == field
+    assert case.state() == before
+
+
+def test_report_rejects_extra_input_field(case: Case) -> None:
+    bundle = case.ready()
+    inputs = cast(CandidateReportInputs, {**INPUTS.model_dump(), "raw_bars": ["CANARY"]})
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle, inputs=inputs)
+    assert exc.value.code == "R_SCHEMA"
+    assert exc.value.field == "raw_bars"
+    assert case.state() == before
+
+
+def test_report_rejects_numeric_metric_from_caller(case: Case) -> None:
+    bundle = case.ready()
+    inputs = cast(CandidateReportInputs, {**INPUTS.model_dump(), "sharpe": 777.0})
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle, inputs=inputs)
+    assert exc.value.code == "R_SCHEMA"
+    assert exc.value.field == "sharpe"
+    assert case.state() == before
+
+
+def test_missing_required_report_field_raises_schema_error(case: Case) -> None:
+    bundle = case.ready()
+    data = INPUTS.model_dump()
+    del data["known_limitations"]
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle, inputs=cast(CandidateReportInputs, data))
+    assert exc.value.code == "R_SCHEMA"
+    assert exc.value.field == "known_limitations"
+    assert case.state() == before
+
+
+def test_report_rejects_modified_template(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = case.ready()
+    modified = case.root / "template.j2"
+    modified.write_text(
+        reporting.TEMPLATE_PATH.read_text(encoding="utf-8") + "\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(reporting, "TEMPLATE_PATH", modified)
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_TEMPLATE"
+    assert case.state() == before
+
+
+def test_report_rejects_duplicate_heading_render(case: Case) -> None:
+    path = case.report(case.ready())
+    markdown = path.read_text(encoding="utf-8")
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        check_rendering(markdown + "\n## performance_index_metrics\n", "HISTORICAL_PASS")
+    assert exc.value.code == "R_RENDER"
+    assert case.state() == before
+
+
+@pytest.mark.parametrize(
+    "banner",
+    [
+        f"<!-- {HISTORICAL_BANNER} -->",
+        "HISTORICAL_PASS (INDEPENDENT_OOS)",
+        f"{HISTORICAL_BANNER}\n{HISTORICAL_BANNER}",
+        f"{HISTORICAL_BANNER}\nINDEPENDENT_OOS passed",
+    ],
+)
+def test_report_rejects_hidden_banner_render(case: Case, banner: str) -> None:
+    path = case.report(case.ready())
+    markdown = path.read_text(encoding="utf-8").replace(HISTORICAL_BANNER, banner)
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        check_rendering(markdown, "HISTORICAL_PASS")
+    assert exc.value.code == "R_RENDER"
+    assert case.state() == before
+
+
+@pytest.mark.parametrize("existing", ["report.md", "report.json"])
+def test_report_refuses_to_clobber_existing_path(
+    case: Case, existing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = case.ready()
+    target = case.root / existing
+    target.write_text("preexisting", encoding="utf-8")
+
+    def unexpected_staging(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("Existing destinations must be rejected before staging")
+
+    monkeypatch.setattr(reporting, "NamedTemporaryFile", unexpected_staging)
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_PATH_EXISTS"
+    assert case.state() == before
+    assert target.read_text(encoding="utf-8") == "preexisting"
+
+
+def test_report_resume_detects_tampered_published_file(case: Case) -> None:
+    bundle = case.ready()
+    path = case.report(bundle)
+    path.write_text("tampered", encoding="utf-8")
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle, name="other.md")
+    assert exc.value.code == "R_PUBLISHED_TAMPERED"
+    assert case.state() == before
+
+
+def test_zone_a_paths_never_open_zone_b_ledger(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ZoneAccessDeniedError):
+        assert_zone_boundary(ZoneId.ZONE_A, case.b.db_path, case.layout)
+    original = sqlite3.connect
+
+    def guarded(database: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+        assert Path(database).resolve() != case.b.db_path
+        return cast(sqlite3.Connection, original(database, *args, **kwargs))
+
+    monkeypatch.setattr(sqlite3, "connect", guarded)
+    assert case.report(case.ready()).is_file()
+
+
+def test_verified_empty_projection_finalizes_with_governance_fields(case: Case) -> None:
+    bundle = case.approve()
+    assert (
+        case.finalize(bundle, case.handoff(released_projection={}))
+        is OwnLifecycleState.LIVE_PILOT_READY
+    )
+    path = case.report(bundle)
+    data = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    assert (
+        data["sections"]["is_and_oos_results_with_evidence_class"]["oos"]["released_projection"]
+        == {}
+    )
+
+
+def test_narrow_release_decision_only_disposition_from_handoff(case: Case) -> None:
+    bundle = case.approve()
+    projection = {"decision": "ADVANCE"}
+    handoff = case.handoff(released_projection=projection)
+    assert case.finalize(bundle, handoff) is OwnLifecycleState.LIVE_PILOT_READY
+    data = json.loads(case.report(bundle).with_suffix(".json").read_text(encoding="utf-8"))
+    outcome = data["sections"]["is_and_oos_results_with_evidence_class"]["oos"]
+    assert outcome["released_projection"] == projection
+    assert outcome["evidence_class"] == "HISTORICAL_PASS"
+
+
+def test_historical_report_has_fixed_visible_banner(tmp_path: Path) -> None:
+    case = make_case(tmp_path, exposed="UNKNOWN")
+    case.at = "2035-01-31T12:00:00Z"
+    path = case.report(case.ready())
+    assert path.read_text(encoding="utf-8").splitlines()[:3] == [
+        "# Candidate Report",
+        "Evidence class: HISTORICAL_PASS",
+        HISTORICAL_BANNER,
+    ]
+
+
+def test_candidate_report_contains_all_required_sections_and_historical_pass_banner(
+    case: Case,
+) -> None:
+    path = case.report(case.ready())
+    markdown = path.read_text(encoding="utf-8")
+    data = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    assert tuple(data["sections"]) == REQUIRED_REPORT_FIELDS
+    for name, section in data["sections"].items():
+        assert f"## {name}\n\n" in markdown
+        assert json.dumps(section, ensure_ascii=False, indent=2) in markdown
+    assert data["header"]["warning"] == HISTORICAL_BANNER
+    assert data["manifest"]["seed"] == 473
+    assert data["manifest"]["data_manifest_id"] == "synthetic-manifest"
+    assert data["manifest"]["oos_seed"] == "UNKNOWN"
+    results = data["sections"]["is_and_oos_results_with_evidence_class"]
+    assert results["is_metrics"] == METRICS
+    assert results["trials"]["family_N_raw"] == 5
+    assert results["oos"]["released_projection"] == {
+        "decision": "ADVANCE",
+        "evidence_class": "HISTORICAL_PASS",
+    }
+    assert data["sections"]["reproduction_and_parity"]["parity"] == "NONE (parity not run)"
+    assert (
+        data["sections"]["yearly_and_stress_episode_table"]["stress_episodes"]["2022-11"] == -0.05
+    )
+
+
+def test_concurrent_publication_single_pair(case: Case) -> None:
+    bundle = case.ready()
+    barrier = Barrier(2)
+
+    def publish(name: str) -> Path:
+        barrier.wait(timeout=10)
+        return case.report(bundle, name=name)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        paths = list(pool.map(publish, ["a.md", "b.md"]))
+    assert paths[0] == paths[1]
+    assert list(case.root.glob("*.md")) == paths[:1]
+    assert {path.name for path in case.root.glob("*.json")} == {paths[0].with_suffix(".json").name}
+    for event in ("REPORTED", "NEXT_RESEARCH"):
+        assert len(case.a.query_events(filters={"event_type": event})) == 1
+
+
+def test_resume_after_next_research_failure(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = case.ready()
+    original = AppendOnlyLedger.append_event
+
+    def fail_next(ledger: AppendOnlyLedger, event: LedgerEvent) -> str:
+        if event.event_type == "NEXT_RESEARCH":
+            raise OSError("interrupted")
+        return original(ledger, event)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AppendOnlyLedger, "append_event", fail_next)
+        with pytest.raises(OSError, match="interrupted"):
+            case.report(bundle)
+    assert len(case.a.query_events(filters={"event_type": "REPORTED"})) == 1
+    assert not case.a.query_events(filters={"event_type": "NEXT_RESEARCH"})
+    before = sorted(case.root.iterdir())
+    assert case.report(bundle, name="other.md") == case.root / "report.md"
+    assert sorted(case.root.iterdir()) == before
+    assert len(case.a.query_events(filters={"event_type": "NEXT_RESEARCH"})) == 1
+
+
+def test_progressing_clock_full_lifecycle_to_next_research(case: Case) -> None:
+    bundle = case.ready()
+    case.report(bundle)
+    rows = [
+        case.a.query_events(filters={"event_type": event})[0]
+        for event in ("FREEZE_PENDING", "FROZEN", OUTCOME_EVENT_TYPE, "REPORTED", "NEXT_RESEARCH")
+    ]
+    assert [row["event_timestamp_utc"] for row in rows] == [
+        PENDING,
+        APPROVED,
+        FINALIZED,
+        REPORTED,
+        REPORTED,
+    ]
+
+
+@pytest.mark.parametrize("status", ["INCONCLUSIVE", "REFUTED_IN_SCOPE"])
+def test_rejected_outcome_preserves_inconclusive_vs_refuted(case: Case, status: str) -> None:
+    bundle = case.approve()
+    assert case.finalize(bundle, rejected(case, status)) is OwnLifecycleState.REJECTED
+    payload = ledger_payload(case.a.query_events(filters={"event_type": OUTCOME_EVENT_TYPE})[0])
+    assert payload["evidence_status"] == status
+    assert payload["decision"] == "REJECT"
+    assert payload["reason"] == ["ECONOMIC_THRESHOLD_NOT_MET"]
+
+
+def test_no_shadow_live_export_states_reachable(case: Case) -> None:
+    case.report(case.ready())
+    assert [row["event_type"] for row in case.a.query_events()] == [
+        "FREEZE_PENDING",
+        "FROZEN",
+        OUTCOME_EVENT_TYPE,
+        "REPORTED",
+        "NEXT_RESEARCH",
+    ]
 
 
 def test_lifecycle_terminates_at_reported_next_research_without_shadow_or_export(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    case: Case,
 ) -> None:
-    case = _make_case(env, monkeypatch)
-    bundle = case.freeze()
-    release = case.evaluate()
-    assert release["decision"] == "ADVANCE"
-    assert release["evidence_class"] == "INDEPENDENT_OOS"
-    assert case.finalize(bundle, release, EvidenceClass.INDEPENDENT_OOS) is (
-        OwnLifecycleState.LIVE_PILOT_READY
-    )
-    case.report(bundle, release, EvidenceClass.INDEPENDENT_OOS, tmp_path / "r.md")
-
-    states = {s.value for s in OwnLifecycleState}
-    sequence = [
-        row["event_type"]
-        for row in env.ledger_a.query_events(limit=1000)
-        if row["event_type"] in states
-    ]
-    assert sequence == ["FREEZE_PENDING", "FROZEN", "LIVE_PILOT_READY", "REPORTED", "NEXT_RESEARCH"]
-    assert not {r["event_type"] for r in env.ledger_a.query_events(limit=1000)} & FORBIDDEN_STATES
-    (ready,) = case.events("LIVE_PILOT_READY")
-    outcome = json.loads(ready["payload_json"])
-    assert outcome["release"] == release
-    assert outcome["evidence_class"] == "INDEPENDENT_OOS"
-    assert outcome["rejection_reason"] is None
-
-
-# ---------------------------------------------------------------------------------- BLOCKER 1
-@pytest.mark.parametrize("approver", ["worker", "automation", "gpt4", "reviewer-bot"])
-def test_unregistered_approver_cannot_freeze(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, approver: str
-) -> None:
-    case = _make_case(env, monkeypatch)
-    with pytest.raises(FreezeApprovalError):
-        case.freeze(approver)
-    assert case.events("FROZEN") == []
-
-
-def test_freeze_needs_zone_b_authorization_and_matching_code(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    case = _make_case(env, monkeypatch)
-    no_zone_b = FreezeWorkflow(env.ledger_a, case.manager, clock=lambda: FREEZE_AT)
-    with pytest.raises(FreezeApprovalError):
-        no_zone_b.approve_freeze(
-            card=case.card,
-            strategy_file=case.strategy,
-            cohort_contract=case.cohort,
-            human_approver=APPROVER,
-        )
-    case.strategy.write_text("def compute_forecast(df):\n    return 0\n", encoding="utf-8")
-    with pytest.raises(FreezeApprovalError):  # code changed after the approved digest
-        case.freeze()
-    assert case.events("FROZEN") == []
-
-
-def test_unicode_human_name_is_accepted_when_the_registration_names_it(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    name = "박제형"
-    cohort = zb._cohort(candidates=(CARD_ID,), evidence_scope=zb._unexposed_scope())
-    manager = zb._record_local_exposure(env, monkeypatch, cohort)
-    strategy = env.root / "s.py"
-    strategy.write_text("x = 1\n", encoding="utf-8")
-    code_hash = hashlib.sha256(strategy.read_bytes()).hexdigest()
-    register_frozen_cohort(
-        env.ledger_b,
-        cohort,
-        code_sha256={CARD_ID: code_hash},
-        approved_by=name,
-        release_policy_path=zb._RELEASE_POLICY,
-        clock=lambda: zb._REGISTER_AT,
-    )
-    card = _card()
-    _record_stage3(env, card, code_hash)
-    workflow = FreezeWorkflow(
-        env.ledger_a, manager, zone_b_ledger=env.ledger_b, clock=lambda: FREEZE_AT
-    )
-    bundle = workflow.approve_freeze(
-        card=card, strategy_file=strategy, cohort_contract=cohort, human_approver=name
-    )
-    assert bundle.approved_by_human == name
-
-
-@pytest.mark.parametrize("spoof_actor", [False, True])
-def test_forged_freeze_record_is_not_accepted(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, spoof_actor: bool
-) -> None:
-    case = _make_case(env, monkeypatch)
-    real = case.freeze()
-    release = case.evaluate()
-    forged = dataclasses.replace(real, approved_by_human="LLM", code_hash="0" * 64)
-    other = FrozenBundle13(**{**dataclasses.asdict(real), "spec_hash": "f" * 64})
-    for bundle in (forged, other):
-        _append_event(
-            env.ledger_a,
-            "FROZEN",
-            f"forged:{bundle.spec_hash[:4]}:{spoof_actor}",
-            {
-                "card_id": CARD_ID,
-                "cohort_id": case.cohort.cohort_id,
-                "bundle": bundle_plain(bundle),
-                "bundle_hash": bundle_hash(bundle),
-                "human_approver": bundle.approved_by_human,
-            },
-            actor=FREEZE_ACTOR if spoof_actor else "worker",
-            at=FREEZE_AT,
-            spec_hash=bundle.spec_hash,
-        )
-        with pytest.raises(FreezeApprovalError):
-            case.finalize(bundle, release, EvidenceClass.INDEPENDENT_OOS)
-    # The genuine bundle now has a conflicting second freeze record and is refused too.
-    with pytest.raises(FreezeApprovalError):
-        case.finalize(real, release, EvidenceClass.INDEPENDENT_OOS)
-    assert _terminal_events(case) == []
-
-
-# ---------------------------------------------------------------------------------- BLOCKER 2
-@pytest.mark.parametrize(
-    "invented",
-    [
-        {"decision": "ADVANCE"},
-        {"cohort_id": "cohort-o2-001", "candidate_id": CARD_ID, "decision": "ADVANCE"},
-        {
-            "cohort_id": "cohort-o2-001",
-            "candidate_id": CARD_ID,
-            "decision": "ADVANCE",
-            "evidence_class": "INDEPENDENT_OOS",
-        },
-    ],
-)
-def test_invented_verdict_cannot_advance_a_candidate(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, invented: dict[str, Any]
-) -> None:
-    case = _make_case(env, monkeypatch)
-    bundle = case.freeze()
-    with pytest.raises(FreezeApprovalError):  # no evaluation, no recorded release
-        case.finalize(bundle, invented, EvidenceClass.INDEPENDENT_OOS)
-    assert _terminal_events(case) == []
-
-
-def test_release_for_another_decision_is_not_the_recorded_release(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    case = _make_case(env, monkeypatch)
-    bundle = case.freeze()
-    release = case.evaluate(net_calmar=0.1, net_sharpe=0.1)  # recorded: REJECT
-    assert release["decision"] == "REJECT"
-    flipped = {**release, "decision": "ADVANCE"}
-    with pytest.raises(FreezeApprovalError):
-        case.finalize(bundle, flipped, EvidenceClass.INDEPENDENT_OOS)
-    assert _terminal_events(case) == []
-
-
-def test_forged_ready_event_does_not_unlock_a_report(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    case = _make_case(env, monkeypatch)
-    bundle = case.freeze()
-    release = case.evaluate()
-    _append_event(
-        env.ledger_a,
-        "LIVE_PILOT_READY",
-        "forged-ready",
-        {
-            "card_id": CARD_ID,
-            "cohort_id": case.cohort.cohort_id,
-            "bundle_hash": bundle_hash(bundle),
-            "evidence_class": "INDEPENDENT_OOS",
-            "to_state": "LIVE_PILOT_READY",
-        },
-        actor="worker",
-        at=FREEZE_AT,
-        spec_hash=bundle.spec_hash,
-    )
-    out = tmp_path / "forged.md"
-    with pytest.raises(PolicyViolationError):
-        case.report(bundle, release, EvidenceClass.INDEPENDENT_OOS, out)
-    assert not out.exists() and case.events("REPORTED") == []
-
-
-def test_report_without_finalization_is_refused(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    case = _make_case(env, monkeypatch)
-    bundle = case.freeze()
-    release = case.evaluate()
-    with pytest.raises(PolicyViolationError):
-        case.report(bundle, release, EvidenceClass.INDEPENDENT_OOS, tmp_path / "x.md")
-    assert case.events("REPORTED") == []
-
-
-def test_rejection_reasons_stay_distinct_and_leave_no_queue(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    case = _make_case(env, monkeypatch)
-    bundle = case.freeze()
-    release = case.evaluate(net_calmar=0.1, net_sharpe=0.1)
-    assert case.finalize(bundle, release, EvidenceClass.INDEPENDENT_OOS) is (
-        OwnLifecycleState.REJECTED
-    )
-    assert case.events("LIVE_PILOT_READY") == []
-    (row,) = case.events("REJECTED")
-    stored = json.loads(row["payload_json"])
-    assert stored["rejection_reason"] == "DECISION_NOT_ADVANCE"
-    assert stored["decision"] == "REJECT"
-    with pytest.raises(FreezeApprovalError):  # one outcome per frozen candidate
-        case.finalize(bundle, release, EvidenceClass.INDEPENDENT_OOS)
-
-
-def test_withheld_decision_rejects_with_its_own_reason(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    case = _make_case(
-        env, monkeypatch, release_fields=["cohort_id", "candidate_id", "evidence_class"]
-    )
-    bundle = case.freeze()
-    release = case.evaluate()
-    assert "decision" not in release
-    assert case.finalize(bundle, release, EvidenceClass.INDEPENDENT_OOS) is (
-        OwnLifecycleState.REJECTED
-    )
-    (row,) = case.events("REJECTED")
-    assert json.loads(row["payload_json"])["rejection_reason"] == "DECISION_WITHHELD"
-
-
-def test_unevaluated_evidence_rejects_with_its_own_reason(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    case = _make_case(env, monkeypatch)
-    bundle = case.freeze()
-    release = case.evaluate(execution_status="INVALID")
-    assert release["evidence_class"] == "NOT_EVALUATED"
-    assert case.finalize(bundle, release, EvidenceClass.NOT_EVALUATED) is (
-        OwnLifecycleState.REJECTED
-    )
-    (row,) = case.events("REJECTED")
-    stored = json.loads(row["payload_json"])
-    assert stored["rejection_reason"] == "EVIDENCE_NOT_EVALUATED"
-    assert stored["evidence_class"] == "NOT_EVALUATED"
-
-
-# ---------------------------------------------------------------------------------- BLOCKER 3
-def test_historical_cohort_cannot_be_upgraded_by_caller_input(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    case = _make_case(env, monkeypatch, independent=False)
-    bundle = case.freeze()
-    release = case.evaluate()
-    assert release["evidence_class"] == "HISTORICAL_PASS"  # real judge + real classification
-    with pytest.raises(FreezeApprovalError):
-        case.finalize(bundle, release, EvidenceClass.INDEPENDENT_OOS)
-    upgraded = {**release, "evidence_class": "INDEPENDENT_OOS"}
-    with pytest.raises(FreezeApprovalError):  # not what the release filter recorded
-        case.finalize(bundle, upgraded, EvidenceClass.INDEPENDENT_OOS)
-    assert _terminal_events(case) == []
-    assert case.finalize(bundle, release, EvidenceClass.HISTORICAL_PASS) is (
-        OwnLifecycleState.LIVE_PILOT_READY
-    )
-
-
-def test_missing_or_contradictory_classification_is_refused(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    missing = _make_case(env, monkeypatch, independent=False, classify=False)
-    bundle = missing.freeze()
-    release = missing.evaluate()
-    with pytest.raises(FreezeApprovalError):
-        missing.finalize(bundle, release, EvidenceClass.HISTORICAL_PASS)
-    assert _terminal_events(missing) == []
-
-    # A second, different classification of the same locked cohort is contradictory.
-    (row,) = env.ledger_a.query_events(
-        table="exposures", filters={"source": "COHORT_CANDIDATE_ACCESS"}
-    )
-    record = {
-        "cohort_id": row["cohort_id"],
-        "source": "EVIDENCE_CLASSIFICATION",
-        "evidence_scope_json": json.loads(row["evidence_scope_json"]),
-        "payload_json": {
-            "evidence_class": "INDEPENDENT_OOS",
-            "policy_hash": canonical_json_hash(missing.cohort),
-        },
-    }
-    env.ledger_a.insert_record(
-        "exposures", {"exposure_id": "evidence_class:" + canonical_json_hash(record), **record}
-    )
-    classified = zb._classify_local(env, missing.manager, missing.cohort)
-    assert classified is EvidenceClass.HISTORICAL_PASS
-    with pytest.raises(FreezeApprovalError):
-        missing.finalize(bundle, release, EvidenceClass.HISTORICAL_PASS)
-    with pytest.raises(FreezeApprovalError):
-        missing.finalize(bundle, release, EvidenceClass.INDEPENDENT_OOS)
-
-
-# ---------------------------------------------------------------------------------- BLOCKER 4
-@pytest.mark.parametrize(
-    "extra",
-    [
-        {"raw_bars": [CANARY]},
-        {"decision": {"nested": CANARY}},
-        {"metrics_summary": {"net_sharpe": CANARY}},
-        {"evidence_class": [CANARY]},
-        {"candidate_id": "card-z"},
-        {"cohort_id": "other"},
-    ],
-)
-def test_widened_or_substituted_release_is_refused_before_any_write(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, extra: dict[str, Any]
-) -> None:
-    case = _make_case(env, monkeypatch)
-    bundle = case.freeze()
-    release = case.evaluate()
-    before = len(env.ledger_a.query_events(limit=1000))
-    with pytest.raises(FreezeApprovalError):
-        case.finalize(bundle, {**release, **extra}, EvidenceClass.INDEPENDENT_OOS)
-    assert len(env.ledger_a.query_events(limit=1000)) == before
-    dump = json.dumps(env.ledger_a.query_events(limit=1000))
-    assert CANARY not in dump
-
-
-def test_report_uses_only_the_recorded_projection(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    case = _make_case(env, monkeypatch)
-    bundle = case.freeze()
-    release = case.evaluate()
-    case.finalize(bundle, release, EvidenceClass.INDEPENDENT_OOS)
-    substitute = {
-        "candidate_id": "card-z",
-        "cohort_id": "other",
-        "decision": "REJECT",
-        "evidence_class": "HISTORICAL_PASS",
-        "raw_bars": [CANARY],
-    }
-    out = tmp_path / "sub.md"
-    with pytest.raises(PolicyViolationError):
-        case.report(bundle, substitute, EvidenceClass.INDEPENDENT_OOS, out)
-    with pytest.raises(PolicyViolationError):
-        case.report(bundle, release, EvidenceClass.HISTORICAL_PASS, out)
-    with pytest.raises(PolicyViolationError):
-        case.report(bundle, release, EvidenceClass.INDEPENDENT_OOS, out, is_summary={"sharpe": 777})
-    assert not out.exists() and case.events("REPORTED") == []
-
-    final = case.report(bundle, release, EvidenceClass.INDEPENDENT_OOS, tmp_path / "ok.md")
-    text = final.read_text(encoding="utf-8")
-    sidecar = final.with_suffix(".json").read_text(encoding="utf-8")
-    ledger_dump = json.dumps(env.ledger_a.query_events(limit=1000))
-    for blob in (text, sidecar, ledger_dump):
-        assert CANARY not in blob and "card-z" not in blob
-    assert json.loads(sidecar)["sections"]["is_and_oos_results_with_evidence_class"]["oos"] == (
-        release
-    )
-
-
-# ---------------------------------------------------------------------------------- MAJOR 1
-def test_pending_identity_and_freeze_timing_are_bound(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    case = _make_case(env, monkeypatch)
-    for swapped in (
-        case.card.model_copy(update={"version": 2}),
-        case.card.model_copy(update={"campaign_id": "swapped"}),
-        case.card.model_copy(update={"minimal_trade_representation": "short ETHUSDT perp for 1h"}),
-    ):
-        with pytest.raises(FreezeApprovalError):
-            case.workflow.approve_freeze(
-                card=swapped,
-                strategy_file=case.strategy,
-                cohort_contract=case.cohort,
-                human_approver=APPROVER,
-            )
-    late = FreezeWorkflow(
-        env.ledger_a, case.manager, zone_b_ledger=env.ledger_b, clock=lambda: "2025-03-01T00:00:00Z"
-    )
-    with pytest.raises(FreezeApprovalError):  # after evaluation_at
-        late.approve_freeze(
-            card=case.card,
-            strategy_file=case.strategy,
-            cohort_contract=case.cohort,
-            human_approver=APPROVER,
-        )
-    early = FreezeWorkflow(
-        env.ledger_a, case.manager, zone_b_ledger=env.ledger_b, clock=lambda: "2024-12-29T00:00:00Z"
-    )
-    with pytest.raises(FreezeApprovalError):  # before FREEZE_PENDING
-        early.approve_freeze(
-            card=case.card,
-            strategy_file=case.strategy,
-            cohort_contract=case.cohort,
-            human_approver=APPROVER,
-        )
-    assert case.events("FROZEN") == []
-
-
-def test_freeze_needs_a_passing_stage3_record(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cohort = zb._cohort(candidates=(CARD_ID,), evidence_scope=zb._unexposed_scope())
-    manager = zb._record_local_exposure(env, monkeypatch, cohort)
-    strategy = env.root / "s.py"
-    strategy.write_text("x = 1\n", encoding="utf-8")
-    code_hash = hashlib.sha256(strategy.read_bytes()).hexdigest()
-    register_frozen_cohort(
-        env.ledger_b,
-        cohort,
-        code_sha256={CARD_ID: code_hash},
-        approved_by=APPROVER,
-        release_policy_path=zb._RELEASE_POLICY,
-        clock=lambda: zb._REGISTER_AT,
-    )
-    workflow = FreezeWorkflow(
-        env.ledger_a, manager, zone_b_ledger=env.ledger_b, clock=lambda: FREEZE_AT
-    )
-    kwargs: dict[str, Any] = {
-        "card": _card(),
-        "strategy_file": strategy,
-        "cohort_contract": cohort,
-        "human_approver": APPROVER,
-    }
-    with pytest.raises(FreezeApprovalError):  # no pending record, no run
-        workflow.approve_freeze(**kwargs)
-    _record_stage3(env, _card(), "0" * 64)  # run recorded for other code
-    with pytest.raises(FreezeApprovalError):
-        workflow.approve_freeze(**kwargs)
-    other = _card("card-z")
-    with pytest.raises(FreezeApprovalError):  # not a locked candidate
-        workflow.approve_freeze(**{**kwargs, "card": other})
-
-
-# ---------------------------------------------------------------------------------- MAJOR 2
-def test_concurrent_finalizations_have_exactly_one_winner(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    case = _make_case(env, monkeypatch)
-    bundle = case.freeze()
-    release = case.evaluate()
-    barrier = threading.Barrier(4)
-    classes = [
-        EvidenceClass.INDEPENDENT_OOS,
-        EvidenceClass.INDEPENDENT_OOS,
-        EvidenceClass.NOT_EVALUATED,
-        EvidenceClass.NOT_EVALUATED,
+    bundle = case.ready()
+    path = case.report(bundle)
+    assert case.report(bundle, name="retry.md") == path
+    assert not (case.root / "retry.md").exists()
+    assert [row["event_type"] for row in case.a.query_events()][-2:] == [
+        "REPORTED",
+        "NEXT_RESEARCH",
     ]
 
-    def attempt(klass: EvidenceClass) -> str:
-        barrier.wait()
-        try:
-            return case.finalize(bundle, release, klass).value
-        except PolicyViolationError:
-            return "refused"
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        outcomes = list(pool.map(attempt, classes))
-    assert len(_terminal_events(case)) == 1
-    assert sum(1 for o in outcomes if o != "refused") == 1
-
-
-# ---------------------------------------------------------------------------------- reports
-def test_candidate_report_contains_all_required_sections_and_historical_pass_banner(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    case = _make_case(env, monkeypatch, independent=False)
-    bundle = case.freeze()
-    release = case.evaluate()
-    case.finalize(bundle, release, EvidenceClass.HISTORICAL_PASS)
-    out = case.report(bundle, release, EvidenceClass.HISTORICAL_PASS, tmp_path / "hist.md")
-    text = out.read_text(encoding="utf-8")
-    sidecar = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
-    risk = risk_items_ok()
-
-    assert HISTORICAL_PASS_BANNER == "HISTORICAL_PASS (NOT INDEPENDENT_OOS)"
-    first_heading = text.index(f"## {REQUIRED_REPORT_FIELDS[0]}")
-    assert 0 <= text.index(HISTORICAL_PASS_BANNER) < first_heading
-    indexes = [text.index(f"\n## {name}\n") for name in REQUIRED_REPORT_FIELDS]
-    assert indexes == sorted(indexes)
-    sections = sidecar["sections"]
-    assert set(sections) == set(REQUIRED_REPORT_FIELDS)
-    for name in ("performance_index_metrics", "yearly_and_stress_episode_table"):
-        assert sections[name] == risk[name]
-    assert sections["exposures_and_factor_betas"] == risk["exposures_and_factor_betas"]
-    assert sections["hedge_leg_margin_constraints"] == "NONE"
-    assert sections["known_limitations"] == ["single instrument"]
-    assert sections["parameters"] == bundle_plain(bundle)["parameters"]
-    assert (
-        sections["execution_mode_and_cost_assumptions"]
-        == (bundle_plain(bundle)["costs_and_fill_policy"])
-    )
-    results = sections["is_and_oos_results_with_evidence_class"]
-    assert results["evidence_class"] == "HISTORICAL_PASS"
-    assert results["oos"] == release
-    assert results["is"]["metrics"] == IS_METRICS
-    assert results["is"]["seed"] == IS_SEED
-    assert results["is"]["trials"] == {"N_raw": 12, "N_unique": 9, "N_hypothesis": 3}
-    assert results["selection_bias_correction"]["adjustment"] == "NONE"
-    reproduction = sections["reproduction_and_parity"]
-    assert reproduction["parity"] == {"batch_vs_streaming_parity": "UNKNOWN"}
-    assert reproduction["environment"]["is_seed"] == IS_SEED
-    assert reproduction["environment"]["oos_seed"] == "UNKNOWN"
-    assert sections["code_and_spec_hash"]["code_hash"] == case.code_hash
-    assert sections["card_and_lineage"]["card_id"] == CARD_ID
-    assert sections["data_dependencies_and_pit"][0]["availability_status"] == "PIT_VERIFIED"
-    assert "FAKE" not in text and "777" not in text
-    assert json.dumps(risk["performance_index_metrics"], indent=2, sort_keys=True) in text
-    (reported,) = case.events("REPORTED")
-    assert json.loads(reported["payload_json"])["evidence_class"] == "HISTORICAL_PASS"
-
-
-def test_independent_oos_report_has_no_historical_banner(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    case = _make_case(env, monkeypatch)
-    bundle = case.freeze()
-    release = case.evaluate()
-    case.finalize(bundle, release, EvidenceClass.INDEPENDENT_OOS)
-    parity = {"method": "batch vs streaming replay", "result": "PASS"}
-    out = case.report(
-        bundle, release, EvidenceClass.INDEPENDENT_OOS, tmp_path / "ind.md", parity=parity
-    )
-    text = out.read_text(encoding="utf-8")
-    assert "NOT INDEPENDENT_OOS" not in text and "evidence_class**: INDEPENDENT_OOS" in text
-    sidecar = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
-    assert sidecar["sections"]["reproduction_and_parity"]["parity"] == parity
-
-
-def _ready(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch
-) -> tuple[Case, FrozenBundle13, dict[str, Any]]:
-    case = _make_case(env, monkeypatch)
-    bundle = case.freeze()
-    release = case.evaluate()
-    case.finalize(bundle, release, EvidenceClass.INDEPENDENT_OOS)
-    return case, bundle, release
-
-
-@pytest.mark.parametrize(
-    "missing",
-    [
-        "performance_index_metrics",
-        "yearly_and_stress_episode_table",
-        "exposures_and_factor_betas",
-        "hedge_leg_margin_constraints",
-        "sizing_overlay",
-        "known_limitations",
-    ],
-)
-def test_missing_required_report_field_raises_schema_error(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: str
-) -> None:
-    case, bundle, release = _ready(env, monkeypatch)
-    items = {k: v for k, v in risk_items_ok().items() if k != missing}
-    out = tmp_path / "m.md"
-    with pytest.raises(SchemaValidationError, match=missing):
-        case.report(bundle, release, EvidenceClass.INDEPENDENT_OOS, out, risk_items=items)
-    blanks: tuple[Any, ...] = ("", None, {}, [])
-    for blank in blanks:
-        with pytest.raises(SchemaValidationError):
-            case.report(
-                bundle,
-                release,
-                EvidenceClass.INDEPENDENT_OOS,
-                out,
-                risk_items={**risk_items_ok(), missing: blank},
-            )
-    assert not out.exists() and case.events("REPORTED") == []
-
-
-def _with(path: tuple[str, ...], value: Any) -> dict[str, Any]:
-    items = copy.deepcopy(risk_items_ok())
-    node: Any = items
-    for key in path[:-1]:
-        node = node[key]
-    node[path[-1]] = value
-    return items
-
-
-@pytest.mark.parametrize(
-    "items",
-    [
-        {**risk_items_ok(), "performance_index_metrics": {"other": True}},
-        {**risk_items_ok(), "yearly_and_stress_episode_table": {"other": True}},
-        {**risk_items_ok(), "exposures_and_factor_betas": {"other": True}},
-        {**risk_items_ok(), "hedge_leg_margin_constraints": {"other": True}},
-        {**risk_items_ok(), "sizing_overlay": {"other": True}},
-        {**risk_items_ok(), "known_limitations": [""]},
-        _with(("performance_index_metrics", "sharpe"), 777),  # not the recorded Stage 3 Sharpe
-        _with(("performance_index_metrics", "calmar"), "UNKNOWN"),  # recorded figure hidden
-        _with(("performance_index_metrics", "max_drawdown"), 0.2),
-        _with(("performance_index_metrics", "es"), float("nan")),
-        _with(("performance_index_metrics", "recovery_period"), -1),
-        _with(("performance_index_metrics", "es"), "FAKE"),
-        _with(("yearly_and_stress_episode_table", "yearly"), {"2022": "111"}),
-        _with(("yearly_and_stress_episode_table", "yearly"), {"year": 0.1}),
-        _with(("yearly_and_stress_episode_table", "stress_episodes"), [{"episode": "x"}]),
-        _with(("exposures_and_factor_betas", "gross"), -1.0),
-        _with(("exposures_and_factor_betas", "net"), 2.0),
-        _with(("exposures_and_factor_betas", "factor_beta"), {"mkt": "high"}),
-        _with(("hedge_leg_margin_constraints",), {"hedge": "x", "legs": "y"}),
-    ],
-)
-def test_report_rejects_unvalidated_section_content(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, items: dict[str, Any]
-) -> None:
-    case, bundle, release = _ready(env, monkeypatch)
-    out = tmp_path / "bad.md"
-    with pytest.raises(SchemaValidationError):
-        case.report(bundle, release, EvidenceClass.INDEPENDENT_OOS, out, risk_items=items)
-    assert not out.exists() and case.events("REPORTED") == []
-
-
-def test_report_rejects_invalid_parity_and_templates_without_content(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    case, bundle, release = _ready(env, monkeypatch)
-    with pytest.raises(SchemaValidationError):
-        case.report(
-            bundle, release, EvidenceClass.INDEPENDENT_OOS, tmp_path / "p.md", parity={"x": 1}
-        )
-    headings_only = tmp_path / "headings.j2"
-    headings_only.write_text(
-        "# R\n" + "".join(f"\n## {name}\n" for name in REQUIRED_REPORT_FIELDS), encoding="utf-8"
-    )
-    with pytest.raises(SchemaValidationError):
-        case.report(
-            bundle,
-            release,
-            EvidenceClass.INDEPENDENT_OOS,
-            tmp_path / "t.md",
-            template=headings_only,
-        )
-    assert case.events("REPORTED") == []
-
-
-def test_historical_warning_must_precede_the_sections(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    case = _make_case(env, monkeypatch, independent=False)
-    bundle = case.freeze()
-    release = case.evaluate()
-    case.finalize(bundle, release, EvidenceClass.HISTORICAL_PASS)
-    template = tmp_path / "late.j2"
-    template.write_text(
-        "# R\n{% for name in fields %}\n## {{ name }}\n{{ sections[name] | pretty }}\n{% endfor %}\n"
-        "{{ historical_pass_banner }}\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(SchemaValidationError):
-        case.report(
-            bundle, release, EvidenceClass.HISTORICAL_PASS, tmp_path / "late.md", template=template
-        )
-    nobanner = tmp_path / "none.j2"
-    nobanner.write_text(
-        "# R\n{% for name in fields %}\n## {{ name }}\n{{ sections[name] | pretty }}\n{% endfor %}\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(SchemaValidationError):
-        case.report(
-            bundle, release, EvidenceClass.HISTORICAL_PASS, tmp_path / "nb.md", template=nobanner
-        )
-    assert case.events("REPORTED") == []
-
-
-def test_report_requires_the_frozen_candidate_and_zone_b(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    case, bundle, release = _ready(env, monkeypatch)
-    with pytest.raises(PolicyViolationError):
-        case.report(
-            bundle,
-            release,
-            EvidenceClass.INDEPENDENT_OOS,
-            tmp_path / "w.md",
-            card=case.card.model_copy(
-                update={"minimal_trade_representation": "short ETHUSDT perp for 1h"}
-            ),
-        )
-    with pytest.raises(PolicyViolationError):
+def test_zone_a_rejects_zone_b_input_and_output_paths(case: Case) -> None:
+    ready = case.ready()
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
         build_candidate_report(
+            zone_a_ledger=case.a,
             card=case.card,
-            frozen_bundle=bundle,
-            is_summary=case.is_summary(),
-            oos_release=release,
-            evidence_class=EvidenceClass.INDEPENDENT_OOS,
-            risk_items=risk_items_ok(),
+            frozen_bundle=ready,
+            report_inputs=INPUTS,
             parity_report=None,
-            template_path=TEMPLATE,
-            out_md_path=tmp_path / "nz.md",
-            ledger=env.ledger_a,
+            trust_anchors_path=case.anchors,
+            out_md_path=case.layout[ZoneId.ZONE_B].root / "report.md",
+            clock=lambda: utc_time(REPORTED),
         )
-    tampered = dataclasses.replace(bundle, code_hash="1" * 64)
-    with pytest.raises(PolicyViolationError):
-        case.report(tampered, release, EvidenceClass.INDEPENDENT_OOS, tmp_path / "tp.md")
-    assert case.events("REPORTED") == []
+    assert exc.value.code == "F_ZONE"
+    assert case.state() == before
 
 
-def test_report_is_recorded_once(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_consumer_without_frozen_record(case: Case) -> None:
+    bundle = case.approve()
+    unrelated = replace(bundle, thresholds={"unrelated": 1})
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.finalize(unrelated)
+    assert exc.value.code == "F_FROZEN_NOT_UNIQUE"
+    assert case.state() == before
+
+
+def test_consumer_rejects_handoff_bound_to_another_card(case: Case) -> None:
+    bundle = case.approve()
+    other = case.handoff(card_identity_digest="0" * 64)
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.finalize(bundle, other)
+    assert exc.value.code == "F_AUTH_BINDING"
+    assert case.state() == before
+
+
+def test_consumer_rejects_tampered_stored_bundle(case: Case) -> None:
+    bundle = case.approve()
+    other_root = case.root / "other"
+    other_root.mkdir()
+    other = make_case(other_root, shared_keys=(case.key, case.human))
+    record = case.record()
+    record["bundle"]["thresholds"]["min_net_calmar"] = 999
+    append_card_event(
+        other.a,
+        other.card,
+        event_type="FROZEN",
+        key=f"own_freeze:{CARD_ID}:1",
+        at=APPROVED,
+        payload=record,
+    )
+    before = other.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        other.finalize(bundle, case.handoff())
+    assert exc.value.code == "F_AUTH_BINDING"
+    assert other.state() == before
+
+
+def test_consumer_rejects_malformed_frozen_record(case: Case) -> None:
+    bundle = case.approve()
+    other_root = case.root / "other"
+    other_root.mkdir()
+    other = make_case(other_root, shared_keys=(case.key, case.human))
+    record = case.record()
+    del record["authorization"]
+    append_card_event(
+        other.a,
+        other.card,
+        event_type="FROZEN",
+        key=f"own_freeze:{CARD_ID}:1",
+        at=APPROVED,
+        payload=record,
+    )
+    before = other.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        other.finalize(bundle, case.handoff())
+    assert exc.value.code == "F_AUTH_BINDING"
+    assert other.state() == before
+
+
+def test_request_rejects_unlocked_policy(case: Case) -> None:
+    case.cohort = case.cohort.model_copy(update={"purpose": "modified"})
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.request()
+    assert exc.value.code == "F_AUTH_BINDING"
+    assert case.state() == before
+
+
+def test_freeze_refuses_malformed_signed_payload(case: Case) -> None:
+    request = case.request()
+    request["nonce"] = "invalid"
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.approve(sign_freeze_authorization(request, case.human, APPROVER))
+    assert exc.value.code == "F_AUTH_BINDING"
+    assert case.state() == before
+
+
+def test_sign_cli_refuses_malformed_request(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cryptography.hazmat.primitives.serialization import (
+        BestAvailableEncryption,
+        Encoding,
+        PrivateFormat,
+    )
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(freeze, "getpass", lambda _prompt: "test-only")
+    key = case.root / "key.pem"
+    key.write_bytes(
+        case.human.private_bytes(
+            Encoding.PEM, PrivateFormat.PKCS8, BestAvailableEncryption(b"test-only")
+        )
+    )
+    request = case.root / "request.json"
+    request.write_text(json.dumps({"approver_id": APPROVER}), encoding="utf-8")
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        freeze._sign_request(request, key, case.root / "signed.json")
+    assert exc.value.code == "F_AUTH_BINDING"
+    assert case.state() == before
+
+
+def test_report_refuses_file_created_after_initial_check(
+    case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    case, bundle, release = _ready(env, monkeypatch)
-    case.report(bundle, release, EvidenceClass.INDEPENDENT_OOS, tmp_path / "a.md")
-    with pytest.raises(PolicyViolationError):
-        case.report(bundle, release, EvidenceClass.INDEPENDENT_OOS, tmp_path / "b.md")
-    assert not (tmp_path / "b.md").exists()
-    assert len(case.events("REPORTED")) == 1 and len(case.events("NEXT_RESEARCH")) == 1
+    import os
+
+    bundle = case.ready()
+    target = case.root / "report.json"
+    original = os.open
+
+    def concurrent_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if path == target:
+            target.write_text("concurrent file", encoding="utf-8")
+        return original(path, flags, *args, **kwargs)
+
+    before = case.a.query_events(), case.b.query_events()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", concurrent_open)
+        with pytest.raises(SchemaValidationError) as exc:
+            case.report(bundle)
+    assert exc.value.code == "R_PATH_EXISTS"
+    assert (case.a.query_events(), case.b.query_events()) == before
+    assert target.read_text(encoding="utf-8") == "concurrent file"
+    assert not (case.root / "report.md").exists()
+    assert list(case.root.glob(".own-report-*")) == []
 
 
-# ---------------------------------------------------------------------------------- MINOR 1 and 2
-def test_returned_bundle_is_deeply_immutable(env: zb._Env, monkeypatch: pytest.MonkeyPatch) -> None:
-    bundle = _make_case(env, monkeypatch).freeze()
-    digest = bundle_hash(bundle)
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        bundle.benchmark = "SPY"  # type: ignore[misc]
-    for mutate in (
-        lambda: bundle.thresholds.clear(),
-        lambda: bundle.thresholds.update({"x": 1}),
-        lambda: bundle.thresholds.__setitem__("x", 1),
-        lambda: bundle.thresholds.pop("min_net_calmar"),
-        lambda: bundle.universe.append("ETHUSDT"),
-        lambda: bundle.universe.__setitem__(0, "X"),
-        lambda: bundle.windows["evaluation_window"].clear(),
-        lambda: bundle.windows["evidence_scope"]["instruments"].append("X"),
-        lambda: bundle.family_and_trials["candidate_ids"].clear(),
-    ):
-        with pytest.raises(TypeError):
-            mutate()
-    assert bundle_hash(bundle) == digest
-    assert pickle.loads(pickle.dumps(bundle)) == bundle
-    assert copy.deepcopy(bundle) == bundle
-    assert json.dumps(bundle_plain(bundle), allow_nan=False)
+def test_report_rejects_invalid_jinja(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = case.ready()
+    modified = case.root / "template.j2"
+    invalid = b"{% if %}"
+    modified.write_bytes(invalid)
+    monkeypatch.setattr(reporting, "TEMPLATE_PATH", modified)
+    monkeypatch.setattr(reporting, "TEMPLATE_SHA256", hashlib.sha256(invalid).hexdigest())
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_TEMPLATE"
+    assert case.state() == before
 
 
-def test_report_paths_are_distinct_and_never_clobbered(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    case, bundle, release = _ready(env, monkeypatch)
-    klass = EvidenceClass.INDEPENDENT_OOS
-    with pytest.raises(PolicyViolationError):
-        case.report(bundle, release, klass, tmp_path / "out.json")
-    with pytest.raises(PolicyViolationError):
-        case.report(bundle, release, klass, tmp_path / "out.txt")
-    existing = tmp_path / "existing.md"
-    existing.write_text("prior report", encoding="utf-8")
-    with pytest.raises(PolicyViolationError):
-        case.report(bundle, release, klass, existing)
-    assert existing.read_text(encoding="utf-8") == "prior report"
-    taken = tmp_path / "taken.json"
-    taken.write_text("prior sidecar", encoding="utf-8")
-    with pytest.raises(PolicyViolationError):
-        case.report(bundle, release, klass, tmp_path / "taken.md")
-    assert taken.read_text(encoding="utf-8") == "prior sidecar"
-    blocked = tmp_path / "blocked.json"
-    blocked.mkdir()
-    with pytest.raises(PolicyViolationError):
-        case.report(bundle, release, klass, tmp_path / "blocked.md")
-    assert not (tmp_path / "blocked.md").exists()
-    assert case.events("REPORTED") == []
-    case.report(bundle, release, klass, tmp_path / "good.md")
-    assert len(case.events("REPORTED")) == 1
+@pytest.mark.parametrize(
+    "entry",
+    ["scenario", "round_trip_fee_bp", "round_trip_slippage_ticks", "base", "execution_mode"],
+)
+def test_required_cost_values_cannot_be_unavailable(case: Case, entry: str) -> None:
+    costs = plain(case.approve().costs_and_fill_policy)
+    if entry == "base":
+        del costs["base"]["scenario"]
+    elif entry == "execution_mode":
+        del costs[entry]
+    else:
+        del costs["primary"][entry]
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        validate_cost_policy(costs)
+    assert exc.value.code == "F_COST_MISSING"
+    assert case.state() == before
 
 
-def test_failed_ledger_write_leaves_no_report_files(
-    env: zb._Env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    case, bundle, release = _ready(env, monkeypatch)
-    original = AppendOnlyLedger.append_event
-    calls: list[str] = []
-
-    def failing(self: AppendOnlyLedger, event: LedgerEvent) -> str:
-        calls.append(event.event_type)
-        if event.event_type == "REPORTED":
-            raise OSError("disk full")
-        return original(self, event)
-
-    monkeypatch.setattr(AppendOnlyLedger, "append_event", failing)
-    with pytest.raises(OSError, match="disk full"):
-        case.report(bundle, release, EvidenceClass.INDEPENDENT_OOS, tmp_path / "f.md")
-    monkeypatch.undo()
-    assert calls == ["REPORTED"]
-    assert not (tmp_path / "f.md").exists() and not (tmp_path / "f.json").exists()
-    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".")) == []
-    case.report(bundle, release, EvidenceClass.INDEPENDENT_OOS, tmp_path / "retry.md")
+@pytest.mark.parametrize(
+    "entry, value", [("round_trip_fee_bp", 11.0), ("round_trip_slippage_ticks", 3.0)]
+)
+def test_primary_cost_figures_cannot_be_substituted(case: Case, entry: str, value: float) -> None:
+    costs = plain(case.approve().costs_and_fill_policy)
+    costs["primary"][entry] = value
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        validate_cost_policy(costs)
+    assert exc.value.code == "F_COST_PRIMARY"
+    assert case.state() == before
 
 
-def test_clock_default_is_a_utc_timestamp(env: zb._Env, monkeypatch: pytest.MonkeyPatch) -> None:
-    case = _make_case(env, monkeypatch)
-    workflow = FreezeWorkflow(env.ledger_a, case.manager, zone_b_ledger=env.ledger_b)
-    assert workflow._clock().endswith("Z")
-    assert datetime.fromisoformat(workflow._clock()).tzinfo is not None
-    assert datetime.now(UTC).year >= 2026
-    assert callable(Callable)
+def test_cost_zero_fee_fill_term_rejected(case: Case) -> None:
+    costs = plain(case.approve().costs_and_fill_policy)
+    costs["fill_policy"] = "0% fee"
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        validate_cost_policy(costs)
+    assert exc.value.code == "F_COST_TERM_UNRECOGNIZED"
+    assert case.state() == before
+
+
+def test_competing_finalizations_commit_one_disposition(case: Case) -> None:
+    bundle = case.approve()
+    pass_ = case.handoff()
+    deny = rejected(case)
+    case.at = FINALIZED
+    barrier = Barrier(2)
+
+    def finish(handoff: dict[str, Any]) -> str:
+        barrier.wait(timeout=10)
+        try:
+            return (
+                case.workflow()
+                .finalize_oos_and_mark_ready(frozen_bundle=bundle, handoff=handoff)
+                .value
+            )
+        except FreezeApprovalError as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(finish, (pass_, deny)))
+    rows = case.a.query_events(filters={"event_type": OUTCOME_EVENT_TYPE})
+    assert len(rows) == 1
+    assert set(outcomes) == {ledger_payload(rows[0])["to_state"], "F_OUTCOME_CONFLICT"}
+
+
+def test_consumption_rejects_duplicate_version_with_another_bundle(case: Case) -> None:
+    bundle = case.approve()
+    record = case.record()
+    record["bundle_digest"] = "2" * 64
+    append_card_event(
+        case.a, case.card, event_type="FROZEN", key="duplicate-version", at=APPROVED, payload=record
+    )
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.finalize(bundle)
+    assert exc.value.code == "F_FROZEN_NOT_UNIQUE"
+    assert case.state() == before
+
+
+def test_second_outcome_with_later_valid_handoff_conflicts(case: Case) -> None:
+    bundle = case.ready()
+    handoff = case.handoff(issued_at_utc="2035-02-03T12:00:00Z", zone_b_commitment="b" * 64)
+    case.at = REPORTED
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.workflow().finalize_oos_and_mark_ready(frozen_bundle=bundle, handoff=handoff)
+    assert exc.value.code == "F_OUTCOME_CONFLICT"
+    assert case.state() == before

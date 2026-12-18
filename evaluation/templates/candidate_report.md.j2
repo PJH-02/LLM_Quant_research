@@ -1,21 +1,7 @@
-# Candidate Report: {{ card_id }}
-
-- **Lifecycle**: LIVE_PILOT_READY -> REPORTED -> NEXT_RESEARCH (Own terminal, UD-03)
-- **evidence_class**: {{ evidence_class }}
-{% if historical_pass %}
-> **WARNING: {{ historical_pass_banner }}.** The OOS window was exposed or its independence is
-> unknown. This is a historical pass and must not be recorded as an independent OOS pass.
-{% endif %}
-
-> LIVE_PILOT_READY means only that a research candidate exists for the user to review in a
-> separate system. It is not live-trading approval, proof of pilot success, proof of prospective
-> profitability, a capital allocation approval or an automatic deployment.
-
-{% for name in fields %}
-## {{ name }}
+{% for section in fields %}
+## {{ section }}
 
 ```json
-{{ sections[name] | pretty }}
+{{ sections[section] | pretty }}
 ```
-
 {% endfor %}

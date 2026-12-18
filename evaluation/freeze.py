@@ -1,52 +1,51 @@
-"""Human freeze approval and OOS finalization for the Own lifecycle (T2_03, 03 §6.2-6.3, R-12).
-
-Trust model. A name is display metadata; it authenticates nothing. The human authorization of a
-freeze is the Zone B registration record (``register_frozen_cohort``): it is written to the
-private Zone B ledger, names the approver, the frozen contract digest and the approved code
-digest of each candidate. ``approve_freeze`` refuses unless that record matches the card,
-strategy file, cohort contract and approver exactly. The freeze also needs the passing Stage 3
-record bound to this exact card version, spec and code.
-
-An OOS outcome is accepted only for a projection that the Zone B Release Filter recorded for
-this cohort and candidate (its ``ZONE_B_RELEASE`` event carries the digest of what it
-released). The evidence class is the one T2_02 recorded for the locked cohort; caller values are
-consistency checks only. Everything a later report needs is read back from these verified
-records, never from caller arguments.
-
-``FREEZE_PENDING -> FROZEN -> (OOS_EVALUATED) -> LIVE_PILOT_READY | REJECTED``: no shadow, pilot,
-export or queue state exists here (UD-01, UD-03).
-"""
+"""Researcher-local freeze approval and OOS finalization."""
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
-import math
-import platform
+import secrets
 import sys
-import unicodedata
-from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, fields
-from datetime import UTC, datetime
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
+from datetime import datetime
+from getpass import getpass
 from pathlib import Path
 from typing import Any, Final
 
 import yaml
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from core.contracts import EvidenceClass, OwnLifecycleState, ZoneId, canonical_json_hash
-from core.exceptions import AppendOnlyViolationError, PolicyViolationError, ZoneAccessDeniedError
+from core.contracts import OwnLifecycleState, ZoneId, canonical_json_hash
+from core.exceptions import PolicyViolationError
 from core.file_lock import exclusive_file_lock
 from core.schemas import CohortContract, HypothesisCard, LedgerEvent
+from core.zones import load_zone_config
 from evaluation.cohort import LocalCohortManager
-from evaluation.zone_b.release_filter import RELEASE_EVENT_TYPE
-from evaluation.zone_b.trusted_judge import completion_event, recorded_verdict
-from evaluation.zone_b.trusted_runner import (
+from evaluation.freeze_trust import (
+    APPROVER_ID,
+    AUTHORIZATION_SCHEMA,
+    CARD_FIELDS,
     IDENTIFIER,
-    METRICS_SUMMARY_KEYS,
-    PRIMARY_COST_MODEL,
-    RELEASABLE_FIELDS,
-    load_registration,
-    require_zone_b_ledger,
+    Clock,
+    HumanFreezeAuthorization,
+    TrustAnchors,
+    VerifiedHandoff,
+    authorization_is_bound,
+    effective_disposition,
+    finite_number,
+    immutable,
+    load_trust_anchors,
+    matches,
+    plain,
+    sign_freeze_authorization,
+    stamp,
+    system_clock,
+    utc_time,
+    valid_signature,
+    verify_freeze_handoff,
 )
 from registry.ledger import AppendOnlyLedger
 from research.hypothesis.registration import compute_spec_hash
@@ -54,73 +53,72 @@ from research.hypothesis.registration import compute_spec_hash
 __all__ = [
     "FREEZE_ACTOR",
     "FREEZE_POLICY_VERSION",
+    "GUARD_CODES",
+    "OUTCOME_EVENT_TYPE",
+    "RECOGNIZED_EXECUTION_MODES",
+    "RECOGNIZED_FILL_POLICIES",
+    "RECOGNIZED_ORDER_TYPES",
     "FreezeApprovalError",
-    "FreezeChain",
     "FreezeWorkflow",
     "FrozenBundle13",
-    "bundle_hash",
+    "HumanFreezeAuthorization",
+    "build_freeze_authorization_request",
+    "bundle_digest",
     "bundle_plain",
+    "sign_freeze_authorization",
     "validate_cost_policy",
 ]
 
 FREEZE_ACTOR: Final = "own.freeze_workflow"
-FREEZE_POLICY_VERSION: Final = "own_freeze_workflow/2.0"
-_FACTSHEET: Final = Path(__file__).resolve().parents[1] / "silos" / "crypto" / "factsheet.yaml"
-# AGENTS.md §4.6: Stage 3 primary cost is perp:stress/robust_1 = 10bp round trip + 2 ticks.
-_PRIMARY_ROUND_TRIP_FEE_BP: Final = 10.0
-_PRIMARY_ROUND_TRIP_TICKS: Final = 2.0
-_BASE_SCENARIO: Final = "perp:stress/base"
-_ZERO_FEE_SCENARIO: Final = "perp:base/base"
-_NOT_HUMAN: Final = frozenset({"", "llm", "ai"})
-_MAX_NAME: Final = 200
-_MAX_EVENTS: Final = 100_000
-_REJECT_WITHHELD: Final = "DECISION_WITHHELD"
-_REJECT_NOT_ADVANCE: Final = "DECISION_NOT_ADVANCE"
-_REJECT_NOT_EVALUATED: Final = "EVIDENCE_NOT_EVALUATED"
-_DECISIONS: Final = frozenset({"ADVANCE", "REVISE", "DEFER", "REJECT"})
-_CLASSES: Final = frozenset(item.value for item in EvidenceClass)
-_RELEASE_KEYS: Final = frozenset(RELEASABLE_FIELDS)
+FREEZE_POLICY_VERSION: Final = "own_freeze_workflow/3.0"
+OUTCOME_EVENT_TYPE: Final = "OWN_OOS_OUTCOME"
+PRIMARY_COST_MODEL: Final = "perp:stress/robust_1"
+RECOGNIZED_EXECUTION_MODES: Final = frozenset({"taker", "maker", "multi_leg", "carry"})
+RECOGNIZED_ORDER_TYPES: Final = frozenset({"TAKER", "MAKER"})
+RECOGNIZED_FILL_POLICIES: Final = frozenset({"NEXT_BAR_CLOSE"})
+ROOT: Final = Path(__file__).resolve().parents[1]
+_FACTSHEET: Final = ROOT / "silos" / "crypto" / "factsheet.yaml"
+_METADATA: Final = ("venue_fee_tier", "funding_source", "tick_size_source")
+_QUERY_LIMIT: Final = 100_000
+_ZERO_FEE: Final = "perp:base/base"
+
+GUARD_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "F_AUTH_SIGNATURE",
+        "F_AUTH_APPROVER",
+        "F_AUTH_BINDING",
+        "F_ALREADY_FROZEN",
+        "F_FROZEN_NOT_UNIQUE",
+        "F_PENDING",
+        "F_IS_VERDICT",
+        "F_IS_RUN",
+        "F_IS_STAGE",
+        "F_TRIALS_MISSING",
+        "F_TRIALS_UNATTRIBUTABLE",
+        "F_IS_METRICS",
+        "F_IS_DRIFT",
+        "F_CHRONO",
+        "F_CHRONO_PROSPECTIVE",
+        "F_CLASS_CONTRADICTION",
+        "F_CHRONO_OUTCOME",
+        "F_OUTCOME_CONFLICT",
+        "F_COST_MISSING",
+        "F_COST_PRIMARY",
+        "F_COST_TERM_UNRECOGNIZED",
+        "F_COST_ZERO_PRIMARY",
+        "F_COST_CAPABILITY",
+        "F_ZONE",
+        "F_CLI_TTY",
+        "F_CLI_KEY_PATH",
+        "F_CLI_KEY_ENCRYPTION",
+    }
+)
 
 
 class FreezeApprovalError(PolicyViolationError):
-    """A freeze or OOS finalization lacks an authorization, a record or a consistent input."""
-
-
-# ----------------------------------------------------------------------------- immutable snapshot
-class _FrozenDict(dict[str, Any]):
-    def _deny(self, *_args: object, **_kwargs: object) -> Any:
-        raise TypeError("a frozen bundle is immutable")
-
-    __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = _deny
-    __ior__ = _deny
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (_FrozenDict, (dict(self),))
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> _FrozenDict:
-        return self
-
-
-class _FrozenList(list[Any]):
-    def _deny(self, *_args: object, **_kwargs: object) -> Any:
-        raise TypeError("a frozen bundle is immutable")
-
-    __setitem__ = __delitem__ = append = extend = insert = pop = remove = clear = _deny
-    sort = reverse = __iadd__ = __imul__ = _deny
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (_FrozenList, (list(self),))
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> _FrozenList:
-        return self
-
-
-def _freeze_value(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return _FrozenDict({str(k): _freeze_value(v) for k, v in value.items()})
-    if isinstance(value, (list, tuple)):
-        return _FrozenList(_freeze_value(v) for v in value)
-    return value
+    def __init__(self, *, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -128,16 +126,16 @@ class FrozenBundle13:
     spec_hash: str
     code_hash: str
     feature_pipeline_hash: str
-    parameters: dict[str, Any]
-    universe: list[str]
-    windows: dict[str, Any]
-    costs_and_fill_policy: dict[str, Any]
-    seed_and_env: dict[str, Any]
+    parameters: Mapping[str, Any]
+    universe: tuple[str, ...]
+    windows: Mapping[str, Any]
+    costs_and_fill_policy: Mapping[str, Any]
+    seed_and_env: Mapping[str, Any]
     benchmark: str
-    estimands: dict[str, Any]
-    thresholds: dict[str, Any]
-    family_and_trials: dict[str, Any]
-    release_rule: dict[str, Any]
+    estimands: Mapping[str, Any]
+    thresholds: Mapping[str, Any]
+    family_and_trials: Mapping[str, Any]
+    release_rule: Mapping[str, Any]
     owner_and_cohort_id: str
     knowledge_and_peer_snapshot: str
     frozen_at_utc: str
@@ -145,500 +143,755 @@ class FrozenBundle13:
 
     def __post_init__(self) -> None:
         for item in fields(self):
-            value = getattr(self, item.name)
-            if isinstance(value, (dict, list)):
-                object.__setattr__(self, item.name, _freeze_value(value))
+            object.__setattr__(self, item.name, immutable(getattr(self, item.name)))
 
 
 def bundle_plain(bundle: FrozenBundle13) -> dict[str, Any]:
-    """The bundle as plain JSON-compatible containers."""
-    plain = json.loads(json.dumps(asdict(bundle), allow_nan=False))
-    if not isinstance(plain, dict):
-        raise FreezeApprovalError("bundle is not serializable")
-    return plain
+    return {item.name: plain(getattr(bundle, item.name)) for item in fields(bundle)}
 
 
-def bundle_hash(bundle: FrozenBundle13) -> str:
-    """Canonical hash of every bundle field (the frozen snapshot identity)."""
+def bundle_digest(bundle: FrozenBundle13) -> str:
     return canonical_json_hash(bundle_plain(bundle))
 
 
-# ----------------------------------------------------------------------------- small helpers
-def _utc_now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _snapshot_digest(bundle: FrozenBundle13) -> str:
+    payload = bundle_plain(bundle)
+    del payload["frozen_at_utc"], payload["approved_by_human"]
+    return canonical_json_hash(payload)
 
 
-def _parse(value: object, label: str) -> datetime:
-    if not isinstance(value, str):
-        raise FreezeApprovalError(f"{label} must be a UTC timestamp")
-    try:
-        moment = datetime.fromisoformat(value)
-    except ValueError:
-        raise FreezeApprovalError(f"{label} must be a UTC timestamp") from None
-    if moment.tzinfo is None:
-        raise FreezeApprovalError(f"{label} must carry a UTC offset")
-    return moment.astimezone(UTC)
-
-
-def _payload(row: Mapping[str, Any]) -> dict[str, Any]:
-    payload = json.loads(row["payload_json"])
-    if not isinstance(payload, dict):
-        raise FreezeApprovalError("ledger event payload is not an object")
-    return payload
-
-
-def _display_name(approver: object) -> str:
-    """The approver as display metadata; any Unicode name is allowed, AI placeholders are not."""
-    if not isinstance(approver, str):
-        raise FreezeApprovalError("freeze requires a named human approver (R-12)")
-    name = unicodedata.normalize("NFC", approver).strip()
-    if (
-        name.casefold() in _NOT_HUMAN
-        or len(name) > _MAX_NAME
-        or any(unicodedata.category(char).startswith("C") for char in name)
-    ):
-        raise FreezeApprovalError("freeze requires a named human approver (R-12)")
-    return name
-
-
-def _real(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+def read_factsheet() -> dict[str, Any]:
+    data = yaml.safe_load(_FACTSHEET.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError("Invalid crypto factsheet")
+    return data
 
 
 def validate_cost_policy(costs: Mapping[str, Any]) -> None:
-    """The Own primary policy: perp:stress/robust_1; zero fees only as a labeled reference."""
-    primary = costs.get("primary_pessimistic")
-    base = costs.get("base")
-    zero = costs.get("zero_fee_reference")
-    if costs.get("cost_model") != PRIMARY_COST_MODEL:
-        raise FreezeApprovalError(f"the primary cost model must be {PRIMARY_COST_MODEL!r}")
+    models = read_factsheet()["cost_models"]
+    primary, base, reference = (costs.get(name) for name in ("primary", "base", "reference"))
+    mode, order, fill = (
+        costs.get(name) for name in ("execution_mode", "order_type", "fill_policy")
+    )
     if (
         not isinstance(primary, Mapping)
-        or primary.get("scenario") != PRIMARY_COST_MODEL
-        or primary.get("round_trip_fee_bp") != _PRIMARY_ROUND_TRIP_FEE_BP
-        or primary.get("round_trip_slippage_ticks") != _PRIMARY_ROUND_TRIP_TICKS
+        or not isinstance(base, Mapping)
+        or any(
+            primary.get(key) in (None, "UNKNOWN")
+            for key in (
+                "scenario",
+                "round_trip_fee_bp",
+                "round_trip_slippage_ticks",
+            )
+        )
+        or base.get("scenario") in (None, "UNKNOWN")
+        or any(value in (None, "UNKNOWN") for value in (mode, order, fill))
     ):
-        raise FreezeApprovalError("the pessimistic cost must be 10bp round trip plus 2 ticks")
-    if not isinstance(base, Mapping) or base.get("scenario") != _BASE_SCENARIO:
-        raise FreezeApprovalError("the base cost assumption is missing")
+        raise FreezeApprovalError(code="F_COST_MISSING")
     if (
-        not isinstance(zero, Mapping)
-        or zero.get("informational_only") is not True
-        or zero.get("decision_eligible") is not False
+        primary["scenario"] == _ZERO_FEE
+        or base["scenario"] == _ZERO_FEE
+        or not isinstance(reference, Mapping)
+        or reference.get("scenario") != _ZERO_FEE
+        or reference.get("decision_eligible") is not False
+        or reference.get("informational_only") is not True
     ):
-        raise FreezeApprovalError("zero fees are allowed only as a labeled reference column")
-    for key in ("execution_mode", "fill_policy"):
-        value = costs.get(key)
-        if not isinstance(value, str) or not value.strip():
-            raise FreezeApprovalError(f"cost policy needs an explicit {key}")
-    if not _real(costs.get("tick_bp")):
-        raise FreezeApprovalError("cost policy needs tick_bp")
+        raise FreezeApprovalError(code="F_COST_ZERO_PRIMARY")
+    if (
+        primary["scenario"] != PRIMARY_COST_MODEL
+        or primary["round_trip_fee_bp"] != 10.0
+        or primary["round_trip_slippage_ticks"] != 2.0
+        or base["scenario"] != models["perp_taker_base"]["scenario"]
+        or costs.get("cost_model") != PRIMARY_COST_MODEL
+        or not finite_number(costs.get("tick_bp"))
+        or costs["tick_bp"] < 0
+    ):
+        raise FreezeApprovalError(code="F_COST_PRIMARY")
+    if (
+        not isinstance(mode, str)
+        or mode not in RECOGNIZED_EXECUTION_MODES
+        or not isinstance(order, str)
+        or order not in RECOGNIZED_ORDER_TYPES
+        or not isinstance(fill, str)
+        or fill not in RECOGNIZED_FILL_POLICIES
+        or (order == "MAKER" and mode != "maker")
+    ):
+        raise FreezeApprovalError(code="F_COST_TERM_UNRECOGNIZED")
+    if mode == "maker" and models["maker"]["capability_available"] is not True:
+        raise FreezeApprovalError(code="F_COST_CAPABILITY")
 
 
-def _cost_policy(card: HypothesisCard, contract: CohortContract) -> dict[str, Any]:
-    if contract.cost_basis.get("cost_model") != PRIMARY_COST_MODEL:
-        raise FreezeApprovalError(f"the cohort must price costs with {PRIMARY_COST_MODEL!r}")
-    sheet = yaml.safe_load(_FACTSHEET.read_text(encoding="utf-8"))
-    models = sheet.get("cost_models") if isinstance(sheet, dict) else None
-    if not isinstance(models, dict):
-        raise FreezeApprovalError("the cost factsheet is unreadable")
-    by_scenario = {
-        item["scenario"]: dict(item)
-        for item in models.values()
-        if isinstance(item, dict) and isinstance(item.get("scenario"), str)
-    }
-    try:
-        selected = {
-            "primary_pessimistic": by_scenario[PRIMARY_COST_MODEL],
-            "base": by_scenario[_BASE_SCENARIO],
-            "zero_fee_reference": by_scenario[_ZERO_FEE_SCENARIO],
-        }
-    except KeyError:
-        raise FreezeApprovalError("the cost factsheet lacks a required scenario") from None
-    basis = card.cost_feasibility.basis
-    costs: dict[str, Any] = {
-        "cost_model": PRIMARY_COST_MODEL,
-        "tick_bp": contract.cost_basis.get("tick_bp"),
-        "execution_mode": basis.get("order_type", "UNKNOWN"),
-        "fill_policy": basis.get("fill_policy", "UNKNOWN"),
-        **selected,
+def _cost_policy(card: HypothesisCard, cohort: CohortContract) -> dict[str, Any]:
+    models = read_factsheet()["cost_models"]
+    basis: dict[str, Any] = {**card.cost_feasibility.basis, **cohort.cost_basis}
+    missing = [name for name in _METADATA if basis.get(name) is None]
+    costs = {
+        "execution_mode": basis.get("execution_mode"),
+        "order_type": basis.get("order_type"),
+        "fill_policy": basis.get("fill_policy"),
+        "cost_model": basis.get("cost_model"),
+        "tick_bp": basis.get("tick_bp"),
+        "primary": basis.get("primary", models["perp_taker_pessimistic"]),
+        "base": basis.get("base", models["perp_taker_base"]),
+        "reference": {
+            **models["perp_zero_fee_info"],
+            "label": "REFERENCE_ONLY_NOT_DECISION_ELIGIBLE",
+        },
+        **{name: "UNAVAILABLE" if name in missing else basis[name] for name in _METADATA},
+        "unavailable_metadata": missing,
     }
     validate_cost_policy(costs)
-    return json.loads(json.dumps(costs, allow_nan=False))  # type: ignore[no-any-return]
+    return costs
 
 
-def _validated_release(release: object, cohort_id: str, card_id: str) -> dict[str, Any]:
-    """Domain-check a release projection and return a plain copy of it."""
-    if not isinstance(release, Mapping) or not release:
-        raise FreezeApprovalError("the release projection must be a non-empty object")
-    if not set(release) <= _RELEASE_KEYS or any(type(key) is not str for key in release):
-        raise FreezeApprovalError("the release projection carries fields outside the allowlist")
-    plain: dict[str, Any] = {}
-    for key, value in release.items():
-        if key in ("cohort_id", "candidate_id"):
-            expected = cohort_id if key == "cohort_id" else card_id
-            if type(value) is not str or IDENTIFIER.fullmatch(value) is None or value != expected:
-                raise FreezeApprovalError(f"released {key} does not belong to this freeze")
-        elif key == "evidence_class":
-            if type(value) is not str or value not in _CLASSES:
-                raise FreezeApprovalError("released evidence_class is out of domain")
-        elif key == "decision":
-            if value is not None and (type(value) is not str or value not in _DECISIONS):
-                raise FreezeApprovalError("released decision is out of domain")
-        elif key == "released_at_utc":
-            _parse(value, "released_at_utc")
-        elif key == "metrics_summary":
-            if not isinstance(value, Mapping) or not set(value) <= set(METRICS_SUMMARY_KEYS):
-                raise FreezeApprovalError("released metrics_summary is out of domain")
-            if any(v is not None and not _real(v) for v in value.values()):
-                raise FreezeApprovalError("released metrics_summary values must be finite numbers")
-            value = dict(value)
-        plain[key] = value
-    return plain
+def require_zone_a(ledger: AppendOnlyLedger, *paths: Path) -> None:
+    protected: list[Path] = []
+    if paths:
+        config = ROOT / "policies" / "zones.yaml"
+        for layout in (
+            load_zone_config(config),
+            load_zone_config(config, ledger.db_path.parent.parent),
+        ):
+            for zone in (ZoneId.ZONE_B, ZoneId.ZONE_C):
+                location = layout[zone]
+                protected.extend(path.resolve() for path in location.all_paths())
+    if ledger.zone is not ZoneId.ZONE_A or any(
+        path.resolve().is_relative_to(root) for path in paths for root in protected
+    ):
+        raise FreezeApprovalError(code="F_ZONE")
 
 
-# ----------------------------------------------------------------------------- verification chain
+def ledger_payload(row: Mapping[str, Any]) -> dict[str, Any]:
+    data = json.loads(row["payload_json"])
+    if not isinstance(data, dict):
+        raise TypeError("Ledger payload must be an object")
+    return data
+
+
+def card_identity(card: HypothesisCard) -> dict[str, Any]:
+    data = card.model_dump(mode="json")
+    data["spec_hash"] = compute_spec_hash(card)
+    return {name: data[name] for name in CARD_FIELDS}
+
+
+def versioned_events(
+    ledger: AppendOnlyLedger,
+    event_type: str,
+    card_id: str,
+    version: int,
+) -> list[dict[str, Any]]:
+    return [
+        row
+        for row in ledger.query_events(
+            filters={"event_type": event_type, "node_id": card_id},
+            limit=_QUERY_LIMIT,
+        )
+        if ledger_payload(row).get("card_version") == version
+    ]
+
+
+def card_lock(ledger: AppendOnlyLedger, card_id: str, version: int | None = None) -> Path:
+    directory = ledger.db_path.parent / "locks"
+    kind = "freeze" if version is None else "report"
+    identifier = (
+        card_id
+        if card_id.replace("-", "").replace("_", "").isalnum()
+        else hashlib.sha256(card_id.encode()).hexdigest()
+    )
+    suffix = "" if version is None else f"_{version}"
+    directory.mkdir(exist_ok=True)
+    return directory / f"own_{kind}_{identifier}{suffix}.lock"
+
+
+def append_card_event(
+    ledger: AppendOnlyLedger,
+    card: HypothesisCard,
+    *,
+    event_type: str,
+    key: str,
+    at: str,
+    payload: dict[str, Any],
+    actor: str = FREEZE_ACTOR,
+) -> str:
+    return ledger.append_event(
+        LedgerEvent(
+            event_id=key,
+            event_type=event_type,
+            actor=actor,
+            timestamp=at,
+            node_id=card.card_id,
+            campaign_id=str(card.campaign_id),
+            silo=card.silo,
+            spec_hash=compute_spec_hash(card),
+            visibility="LOCAL",
+            policy_version=FREEZE_POLICY_VERSION,
+            idempotency_key=key,
+            payload=payload,
+        )
+    )
+
+
+def _locked_cohort(
+    ledger: AppendOnlyLedger, cohort_id: str
+) -> tuple[CohortContract, dict[str, Any]]:
+    rows = ledger.query_events(table="cohorts", filters={"cohort_id": cohort_id}, limit=2)
+    if len(rows) != 1:
+        raise ValueError("Expected one locked cohort")
+    row = rows[0]
+    data = ledger_payload(row)
+    contract = CohortContract.model_validate(
+        {
+            **{key: value for key, value in data.items() if key in CohortContract.model_fields},
+            "evidence_scope": json.loads(row["evidence_scope_json"]),
+        }
+    )
+    if canonical_json_hash(contract) != data.get("policy_hash"):
+        raise ValueError("Locked cohort payload does not match its policy")
+    return contract, row
+
+
 @dataclass(frozen=True)
-class _VerifiedFreeze:
-    card_id: str
-    cohort_id: str
-    campaign_id: str
-    silo: str
-    policy_hash: str
-    is_evidence: dict[str, Any]
-    event_id: str
+class ISEvidence:
+    identity: dict[str, Any]
+    pending_at: datetime
+    run: dict[str, Any]
+    metrics: dict[str, Any]
+    uncertainty: dict[str, Any]
 
 
-class FreezeChain:
-    """Read-only verification of the freeze and OOS records against the trusted ledgers."""
-
-    def __init__(self, zone_a_ledger: AppendOnlyLedger, zone_b_ledger: AppendOnlyLedger) -> None:
-        if (
-            not isinstance(zone_a_ledger, AppendOnlyLedger)
-            or zone_a_ledger.zone is not ZoneId.ZONE_A
-        ):
-            raise FreezeApprovalError("freeze records live in the Zone A ledger only")
-        self.zone_a = zone_a_ledger
-        try:
-            self.zone_b = require_zone_b_ledger(zone_b_ledger)
-        except (TypeError, ZoneAccessDeniedError):
-            raise FreezeApprovalError("a Zone B ledger is required to verify the chain") from None
-
-    # -- generic reads
-    def events(self, event_type: str, **filters: Any) -> list[dict[str, Any]]:
-        return self.zone_a.query_events(
-            filters={"event_type": event_type, **filters}, limit=_MAX_EVENTS
+def _stage3(ledger: AppendOnlyLedger, card: HypothesisCard, code_hash: str) -> ISEvidence:
+    spec_hash = compute_spec_hash(card)
+    pending_rows = [
+        row
+        for row in ledger.query_events(
+            filters={"event_type": "FREEZE_PENDING", "node_id": card.card_id},
+            limit=_QUERY_LIMIT,
         )
-
-    def events_for_card(self, event_type: str, card_id: str) -> list[dict[str, Any]]:
-        return [row for row in self.events(event_type) if _payload(row).get("card_id") == card_id]
-
-    # -- freeze
-    def registration_for(self, cohort_id: str) -> Any:
-        try:
-            registration = load_registration(self.zone_b, cohort_id)
-        except PolicyViolationError:
-            raise FreezeApprovalError("the Zone B registration is conflicting") from None
-        if registration is None:
-            raise FreezeApprovalError("no human-approved Zone B registration for the cohort")
-        return registration
-
-    def verify_freeze(self, bundle: FrozenBundle13) -> _VerifiedFreeze:
-        """The one FROZEN record that equals ``bundle``, re-checked against Zone B."""
-        digest = bundle_hash(bundle)
-        rows = self.events("FROZEN", spec_hash=bundle.spec_hash)
-        matches = [row for row in rows if _payload(row).get("bundle_hash") == digest]
-        if len(matches) != 1:
-            raise FreezeApprovalError("the frozen bundle has no matching human freeze record")
-        row = matches[0]
-        payload = _payload(row)
-        card_id, cohort_id = payload.get("card_id"), payload.get("cohort_id")
-        if type(card_id) is not str or type(cohort_id) is not str:
-            raise FreezeApprovalError("the freeze record is incomplete")
-        if len(self.events_for_card("FROZEN", card_id)) != 1:
-            raise FreezeApprovalError("conflicting freeze records for the candidate")
-        if (
-            row["actor"] != FREEZE_ACTOR
-            or payload.get("bundle") != bundle_plain(bundle)
-            or payload.get("human_approver") != bundle.approved_by_human
-            or bundle.owner_and_cohort_id
-            != f"owner={bundle.approved_by_human};cohort_id={cohort_id}"
-        ):
-            raise FreezeApprovalError("the stored freeze snapshot differs from the bundle")
-        registration = self.registration_for(cohort_id)
-        policy_hash = payload.get("policy_hash")
-        cohort_rows = self.zone_a.query_events(
-            table="cohorts", filters={"cohort_id": cohort_id}, limit=1
+        if ledger_payload(row).get("card_version", card.version) == card.version
+    ]
+    pending = pending_rows[0] if len(pending_rows) == 1 else None
+    verdict_id = ledger_payload(pending).get("verdict_id") if pending is not None else None
+    verdicts = (
+        ledger.query_events(table="verdicts", filters={"verdict_id": verdict_id}, limit=2)
+        if isinstance(verdict_id, str)
+        else []
+    )
+    if (
+        pending is None
+        or len(verdicts) != 1
+        or pending["campaign_id"] != card.campaign_id
+        or pending["silo"] != card.silo.value
+        or pending["spec_hash"] != spec_hash
+    ):
+        raise FreezeApprovalError(code="F_PENDING")
+    identity = {
+        "card_id": card.card_id,
+        "card_version": card.version,
+        "root_id": card.root_id,
+        "campaign_id": card.campaign_id,
+    }
+    verdict = verdicts[0]
+    if any(
+        verdict[key] != value
+        for key, value in {
+            **identity,
+            "stage": 3,
+            "execution_status": "VALID",
+            "evidence_status": "SUPPORTED_IN_SCOPE",
+            "decision": "ADVANCE",
+        }.items()
+    ):
+        raise FreezeApprovalError(code="F_IS_VERDICT")
+    runs = ledger.query_events(table="runs", filters={"run_id": verdict["run_id"]}, limit=2)
+    if len(runs) != 1 or any(
+        runs[0][key] != value
+        for key, value in {
+            **identity,
+            "execution_status": "VALID",
+            "spec_hash": spec_hash,
+            "code_hash": code_hash,
+        }.items()
+    ):
+        raise FreezeApprovalError(code="F_IS_RUN")
+    run = runs[0]
+    if run["stage"] != 3:
+        raise FreezeApprovalError(code="F_IS_STAGE")
+    family_filter = {"root_id": card.root_id, "campaign_id": card.campaign_id}
+    run_trials = ledger.query_events(
+        table="trials", filters={"run_id": run["run_id"]}, limit=_QUERY_LIMIT
+    )
+    if not run_trials:
+        raise FreezeApprovalError(code="F_TRIALS_MISSING")
+    family = ledger.query_events(table="trials", filters=family_filter, limit=_QUERY_LIMIT)
+    family_runs = {
+        row["run_id"]: row
+        for row in ledger.query_events(table="runs", filters=family_filter, limit=_QUERY_LIMIT)
+    }
+    if (
+        len(run_trials) == _QUERY_LIMIT
+        or len(family) == _QUERY_LIMIT
+        or len(family_runs) == _QUERY_LIMIT
+        or any(
+            any(trial[key] != value for key, value in identity.items())
+            or trial["N_raw"] < 1
+            or trial["N_hypothesis"] < 1
+            for trial in run_trials
         )
-        if (
-            not cohort_rows
-            or json.loads(cohort_rows[0]["payload_json"]).get("policy_hash") != policy_hash
-            or registration.terms.contract_sha256 != policy_hash
-            or registration.code_sha256.get(card_id) != bundle.code_hash
-            or registration.approved_by != bundle.approved_by_human
-        ):
-            raise FreezeApprovalError("the freeze is not backed by its Zone B registration")
-        is_evidence = payload.get("is_evidence")
-        if not isinstance(is_evidence, dict):
-            raise FreezeApprovalError("the freeze record lacks its Stage 3 evidence")
-        return _VerifiedFreeze(
-            card_id=card_id,
-            cohort_id=cohort_id,
-            campaign_id=str(row["campaign_id"]),
-            silo=str(row["silo"]),
-            policy_hash=str(policy_hash),
-            is_evidence=is_evidence,
-            event_id=str(row["event_id"]),
+        or any(
+            trial["card_id"] is None
+            or trial["run_id"] not in family_runs
+            or any(
+                trial[key] != family_runs[trial["run_id"]][key]
+                for key in ("card_id", "card_version")
+            )
+            for trial in family
         )
-
-    def authoritative_class(self, cohort_id: str, policy_hash: str) -> EvidenceClass:
-        """The class T2_02 recorded for the locked cohort; missing or conflicting is refused."""
-        rows = self.zone_a.query_events(
-            table="exposures",
-            filters={"cohort_id": cohort_id, "source": "EVIDENCE_CLASSIFICATION"},
-            limit=_MAX_EVENTS,
+    ):
+        raise FreezeApprovalError(code="F_TRIALS_UNATTRIBUTABLE")
+    trials = {
+        "trial_ids": sorted(row["trial_id"] for row in run_trials),
+        **{
+            key: sum(row[key] for row in run_trials)
+            for key in ("N_raw", "N_unique", "N_hypothesis")
+        },
+        **{
+            f"family_{key}": sum(row[key] for row in family)
+            for key in ("N_raw", "N_unique", "N_hypothesis")
+        },
+    }
+    stored = ledger_payload(verdict)
+    metrics, uncertainty = stored.get("metrics"), stored.get("uncertainty", {})
+    if (
+        not isinstance(metrics, dict)
+        or not isinstance(uncertainty, dict)
+        or any(
+            not finite_number(metrics.get(name)) for name in ("max_drawdown", "calmar", "sharpe")
         )
-        classes: set[str] = set()
-        for row in rows:
-            payload = json.loads(row["payload_json"])
-            if payload.get("policy_hash") != policy_hash or payload.get("evidence_class") not in (
-                EvidenceClass.INDEPENDENT_OOS.value,
-                EvidenceClass.HISTORICAL_PASS.value,
-            ):
-                raise FreezeApprovalError("an evidence classification does not match the cohort")
-            classes.add(payload["evidence_class"])
-        if not classes:
-            raise FreezeApprovalError("the cohort has no recorded evidence classification")
-        if len(classes) != 1:
-            raise FreezeApprovalError("the cohort has contradictory evidence classifications")
-        return EvidenceClass(classes.pop())
+    ):
+        raise FreezeApprovalError(code="F_IS_METRICS")
+    return ISEvidence(
+        {
+            **identity,
+            "pending_event_id": pending["event_id"],
+            "verdict_id": verdict_id,
+            "run_id": run["run_id"],
+            "attempt": run["attempt"],
+            "stage": 3,
+            "spec_hash": spec_hash,
+            "code_hash": code_hash,
+            "data_manifest_id": run["data_manifest_id"],
+            "seed": run["seed"],
+            "metrics_digest": canonical_json_hash(metrics),
+            "uncertainty_digest": canonical_json_hash(uncertainty),
+            "trials": trials,
+        },
+        utc_time(pending["event_timestamp_utc"]),
+        run,
+        metrics,
+        uncertainty,
+    )
 
-    # -- OOS outcome
-    def release_event(self, verified: _VerifiedFreeze, release: dict[str, Any]) -> dict[str, Any]:
-        """The Zone B release record that carries exactly this projection."""
-        digest = canonical_json_hash(release)
-        rows = self.zone_b.query_events(
-            filters={"event_type": RELEASE_EVENT_TYPE, "correlation_id": verified.cohort_id},
-            limit=_MAX_EVENTS,
-        )
-        for row in rows:
-            payload = _payload(row)
-            if (
-                payload.get("candidate_id") == verified.card_id
-                and payload.get("cohort_id") == verified.cohort_id
-                and payload.get("released_sha256") == digest
-                and payload.get("released") == release
-            ):
-                return {"event_id": row["event_id"], "payload": payload}
-        raise FreezeApprovalError("the release was not recorded by the Zone B release filter")
 
-    def verify_release(self, verified: _VerifiedFreeze, release: dict[str, Any]) -> dict[str, Any]:
-        """Bind the release to the frozen registration, the judge's completion and verdict."""
-        found = self.release_event(verified, release)
-        verdict_id = found["payload"].get("verdict_id")
-        registration = self.registration_for(verified.cohort_id)
-        completion = completion_event(self.zone_b, verified.cohort_id)
-        verdict = recorded_verdict(self.zone_b, str(verdict_id))
+def _bundle(
+    card: HypothesisCard, cohort: CohortContract, evidence: ISEvidence, approver_id: str
+) -> FrozenBundle13:
+    estimand = card.primary_estimand
+    benchmark = estimand.get("benchmark")
+    instruments = cohort.evidence_scope.get("instruments")
+    parameters = {
+        "representation": card.representation,
+        "activation_regime": card.activation_regime,
+        "operators": card.operators,
+        "minimal_trade_representation": card.minimal_trade_representation,
+    }
+    run_payload = ledger_payload(evidence.run) if evidence.run.get("payload_json") else {}
+    if "sizing_overlay" in run_payload:
+        parameters["sizing_overlay"] = run_payload["sizing_overlay"]
+    return FrozenBundle13(
+        spec_hash=evidence.identity["spec_hash"],
+        code_hash=evidence.identity["code_hash"],
+        feature_pipeline_hash=canonical_json_hash({"data_requirements": card.data_requirements}),
+        parameters=parameters,
+        universe=tuple(value for value in instruments if isinstance(value, str))
+        if isinstance(instruments, list)
+        else (),
+        windows={
+            "evaluation_window": cohort.evaluation_window,
+            "evidence_scope": cohort.evidence_scope,
+            "evaluation_at": cohort.evaluation_at,
+        },
+        costs_and_fill_policy=_cost_policy(card, cohort),
+        seed_and_env={
+            "is_seed": evidence.identity["seed"]
+            if evidence.identity["seed"] is not None
+            else "UNKNOWN",
+            "is_run_id": evidence.identity["run_id"],
+            "oos_seed": "UNKNOWN",
+            "environment": run_payload.get("environment", "UNKNOWN"),
+        },
+        benchmark=benchmark if isinstance(benchmark, str) else "NONE",
+        estimands={
+            "primary_estimand": estimand,
+            "primary_endpoint": cohort.primary_endpoint,
+            "statistics": cohort.statistics,
+        },
+        thresholds=cohort.criteria,
+        family_and_trials={
+            "root_id": card.root_id,
+            "candidate_ids": cohort.candidate_ids,
+            "test_count": cohort.test_count,
+            "adjustment": cohort.adjustment,
+            "alpha_allocation": cohort.alpha_allocation,
+            "trials": evidence.identity["trials"],
+        },
+        release_rule={
+            "release_fields": cohort.release_fields,
+            "release_at": cohort.release_at,
+            "reporting_rule": cohort.reporting_rule,
+        },
+        owner_and_cohort_id=f"owner={approver_id};cohort_id={cohort.cohort_id}",
+        knowledge_and_peer_snapshot=card.context_snapshot_id or "NONE",
+        frozen_at_utc=cohort.frozen_at,
+        approved_by_human=approver_id,
+    )
+
+
+def _request(
+    ledger: AppendOnlyLedger,
+    card: HypothesisCard,
+    strategy: Path,
+    cohort: CohortContract,
+    release_policy: Path,
+    approver: str,
+    signed_at: str,
+    nonce: str,
+) -> tuple[dict[str, Any], FrozenBundle13, ISEvidence, dict[str, Any]]:
+    try:
+        locked, row = _locked_cohort(ledger, cohort.cohort_id)
         if (
-            completion is None
-            or completion.get("verdict_ids", {}).get(verified.card_id) != verdict_id
-            or completion.get("cohort_contract_sha256") != verified.policy_hash
-            or registration.terms.contract_sha256 != verified.policy_hash
-            or verdict is None
+            canonical_json_hash(locked) != canonical_json_hash(cohort)
+            or card.card_id not in locked.candidate_ids
+            or locked.evidence_scope.get("campaign_id") != card.campaign_id
+            or locked.evidence_scope.get("silo") != card.silo.value
+            or not matches(IDENTIFIER, card.card_id)
         ):
-            raise FreezeApprovalError("the release is not backed by a completed Zone B evaluation")
-        if "decision" in release and release["decision"] != (
-            None if verdict.decision is None else verdict.decision.value
-        ):
-            raise FreezeApprovalError("the released decision differs from the recorded verdict")
-        if (
-            "evidence_class" in release
-            and release["evidence_class"] != verdict.evidence_class.value
-        ):
-            raise FreezeApprovalError("the released class differs from the recorded verdict")
-        return {"event_id": found["event_id"], "verdict_id": str(verdict_id)}
-
-    def verify_outcome(self, bundle: FrozenBundle13) -> tuple[_VerifiedFreeze, dict[str, Any]]:
-        """The single terminal OOS record of this frozen bundle, re-verified against Zone B."""
-        verified = self.verify_freeze(bundle)
-        records = [
-            _payload(row)
-            for state in (OwnLifecycleState.LIVE_PILOT_READY, OwnLifecycleState.REJECTED)
-            for row in self.events_for_card(state.value, verified.card_id)
-        ]
-        if len(records) != 1:
-            raise FreezeApprovalError("the candidate has no single recorded OOS outcome")
-        outcome = records[0]
-        release = _validated_release(outcome.get("release"), verified.cohort_id, verified.card_id)
-        digest = bundle_hash(bundle)
-        if outcome.get("bundle_hash") != digest or outcome.get(
-            "release_sha256"
-        ) != canonical_json_hash(release):
-            raise FreezeApprovalError("the OOS outcome is not bound to this frozen bundle")
-        found = self.verify_release(verified, release)
-        if (
-            outcome.get("zone_b_release_event_id") != found["event_id"]
-            or outcome.get("zone_b_verdict_id") != found["verdict_id"]
-        ):
-            raise FreezeApprovalError("the OOS outcome names a different Zone B release")
-        if outcome.get("evidence_class") not in _CLASSES:
-            raise FreezeApprovalError("the OOS outcome records no evidence class")
-        outcome["release"] = release
-        return verified, outcome
+            raise ValueError("Unbound cohort")
+        code_hash = hashlib.sha256(strategy.read_bytes()).hexdigest()
+        release_digest = hashlib.sha256(release_policy.read_bytes()).hexdigest()
+    except (OSError, TypeError, ValueError):
+        raise FreezeApprovalError(code="F_AUTH_BINDING") from None
+    evidence = _stage3(ledger, card, code_hash)
+    bundle = _bundle(card, locked, evidence, approver)
+    data = {
+        "schema": AUTHORIZATION_SCHEMA,
+        "approver_id": approver,
+        "signed_at_utc": signed_at,
+        "nonce": nonce,
+        "card": card_identity(card),
+        "card_identity_digest": canonical_json_hash(card),
+        "bundle_digest": bundle_digest(bundle),
+        "snapshot_digest": _snapshot_digest(bundle),
+        "code_hash": code_hash,
+        "spec_hash": bundle.spec_hash,
+        "cohort_id": locked.cohort_id,
+        "cohort_policy_sha256": canonical_json_hash(locked),
+        "release_policy_sha256": release_digest,
+        "is_evidence": evidence.identity,
+        "pending_event_id": evidence.identity["pending_event_id"],
+    }
+    return data, bundle, evidence, row
 
 
-# ----------------------------------------------------------------------------- workflow
+def build_freeze_authorization_request(
+    *,
+    zone_a_ledger: AppendOnlyLedger,
+    card: HypothesisCard,
+    strategy_file: Path,
+    cohort_contract: CohortContract,
+    release_policy_path: Path,
+    approver_id: str,
+    signed_at_utc: str,
+) -> dict[str, Any]:
+    require_zone_a(zone_a_ledger, strategy_file, release_policy_path)
+    data, _, _, _ = _request(
+        zone_a_ledger,
+        card,
+        strategy_file,
+        cohort_contract,
+        release_policy_path,
+        approver_id,
+        signed_at_utc,
+        secrets.token_hex(16),
+    )
+    return data
+
+
+def _verify_human(auth: HumanFreezeAuthorization, anchors: TrustAnchors) -> None:
+    key = (
+        anchors.human_approvers.get(auth.approver_id) if isinstance(auth.approver_id, str) else None
+    )
+    if not matches(APPROVER_ID, auth.approver_id) or key is None:
+        raise FreezeApprovalError(code="F_AUTH_APPROVER")
+    if not valid_signature(key, auth.payload, auth.signature_b64):
+        raise FreezeApprovalError(code="F_AUTH_SIGNATURE")
+
+
+def _approval_chronology(
+    cohort: CohortContract,
+    row: Mapping[str, Any],
+    evidence: ISEvidence,
+    signed_at: object,
+    at: datetime,
+) -> None:
+    try:
+        frozen = utc_time(cohort.frozen_at)
+        if not (
+            utc_time(row["created_at_utc"])
+            <= utc_time(signed_at)
+            <= frozen
+            <= at
+            < utc_time(cohort.evaluation_at)
+            and evidence.pending_at <= at
+        ):
+            raise ValueError("Invalid approval chronology")
+    except (ValueError, TypeError):
+        raise FreezeApprovalError(code="F_CHRONO") from None
+    if cohort.evidence_scope.get("window_exposed_before_evaluation") is False and not (
+        max(at, frozen) < utc_time(cohort.evaluation_window.get("start_utc"))
+    ):
+        raise FreezeApprovalError(code="F_CHRONO_PROSPECTIVE")
+
+
+@dataclass(frozen=True)
+class RecordedFreeze:
+    row: dict[str, Any]
+    card: HypothesisCard
+    cohort: CohortContract
+    authorization: HumanFreezeAuthorization
+    evidence: ISEvidence
+
+
+def read_frozen(
+    ledger: AppendOnlyLedger,
+    bundle: FrozenBundle13,
+    anchors: TrustAnchors,
+) -> RecordedFreeze:
+    require_zone_a(ledger)
+    digest = bundle_digest(bundle)
+    candidates = ledger.query_events(
+        filters={"event_type": "FROZEN", "spec_hash": bundle.spec_hash}, limit=_QUERY_LIMIT
+    )
+    matching = [row for row in candidates if ledger_payload(row).get("bundle_digest") == digest]
+    if not matching:
+        raise FreezeApprovalError(code="F_FROZEN_NOT_UNIQUE")
+    row = matching[0]
+    try:
+        stored = ledger_payload(row)
+        card = HypothesisCard.model_validate(stored["card"])
+        auth = HumanFreezeAuthorization(**stored["authorization"])
+        cohort, cohort_row = _locked_cohort(ledger, auth.payload["cohort_id"])
+    except (KeyError, TypeError, ValueError):
+        raise FreezeApprovalError(code="F_AUTH_BINDING") from None
+    if (
+        len(matching) != 1
+        or len(versioned_events(ledger, "FROZEN", card.card_id, card.version)) != 1
+    ):
+        raise FreezeApprovalError(code="F_FROZEN_NOT_UNIQUE")
+    _verify_human(auth, anchors)
+    approved = auth.payload
+    if not (
+        authorization_is_bound(auth)
+        and approved["bundle_digest"] == digest
+        and approved["snapshot_digest"] == _snapshot_digest(bundle)
+        and isinstance(stored.get("bundle"), dict)
+        and canonical_json_hash(stored["bundle"]) == digest
+        and canonical_json_hash(plain(approved["card"])) == canonical_json_hash(card_identity(card))
+        and approved["card_identity_digest"] == canonical_json_hash(card)
+        and approved["cohort_policy_sha256"] == canonical_json_hash(cohort)
+        and approved["code_hash"] == bundle.code_hash
+        and approved["spec_hash"] == bundle.spec_hash
+        and auth.approver_id == bundle.approved_by_human
+        and bundle.frozen_at_utc == cohort.frozen_at
+        and stored.get("card_id") == card.card_id
+        and stored.get("card_version") == card.version
+        and stored.get("cohort_id") == cohort.cohort_id
+        and row["actor"] == FREEZE_ACTOR
+        and row["policy_version"] == FREEZE_POLICY_VERSION
+        and row["idempotency_key"] == f"own_freeze:{card.card_id}:{card.version}"
+        and row["node_id"] == card.card_id
+        and row["campaign_id"] == card.campaign_id
+        and row["silo"] == card.silo.value
+    ):
+        raise FreezeApprovalError(code="F_AUTH_BINDING")
+    try:
+        evidence = _stage3(ledger, card, bundle.code_hash)
+    except FreezeApprovalError:
+        evidence = None
+    if (
+        evidence is None
+        or evidence.identity != plain(approved["is_evidence"])
+        or evidence.identity["pending_event_id"] != approved["pending_event_id"]
+    ):
+        raise FreezeApprovalError(code="F_IS_DRIFT")
+    _approval_chronology(
+        cohort,
+        cohort_row,
+        evidence,
+        approved["signed_at_utc"],
+        utc_time(row["event_timestamp_utc"]),
+    )
+    return RecordedFreeze(row, card, cohort, auth, evidence)
+
+
+def outcome_key(card: HypothesisCard) -> str:
+    return f"own_oos_outcome:{card.card_id}:{card.version}"
+
+
+def outcome_payload(
+    frozen: RecordedFreeze,
+    handoff: VerifiedHandoff,
+    at: datetime,
+) -> dict[str, Any]:
+    data = handoff.payload
+    approved, cohort = frozen.authorization.payload, frozen.cohort
+    if not all(
+        data[key] == expected
+        for key, expected in {
+            "bundle_digest": approved["bundle_digest"],
+            "authorization_digest": canonical_json_hash(frozen.authorization.envelope()),
+            "card_id": frozen.card.card_id,
+            "card_version": frozen.card.version,
+            "card_identity_digest": approved["card_identity_digest"],
+            "cohort_id": cohort.cohort_id,
+            "cohort_policy_sha256": approved["cohort_policy_sha256"],
+            "release_policy_sha256": approved["release_policy_sha256"],
+        }.items()
+    ) or not data["released_projection"].keys() <= set(cohort.release_fields):
+        raise FreezeApprovalError(code="F_AUTH_BINDING")
+    independent = data["evidence_class"] == "INDEPENDENT_OOS"
+    if cohort.evidence_scope.get("window_exposed_before_evaluation") is not False and independent:
+        raise FreezeApprovalError(code="F_CLASS_CONTRADICTION")
+    chronology = {key: utc_time(value) for key, value in data["chronology"].items()}
+    frozen_at = utc_time(cohort.frozen_at)
+    approved_at = utc_time(frozen.row["event_timestamp_utc"])
+    start = utc_time(cohort.evaluation_window.get("start_utc"))
+    end = utc_time(cohort.evaluation_window.get("end_utc"))
+    evaluated = chronology["evaluated_at_utc"]
+    if not (
+        chronology["frozen_at_utc"] == frozen_at
+        and chronology["window_start_utc"] == start < end == chronology["window_end_utc"]
+        and utc_time(approved["signed_at_utc"])
+        <= frozen_at
+        <= chronology["registered_at_utc"]
+        < evaluated
+        and approved_at < evaluated
+        and utc_time(cohort.evaluation_at) <= evaluated <= utc_time(data["issued_at_utc"]) <= at
+        and (not independent or max(frozen_at, approved_at) < start)
+    ):
+        raise FreezeApprovalError(code="F_CHRONO_OUTCOME")
+    state, reason = effective_disposition(
+        execution_status=data["execution_status"],
+        evidence_class=data["evidence_class"],
+        decision=data["decision"],
+        evidence_status=data["evidence_status"],
+        reason_codes=data["reason_codes"],
+    )
+    envelope = handoff.envelope()
+    return {
+        "card_id": data["card_id"],
+        "card_version": data["card_version"],
+        "cohort_id": data["cohort_id"],
+        "bundle_digest": data["bundle_digest"],
+        "from_state": "FROZEN",
+        "via_state": "OOS_EVALUATED",
+        "to_state": state.value,
+        "decision": data["decision"],
+        "evidence_status": data["evidence_status"],
+        "evidence_class": data["evidence_class"],
+        "reason": reason,
+        "handoff": envelope,
+        "handoff_digest": canonical_json_hash(envelope),
+    }
+
+
+def outcome_matches(
+    row: Mapping[str, Any], card: HypothesisCard, expected: Mapping[str, Any]
+) -> bool:
+    return (
+        row["event_type"] == OUTCOME_EVENT_TYPE
+        and row["actor"] == FREEZE_ACTOR
+        and row["policy_version"] == FREEZE_POLICY_VERSION
+        and row["idempotency_key"] == outcome_key(card)
+        and row["node_id"] == card.card_id
+        and row["campaign_id"] == card.campaign_id
+        and row["silo"] == card.silo.value
+        and row["spec_hash"] == compute_spec_hash(card)
+        and canonical_json_hash(ledger_payload(row)) == canonical_json_hash(dict(expected))
+    )
+
+
 class FreezeWorkflow:
-    """Record the human freeze and the OOS outcome in the researcher-local Zone A ledger."""
-
     def __init__(
         self,
         zone_a_ledger: AppendOnlyLedger,
         cohort_mgr: LocalCohortManager,
         *,
-        zone_b_ledger: AppendOnlyLedger | None = None,
-        clock: Callable[[], str] = _utc_now,
+        trust_anchors_path: Path = ROOT / "policies" / "trust_anchors.yaml",
+        clock: Clock = system_clock,
     ) -> None:
-        if (
-            not isinstance(zone_a_ledger, AppendOnlyLedger)
-            or zone_a_ledger.zone is not ZoneId.ZONE_A
-        ):
-            raise FreezeApprovalError("the freeze workflow records in the Zone A ledger only")
+        require_zone_a(zone_a_ledger, trust_anchors_path)
         self._ledger = zone_a_ledger
-        self._cohorts = cohort_mgr
-        self._zone_b = zone_b_ledger
+        self._anchors_path = trust_anchors_path
         self._clock = clock
-        self._lock = zone_a_ledger.db_path.with_suffix(".freeze.lock")
 
-    def _chain(self) -> FreezeChain:
-        if self._zone_b is None:
-            raise FreezeApprovalError("a Zone B ledger is required to authorize freezes")
-        return FreezeChain(self._ledger, self._zone_b)
-
-    # ------------------------------------------------------------------ public
     def approve_freeze(
         self,
         *,
         card: HypothesisCard,
         strategy_file: Path,
         cohort_contract: CohortContract,
-        human_approver: str,
+        authorization: HumanFreezeAuthorization,
+        release_policy_path: Path,
     ) -> FrozenBundle13:
-        """FREEZE_PENDING -> FROZEN, only against the human-approved Zone B registration."""
-        approver = _display_name(human_approver)
-        chain = self._chain()
-        contract = CohortContract.model_validate(cohort_contract.model_dump())
-        if card.card_id not in contract.candidate_ids:
-            raise FreezeApprovalError("the card is not a candidate of the locked cohort")
-        policy_hash = canonical_json_hash(contract)
-        locked = self._ledger.query_events(
-            table="cohorts", filters={"cohort_id": contract.cohort_id}, limit=1
-        )
-        if not locked:
-            raise FreezeApprovalError("the cohort is not pre-registered in the local ledger")
-        if json.loads(locked[0]["payload_json"]).get("policy_hash") != policy_hash:
-            raise FreezeApprovalError(
-                "the cohort contract differs from the locked pre-registration"
+        require_zone_a(self._ledger, strategy_file, release_policy_path)
+        anchors = load_trust_anchors(self._anchors_path)
+        _verify_human(authorization, anchors)
+        approved = authorization.payload
+        if not authorization_is_bound(authorization):
+            raise FreezeApprovalError(code="F_AUTH_BINDING")
+        with exclusive_file_lock(card_lock(self._ledger, card.card_id)):
+            if versioned_events(self._ledger, "FROZEN", card.card_id, card.version):
+                raise FreezeApprovalError(code="F_ALREADY_FROZEN")
+            expected, bundle, evidence, cohort_row = _request(
+                self._ledger,
+                card,
+                strategy_file,
+                cohort_contract,
+                release_policy_path,
+                authorization.approver_id,
+                approved["signed_at_utc"],
+                approved["nonce"],
             )
-        try:
-            code = Path(strategy_file).read_bytes()
-        except OSError:
-            raise FreezeApprovalError("the strategy file cannot be read") from None
-        code_hash = hashlib.sha256(code).hexdigest()
-        spec_hash = compute_spec_hash(card)
-        registration = chain.registration_for(contract.cohort_id)
-        if (
-            registration.terms.contract_sha256 != policy_hash
-            or registration.code_sha256.get(card.card_id) != code_hash
-            or registration.approved_by != approver
-        ):
-            raise FreezeApprovalError(
-                "no human approval in Zone B matches this approver, contract and code"
+            if canonical_json_hash(plain(approved)) != canonical_json_hash(expected):
+                raise FreezeApprovalError(code="F_AUTH_BINDING")
+            at = self._clock()
+            _approval_chronology(
+                cohort_contract, cohort_row, evidence, approved["signed_at_utc"], at
             )
-        campaign = card.campaign_id or contract.evidence_scope.get("campaign_id")
-        if not isinstance(campaign, str) or not campaign.strip():
-            raise FreezeApprovalError("the freeze needs a campaign_id on the card or cohort scope")
-        pending_at, is_evidence = self._stage3_evidence(chain, card, campaign, spec_hash, code_hash)
-        now = self._clock()
-        frozen_at = _parse(now, "freeze time")
-        if frozen_at < pending_at:
-            raise FreezeApprovalError("the freeze precedes the FREEZE_PENDING record")
-        if frozen_at >= _parse(contract.evaluation_at, "evaluation_at"):
-            raise FreezeApprovalError("a candidate must be frozen before its evaluation_at")
-
-        scope = contract.evidence_scope
-        instruments = scope.get("instruments")
-        benchmark = card.primary_estimand.get("benchmark")
-        seed = is_evidence["seed"]
-        bundle = FrozenBundle13(
-            spec_hash=spec_hash,
-            code_hash=code_hash,
-            feature_pipeline_hash=canonical_json_hash(
-                {"data_requirements": [dict(item) for item in card.data_requirements]}
-            ),
-            parameters={
-                "representation": card.representation,
-                "activation_regime": card.activation_regime,
-                "operators": list(card.operators),
-                "minimal_trade_representation": card.minimal_trade_representation,
-            },
-            universe=[str(item) for item in instruments] if isinstance(instruments, list) else [],
-            windows={
-                "evaluation_window": dict(contract.evaluation_window),
-                "evidence_scope": dict(scope),
-                "evaluation_at": contract.evaluation_at,
-            },
-            costs_and_fill_policy=_cost_policy(card, contract),
-            seed_and_env={
-                "is_seed": seed,
-                "is_run_id": is_evidence["run_id"],
-                "oos_seed": "UNKNOWN",
-                "python": sys.version.split()[0],
-                "platform": platform.platform(),
-            },
-            benchmark=benchmark if isinstance(benchmark, str) and benchmark.strip() else "NONE",
-            estimands={
-                "primary_estimand": dict(card.primary_estimand),
-                "primary_endpoint": contract.primary_endpoint,
-                "statistics": list(contract.statistics),
-            },
-            thresholds=dict(contract.criteria),
-            family_and_trials={
-                "root_id": card.root_id,
-                "candidate_ids": list(contract.candidate_ids),
-                "test_count": contract.test_count,
-                "adjustment": contract.adjustment,
-                "alpha_allocation": dict(contract.alpha_allocation),
-            },
-            release_rule={
-                "release_fields": list(contract.release_fields),
-                "release_at": contract.release_at,
-                "reporting_rule": contract.reporting_rule,
-            },
-            owner_and_cohort_id=f"owner={approver};cohort_id={contract.cohort_id}",
-            knowledge_and_peer_snapshot=card.context_snapshot_id or "NONE",
-            frozen_at_utc=now,
-            approved_by_human=approver,
-        )
-        with exclusive_file_lock(self._lock):
-            if chain.events_for_card("FROZEN", card.card_id):
-                raise FreezeApprovalError("the card is already frozen")
-            self._append(
-                OwnLifecycleState.FROZEN,
-                key=f"own_freeze:{card.card_id}",
-                campaign_id=campaign,
-                silo=card.silo.value,
-                spec_hash=spec_hash,
+            append_card_event(
+                self._ledger,
+                card,
+                event_type="FROZEN",
+                key=f"own_freeze:{card.card_id}:{card.version}",
+                at=stamp(at),
                 payload={
+                    "card": card.model_dump(mode="json"),
                     "card_id": card.card_id,
-                    "cohort_id": contract.cohort_id,
-                    "from_state": OwnLifecycleState.FREEZE_PENDING.value,
-                    "to_state": OwnLifecycleState.FROZEN.value,
-                    "human_approver": approver,
-                    "policy_hash": policy_hash,
+                    "card_version": card.version,
+                    "cohort_id": cohort_contract.cohort_id,
                     "bundle": bundle_plain(bundle),
-                    "bundle_hash": bundle_hash(bundle),
-                    "is_evidence": is_evidence,
+                    "bundle_digest": bundle_digest(bundle),
+                    "authorization": authorization.envelope(),
                 },
             )
         return bundle
@@ -647,174 +900,78 @@ class FreezeWorkflow:
         self,
         *,
         frozen_bundle: FrozenBundle13,
-        filtered_release: dict[str, Any],
-        evidence_class: EvidenceClass,
+        handoff: Mapping[str, Any],
     ) -> OwnLifecycleState:
-        """OOS_EVALUATED -> LIVE_PILOT_READY on a recorded ADVANCE with usable evidence, else REJECTED.
-
-        The release must be the projection the Zone B Release Filter recorded for this frozen
-        candidate. Missing decisions and unevaluated evidence reject, each with its own reason.
-        """
-        chain = self._chain()
-        verified = chain.verify_freeze(frozen_bundle)
-        if not isinstance(evidence_class, EvidenceClass):
-            raise FreezeApprovalError("evidence_class must be an EvidenceClass")
-        release = _validated_release(filtered_release, verified.cohort_id, verified.card_id)
-        found = chain.verify_release(verified, release)
-        authoritative = chain.authoritative_class(verified.cohort_id, verified.policy_hash)
-        released = release.get("evidence_class")
-        decision = release.get("decision")
-
-        if EvidenceClass.NOT_EVALUATED in (evidence_class, released):
-            if evidence_class.value != released and released is not None:
-                raise FreezeApprovalError("evidence_class disagrees with the released class")
-            recorded, reason = EvidenceClass.NOT_EVALUATED, _REJECT_NOT_EVALUATED
-        else:
-            if evidence_class is not authoritative or released not in (None, authoritative.value):
-                raise FreezeApprovalError(
-                    "evidence_class disagrees with the class recorded for the cohort"
-                )
-            recorded, reason = authoritative, None
-            if decision is None:
-                reason = _REJECT_WITHHELD
-            elif decision != "ADVANCE":
-                reason = _REJECT_NOT_ADVANCE
-        state = OwnLifecycleState.LIVE_PILOT_READY if reason is None else OwnLifecycleState.REJECTED
-        with exclusive_file_lock(self._lock):
-            for terminal in (OwnLifecycleState.LIVE_PILOT_READY, OwnLifecycleState.REJECTED):
-                if chain.events_for_card(terminal.value, verified.card_id):
-                    raise FreezeApprovalError(
-                        "the OOS outcome of this frozen candidate is recorded"
-                    )
-            try:
-                self._append(
-                    state,
-                    key=f"own_oos:{bundle_hash(frozen_bundle)}",
-                    campaign_id=verified.campaign_id,
-                    silo=verified.silo,
-                    spec_hash=frozen_bundle.spec_hash,
-                    payload={
-                        "card_id": verified.card_id,
-                        "cohort_id": verified.cohort_id,
-                        "from_state": OwnLifecycleState.OOS_EVALUATED.value,
-                        "to_state": state.value,
-                        "evidence_class": recorded.value,
-                        "decision": decision,
-                        "rejection_reason": reason,
-                        "release": release,
-                        "release_sha256": canonical_json_hash(release),
-                        "zone_b_release_event_id": found["event_id"],
-                        "zone_b_verdict_id": found["verdict_id"],
-                        "bundle_hash": bundle_hash(frozen_bundle),
-                        "policy_hash": verified.policy_hash,
-                    },
-                )
-            except AppendOnlyViolationError:
-                raise FreezeApprovalError("a conflicting OOS outcome is already recorded") from None
-        return state
-
-    # ------------------------------------------------------------------ helpers
-    def _stage3_evidence(
-        self,
-        chain: FreezeChain,
-        card: HypothesisCard,
-        campaign: str,
-        spec_hash: str,
-        code_hash: str,
-    ) -> tuple[datetime, dict[str, Any]]:
-        """The one pending record and the passing Stage 3 run bound to this exact candidate."""
-        pending = chain.events_for_card("FREEZE_PENDING", card.card_id)
-        if len(pending) != 1:
-            raise FreezeApprovalError("the card needs exactly one FREEZE_PENDING record")
-        row = pending[0]
-        if row["campaign_id"] != campaign or row["silo"] != card.silo.value:
-            raise FreezeApprovalError("the FREEZE_PENDING record names another campaign or silo")
-        verdict_id = _payload(row).get("verdict_id")
-        if type(verdict_id) is not str:
-            raise FreezeApprovalError("the FREEZE_PENDING record names no Stage 3 verdict")
-        verdicts = self._ledger.query_events(
-            table="verdicts", filters={"verdict_id": verdict_id}, limit=2
-        )
-        if len(verdicts) != 1:
-            raise FreezeApprovalError("the FREEZE_PENDING record names no Stage 3 verdict")
-        verdict = verdicts[0]
-        if (
-            verdict["card_id"] != card.card_id
-            or verdict["card_version"] != card.version
-            or verdict["campaign_id"] != campaign
-            or verdict["stage"] != 3
-            or verdict["execution_status"] != "VALID"
-            or verdict["evidence_status"] != "SUPPORTED_IN_SCOPE"
-            or verdict["decision"] != "ADVANCE"
-        ):
-            raise FreezeApprovalError("the Stage 3 verdict does not pass for this card version")
-        runs = self._ledger.query_events(
-            table="runs", filters={"run_id": verdict["run_id"]}, limit=2
-        )
-        if len(runs) != 1:
-            raise FreezeApprovalError("the Stage 3 verdict has no single run record")
-        run = runs[0]
-        if (
-            run["card_id"] != card.card_id
-            or run["card_version"] != card.version
-            or run["campaign_id"] != campaign
-            or run["spec_hash"] != spec_hash
-            or run["code_hash"] != code_hash
-            or run["execution_status"] != "VALID"
-        ):
-            raise FreezeApprovalError("the Stage 3 run is not bound to this spec and code")
-        trial_rows = self._ledger.query_events(
-            table="trials", filters={"run_id": run["run_id"]}, limit=_MAX_EVENTS
-        )
-        trials: Any = (
-            {
-                "N_raw": sum(int(t["N_raw"]) for t in trial_rows),
-                "N_unique": sum(int(t["N_unique"]) for t in trial_rows),
-                "N_hypothesis": sum(int(t["N_hypothesis"]) for t in trial_rows),
-            }
-            if trial_rows
-            else "UNKNOWN"
-        )
-        stored = json.loads(verdict["payload_json"])
-        evidence = {
-            "verdict_id": verdict_id,
-            "run_id": run["run_id"],
-            "attempt": run["attempt"],
-            "seed": run["seed"] if run["seed"] is not None else "UNKNOWN",
-            "metrics": stored.get("metrics", {}),
-            "uncertainty": stored.get("uncertainty", {}),
-            "trials": trials,
-        }
-        if not evidence["metrics"]:
-            raise FreezeApprovalError("the Stage 3 verdict records no metrics")
-        return _parse(row["event_timestamp_utc"], "FREEZE_PENDING timestamp"), evidence
-
-    def _append(
-        self,
-        state: OwnLifecycleState,
-        *,
-        key: str,
-        campaign_id: str,
-        silo: str,
-        spec_hash: str,
-        payload: dict[str, Any],
-    ) -> None:
-        self._ledger.append_event(
-            LedgerEvent.model_validate(
-                {
-                    "event_id": key,
-                    "event_type": state.value,
-                    "timestamp": self._clock(),
-                    "actor": FREEZE_ACTOR,
-                    "node_id": str(payload["card_id"]),
-                    "campaign_id": campaign_id,
-                    "silo": silo,
-                    "spec_hash": spec_hash,
-                    "policy_version": FREEZE_POLICY_VERSION,
-                    "visibility": "LOCAL",
-                    "correlation_id": str(payload["cohort_id"]),
-                    "idempotency_key": key,
-                    "payload": payload,
-                }
+        anchors = load_trust_anchors(self._anchors_path)
+        verified = verify_freeze_handoff(handoff, anchors=anchors)
+        with exclusive_file_lock(card_lock(self._ledger, verified.payload["card_id"])):
+            frozen = read_frozen(self._ledger, frozen_bundle, anchors)
+            rows = versioned_events(
+                self._ledger, OUTCOME_EVENT_TYPE, frozen.card.card_id, frozen.card.version
             )
-        )
+            replay = len(rows) == 1 and ledger_payload(rows[0]).get(
+                "handoff_digest"
+            ) == canonical_json_hash(verified.envelope())
+            at = utc_time(rows[0]["event_timestamp_utc"]) if replay else self._clock()
+            expected = outcome_payload(frozen, verified, at)
+            if rows:
+                if len(rows) != 1 or not outcome_matches(rows[0], frozen.card, expected):
+                    raise FreezeApprovalError(code="F_OUTCOME_CONFLICT")
+            else:
+                append_card_event(
+                    self._ledger,
+                    frozen.card,
+                    event_type=OUTCOME_EVENT_TYPE,
+                    key=outcome_key(frozen.card),
+                    at=stamp(at),
+                    payload=expected,
+                )
+            return OwnLifecycleState(expected["to_state"])
+
+
+def _sign_request(request: Path, key_path: Path, out_path: Path) -> None:
+    if not sys.stdin.isatty():
+        raise FreezeApprovalError(code="F_CLI_TTY")
+    private_path = key_path.resolve()
+    protected = [
+        ROOT,
+        *(paths.root for paths in load_zone_config(ROOT / "policies" / "zones.yaml").values()),
+    ]
+    for parent in private_path.parents:
+        if (parent / ".git").exists():
+            protected.append(parent)
+    if any(private_path.is_relative_to(root.resolve()) for root in protected):
+        raise FreezeApprovalError(code="F_CLI_KEY_PATH")
+    raw = private_path.read_bytes()
+    if not raw.startswith(b"-----BEGIN ENCRYPTED PRIVATE KEY-----"):
+        raise FreezeApprovalError(code="F_CLI_KEY_ENCRYPTION")
+    key = serialization.load_pem_private_key(
+        raw, password=getpass("Private key password: ").encode("utf-8")
+    )
+    if not isinstance(key, Ed25519PrivateKey):
+        raise TypeError("An encrypted Ed25519 private key is required")
+    payload = json.loads(request.read_text(encoding="utf-8"))
+    authorization = sign_freeze_authorization(payload, key, payload["approver_id"])
+    if not authorization_is_bound(authorization):
+        raise FreezeApprovalError(code="F_AUTH_BINDING")
+    with out_path.open("x", encoding="utf-8") as stream:
+        json.dump(authorization.envelope(), stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    sign = commands.add_parser("sign")
+    sign.add_argument("--request", type=Path, required=True)
+    sign.add_argument("--key", type=Path, required=True)
+    sign.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        _sign_request(args.request, args.key, args.out)
+    except FreezeApprovalError as exc:
+        parser.exit(2, exc.code + "\n")
+
+
+if __name__ == "__main__":
+    main()

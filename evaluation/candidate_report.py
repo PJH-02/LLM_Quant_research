@@ -1,43 +1,64 @@
-"""Candidate Report generator: the Own terminal artifact (T2_03, 03 §6.3, UD-03).
-
-Everything in the report comes from verified records: the freeze snapshot, the sealed Stage 3
-evidence, and the OOS projection the Zone B Release Filter recorded (re-verified here against
-Zone B). Caller arguments are consistency checks and the declared risk items; a value that
-contradicts a record is refused. The report is a Markdown file plus a JSON sidecar; the ledger
-then records ``REPORTED`` and ``NEXT_RESEARCH`` and nothing follows (no shadow, pilot, export).
-"""
+"""Validate and publish the local Candidate Report and its JSON sidecar."""
 
 from __future__ import annotations
 
+import hashlib
 import json
-import math
 import os
-import uuid
-from datetime import UTC, datetime
+import re
+from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Final
+from tempfile import NamedTemporaryFile
+from typing import Annotated, Any, Final, Literal
 
-from jinja2 import Environment, StrictUndefined
+from jinja2 import Environment, StrictUndefined, TemplateError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    JsonValue,
+    StringConstraints,
+    ValidationError,
+)
 
-from core.contracts import EvidenceClass, OwnLifecycleState, canonical_json_hash
-from core.exceptions import AppendOnlyViolationError, PolicyViolationError, SchemaValidationError
-from core.schemas import HypothesisCard, LedgerEvent
+from core.contracts import canonical_json_hash
+from core.exceptions import SchemaValidationError as _SchemaValidationError
+from core.file_lock import exclusive_file_lock
+from core.schemas import HypothesisCard
 from evaluation.freeze import (
-    FREEZE_ACTOR,
-    FREEZE_POLICY_VERSION,
+    OUTCOME_EVENT_TYPE,
+    ROOT,
     FreezeApprovalError,
-    FreezeChain,
     FrozenBundle13,
-    bundle_hash,
-    bundle_plain,
+    RecordedFreeze,
+    append_card_event,
+    card_identity,
+    card_lock,
+    ledger_payload,
+    outcome_matches,
+    outcome_payload,
+    read_factsheet,
+    read_frozen,
+    require_zone_a,
     validate_cost_policy,
+    versioned_events,
+)
+from evaluation.freeze_trust import (
+    Clock,
+    HandoffInvalidError,
+    TrustAnchors,
+    load_trust_anchors,
+    plain,
+    stamp,
+    system_clock,
+    utc_time,
+    verify_freeze_handoff,
 )
 from registry.ledger import AppendOnlyLedger
-from research.hypothesis.registration import compute_spec_hash
 
-__all__ = ["HISTORICAL_PASS_BANNER", "REQUIRED_REPORT_FIELDS", "build_candidate_report"]
-
-REQUIRED_REPORT_FIELDS: tuple[str, ...] = (
+REQUIRED_REPORT_FIELDS: Final = (
     "card_and_lineage",
     "code_and_spec_hash",
     "parameters",
@@ -52,368 +73,580 @@ REQUIRED_REPORT_FIELDS: tuple[str, ...] = (
     "reproduction_and_parity",
     "known_limitations",
 )
-HISTORICAL_PASS_BANNER: Final = "HISTORICAL_PASS (NOT INDEPENDENT_OOS)"
-_EXPLICIT: Final = frozenset({"UNKNOWN", "NONE"})
-_PERFORMANCE_KEYS: Final = ("max_drawdown", "calmar", "sharpe", "es", "recovery_period")
-# Report metric -> the Stage 3 verdict metric it must equal when one is recorded.
-_RECORDED_IS_METRIC: Final = {
-    "max_drawdown": "max_drawdown",
-    "calmar": "net_calmar",
-    "sharpe": "net_sharpe",
-}
+TEMPLATE_PATH: Final = ROOT / "evaluation" / "templates" / "candidate_report.md.j2"
+TEMPLATE_SHA256: Final = "c6311acc1649351ad0bbe1d62fceadcbdfdcdfbb86078caa0b1ad75e4f93afc3"
+HISTORICAL_BANNER: Final = "HISTORICAL_PASS (NOT INDEPENDENT_OOS)"
+REPORT_ACTOR: Final = "own.candidate_report"
+
+GUARD_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "R_OUTCOME",
+        "R_CARD_IDENTITY",
+        "R_SCHEMA",
+        "R_TEMPLATE",
+        "R_RENDER",
+        "R_PATH_EXISTS",
+        "R_PUBLISHED_TAMPERED",
+    }
+)
 
 
-def _fail(message: str) -> SchemaValidationError:
-    return SchemaValidationError(message)
+class SchemaValidationError(_SchemaValidationError):
+    def __init__(self, *, code: str, field: str | None = None) -> None:
+        super().__init__(f"{code} ({field})" if field else code)
+        self.code = code
+        self.field = field
 
 
-def _real(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+Metric = FiniteFloat | Literal["UNKNOWN"]
+NonnegativeMetric = Annotated[FiniteFloat, Field(ge=0)] | Literal["UNKNOWN"]
+JSONObject = dict[str, JsonValue]
+UsableClass = Literal["HISTORICAL_PASS", "INDEPENDENT_OOS"]
 
 
-def _text(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip())
+class _Strict(BaseModel):
+    model_config = ConfigDict(
+        strict=True, extra="forbid", allow_inf_nan=False, revalidate_instances="always"
+    )
 
 
-def _explicit(value: object) -> bool:
-    return isinstance(value, str) and value in _EXPLICIT
+class ConstraintItem(_Strict):
+    kind: Literal["hedge", "leg", "margin"]
+    description: Text
 
 
-def _number_or_unknown(value: object, label: str) -> None:
-    if value != "UNKNOWN" and not _real(value):
-        raise _fail(f"{label} must be a finite number or an explicit UNKNOWN")
+class CandidateReportInputs(_Strict):
+    hedge_leg_margin_constraints: list[ConstraintItem]
+    known_limitations: Annotated[list[Text], Field(min_length=1, max_length=50)]
+    exposure_notes: Text | Literal["UNKNOWN"]
+    factor_betas: dict[str, FiniteFloat] | Literal["UNKNOWN"]
 
 
-def _performance(items: object, recorded: dict[str, Any]) -> None:
-    label = "performance_index_metrics"
-    if not isinstance(items, dict) or set(items) != set(_PERFORMANCE_KEYS):
-        raise _fail(f"{label} must hold exactly {', '.join(_PERFORMANCE_KEYS)}")
-    for key in _PERFORMANCE_KEYS:
-        _number_or_unknown(items[key], f"{label}.{key}")
-    drawdown = items["max_drawdown"]
-    if _real(drawdown) and not -1.0 <= drawdown <= 0.0:
-        raise _fail(f"{label}.max_drawdown must lie in [-1, 0]")
-    recovery = items["recovery_period"]
-    if _real(recovery) and recovery < 0:
-        raise _fail(f"{label}.recovery_period must be non-negative")
-    for key, metric in _RECORDED_IS_METRIC.items():
-        stored = recorded.get(metric)
-        if _real(stored) != _real(items[key]) or (_real(stored) and stored != items[key]):
-            raise _fail(f"{label}.{key} must equal the recorded Stage 3 value or be UNKNOWN")
+class ParityReport(_Strict):
+    method: Text
+    result: Text
+    warmup: Text | Literal["UNKNOWN"] = "UNKNOWN"
 
 
-def _yearly(items: object) -> None:
-    label = "yearly_and_stress_episode_table"
-    if not isinstance(items, dict) or set(items) != {"yearly", "stress_episodes"}:
-        raise _fail(f"{label} must hold yearly and stress_episodes")
-    yearly, episodes = items["yearly"], items["stress_episodes"]
-    if yearly != "UNKNOWN" and (
-        not isinstance(yearly, dict)
-        or not yearly
-        or any(not (_text(y) and len(y) == 4 and y.isdigit()) for y in yearly)
-        or any(not _real(v) for v in yearly.values())
-    ):
-        raise _fail(f"{label}.yearly must map years to finite returns or be UNKNOWN")
-    if not _explicit(episodes) and (
-        not isinstance(episodes, list)
-        or not episodes
-        or any(
-            not isinstance(e, dict)
-            or set(e) != {"episode", "return"}
-            or not _text(e["episode"])
-            or not _real(e["return"])
-            for e in episodes
+class _Header(_Strict):
+    title: Literal["Candidate Report"]
+    evidence_class: UsableClass
+    warning: Literal["HISTORICAL_PASS (NOT INDEPENDENT_OOS)"] | None
+
+
+class _Hashes(_Strict):
+    spec_hash: str
+    code_hash: str
+
+
+class _Lineage(_Strict):
+    identity: JSONObject
+    card: JSONObject
+
+
+class _Parameters(_Strict):
+    snapshot: JSONObject
+
+
+class _Data(_Strict):
+    data_manifest_id: str
+    data_requirements: list[JSONObject]
+    pit_conditions: list[JsonValue]
+    oos_window: JSONObject
+
+
+class _CostColumn(_Strict):
+    scenario: str
+    round_trip_fee_bp: FiniteFloat
+    round_trip_slippage_ticks: FiniteFloat
+    one_way_fee_bp: FiniteFloat | None = None
+    one_way_slippage_ticks: FiniteFloat | None = None
+
+
+class _ReferenceCost(_CostColumn):
+    decision_eligible: Literal[False]
+    informational_only: Literal[True]
+    label: Literal["REFERENCE_ONLY_NOT_DECISION_ELIGIBLE"]
+
+
+class _Costs(_Strict):
+    cost_model: Literal["perp:stress/robust_1"]
+    execution_mode: Literal["taker", "maker", "multi_leg", "carry"]
+    order_type: Literal["TAKER", "MAKER"]
+    fill_policy: Literal["NEXT_BAR_CLOSE"]
+    tick_bp: Annotated[FiniteFloat, Field(ge=0)]
+    primary: _CostColumn
+    base: _CostColumn
+    reference: _ReferenceCost
+    venue_fee_tier: JsonValue
+    funding_source: JsonValue
+    tick_size_source: JsonValue
+    unavailable_metadata: list[str]
+
+
+class _Trials(_Strict):
+    trial_ids: list[str]
+    N_raw: int
+    N_unique: int
+    N_hypothesis: int
+    family_N_raw: int
+    family_N_unique: int
+    family_N_hypothesis: int
+
+
+class _Selection(_Strict):
+    adjustment: str
+    test_count: int
+    limitation: str | None
+
+
+class _OOS(_Strict):
+    effective_disposition: Literal["LIVE_PILOT_READY"]
+    evidence_status: Literal["SUPPORTED_IN_SCOPE"]
+    evidence_class: UsableClass
+    released_projection: JSONObject
+
+
+class _Results(_Strict):
+    is_metrics: JSONObject
+    is_uncertainty: JSONObject
+    trials: _Trials
+    oos: _OOS
+    selection: _Selection
+    window_exposed_before_evaluation: bool | Literal["UNKNOWN"]
+
+
+class _Performance(_Strict):
+    max_drawdown: Metric
+    calmar: Metric
+    sharpe: Metric
+    expected_shortfall: Metric
+    recovery_period: NonnegativeMetric
+
+
+class _Tables(_Strict):
+    yearly_returns: dict[str, Metric] | Literal["UNKNOWN"]
+    stress_episodes: dict[str, Metric]
+
+
+class _Exposure(_Strict):
+    gross: NonnegativeMetric
+    net: Metric
+    factor_betas: dict[str, FiniteFloat] | Literal["UNKNOWN"]
+    notes: Text | Literal["UNKNOWN"]
+
+
+class _Constraints(_Strict):
+    items: list[ConstraintItem]
+
+
+class _Overlay(_Strict):
+    policy: JSONObject | Literal["NONE"]
+
+
+class _Manifest(_Hashes):
+    run_id: str
+    seed: int | Literal["UNKNOWN"]
+    oos_seed: Literal["UNKNOWN"]
+    data_manifest_id: str
+    cost_scenario: str
+
+
+class _Reproduction(_Strict):
+    manifest: _Manifest
+    reproduction_command: str
+    reproduction_method: str
+    parity: ParityReport | Literal["NONE (parity not run)"]
+
+
+class _Limitations(_Strict):
+    items: Annotated[list[Text], Field(min_length=1, max_length=50)]
+
+
+class _Sections(_Strict):
+    card_and_lineage: _Lineage
+    code_and_spec_hash: _Hashes
+    parameters: _Parameters
+    data_dependencies_and_pit: _Data
+    execution_mode_and_cost_assumptions: _Costs
+    is_and_oos_results_with_evidence_class: _Results
+    performance_index_metrics: _Performance
+    yearly_and_stress_episode_table: _Tables
+    exposures_and_factor_betas: _Exposure
+    hedge_leg_margin_constraints: _Constraints
+    sizing_overlay: _Overlay
+    reproduction_and_parity: _Reproduction
+    known_limitations: _Limitations
+
+
+class _Report(_Strict):
+    header: _Header
+    sections: _Sections
+    manifest: _Manifest
+
+
+def _reproduction_command(ledger_path: Path, run_id: str) -> str:
+    script = (
+        "import json, sys; from pathlib import Path; from core.contracts import ZoneId; "
+        "from registry.ledger import AppendOnlyLedger; "
+        "ledger = AppendOnlyLedger(Path(sys.argv[1]), ZoneId.ZONE_A); ledger.initialize(); "
+        "print(json.dumps(ledger.query_events(table='runs', filters={'run_id': sys.argv[2]}), ensure_ascii=False))"
+    )
+    quoted = ["'" + value.replace("'", "''") + "'" for value in (script, str(ledger_path), run_id)]
+    return "uv run python -c " + " ".join(quoted)
+
+
+def _document(
+    frozen: RecordedFreeze,
+    bundle: FrozenBundle13,
+    outcome: Mapping[str, Any],
+    inputs: CandidateReportInputs,
+    parity: ParityReport | None,
+    ledger_path: Path,
+) -> _Report:
+    try:
+        annotations = CandidateReportInputs.model_validate(inputs)
+        card, cohort, evidence = frozen.card, frozen.cohort, frozen.evidence
+        card_data = card.model_dump(mode="json")
+        estimand = card.primary_estimand
+        benchmark = estimand.get("benchmark")
+        factors: set[str] = set()
+        for declaration in (estimand.get("factors"), benchmark):
+            if isinstance(declaration, str):
+                factors.add(declaration)
+            elif isinstance(declaration, list):
+                factors.update(value for value in declaration if isinstance(value, str))
+            elif isinstance(declaration, dict):
+                factors.update(value for value in declaration if value != "factors")
+                names = declaration.get("factors")
+                if isinstance(names, list):
+                    factors.update(value for value in names if isinstance(value, str))
+        betas = annotations.factor_betas
+        if isinstance(betas, dict) and not betas.keys() <= factors:
+            raise ValueError("factor_betas")
+        costs = plain(bundle.costs_and_fill_policy)
+        validate_cost_policy(costs)
+        klass = outcome["evidence_class"]
+        metrics = evidence.metrics
+        uncertainty = evidence.uncertainty
+
+        def recorded(name: str) -> Any:
+            value = metrics.get(name, uncertainty.get(name))
+            return "UNKNOWN" if value is None else value
+
+        stress = metrics.get("stress_episodes", {})
+        if not isinstance(stress, dict):
+            raise TypeError("stress_episodes")
+        yearly = recorded("yearly_returns")
+        if isinstance(yearly, dict) and any(
+            re.fullmatch(r"[0-9]{4}", key) is None for key in yearly
+        ):
+            raise ValueError("yearly_returns")
+        gross, net = recorded("gross_exposure"), recorded("net_exposure")
+        if isinstance(gross, (float, int)) and isinstance(net, (float, int)) and abs(net) > gross:
+            raise ValueError("exposures_and_factor_betas")
+        hashes = {"spec_hash": bundle.spec_hash, "code_hash": bundle.code_hash}
+        run_id = evidence.identity["run_id"]
+        manifest = {
+            **hashes,
+            "run_id": run_id,
+            "seed": evidence.identity["seed"]
+            if evidence.identity["seed"] is not None
+            else "UNKNOWN",
+            "data_manifest_id": evidence.identity["data_manifest_id"] or "UNKNOWN",
+            "cost_scenario": costs["primary"]["scenario"],
+            "oos_seed": "UNKNOWN",
+        }
+        document = {
+            "header": {
+                "title": "Candidate Report",
+                "evidence_class": klass,
+                "warning": HISTORICAL_BANNER if klass == "HISTORICAL_PASS" else None,
+            },
+            "sections": {
+                "card_and_lineage": {"identity": card_identity(card), "card": card_data},
+                "code_and_spec_hash": hashes,
+                "parameters": {"snapshot": plain(bundle.parameters)},
+                "data_dependencies_and_pit": {
+                    "data_manifest_id": manifest["data_manifest_id"],
+                    "data_requirements": card_data["data_requirements"],
+                    "pit_conditions": [
+                        item.get("availability_status", "UNKNOWN")
+                        for item in card.data_requirements
+                    ],
+                    "oos_window": cohort.evaluation_window,
+                },
+                "execution_mode_and_cost_assumptions": costs,
+                "is_and_oos_results_with_evidence_class": {
+                    "is_metrics": metrics,
+                    "is_uncertainty": uncertainty,
+                    "trials": evidence.identity["trials"],
+                    "oos": {
+                        "effective_disposition": outcome["to_state"],
+                        "evidence_status": outcome["evidence_status"],
+                        "evidence_class": klass,
+                        "released_projection": outcome["handoff"]["payload"]["released_projection"],
+                    },
+                    "selection": {
+                        "adjustment": cohort.adjustment,
+                        "test_count": cohort.test_count,
+                        "limitation": "The cohort applied no selection-bias correction."
+                        if cohort.adjustment == "NONE"
+                        else None,
+                    },
+                    "window_exposed_before_evaluation": cohort.evidence_scope.get(
+                        "window_exposed_before_evaluation", "UNKNOWN"
+                    ),
+                },
+                "performance_index_metrics": {
+                    name: recorded(name)
+                    for name in (
+                        "max_drawdown",
+                        "calmar",
+                        "sharpe",
+                        "expected_shortfall",
+                        "recovery_period",
+                    )
+                },
+                "yearly_and_stress_episode_table": {
+                    "yearly_returns": yearly,
+                    "stress_episodes": {
+                        name: "UNKNOWN" if stress.get(name) is None else stress[name]
+                        for name in read_factsheet()["stress_episodes"]
+                    },
+                },
+                "exposures_and_factor_betas": {
+                    "gross": gross,
+                    "net": net,
+                    "factor_betas": betas,
+                    "notes": annotations.exposure_notes,
+                },
+                "hedge_leg_margin_constraints": {"items": annotations.hedge_leg_margin_constraints},
+                "sizing_overlay": {
+                    "policy": plain(bundle.parameters.get("sizing_overlay", "NONE"))
+                },
+                "reproduction_and_parity": {
+                    "manifest": manifest,
+                    "reproduction_command": _reproduction_command(ledger_path, run_id),
+                    "reproduction_method": (
+                        "Recover the recorded Stage 3 configuration by run_id, verify both hashes, "
+                        "and replay its manifest, seed, window and cost scenario."
+                    ),
+                    "parity": parity if parity is not None else "NONE (parity not run)",
+                },
+                "known_limitations": {"items": annotations.known_limitations},
+            },
+            "manifest": manifest,
+        }
+        return _Report.model_validate(document)
+    except (ValidationError, TypeError, ValueError, FreezeApprovalError) as exc:
+        field = (
+            ".".join(map(str, exc.errors()[0]["loc"]))
+            if isinstance(exc, ValidationError)
+            else str(exc)
         )
-    ):
-        raise _fail(f"{label}.stress_episodes must list episode returns or be UNKNOWN or NONE")
+        raise SchemaValidationError(code="R_SCHEMA", field=field) from None
 
 
-def _exposures(items: object) -> None:
-    label = "exposures_and_factor_betas"
-    if not isinstance(items, dict) or set(items) != {"gross", "net", "factor_beta"}:
-        raise _fail(f"{label} must hold gross, net and factor_beta")
-    gross, net, beta = items["gross"], items["net"], items["factor_beta"]
-    _number_or_unknown(gross, f"{label}.gross")
-    _number_or_unknown(net, f"{label}.net")
-    if _real(gross) and gross < 0:
-        raise _fail(f"{label}.gross must be non-negative")
-    if _real(gross) and _real(net) and abs(net) > gross:
-        raise _fail(f"{label}.net cannot exceed gross exposure")
-    if beta != "UNKNOWN" and (
-        not isinstance(beta, dict) or not beta or any(not _real(v) for v in beta.values())
-    ):
-        raise _fail(f"{label}.factor_beta must map factors to finite betas or be UNKNOWN")
+def _read_template() -> str:
+    try:
+        raw = TEMPLATE_PATH.read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(raw).hexdigest() != TEMPLATE_SHA256:
+            raise ValueError("Template digest mismatch")
+        return raw.decode("utf-8")
+    except (OSError, ValueError):
+        raise SchemaValidationError(code="R_TEMPLATE") from None
 
 
-def _constraints(items: object) -> None:
-    label = "hedge_leg_margin_constraints"
-    if _explicit(items):
-        return
+def check_rendering(rendered: str, evidence_class: str) -> None:
+    lines = rendered.splitlines()
+    header = ["# Candidate Report", f"Evidence class: {evidence_class}"]
+    historical = evidence_class == "HISTORICAL_PASS"
+    if historical:
+        header.append(HISTORICAL_BANNER)
+    headings = [line for line in lines if re.match(r"^\s*#{1,2}(?:\s|$)", line)]
     if (
-        not isinstance(items, dict)
-        or set(items) != {"hedge", "legs", "margin"}
-        or any(not (_text(v) or _real(v)) for v in items.values())
+        lines[: len(header)] != header
+        or headings != ["# Candidate Report", *(f"## {name}" for name in REQUIRED_REPORT_FIELDS)]
+        or re.search(r"<!--|-->|<(?:details|div|span|style)\b", rendered, re.IGNORECASE)
+        or (
+            historical
+            and (rendered.count(HISTORICAL_BANNER) != 1 or rendered.count("INDEPENDENT_OOS") != 1)
+        )
+        or (not historical and "HISTORICAL_PASS" in rendered)
     ):
-        raise _fail(f"{label} must be UNKNOWN, NONE or state hedge, legs and margin")
+        raise SchemaValidationError(code="R_RENDER")
 
 
-def _overlay(items: object) -> None:
-    if _explicit(items):
-        return
-    if not isinstance(items, dict) or not _text(items.get("name")):
-        raise _fail("sizing_overlay must be UNKNOWN, NONE or a named overlay")
+def _render(document: _Report) -> tuple[str, str]:
+    data = document.model_dump(mode="json")
+    environment = Environment(
+        undefined=StrictUndefined, autoescape=False, keep_trailing_newline=True
+    )
+    environment.filters["pretty"] = lambda value: json.dumps(
+        value, ensure_ascii=False, indent=2, allow_nan=False
+    )
+    try:
+        body = environment.from_string(_read_template()).render(
+            fields=REQUIRED_REPORT_FIELDS,
+            sections=data["sections"],
+        )
+    except TemplateError:
+        raise SchemaValidationError(code="R_TEMPLATE") from None
+    klass = document.header.evidence_class
+    header = f"# Candidate Report\nEvidence class: {klass}\n"
+    if document.header.warning is not None:
+        header += document.header.warning + "\n"
+    rendered = header + "\n" + body
+    check_rendering(rendered, klass)
+    return rendered, json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
 
 
-def _limitations(items: object) -> None:
-    if not isinstance(items, list) or not items or not all(_text(item) for item in items):
-        raise _fail("known_limitations must list non-blank statements (NONE if there are none)")
+def _ready_outcome(
+    ledger: AppendOnlyLedger, frozen: RecordedFreeze, anchors: TrustAnchors, at: datetime
+) -> tuple[dict[str, Any], str]:
+    try:
+        rows = versioned_events(
+            ledger, OUTCOME_EVENT_TYPE, frozen.card.card_id, frozen.card.version
+        )
+        if len(rows) != 1:
+            raise ValueError("Expected one finalized outcome")
+        row = rows[0]
+        recorded_at = utc_time(row["event_timestamp_utc"])
+        handoff = verify_freeze_handoff(
+            ledger_payload(row)["handoff"],
+            anchors=anchors,
+        )
+        expected = outcome_payload(frozen, handoff, recorded_at)
+        if (
+            at < recorded_at
+            or expected["to_state"] != "LIVE_PILOT_READY"
+            or not outcome_matches(row, frozen.card, expected)
+        ):
+            raise ValueError("Outcome is not an authorized ready transition")
+    except (FreezeApprovalError, HandoffInvalidError, KeyError, ValueError, TypeError):
+        raise SchemaValidationError(code="R_OUTCOME") from None
+    return expected, row["event_id"]
 
 
-def _data_dependencies(card: HypothesisCard) -> list[dict[str, Any]]:
-    items = [dict(item) for item in card.data_requirements]
-    if not items or any(
-        not _text(i.get("dataset")) or not _text(i.get("availability_status")) for i in items
-    ):
-        raise _fail("data_dependencies_and_pit needs a dataset and availability_status per entry")
-    return items
+def _publication(
+    ledger: AppendOnlyLedger,
+    card: HypothesisCard,
+    md_path: Path,
+    rendered: tuple[str, str],
+    outcome_id: str,
+    at: str,
+) -> Path:
+    prior = versioned_events(ledger, "REPORTED", card.card_id, card.version)
+    common = {"card_id": card.card_id, "card_version": card.version, "outcome_event_id": outcome_id}
+    if prior:
+        try:
+            stored = ledger_payload(prior[0])
+            result = Path(stored["md_path"])
+            sidecar = Path(stored["json_path"])
+            require_zone_a(ledger, result, sidecar)
+            if (
+                len(prior) != 1
+                or prior[0]["actor"] != REPORT_ACTOR
+                or any(stored[key] != value for key, value in common.items())
+                or result == sidecar
+                or hashlib.sha256(result.read_bytes()).hexdigest() != stored["md_sha256"]
+                or hashlib.sha256(sidecar.read_bytes()).hexdigest() != stored["json_sha256"]
+            ):
+                raise ValueError("Published report changed")
+        except (KeyError, OSError, TypeError, ValueError):
+            raise SchemaValidationError(code="R_PUBLISHED_TAMPERED") from None
+    else:
+        result = md_path.absolute()
+        sidecar = result.with_suffix(".json")
+        files = (result, sidecar)
+        temporary: list[Path] = []
+        owned: list[Path] = []
+        try:
+            if result.suffix.lower() != ".md" or any(os.path.lexists(path) for path in files):
+                raise SchemaValidationError(code="R_PATH_EXISTS")
+            digests = []
+            for path, content in zip(files, rendered, strict=True):
+                with NamedTemporaryFile(
+                    dir=path.parent, prefix=".own-report-", delete=False
+                ) as stream:
+                    temporary.append(Path(stream.name))
+                    raw = content.encode("utf-8")
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    digests.append(hashlib.sha256(raw).hexdigest())
+            for path in files:
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    raise SchemaValidationError(code="R_PATH_EXISTS") from None
+                owned.append(path)
+                os.close(fd)
+            for staged, path in zip(temporary, files, strict=True):
+                os.replace(staged, path)
+            append_card_event(
+                ledger,
+                card,
+                event_type="REPORTED",
+                actor=REPORT_ACTOR,
+                at=at,
+                key=f"own_reported:{card.card_id}:{card.version}",
+                payload={
+                    **common,
+                    "md_path": str(result),
+                    "json_path": str(sidecar),
+                    "md_sha256": digests[0],
+                    "json_sha256": digests[1],
+                },
+            )
+        except BaseException:
+            for path in owned:
+                path.unlink(missing_ok=True)
+            raise
+        finally:
+            for path in temporary:
+                path.unlink(missing_ok=True)
 
-
-def _parity(parity: dict[str, Any] | None) -> dict[str, Any]:
-    if parity is None:
-        return {"batch_vs_streaming_parity": "UNKNOWN"}
-    if (
-        not isinstance(parity, dict)
-        or not _text(parity.get("method"))
-        or not _text(parity.get("result"))
-    ):
-        raise _fail("reproduction_and_parity needs a method and a result")
-    return dict(parity)
-
-
-def _pretty(value: object) -> str:
-    return json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
-
-
-def _now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if not versioned_events(ledger, "NEXT_RESEARCH", card.card_id, card.version):
+        append_card_event(
+            ledger,
+            card,
+            event_type="NEXT_RESEARCH",
+            actor=REPORT_ACTOR,
+            at=at,
+            key=f"own_next_research:{card.card_id}:{card.version}",
+            payload=common,
+        )
+    return result
 
 
 def build_candidate_report(
     *,
+    zone_a_ledger: AppendOnlyLedger,
     card: HypothesisCard,
     frozen_bundle: FrozenBundle13,
-    is_summary: dict[str, Any],
-    oos_release: dict[str, Any],
-    evidence_class: EvidenceClass,
-    risk_items: dict[str, Any],
-    parity_report: dict[str, Any] | None,
-    template_path: Path,
+    report_inputs: CandidateReportInputs,
+    parity_report: ParityReport | None,
+    trust_anchors_path: Path,
     out_md_path: Path,
-    ledger: AppendOnlyLedger,
-    zone_b_ledger: AppendOnlyLedger | None = None,
+    clock: Clock = system_clock,
 ) -> Path:
-    """03 §6.3 모든 필수 항목 검증 후 Markdown/JSON Candidate Report 출력 및 REPORTED -> NEXT_RESEARCH 기록."""
-    if zone_b_ledger is None:
-        raise PolicyViolationError("a Candidate Report is verified against the Zone B ledger")
-    chain = FreezeChain(ledger, zone_b_ledger)
-    verified, outcome = chain.verify_outcome(frozen_bundle)
-    if (
-        verified.card_id != card.card_id
-        or frozen_bundle.spec_hash != compute_spec_hash(card)
-        or frozen_bundle.feature_pipeline_hash
-        != canonical_json_hash({"data_requirements": [dict(i) for i in card.data_requirements]})
-    ):
-        raise PolicyViolationError("the card is not the frozen candidate")
-    if outcome["to_state"] != OwnLifecycleState.LIVE_PILOT_READY.value:
-        raise PolicyViolationError("the card has no recorded LIVE_PILOT_READY outcome")
-    stored_class = EvidenceClass(outcome["evidence_class"])
-    if (
-        not isinstance(evidence_class, EvidenceClass)
-        or evidence_class is not stored_class
-        or stored_class is EvidenceClass.NOT_EVALUATED
-        or stored_class is not chain.authoritative_class(verified.cohort_id, verified.policy_hash)
-    ):
-        raise PolicyViolationError("evidence_class differs from the recorded OOS outcome")
-    if oos_release != outcome["release"]:
-        raise PolicyViolationError("oos_release is not the recorded Zone B release projection")
-    if is_summary != verified.is_evidence:
-        raise PolicyViolationError("is_summary is not the recorded Stage 3 evidence")
-    if chain.events_for_card(OwnLifecycleState.REPORTED.value, card.card_id):
-        raise PolicyViolationError("the Candidate Report of this card is already recorded")
-    try:
-        validate_cost_policy(frozen_bundle.costs_and_fill_policy)
-    except FreezeApprovalError as exc:
-        raise _fail(f"execution_mode_and_cost_assumptions invalid: {exc}") from None
-
-    items = risk_items if isinstance(risk_items, dict) else {}
-    missing = [
-        name
-        for name in (
-            "performance_index_metrics",
-            "yearly_and_stress_episode_table",
-            "exposures_and_factor_betas",
-            "hedge_leg_margin_constraints",
-            "sizing_overlay",
-            "known_limitations",
+    require_zone_a(zone_a_ledger, trust_anchors_path, out_md_path, out_md_path.with_suffix(".json"))
+    with exclusive_file_lock(card_lock(zone_a_ledger, card.card_id, card.version)):
+        anchors = load_trust_anchors(trust_anchors_path)
+        frozen = read_frozen(zone_a_ledger, frozen_bundle, anchors)
+        recorded = card_identity(frozen.card)
+        supplied = card_identity(card)
+        field = next((key for key, value in recorded.items() if supplied[key] != value), None)
+        if field is not None or canonical_json_hash(card) != canonical_json_hash(frozen.card):
+            raise SchemaValidationError(code="R_CARD_IDENTITY", field=field or "card")
+        at = clock()
+        outcome, outcome_id = _ready_outcome(zone_a_ledger, frozen, anchors, at)
+        document = _document(
+            frozen, frozen_bundle, outcome, report_inputs, parity_report, zone_a_ledger.db_path
         )
-        if name not in items or items[name] is None
-    ]
-    if missing:
-        raise _fail("Candidate Report is missing required fields: " + ", ".join(missing))
-    _performance(items["performance_index_metrics"], dict(verified.is_evidence["metrics"]))
-    _yearly(items["yearly_and_stress_episode_table"])
-    _exposures(items["exposures_and_factor_betas"])
-    _constraints(items["hedge_leg_margin_constraints"])
-    _overlay(items["sizing_overlay"])
-    _limitations(items["known_limitations"])
-
-    sections: dict[str, Any] = {
-        "card_and_lineage": {
-            "card_id": card.card_id,
-            "version": card.version,
-            "root_id": card.root_id,
-            "parents": card.parents or "NONE",
-            "cycle_id": card.cycle_id or "NONE",
-            "mechanism_claim": card.mechanism_claim,
-            "primary_estimand": card.primary_estimand,
-            "falsification": card.falsification,
-        },
-        "code_and_spec_hash": {
-            "spec_hash": frozen_bundle.spec_hash,
-            "code_hash": frozen_bundle.code_hash,
-            "feature_pipeline_hash": frozen_bundle.feature_pipeline_hash,
-            "frozen_bundle_hash": bundle_hash(frozen_bundle),
-            "frozen_at_utc": frozen_bundle.frozen_at_utc,
-            "approved_by_human": frozen_bundle.approved_by_human,
-        },
-        "parameters": bundle_plain(frozen_bundle)["parameters"],
-        "data_dependencies_and_pit": _data_dependencies(card),
-        "execution_mode_and_cost_assumptions": bundle_plain(frozen_bundle)["costs_and_fill_policy"],
-        "is_and_oos_results_with_evidence_class": {
-            "evidence_class": stored_class.value,
-            "is": verified.is_evidence,
-            "oos": outcome["release"],
-            "selection_bias_correction": {
-                "adjustment": frozen_bundle.family_and_trials["adjustment"],
-                "test_count": frozen_bundle.family_and_trials["test_count"],
-                "candidate_ids": list(frozen_bundle.family_and_trials["candidate_ids"]),
-            },
-        },
-        "performance_index_metrics": items["performance_index_metrics"],
-        "yearly_and_stress_episode_table": items["yearly_and_stress_episode_table"],
-        "exposures_and_factor_betas": items["exposures_and_factor_betas"],
-        "hedge_leg_margin_constraints": items["hedge_leg_margin_constraints"],
-        "sizing_overlay": items["sizing_overlay"],
-        "reproduction_and_parity": {
-            "parity": _parity(parity_report),
-            "environment": bundle_plain(frozen_bundle)["seed_and_env"],
-        },
-        "known_limitations": items["known_limitations"],
-    }
-
-    environment = Environment(
-        undefined=StrictUndefined, keep_trailing_newline=True, autoescape=False
-    )
-    environment.filters["pretty"] = _pretty
-    template = environment.from_string(Path(template_path).read_text(encoding="utf-8"))
-    historical = stored_class is EvidenceClass.HISTORICAL_PASS
-    rendered = template.render(
-        card_id=card.card_id,
-        evidence_class=stored_class.value,
-        historical_pass=historical,
-        historical_pass_banner=HISTORICAL_PASS_BANNER,
-        fields=REQUIRED_REPORT_FIELDS,
-        sections=sections,
-    )
-    _check_rendering(rendered, sections, historical)
-
-    sidecar_text = json.dumps(
-        {
-            "card_id": card.card_id,
-            "evidence_class": stored_class.value,
-            "lifecycle": [OwnLifecycleState.REPORTED.value, OwnLifecycleState.NEXT_RESEARCH.value],
-            "frozen_bundle": bundle_plain(frozen_bundle),
-            "sections": sections,
-        },
-        indent=2,
-        sort_keys=True,
-        ensure_ascii=False,
-        allow_nan=False,
-    )
-    out = Path(out_md_path)
-    sidecar = out.with_suffix(".json")
-    if out.suffix != ".md" or out == sidecar:
-        raise PolicyViolationError("the report path must be a distinct .md file")
-    if out.exists() or sidecar.exists():
-        raise PolicyViolationError("a report is never overwritten")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    report_hash = canonical_json_hash({"markdown": rendered, "json": sidecar_text})
-    published: list[Path] = []
-    try:
-        for target, content in ((out, rendered), (sidecar, sidecar_text)):
-            staged = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-            try:
-                staged.write_text(content, encoding="utf-8")
-                os.link(staged, target)  # fails if the target exists: no clobbering
-                published.append(target)
-            finally:
-                staged.unlink(missing_ok=True)
-        for state in (OwnLifecycleState.REPORTED, OwnLifecycleState.NEXT_RESEARCH):
-            key = f"own_report:{card.card_id}:{state.value}"
-            try:
-                ledger.append_event(
-                    LedgerEvent.model_validate(
-                        {
-                            "event_id": key,
-                            "event_type": state.value,
-                            "timestamp": _now(),
-                            "actor": FREEZE_ACTOR,
-                            "node_id": card.card_id,
-                            "campaign_id": verified.campaign_id,
-                            "silo": verified.silo,
-                            "spec_hash": frozen_bundle.spec_hash,
-                            "policy_version": FREEZE_POLICY_VERSION,
-                            "visibility": "LOCAL",
-                            "correlation_id": verified.cohort_id,
-                            "idempotency_key": key,
-                            "payload": {
-                                "card_id": card.card_id,
-                                "cohort_id": verified.cohort_id,
-                                "to_state": state.value,
-                                "evidence_class": stored_class.value,
-                                "bundle_hash": bundle_hash(frozen_bundle),
-                                "report_path": out.name,
-                                "report_sha256": report_hash,
-                            },
-                        }
-                    )
-                )
-            except AppendOnlyViolationError:
-                raise PolicyViolationError("the Candidate Report is already recorded") from None
-    except BaseException:
-        if not chain.events_for_card(OwnLifecycleState.REPORTED.value, card.card_id):
-            for path in published:
-                path.unlink(missing_ok=True)
-        raise
-    return out
-
-
-def _check_rendering(rendered: str, sections: dict[str, Any], historical: bool) -> None:
-    """Every section heading appears once, in order, followed by its own validated content."""
-    positions: list[int] = []
-    cursor = 0
-    for name in REQUIRED_REPORT_FIELDS:
-        heading = f"\n## {name}\n"
-        at = rendered.find(heading, cursor)
-        if at < 0:
-            raise _fail(f"the report template omits the section {name}")
-        positions.append(at)
-        cursor = at + len(heading)
-    ends = [*positions[1:], len(rendered)]
-    for name, start, end in zip(REQUIRED_REPORT_FIELDS, positions, ends, strict=True):
-        if _pretty(sections[name]) not in rendered[start:end]:
-            raise _fail(f"the report template does not render the content of {name}")
-    if historical and not 0 <= rendered.find(HISTORICAL_PASS_BANNER) < positions[0]:
-        raise _fail("the HISTORICAL_PASS warning must precede the report sections")
-    if not historical and "NOT INDEPENDENT_OOS" in rendered:
-        raise _fail("an independent report must not carry the historical warning")
+        return _publication(
+            zone_a_ledger, frozen.card, out_md_path, _render(document), outcome_id, stamp(at)
+        )
