@@ -18,6 +18,8 @@ import numpy as np
 import pytest
 import yaml
 
+from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge
+from core.budget import BudgetManager
 from core.contracts import (
     EvidenceStatus,
     ExecutionStatus,
@@ -27,7 +29,7 @@ from core.contracts import (
     ZoneId,
 )
 from core.exceptions import PolicyViolationError
-from core.schemas import HypothesisCard, ResearchMandate
+from core.schemas import EDARequest, HypothesisCard, ResearchMandate
 from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
 from evaluation.statistics.cost_models import (
     CostFeasibilityResult,
@@ -47,6 +49,7 @@ from research.hypothesis import (
     resolve_mandate_policy,
     validate_hypothesis_card,
 )
+from research.observation import BoundedEDARunner
 from research.observation.cross_eda import ALLOWED_STATISTICS
 
 REPO = Path(__file__).resolve().parents[2]
@@ -807,6 +810,118 @@ def test_mandate_authorizes_cross_eda_statistics_and_bridge_datasets(
         assert candidate.thresholds.min_net_sharpe == 1.0
         assert candidate.thresholds.max_drawdown_abs == 0.25
         assert candidate.oos.allowed_in_zone_a is False
+
+
+# --------------------------------------- unmodified mandate through the real EDA runner
+_EDA_CLOCK = {
+    "event_ms": 1609459200000,
+    "available_ms": 1609459260000,
+    "decision_ms": 1609459260000,
+    "execution_ms": 1609459320000,
+}
+
+
+def _eda_runner(tmp_path: Path, ledger: AppendOnlyLedger) -> BoundedEDARunner:
+    budget = BudgetManager(
+        tmp_path / "budget.sqlite", REPO / "policies" / "budget_defaults.yaml", ledger
+    )
+    # validate_request never touches market data; the bridge only needs to exist.
+    bridge = CryptoLegacyDataBridge(tmp_path / "legacy", data_root=tmp_path / "market")
+    return BoundedEDARunner(bridge, budget, ledger)
+
+
+def _eda_request(
+    statistic: str,
+    *,
+    tag: str,
+    datasets: list[str] | None = None,
+    window: dict[str, Any] | None = None,
+) -> EDARequest:
+    interaction = statistic == "cond_2x2_contrast"
+    return EDARequest(
+        eda_request_id=f"req-{tag}",
+        question_id=f"q-{tag}",
+        research_question="Does volume relate to the next close?",
+        dataset_ids=datasets if datasets is not None else ["bars_1m"],
+        window=window
+        or {
+            "zone_label": "DISCOVERY",
+            "start": "2021-01-01T00:00:00Z",
+            "end": "2021-01-02T00:00:00Z",
+        },
+        time_alignment=dict(_EDA_CLOCK),
+        operation="scan_response",
+        variables=["volume", "open", "close"] if interaction else ["volume", "close"],
+        conditions=["volume > 0", "open > 0"] if interaction else [],
+        statistic=statistic,
+        expected_direction="positive",
+        competing_result="zero",
+        expected_evaluated_cells=1,
+        information_value="Select a question",
+    )
+
+
+def _resolved_mandate() -> ResearchMandate:
+    # No in-memory patching: the pre-registered file is used exactly as written.
+    return resolve_mandate_policy(load_mandate_policy(MANDATE_PATH).mandate).mandate
+
+
+def test_unmodified_mandate_accepts_every_cross_eda_statistic_via_runner(
+    tmp_path: Path, ledger: AppendOnlyLedger
+) -> None:
+    runner = _eda_runner(tmp_path, ledger)
+    mandate = _resolved_mandate()
+    assert len(ALLOWED_STATISTICS) == 8
+    windows = (
+        {"zone_label": "DISCOVERY", "start": "2021-01-01T00:00:00Z", "end": "2021-01-02T00:00:00Z"},
+        {
+            "zone_label": "ADAPTIVE_DEV",
+            "start": "2022-01-01T00:00:00Z",
+            "end": "2022-01-02T00:00:00Z",
+        },
+    )
+    for statistic in sorted(ALLOWED_STATISTICS):
+        for index, window in enumerate(windows):
+            req = _eda_request(statistic, tag=f"{statistic}-{index}", window=window)
+            assert runner.validate_request(req, mandate=mandate, current_question_attempts=0) == (
+                True,
+                "",
+            ), (statistic, window["zone_label"])
+    # Accepted preflights are not logged as rejections.
+    assert ledger.query_events(table="eda_requests") == []
+
+
+def test_unmodified_mandate_runner_fails_closed_on_negative_controls(
+    tmp_path: Path, ledger: AppendOnlyLedger
+) -> None:
+    runner = _eda_runner(tmp_path, ledger)
+    mandate = _resolved_mandate()
+    oos_window = {
+        "zone_label": "ADAPTIVE_DEV",
+        "start": "2024-12-31T00:00:00Z",
+        "end": "2025-01-01T00:00:00Z",
+    }
+    cases: list[tuple[EDARequest, int, str]] = [
+        (_eda_request("hac", tag="hac"), 0, "outside the allowlist"),
+        (_eda_request("mean_return", tag="ds", datasets=["bars_5m"]), 0, "dataset is outside"),
+        (_eda_request("mean_return", tag="oos", window=oos_window), 0, "cutoff"),
+        (_eda_request("mean_return", tag="cap"), 3, "attempt limit reached"),
+    ]
+    reasons = set()
+    for req, attempts, expected in cases:
+        ok, reason = runner.validate_request(
+            req, mandate=mandate, current_question_attempts=attempts
+        )
+        assert ok is False
+        assert expected in reason, (req.eda_request_id, reason)
+        reasons.add(reason)
+    assert len(reasons) == 4
+    # Every rejected preflight is audited in the ledger.
+    assert len(ledger.query_events(table="eda_requests")) == 4
+    # The same request is accepted once the defect is removed: rejections are not spurious.
+    assert runner.validate_request(
+        _eda_request("mean_return", tag="ok"), mandate=mandate, current_question_attempts=2
+    ) == (True, "")
 
 
 # ============================================================================ 5. own judge
