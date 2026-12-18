@@ -479,6 +479,67 @@ def test_perturbation_keeps_ohlc_ordering(dtype: pl.DataType, lo: int, hi: int) 
                 assert fut.select(pl.col("low") == pl.col("high")).to_series().all()
 
 
+@pytest.mark.parametrize(
+    ("ohl_dtype", "close_dtype", "prices"),
+    [
+        pytest.param(pl.UInt8, pl.UInt8, (0, 102, 103, 255), id="uint8"),
+        pytest.param(pl.Int8, pl.Int8, (0, 102, 103, 127), id="int8"),
+        pytest.param(pl.Int64, pl.Float64, (101, 102, 103.0, 104), id="mixed"),
+    ],
+)
+def test_leakage_audit_handles_bounded_and_mixed_prices(
+    ohl_dtype: pl.DataType, close_dtype: pl.DataType, prices: tuple[int, int, int | float, int]
+) -> None:
+    low, open_, close, high = prices
+    n = 12
+    bars = pl.DataFrame(
+        {
+            "ts": range(1, n + 1),
+            "low": pl.Series([low] * n, dtype=ohl_dtype),
+            "open": pl.Series([open_] * n, dtype=ohl_dtype),
+            "close": pl.Series([close] * n, dtype=close_dtype),
+            "high": pl.Series([high] * n, dtype=ohl_dtype),
+        }
+    )
+
+    def causal(frame: pl.DataFrame) -> pl.DataFrame:
+        return frame.select("ts", pl.col("close").shift(1).alias("signal"))
+
+    def lookahead(frame: pl.DataFrame) -> pl.DataFrame:
+        return frame.select("ts", pl.col("close").shift(-1).alias("signal"))
+
+    accepted = audit_strategy_leakage(causal, bars)
+    assert accepted.passed, accepted.details
+    rejected = audit_strategy_leakage(lookahead, bars)
+    assert not rejected.passed
+    assert not rejected.prefix_truncation_passed
+    assert not rejected.future_perturbation_passed
+    assert any("future_perturbation: FAILED cut=" in detail for detail in rejected.details)
+
+    columns = ("low", "open", "close", "high")
+    for frame in _record_perturbations(bars, 6):
+        _assert_past_exact_future_changed(bars, frame, 6, columns)
+        for lo, op, cl, hi in frame.filter(pl.col("ts") > 6).select(*columns).iter_rows():
+            assert lo <= op <= cl <= hi
+
+
+def test_leakage_audit_keeps_prefix_failure_when_future_check_cannot_run() -> None:
+    bars = _int_bars().select("ts").with_columns(pl.Series("value", range(12)))
+
+    def lookahead(frame: pl.DataFrame) -> pl.DataFrame:
+        return frame.select("ts", pl.col("value").shift(-1).alias("signal"))
+
+    audit = audit_strategy_leakage(lookahead, bars)
+    assert not audit.passed
+    assert not audit.prefix_truncation_passed
+    assert not audit.future_perturbation_passed
+    assert any("prefix_truncation: FAILED cut=" in detail for detail in audit.details)
+    assert any(
+        "future_perturbation: INCOMPLETE" in detail and "ValueError" in detail
+        for detail in audit.details
+    )
+
+
 def test_perturbation_keeps_float_ohlc_ordering_with_equal_prices() -> None:
     bars = _int_bars().with_columns(
         pl.col("close").alias("open"), pl.col("close").alias("high"), pl.col("close").alias("low")
@@ -541,6 +602,62 @@ def _sandbox_inputs(root: Path, strategy_src: str = "") -> _Paths:
 
 def _isolated_zone_map(root: Path) -> dict[ZoneId, ZonePaths]:
     return load_zone_config(_ZONES_YAML, override_root=root / "zones")
+
+
+@pytest.mark.parametrize("filename", ["bars.parquet", "strategy.py", "spec.json"])
+@pytest.mark.parametrize("entrypoint", ["build_docker_cmd", "run_strategy"])
+def test_multiply_linked_inputs_are_policy_denied(
+    tmp_path: Path, filename: str, entrypoint: str
+) -> None:
+    paths = _sandbox_inputs(tmp_path)
+    sources = (paths["data_dir"] / "bars.parquet", paths["strategy_file"], paths["spec_file"])
+    source = next(path for path in sources if path.name == filename)
+    alias = tmp_path / "fixture-alias"
+    os.link(source, alias)
+    assert source.stat().st_nlink == 2
+
+    runner = DockerTierARunner(zone_map=_isolated_zone_map(tmp_path))
+    if entrypoint == "build_docker_cmd":
+        with pytest.raises(ZoneAccessDeniedError, match="hard link"):
+            runner.build_docker_cmd(**paths)
+    else:
+        result = runner.run_strategy(**paths)
+        assert result.status == "POLICY_DENIED", result
+        assert "hard link" in result.stderr_snippet
+        assert result.signals_path is None
+        assert list(paths["output_dir"].iterdir()) == []
+
+
+def test_staging_rechecks_link_count_on_open_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _sandbox_inputs(tmp_path)
+    source = (paths["data_dir"] / "bars.parquet").resolve()
+    alias = tmp_path / "late-fixture-alias"
+    real_open = os.open
+
+    def open_with_link(path: Path, flags: int, mode: int = 0o777) -> int:
+        fd = real_open(path, flags, mode)
+        if path == source:
+            try:
+                os.link(source, alias)
+            except OSError:
+                os.close(fd)
+                raise
+        return fd
+
+    runner = DockerTierARunner(zone_map=_isolated_zone_map(tmp_path))
+    stages_before = _stage_dirs()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", open_with_link)
+        result = runner.run_strategy(**paths)
+
+    assert alias.samefile(source)
+    assert result.status == "POLICY_DENIED", result
+    assert "hard link" in result.stderr_snippet
+    assert result.signals_path is None
+    assert list(paths["output_dir"].iterdir()) == []
+    assert _stage_dirs() == stages_before
 
 
 def _dir_link(link: Path, target: Path) -> None:
@@ -841,6 +958,10 @@ def test_config_rejects_out_of_bounds_values(field: str, value: object) -> None:
         "img:-tag",
         "img:tag;rm",
         "img@sha256:short",
+        "img@sha256:" + "a" * 32,
+        "img@sha256:" + "a" * 65,
+        "img@sha384:" + "a" * 64,
+        "img@sha512:" + "a" * 96,
         "/img",
         "img/",
         "a" * 300,
@@ -860,6 +981,8 @@ def test_image_tag_rejects_option_injection_and_invalid_references(tag: object) 
         "registry.local:5000/team/img:1.0",
         "localhost/x__y.z-w:Tag_1.2",
         "img@sha256:" + "a" * 64,
+        "img@sha384:" + "b" * 96,
+        "img@sha512:" + "c" * 128,
     ],
 )
 def test_image_tag_accepts_valid_references(tag: str) -> None:
@@ -1100,6 +1223,18 @@ def test_non_empty_output_dir_is_policy_denied(tmp_path: Path) -> None:
     assert result.status == "POLICY_DENIED"
     assert result.signals_path is None
     assert (paths["output_dir"] / "signals.parquet").read_bytes() == b"stale"  # never touched
+
+
+def test_docker_cmd_refuses_populated_output_dir(tmp_path: Path) -> None:
+    paths = _sandbox_inputs(tmp_path)
+    marker = paths["output_dir"] / "secrets" / "probe.txt"
+    marker.parent.mkdir()
+    marker.write_text("fixture marker", encoding="utf-8")
+    runner = DockerTierARunner(zone_map=_isolated_zone_map(tmp_path))
+
+    with pytest.raises(PolicyViolationError, match="output_dir must be empty"):
+        runner.build_docker_cmd(**paths)
+    assert marker.read_text(encoding="utf-8") == "fixture marker"
 
 
 # --------------------------------------------------------------------------------------

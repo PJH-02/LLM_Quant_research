@@ -117,7 +117,7 @@ _PATH_PART = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 _IMAGE_REF_RE = re.compile(
     rf"(?P<name>(?:{_DOMAIN}/)?{_PATH_PART}(?:/{_PATH_PART})*)"
     r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?"
-    r"(?:@[A-Za-z][A-Za-z0-9]*(?:[-_+.][A-Za-z][A-Za-z0-9]*)*:[0-9a-fA-F]{32,})?",
+    r"(?:@(?:sha256:[0-9a-fA-F]{64}|sha384:[0-9a-fA-F]{96}|sha512:[0-9a-fA-F]{128}))?",
     re.ASCII,
 )
 _MAX_IMAGE_NAME = 255
@@ -270,11 +270,17 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
+def _require_single_link(st: os.stat_result, path: Path, label: str) -> None:
+    if st.st_nlink != 1:
+        raise ZoneAccessDeniedError(f"{label} has an unsafe hard link count: {path}")
+
+
 def _copy_regular(src: Path, dst: Path, limit: int, label: str) -> None:
     """Copy one validated regular file into the stage, refusing swaps and oversize input."""
     before = os.lstat(src)
     if _is_redirect(before) or not stat.S_ISREG(before.st_mode):
         raise ZoneAccessDeniedError(f"{label} must be a regular file: {src}")
+    _require_single_link(before, src, label)
     if before.st_size > limit:
         raise ZoneAccessDeniedError(f"{label} is {before.st_size} bytes (limit {limit}): {src}")
     fd = os.open(src, os.O_RDONLY | _O_BINARY | _O_NOFOLLOW)
@@ -285,6 +291,7 @@ def _copy_regular(src: Path, dst: Path, limit: int, label: str) -> None:
             before.st_ino,
         ):
             raise ZoneAccessDeniedError(f"{label} changed while it was being staged: {src}")
+        _require_single_link(opened, src, label)
         out = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o644)
         try:
             copied = 0
@@ -536,9 +543,11 @@ class DockerTierARunner:
     def _checked(self, path: Path, label: str, *, kind: Literal["file", "dir"]) -> Path:
         absolute = _reject_redirects(Path(path), label)
         st = os.lstat(absolute)
-        if kind == "file" and not stat.S_ISREG(st.st_mode):
-            raise ZoneAccessDeniedError(f"{label} must be a regular file: {path}")
-        if kind == "dir" and not stat.S_ISDIR(st.st_mode):
+        if kind == "file":
+            if not stat.S_ISREG(st.st_mode):
+                raise ZoneAccessDeniedError(f"{label} must be a regular file: {path}")
+            _require_single_link(st, absolute, label)
+        elif not stat.S_ISDIR(st.st_mode):
             raise ZoneAccessDeniedError(f"{label} must be a directory: {path}")
         try:
             resolved = absolute.resolve(strict=True)
@@ -587,7 +596,7 @@ class DockerTierARunner:
         with os.scandir(output) as entries:
             leftovers = sorted(entry.name for entry in entries)
         if leftovers:
-            raise ZoneAccessDeniedError(f"output_dir must be empty before a run: {leftovers[:10]}")
+            raise PolicyViolationError(f"output_dir must be empty before a run: {leftovers[:10]}")
 
     @staticmethod
     def _stage(sources: _Sources) -> Path:
@@ -689,14 +698,16 @@ class DockerTierARunner:
         output_dir: Path,
         container_name: str | None = None,
     ) -> list[str]:
-        """Build the hardened ``docker run`` argv; raises ``ZoneAccessDeniedError`` on bad paths.
+        """Build the hardened ``docker run`` argv from validated inputs and output paths.
 
         ``data_dir`` is mounted as is, so it must hold nothing but a regular
-        ``bars.parquet``. ``run_strategy`` satisfies this by staging copies.
+        ``bars.parquet``. ``run_strategy`` satisfies this by staging copies. The output
+        directory must be empty before it is mounted.
         """
         validate_sandbox_config(self.config)
         sources = self._validated_sources(data_dir, strategy_file, spec_file, output_dir)
         self._require_clean_data_dir(sources.data_dir)
+        self._require_empty_output(sources.output)
         name = container_name or f"{CONTAINER_PREFIX}{uuid.uuid4().hex[:16]}"
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name, re.ASCII) is None:
             raise PolicyViolationError(f"invalid container name: {name!r}")

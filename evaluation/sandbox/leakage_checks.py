@@ -294,7 +294,7 @@ def _to_units(value: object, scale: int) -> int:
 
 
 def _row_bump(row: list[int], lo_bound: int, hi_bound: int, size: float, sign: int) -> int:
-    """Non-zero shift, shared by every column of the row, that keeps the row in range.
+    """Shared shift that keeps the row in range, or zero if there is no room.
 
     Rows that start non-negative stay non-negative; the magnitude is ``size`` (5-25%) of
     the row's smallest absolute value, at least one unit, clipped to the available room.
@@ -304,12 +304,95 @@ def _row_bump(row: list[int], lo_bound: int, hi_bound: int, size: float, sign: i
     room_down, room_up = lo - floor, hi_bound - hi
     want = max(1, int(min(abs(v) for v in row) * size))
     if sign > 0:
-        bump = min(want, room_up) if room_up > 0 else -min(want, room_down)
-    else:
-        bump = -min(want, room_down) if room_down > 0 else min(want, room_up)
-    if bump == 0:
-        raise ValueError(f"cannot perturb a row spanning the whole range [{lo_bound}, {hi_bound}]")
-    return bump
+        return min(want, room_up) if room_up > 0 else -min(want, room_down)
+    return -min(want, room_down) if room_down > 0 else min(want, room_up)
+
+
+def _remap_row(
+    row: dict[str, Fraction], bounds: tuple[int, int], size: float, sign: int
+) -> dict[str, int]:
+    """Map each distinct price to an ordered grid point shared by all columns."""
+    values = sorted(set(row.values()))
+    lower, upper = bounds
+    if values[0] >= 0:
+        lower = max(lower, 0)
+    if upper - lower >= len(values) + 1:
+        lower += 1
+        upper -= 1
+
+    # Adjacent grid points leave room to move the whole row even at both bounds.
+    gaps = len(values) - 1
+    width = min(gaps, upper - lower)
+    offsets = [i * width // max(1, gaps) for i in range(len(values))]
+    last_start = upper - width
+    bump = max(1, int(abs(values[0]) * Fraction(size)))
+    preferred = min(max(round(values[0]) + sign * bump, lower), last_start)
+    choices = last_start - lower + 1
+    starts = (
+        lower + (preferred - lower + sign * i) % choices
+        for i in range(min(choices, len(values) + 1))
+    )
+    # Each distinct price can forbid at most one start. On a very narrow grid,
+    # use the start that changes the most prices.
+    forbidden = [
+        value.numerator - offset
+        for value, offset in zip(values, offsets, strict=True)
+        if value.denominator == 1
+    ]
+    start = min(starts, key=forbidden.count)
+    if forbidden.count(start) == len(values):
+        raise ValueError("cannot move a price on the shared representable grid")
+    remapped = dict(zip(values, (start + offset for offset in offsets), strict=True))
+    return {col: remapped[value] for col, value in row.items()}
+
+
+def _shared_price_grid(dtypes: Sequence[pl.DataType]) -> tuple[int, tuple[int, int]]:
+    """Return units per price and the bounds of an exact grid common to the dtypes."""
+    floats = [dtype for dtype in dtypes if dtype.is_float()]
+    exact = [dtype for dtype in dtypes if not dtype.is_float()]
+    # Decimal and binary floats both represent multiples of 2**(-scale) exactly
+    # within the float's significand limit. Integers force a scale of zero.
+    scale = min((_decimal_scale(dtype) for dtype in exact), default=0)
+    units_per_price = (2 if floats else 10) ** scale
+    bounds = []
+    for dtype in exact:
+        lower, upper = _integer_bounds(dtype)
+        denominator = 10 ** _decimal_scale(dtype)
+        first = -(-lower * units_per_price // denominator)
+        last = upper * units_per_price // denominator
+        bounds.append((first, last))
+    for dtype in floats:
+        limit = 2 ** (24 if dtype == pl.Float32 else 53)
+        bounds.append((-limit, limit))
+    return units_per_price, (max(lo for lo, _ in bounds), min(hi for _, hi in bounds))
+
+
+def _perturb_mixed_prices(
+    bars: pl.DataFrame,
+    dtypes: dict[str, pl.DataType],
+    future: npt.NDArray[np.bool_],
+    sizes: npt.NDArray[np.float64],
+    signs: npt.NDArray[np.int64],
+) -> dict[str, pl.Series]:
+    units_per_price, bounds = _shared_price_grid(list(dtypes.values()))
+    values = {col: bars[col].to_list() for col in dtypes}
+    for i in np.flatnonzero(future):
+        row = {
+            col: Fraction(cells[i]) * units_per_price
+            for col, cells in values.items()
+            if cells[i] is not None
+        }
+        if not row:
+            continue
+        for col, units in _remap_row(row, bounds, float(sizes[i]), int(signs[i])).items():
+            dtype = dtypes[col]
+            if dtype.is_decimal():
+                values[col][i] = _EXACT.divide(Decimal(units), Decimal(units_per_price))
+            elif dtype.is_float():
+                values[col][i] = units / units_per_price
+            else:
+                values[col][i] = units
+    return {col: pl.Series(col, cells, dtype=dtypes[col]) for col, cells in values.items()}
 
 
 def _perturb_group(
@@ -323,18 +406,24 @@ def _perturb_group(
     A monotone map applied to every column of a row keeps any ordering among them, so
     ``low <= min(open, close) <= max(open, close) <= high`` survives. Floats share a
     positive factor ``1 ± [5%, 25%]``; integers and decimals share a non-zero additive
-    shift in exact units of the dtype that never leaves its representable range. Only
-    future cells are replaced; the past keeps its original dtype and values.
+    shift in exact units of the dtype that never leaves its representable range. Rows
+    with mixed dtypes or no room to shift use an ordered remap onto a shared grid.
     """
     n = bars.height
     sizes = rng.uniform(0.05, 0.25, n)
     signs = rng.choice(np.array([-1, 1]), n)
-    dtype = bars.schema[cols[0]]
+    schema = bars.schema
+    dtypes = {col: schema[col] for col in cols}
+    for col, dtype in dtypes.items():
+        if not dtype.is_numeric():
+            raise ValueError(f"bars.{col} must be numeric to perturb, got {dtype}")
+    if len(set(dtypes.values())) > 1:
+        return _perturb_mixed_prices(bars, dtypes, future, sizes, signs)
+
+    dtype = dtypes[cols[0]]
     if dtype.is_float():
         factor = pl.Series(np.where(future, 1.0 + sizes * signs, 1.0))
         return {c: (bars[c].cast(pl.Float64) * factor).cast(dtype).alias(c) for c in cols}
-    if not (dtype.is_integer() or dtype.is_decimal()):
-        raise ValueError(f"bars.{cols[0]} must be numeric to perturb, got {dtype}")
 
     scale = _decimal_scale(dtype) if dtype.is_decimal() else 0
     lo_bound, hi_bound = _integer_bounds(dtype)
@@ -344,9 +433,15 @@ def _perturb_group(
         units = {c: _to_units(values[c][i], scale) for c in cols if values[c][i] is not None}
         if not units:
             continue
-        bump = _row_bump(list(units.values()), lo_bound, hi_bound, float(sizes[i]), int(signs[i]))
-        for c, u in units.items():
-            new = u + bump
+        size, sign = float(sizes[i]), int(signs[i])
+        bump = _row_bump(list(units.values()), lo_bound, hi_bound, size, sign)
+        if bump:
+            remapped = {c: u + bump for c, u in units.items()}
+        else:
+            remapped = _remap_row(
+                {c: Fraction(u) for c, u in units.items()}, (lo_bound, hi_bound), size, sign
+            )
+        for c, new in remapped.items():
             shifted[c][i] = (
                 Decimal(new).scaleb(-scale, context=_EXACT) if dtype.is_decimal() else new
             )
@@ -358,15 +453,12 @@ def _perturb_future(
 ) -> pl.DataFrame:
     """Perturb every OHLCV value after the cut; rows at or before it stay bit-identical.
 
-    Prices (which must share one dtype) move together per bar, volume independently.
+    Prices move together per bar, volume independently.
     """
     prices = [c for c in _PRICE_COLUMNS if c in bars.columns]
     has_volume = _VOLUME_COLUMN in bars.columns
     if not prices and not has_volume:
         raise ValueError("bars must contain at least one of open/high/low/close/volume")
-    price_dtypes = {str(bars.schema[c]) for c in prices}
-    if len(price_dtypes) > 1:
-        raise ValueError(f"open/high/low/close must share one dtype, got {sorted(price_dtypes)}")
     replaced: dict[str, pl.Series] = {}
     if prices:
         replaced.update(_perturb_group(bars, prices, future, rng))
@@ -505,7 +597,11 @@ def audit_strategy_leakage(
     )
 
     prefix_ok, prefix_detail = run_prefix_truncation_test(signal_fn, bars, cuts)
-    future_ok, future_detail = run_future_perturbation_test(signal_fn, bars, cuts, seed=seed)
+    try:
+        future_ok, future_detail = run_future_perturbation_test(signal_fn, bars, cuts, seed=seed)
+    except Exception as exc:  # noqa: BLE001 - strategy code can raise arbitrary exceptions
+        future_ok = False
+        future_detail = f"future_perturbation: INCOMPLETE ({type(exc).__name__}: {exc})"
     clock_ok, clock_detail = _check_market_clock(first)
     details.extend([prefix_detail, future_detail, clock_detail])
 
