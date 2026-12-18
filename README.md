@@ -169,25 +169,30 @@ LLM_Quant_research/
 ## 4. 진행 사항
 
 <!-- PROGRESS:START -->
-기준일 2026-12-18, `main` 기준. 완료된 태스크 수는 교차 계열 attestation을 받고 병합까지 끝난 태스크만 셉니다.
+기준일 2026-12-19, `main` 기준. 완료된 태스크 수는 교차 계열 attestation을 받고 병합까지 끝난 태스크만 셉니다.
 
 | Phase | 내용 | 태스크 | 상태 |
 |---|---|---|---|
 | **P0** Day-1 Foundation | 스캐폴드·dev gate, 계약/스키마, append-only 원장, 예산 예약, Zone ACL, Prospective Vault, 구독 CLI 게이트웨이 | T0_01–T0_07 | ✅ 7/7 · Exit Gate 통과 |
 | **P1A** WQ W0→W0.5→W1 | No-Submit 클라이언트·모듈 가드, 2계층 Judge·계정 라우터, W0.5 GA baseline, W1 지식 시딩, Zone C 스모크 | T1A_01–T1A_05 | ✅ 5/5 |
 | **P1B** Own O0→O1 EVRL-Lite | crypto 어댑터·O0 인벤토리, FTS5 지식, Prompt/Context Compiler, Fixed Monitoring·EDA, Docker Tier A, 통계·MVS, Triage·Own Judge, Cycle Controller, 15종 프롬프트 픽스처·2-Cycle E2E | T1B_01–T1B_09 | ✅ 9/9 · Exit Gate 통과 |
-| **P2** Own O2 Zone B | Trusted Runner·Judge·Release Filter, cohort 사전등록·노출 상속, 동결·Candidate Report, 카나리 보안 테스트 | T2_01–T2_04 | ▶️ 다음 차례 |
-| **P3** 확장 | Full EVRL, Procedural Retrospective, Synthetic Replay, WQ W2, Korea 활성화, Git 협업, rclone Drive | T3_01–T3_07 | ⏳ 대기 |
+| **P2** Own O2 Zone B | Trusted Runner·Judge·Release Filter, cohort 사전등록·노출 상속, 동결·Candidate Report, 카나리 보안 테스트 | T2_01–T2_04 | ⛔ 2/4 · T2_03 차단 |
+| **P3** 확장 | Full EVRL, Procedural Retrospective, Synthetic Replay, WQ W2, Korea 활성화, Git 협업, rclone Drive | T3_01–T3_07 | ⏳ 대기 (P2 Exit Gate 선행) |
 
-**전체 21/32 태스크 병합 완료.** Phase 1B의 마지막 태스크 T1B_09에서는 라이브 Docker 샌드박스 위에서 EVRL-Lite 연구 사이클 2회를 끝까지 돌렸습니다. 이 E2E 테스트와 15종 프롬프트 하네스 픽스처를 함께 검증했습니다. 리뷰 FAIL이 두 번 나와 Attempt 3에서 HIGH 티어 다른 계열 모델로 넘겨 통과했습니다.
+**전체 23/32 태스크 병합 완료.**
+- T2_02(cohort 사전등록·노출 상속)는 2차 시도에서 통과해 병합했습니다.
+- T2_01(Zone B Trusted Runner·Judge·Release Filter)은 두 번 리뷰 FAIL 후 명세를 보완했고, 3차 시도에서 다른 계열 모델로 넘겨 통과·병합했습니다.
+- T2_03(동결 승인·Candidate Report)은 **차단 상태**입니다. 3차 시도에서 BLOCKER는 0건이 됐지만 테스트 커버리지 MAJOR 2건이 남아, 정책(01 §5.1)에 따라 재시도를 멈췄습니다. 브랜치 `PJH-02/t2-03-freeze-report`(`fe8914a`, 리뷰 `8057400`)에 보존되어 있습니다. T2_04, T3_01–T3_03과 P2 Exit Gate가 이 태스크를 기다립니다.
 
 남은 하드닝 메모(`plans/.orchestrator_state.json`의 `deferred_hardening_notes`):
 - `eda_requests`/`eda_queries` 테이블에 append-only 트리거 추가 (T0_03 후속)
 - `extract_json_text`에서 깊게 중첩된 JSON의 RecursionError 방어 (T0_07 후속)
 - WQ judge의 `is.requires_submit_only_check` 중첩 플래그 점검 (T1A_02 후속)
-- E2E 원장 검증에서 IS exposure의 `root_id`·`card_version`·`stage` 교차 확인 보강 (T1B_09 후속, MINOR-A)
-- Fixture 13 임계값 등록 단계에 변경된 mandate 전달 (T1B_09 후속, NIT-1)
-<!-- PROGRESS:END -->
+- E2E 원장 검증에서 IS exposure의 `root_id`·`card_version`·`stage` 교차 확인 보강 (T1B_09 후속)
+- cohort 등록 증명에 위조 가능한 `cohorts.created_at_utc` 대신 `record_idempotency.created_at_utc` 사용, cohort 트리거를 레지스트리 마이그레이션으로 이동 (T2_02 후속)
+- 룩어헤드 검사 지점이 고정돼 이를 피한 전략이 ADVANCE를 받을 수 있음: 검사 지점 무작위화 전까지 ADVANCE 판정에 의존 금지 (T2_01 MINOR-1)
+- 무관한 노출 원장으로 INDEPENDENT_OOS 판정이 세탁될 수 있음, 감사 로그 경로 경쟁 조건 (T2_01 MINOR-2·3)
+- `review_attest.py --verify`가 `core.autocrlf` 환경의 병합 후 main에서 줄바꿈 차이로 실패함 (도구 후속)<!-- PROGRESS:END -->
 
 ---
 
