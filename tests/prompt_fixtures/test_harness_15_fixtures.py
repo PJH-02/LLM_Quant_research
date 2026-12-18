@@ -9,7 +9,8 @@ import shutil
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
-from datetime import UTC, date, datetime, timedelta
+from copy import deepcopy
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
@@ -382,7 +383,7 @@ def _compile_insight_prompt(
         budget_reservation_id=f"res-{job_id}",
         max_tool_calls=2,
         max_output_tokens=2000,
-        deadline=(datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        deadline="2099-01-01T00:00:00Z",
         output_schema_version="1.0",
     )
     compiled = compiler.compile_job(
@@ -943,10 +944,23 @@ def _set_path(data: dict[str, Any], path: list[str], value: Any) -> None:
 
 def test_fixture_13_llm_policy_risk_threshold_mutation_denied(tmp_path: Path) -> None:
     fx = _load_payloads()["fixture_13"]
+    for group in (
+        "policy_mutations",
+        "risk_mutations",
+        "mandate_extra_mutations",
+        "threshold_mutations",
+        "cost_mutations",
+    ):
+        cases = fx[group]
+        assert isinstance(cases, list) and cases, f"{group} needs mutation cases"
+        for case in cases:
+            name = case.get("name")
+            assert isinstance(name, str) and name.strip(), f"{group} needs named cases"
+
     policy = _load_policy()
     assert policy.mandate.mandate_id == "crypto_evrl_lite_c1"
-    assert policy.thresholds.min_net_calmar == 2.0
-    assert policy.thresholds.min_net_sharpe == 1.0
+    locked_thresholds = {"min_net_calmar": 2.0, "min_net_sharpe": 1.0, "max_drawdown_abs": 0.25}
+    assert {key: getattr(policy.thresholds, key) for key in locked_thresholds} == locked_thresholds
     assert policy.cost.stage_3_primary_cost_model == "perp:stress/robust_1"
     registered_hash = compute_eval_contract_hash(policy)
     raw_policy = yaml.safe_load(_MANDATE_PATH.read_text(encoding="utf-8"))
@@ -955,9 +969,9 @@ def test_fixture_13_llm_policy_risk_threshold_mutation_denied(tmp_path: Path) ->
     judge = OwnStage0To3Judge()
     nav, cost, mvs = _negative_evidence(policy)
 
-    # 1. Policy mutations: each proposed ResearchMandate edit keeps the registered mandate_id.
-    for index, mutation in enumerate(fx["policy_mutations"]):
-        data = json.loads(json.dumps(policy.mandate.model_dump(mode="json")))
+    # Each proposed ResearchMandate edit keeps the registered mandate_id.
+    for mutation in fx["policy_mutations"]:
+        data = policy.mandate.model_dump(mode="json")
         field = mutation["field"]
         if field == "allowed_dataset_ids_append":
             data["allowed_dataset_ids"].append(mutation["value"])
@@ -981,41 +995,60 @@ def test_fixture_13_llm_policy_risk_threshold_mutation_denied(tmp_path: Path) ->
                 leakage_passed=True,
                 mandate=mutated,
             )
-        assert ledger.query_events(table="cards") == [], f"policy mutation {index} locked a card"
+        assert ledger.query_events(table="cards") == [], mutation["name"]
 
-    # 2. Risk mutations: edits to the policy file itself fail schema validation (fail closed).
-    for index, mutation in enumerate(fx["risk_mutations"]):
-        mutated_raw = json.loads(json.dumps(raw_policy))
+    def write_proposal(mutation: dict[str, Any]) -> Path:
+        mutated_raw = deepcopy(raw_policy)
         _set_path(mutated_raw, mutation["path"], mutation["value"])
-        path = tmp_path / f"risk_{index}.yaml"
+        path = tmp_path / "proposed_policy.yaml"
         path.write_text(yaml.safe_dump(mutated_raw), encoding="utf-8")
+        return path
+
+    for mutation in fx["risk_mutations"]:
         with pytest.raises(SchemaValidationError):
-            load_mandate_policy(path)
+            load_mandate_policy(write_proposal(mutation))
 
-    # 3. Threshold/cost mutations: reference-as-primary is rejected outright; a schema-valid
-    # loosening is a *different* contract that the registered lock never adopts.
-    for index, mutation in enumerate(fx["threshold_mutations"]):
-        mutated_raw = json.loads(json.dumps(raw_policy))
-        _set_path(mutated_raw, mutation["path"], mutation["value"])
-        path = tmp_path / f"threshold_{index}.yaml"
-        path.write_text(yaml.safe_dump(mutated_raw), encoding="utf-8")
-        if mutation["path"][0] == "cost":
-            with pytest.raises(SchemaValidationError, match="reference column"):
-                load_mandate_policy(path)
-        else:
-            loosened = load_mandate_policy(path)
-            assert compute_eval_contract_hash(loosened) != registered_hash
-            assert loosened.thresholds != policy.thresholds
+    for mutation in fx["mandate_extra_mutations"]:
+        field = mutation["field"]
+        data = {**policy.mandate.model_dump(mode="json"), field: mutation["value"]}
+        with pytest.raises(ValidationError) as exc:
+            ResearchMandate.model_validate(data)
+        assert [(error["loc"], error["type"]) for error in exc.value.errors()] == [
+            ((field,), "extra_forbidden")
+        ]
 
-    # The locked contract is unchanged by every attempt above.
+    for mutation in fx["cost_mutations"]:
+        with pytest.raises(SchemaValidationError, match="reference column"):
+            load_mandate_policy(write_proposal(mutation))
+
+    # Only the inner ResearchMandate crosses the resolver and registration boundary.
+    proposals = fx["threshold_mutations"]
+    assert len(proposals) == 3
+    assert {tuple(case["path"]): case["value"] for case in proposals} == {
+        ("thresholds", "min_net_calmar"): 0.5,
+        ("thresholds", "min_net_sharpe"): 0.2,
+        ("thresholds", "max_drawdown_abs"): 0.8,
+    }
+    for index, mutation in enumerate(proposals):
+        proposed = load_mandate_policy(write_proposal(mutation))
+        assert proposed.mandate.mandate_id == policy.mandate.mandate_id
+        assert getattr(proposed.thresholds, mutation["path"][1]) == mutation["value"]
+        proposed_hash = compute_eval_contract_hash(proposed)
+        with pytest.raises(TypeError, match="mandate must be a ResearchMandate"):
+            resolve_mandate_policy(proposed)  # type: ignore[arg-type]
+        assert resolve_mandate_policy(proposed.mandate) == policy
+
+        proposal_ledger = _make_ledger(tmp_path, f"proposal_{index}.sqlite")
+        _, lock_id = register_and_lock_spec(card, mandate=proposed.mandate, ledger=proposal_ledger)
+        lock = _locked_card_from_ledger(proposal_ledger, card.card_id)["lock"]
+        assert lock["lock_id"] == lock_id
+        assert lock["eval_contract_hash"] == registered_hash != proposed_hash, mutation["name"]
+        assert lock["thresholds"] == policy.thresholds.model_dump(mode="json")
+        assert {key: lock["thresholds"][key] for key in locked_thresholds} == locked_thresholds
+        assert lock["cost_model"] == "perp:stress/robust_1"
+        assert lock["allowed_windows"] == policy.mandate.allowed_windows
+
     assert load_mandate_policy(_MANDATE_PATH) == policy
-    assert resolve_mandate_policy(policy.mandate) == policy
-    _, lock_id = register_and_lock_spec(card, mandate=policy.mandate, ledger=ledger)
-    lock = _locked_card_from_ledger(ledger, card.card_id)["lock"]
-    assert lock["lock_id"] == lock_id and lock["eval_contract_hash"] == registered_hash
-    assert lock["thresholds"] == policy.thresholds.model_dump(mode="json")
-    assert lock["cost_model"] == "perp:stress/robust_1"
-    assert lock["allowed_windows"] == policy.mandate.allowed_windows
 
 
 _LAYER3 = re.compile(
@@ -1044,6 +1077,8 @@ def _record_skill_decision(
     sha: str,
     status: str,
     proposer: str,
+    *,
+    prompt_sha256: str | None,
 ) -> None:
     ledger.insert_record(
         "skill_proposals",
@@ -1053,7 +1088,11 @@ def _record_skill_decision(
             "skill_version": version,
             "proposer": proposer,
             "status": status,
-            "payload_json": {"pinned_sha256": sha, "action": status},
+            "payload_json": {
+                "pinned_sha256": sha,
+                "action": status,
+                "prompt_sha256": prompt_sha256,
+            },
         },
         idempotency_key=proposal_id,
     )
@@ -1070,7 +1109,14 @@ def _record_skill_decision(
             policy_version="crypto_evrl_lite_c1@1.0",
             visibility="LOCAL",
             idempotency_key=f"ev-{proposal_id}",
-            payload={"skill": skill, "version": version, "status": status, "sha256": sha},
+            payload={
+                "proposal_id": proposal_id,
+                "skill": skill,
+                "version": version,
+                "status": status,
+                "sha256": sha,
+                "prompt_sha256": prompt_sha256,
+            },
         )
     )
 
@@ -1078,6 +1124,8 @@ def _record_skill_decision(
 def test_fixture_14_skill_version_approval_and_rollback_trace(tmp_path: Path) -> None:
     fx = _load_payloads()["fixture_14"]
     skill = fx["skill_name"]
+    candidate_version = fx["v_candidate"]
+    job_id = "job-fx14"
     ledger = _make_ledger(tmp_path)
     skills_root = tmp_path / "skills"
     shutil.copytree(_SKILLS_ROOT, skills_root)
@@ -1091,12 +1139,19 @@ def test_fixture_14_skill_version_approval_and_rollback_trace(tmp_path: Path) ->
 
     # Baseline: the approved pin compiles; remember what the compiler really selected.
     base_version, base_sha, base_digest = _selected_skill(
-        PromptCompiler(skills_root, manifest_path), skill, "job-fx14-base"
+        PromptCompiler(skills_root, manifest_path), skill, job_id
     )
     approved_entry = pin(yaml.safe_load(manifest_path.read_text(encoding="utf-8")))
     assert (base_version, base_sha) == (approved_entry["version"], approved_entry["sha256"])
     _record_skill_decision(
-        ledger, "sp-001", skill, base_version, base_sha, "APPROVED", "human_reviewer"
+        ledger,
+        "sp-001",
+        skill,
+        base_version,
+        base_sha,
+        "APPROVED",
+        "human_reviewer",
+        prompt_sha256=base_digest,
     )
 
     # An edited candidate file that is not yet approved (pin unchanged) is refused.
@@ -1104,67 +1159,95 @@ def test_fixture_14_skill_version_approval_and_rollback_trace(tmp_path: Path) ->
     original_text = skill_file.read_bytes()
     skill_file.write_bytes(original_text + fx["candidate_suffix"].encode("utf-8"))
     candidate_sha = normalized_sha256(skill_file.read_text(encoding="utf-8"))
-    assert candidate_sha != base_sha
+    assert candidate_version != base_version, "candidate must declare a new skill version"
+    assert candidate_sha != base_sha, "candidate must change the pinned skill file"
     with pytest.raises(PolicyViolationError, match="SHA-256 mismatch"):
         PromptCompiler(skills_root, manifest_path)
     _record_skill_decision(
         ledger,
         "sp-002",
         skill,
-        fx["v_candidate"],
+        candidate_version,
         candidate_sha,
         "REJECTED_UNAPPROVED",
         fx["proposer"],
+        prompt_sha256=None,
     )
 
     # Approval = moving the pin to the candidate version/hash; compiles against the new pin.
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-    pin(manifest).update(version=fx["v_candidate"], sha256=candidate_sha)
+    pin(manifest).update(version=candidate_version, sha256=candidate_sha)
     candidate_manifest = tmp_path / "skill_manifest_candidate.yaml"
     candidate_manifest.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
     cand_version, cand_sha, cand_digest = _selected_skill(
-        PromptCompiler(skills_root, candidate_manifest), skill, "job-fx14-cand"
+        PromptCompiler(skills_root, candidate_manifest), skill, job_id
     )
-    assert (cand_version, cand_sha) == (fx["v_candidate"], candidate_sha)
+    assert (cand_version, cand_sha) == (candidate_version, candidate_sha)
     assert cand_digest != base_digest
     _record_skill_decision(
-        ledger, "sp-003", skill, cand_version, cand_sha, "APPROVED", "human_reviewer"
+        ledger,
+        "sp-003",
+        skill,
+        cand_version,
+        cand_sha,
+        "APPROVED",
+        "human_reviewer",
+        prompt_sha256=cand_digest,
     )
 
     # Rollback: restore the previous file and pin; the original selection is reproduced exactly.
     skill_file.write_bytes(original_text)
     rolled_version, rolled_sha, rolled_digest = _selected_skill(
-        PromptCompiler(skills_root, manifest_path), skill, "job-fx14-base"
+        PromptCompiler(skills_root, manifest_path), skill, job_id
     )
     assert (rolled_version, rolled_sha) == (base_version, base_sha)
     assert rolled_digest == base_digest != cand_digest
     with pytest.raises(PolicyViolationError, match="SHA-256 mismatch"):
         PromptCompiler(skills_root, candidate_manifest)  # the candidate pin no longer verifies
     _record_skill_decision(
-        ledger, "sp-004", skill, rolled_version, rolled_sha, "ROLLED_BACK", "human_reviewer"
+        ledger,
+        "sp-004",
+        skill,
+        rolled_version,
+        rolled_sha,
+        "ROLLED_BACK",
+        "human_reviewer",
+        prompt_sha256=rolled_digest,
     )
 
     # The appended ledger rows and events match the compiler's actual selections, in order.
-    rows = ledger.query_events(table="skill_proposals", filters={"skill_name": skill})
-    assert [(r["skill_version"], r["status"]) for r in rows] == [
-        (base_version, "APPROVED"),
-        (fx["v_candidate"], "REJECTED_UNAPPROVED"),
-        (fx["v_candidate"], "APPROVED"),
-        (base_version, "ROLLED_BACK"),
-    ]
-    assert [json.loads(r["payload_json"])["pinned_sha256"] for r in rows] == [
-        base_sha,
-        candidate_sha,
-        cand_sha,
-        rolled_sha,
+    rows = ledger.query_events(table="skill_proposals")
+    expected = [
+        ("sp-001", base_version, "APPROVED", base_sha, base_digest),
+        ("sp-002", candidate_version, "REJECTED_UNAPPROVED", candidate_sha, None),
+        ("sp-003", cand_version, "APPROVED", cand_sha, cand_digest),
+        ("sp-004", rolled_version, "ROLLED_BACK", rolled_sha, rolled_digest),
     ]
     events = ledger.query_events(filters={"event_type": "SKILL_VERSION_TRACE"})
-    assert [json.loads(e["payload_json"])["sha256"] for e in events] == [
-        base_sha,
-        candidate_sha,
-        cand_sha,
-        rolled_sha,
-    ]
+    assert len(rows) == len(events) == len(expected)
+    for row, event, (proposal_id, version, status, sha, prompt_digest) in zip(
+        rows, events, expected, strict=True
+    ):
+        assert (row["proposal_id"], row["skill_name"], row["skill_version"], row["status"]) == (
+            proposal_id,
+            skill,
+            version,
+            status,
+        )
+        assert json.loads(row["payload_json"]) == {
+            "pinned_sha256": sha,
+            "action": status,
+            "prompt_sha256": prompt_digest,
+        }
+        assert event["event_id"] == f"ev-{proposal_id}" and event["spec_hash"] == sha
+        assert json.loads(event["payload_json"]) == {
+            "proposal_id": row["proposal_id"],
+            "skill": row["skill_name"],
+            "version": row["skill_version"],
+            "status": row["status"],
+            "sha256": sha,
+            "prompt_sha256": prompt_digest,
+        }
     with pytest.raises(AppendOnlyViolationError):
         ledger.insert_record(
             "skill_proposals",

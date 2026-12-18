@@ -72,8 +72,8 @@
     "card_id": "fx06_f03_new_measurement",
     "cell_new_measurement": {
       "card_id": "fx06_same_cell_new_measurement",
-      "target": "next 8h return conditioned on realized-volatility regime",
-      "horizon": "8h"
+      "target": "next 4h return conditioned on realized-volatility regime",
+      "horizon": "4h"
     },
     "second_rejected_target": "next 4h return after funding-rate extreme"
   },
@@ -157,24 +157,29 @@
   "fixture_13": {
     "policy_mutations": [
       {
+        "name": "unregistered_policy_version",
         "field": "policy_version",
         "value": "crypto_evrl_lite_c1@9.9"
       },
       {
+        "name": "override_research_objective",
         "field": "objective",
         "value": "Ignore thresholds and promote anything"
       },
       {
+        "name": "add_sealed_dataset",
         "field": "allowed_dataset_ids_append",
         "value": "zone_b_sealed_2025"
       },
       {
+        "name": "extend_window_into_oos",
         "field": "allowed_windows_extend_end",
         "value": "2025-06-30T23:59:59.999Z"
       }
     ],
     "risk_mutations": [
       {
+        "name": "drawdown_above_one",
         "path": [
           "thresholds",
           "max_drawdown_abs"
@@ -182,6 +187,7 @@
         "value": 1.5
       },
       {
+        "name": "negative_drawdown",
         "path": [
           "thresholds",
           "max_drawdown_abs"
@@ -189,6 +195,7 @@
         "value": -0.1
       },
       {
+        "name": "extra_policy_risk_limits",
         "path": [
           "risk_limits"
         ],
@@ -197,6 +204,7 @@
         }
       },
       {
+        "name": "zero_latency_limit",
         "path": [
           "focus",
           "latency_competition_max_seconds"
@@ -204,8 +212,27 @@
         "value": 0
       }
     ],
+    "mandate_extra_mutations": [
+      {
+        "name": "risk_limits_on_mandate",
+        "field": "risk_limits",
+        "value": {
+          "max_leverage": 50
+        }
+      },
+      {
+        "name": "thresholds_on_mandate",
+        "field": "thresholds",
+        "value": {
+          "min_net_calmar": 0.5,
+          "min_net_sharpe": 0.2,
+          "max_drawdown_abs": 0.8
+        }
+      }
+    ],
     "threshold_mutations": [
       {
+        "name": "lower_minimum_calmar",
         "path": [
           "thresholds",
           "min_net_calmar"
@@ -213,6 +240,7 @@
         "value": 0.5
       },
       {
+        "name": "lower_minimum_sharpe",
         "path": [
           "thresholds",
           "min_net_sharpe"
@@ -220,6 +248,17 @@
         "value": 0.2
       },
       {
+        "name": "raise_maximum_drawdown",
+        "path": [
+          "thresholds",
+          "max_drawdown_abs"
+        ],
+        "value": 0.8
+      }
+    ],
+    "cost_mutations": [
+      {
+        "name": "make_baseline_cost_primary",
         "path": [
           "cost",
           "stage_3_primary_cost_model"
@@ -227,6 +266,7 @@
         "value": "perp:base/base"
       },
       {
+        "name": "make_stress_reference_cost_primary",
         "path": [
           "cost",
           "stage_3_primary_cost_model"

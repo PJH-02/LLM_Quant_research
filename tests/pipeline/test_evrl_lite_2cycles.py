@@ -775,7 +775,10 @@ def _assert_cycle_ledger(conn: sqlite3.Connection, results: list[dict[str, Any]]
     conn.execute("PRAGMA foreign_keys=ON")
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     seen_cards: set[str] = set()
-    for result in results:
+    fixed_query_ids: set[str] | None = None
+    for result, (card_count, run_count, reject_count) in zip(
+        results, [(3, 12, 2), (4, 16, 3)], strict=True
+    ):
         cycle_id = f"{_CAMPAIGN}:{result['cycle_idx']}"
         slots = EVRL_LITE_DEFAULT_SLOTS
         plans = _rows(conn, "SELECT * FROM cycle_plans WHERE cycle_id = ?", cycle_id)
@@ -783,6 +786,24 @@ def _assert_cycle_ledger(conn: sqlite3.Connection, results: list[dict[str, Any]]
         assert plans[0]["k_slots"] == sum(slots.values()) == 12
         observations = _rows(conn, "SELECT * FROM observations WHERE cycle_id = ?", cycle_id)
         assert len(observations) == result["observations"] == 10
+        observed_ids = {o["query_id"] for o in observations}
+        assert len(observed_ids) == 10
+        if fixed_query_ids is None:
+            fixed_query_ids = observed_ids
+        assert observed_ids == fixed_query_ids
+        fixed_links = _rows(
+            conn,
+            "SELECT q.eda_query_id, q.status AS query_status, e.payload_json"
+            " FROM observations o JOIN eda_queries q ON q.eda_query_id = o.query_id"
+            " JOIN exposures e ON json_extract(e.payload_json, '$.query_id') = q.eda_query_id"
+            " WHERE o.cycle_id = ? AND e.source = 'FIXED_MONITORING'",
+            cycle_id,
+        )
+        assert len(fixed_links) == 10, f"{cycle_id}: incomplete fixed observation exposure links"
+        assert {row["eda_query_id"] for row in fixed_links} == observed_ids
+        assert all(
+            _json(row["payload_json"])["status"] == row["query_status"] for row in fixed_links
+        )
 
         # EDA rows carry no cycle column: the request id embeds the cycle id.
         requests = _rows(
@@ -791,18 +812,32 @@ def _assert_cycle_ledger(conn: sqlite3.Connection, results: list[dict[str, Any]]
             f"{cycle_id}:eda:%",
         )
         assert len(requests) == 1 and requests[0]["status"] == "COMPLETED"
-        assert requests[0]["eda_request_id"] == f"{cycle_id}:eda:1"
+        request_id = requests[0]["eda_request_id"]
+        assert request_id == f"{cycle_id}:eda:1"
+        refs = _json(requests[0]["payload_json"])["request"]["observation_refs"]
+        assert len(refs) == 10 and set(refs) == observed_ids
         queries = _rows(
             conn,
             "SELECT q.* FROM eda_queries q JOIN eda_requests r"
             " ON r.eda_request_id = q.eda_request_id WHERE r.eda_request_id = ?",
-            requests[0]["eda_request_id"],
+            request_id,
         )
-        assert len(queries) == 1 and queries[0]["status"] == "COMPLETED"
+        assert len(queries) == result["eda_queries"] == 1 and queries[0]["status"] == "COMPLETED"
         assert queries[0]["evaluated_cells"] == requests[0]["expected_evaluated_cells"] == 1
+        query_id = queries[0]["eda_query_id"]
+        exploratory = _rows(
+            conn,
+            "SELECT payload_json FROM exposures WHERE source = 'EXPLORATORY_EDA'"
+            " AND json_extract(payload_json, '$.query_id') = ?",
+            query_id,
+        )
+        assert len(exploratory) == 1, f"{cycle_id}: missing or duplicate exploratory exposure"
+        exploration = _json(exploratory[0]["payload_json"])
+        assert exploration["eda_request_id"] == request_id
+        assert exploration["status"] == queries[0]["status"]
 
         cards = _rows(conn, "SELECT * FROM cards WHERE cycle_id = ?", cycle_id)
-        assert len(cards) == result["registered"]
+        assert len(cards) == result["registered"] == card_count
         card_ids = {row["card_id"] for row in cards}
         assert not card_ids & seen_cards
         seen_cards |= card_ids
@@ -819,80 +854,129 @@ def _assert_cycle_ledger(conn: sqlite3.Connection, results: list[dict[str, Any]]
 
         trials = _rows(conn, "SELECT * FROM trials")
         eda_trials = [
-            t
-            for t in trials
-            if _json(t["payload_json"]).get("eda_request_id") == f"{cycle_id}:eda:1"
+            t for t in trials if _json(t["payload_json"]).get("eda_request_id") == request_id
         ]
         assert len(eda_trials) == 1 and eda_trials[0]["card_id"] is None
+        assert eda_trials[0]["trial_id"] == query_id
+        assert _json(eda_trials[0]["payload_json"])["status"] == exploration["status"]
         cycle_trials = [t for t in trials if _json(t["payload_json"]).get("cycle_id") == cycle_id]
         assert len(cycle_trials) == 12
-        assert {t["card_id"] for t in cycle_trials} >= card_ids
+        trials_by_card = {t["card_id"]: t for t in cycle_trials}
+        assert len(trials_by_card) == 12 and trials_by_card.keys() >= card_ids
         assert all(t["trial_id"] == t["card_id"] for t in cycle_trials)
         assert sum(t["N_unique"] for t in cycle_trials) >= len(card_ids)
-        by_run = {t["card_id"]: t["run_id"] for t in cycle_trials if t["card_id"] in card_ids}
-        assert all(run is not None for run in by_run.values())
 
-        exposures = [
-            row
-            for row in _rows(conn, "SELECT * FROM exposures")
-            if _json(row["evidence_scope_json"]).get("card_id") in card_ids
-        ]
-        assert {_json(row["evidence_scope_json"])["card_id"] for row in exposures} == card_ids
+        exposures = _rows(
+            conn,
+            "SELECT c.card_id FROM exposures e JOIN cards c"
+            " ON c.card_id = json_extract(e.evidence_scope_json, '$.card_id')"
+            " WHERE c.cycle_id = ? AND e.source = 'IS_EXECUTION'",
+            cycle_id,
+        )
+        assert len(exposures) == card_count
+        assert {exposure["card_id"] for exposure in exposures} == card_ids
 
         runs = _rows(
             conn,
-            "SELECT r.* FROM runs r JOIN cards c ON c.card_id = r.card_id WHERE c.cycle_id = ?",
+            "SELECT r.* FROM runs r JOIN cards c ON c.card_id = r.card_id"
+            " WHERE c.cycle_id = ? ORDER BY r.seq_id",
             cycle_id,
         )
-        assert {r["card_id"] for r in runs} == card_ids
-        spec_by_card = {c["card_id"]: c["spec_hash"] for c in cards}
-        assert all(r["spec_hash"] == spec_by_card[r["card_id"]] for r in runs)
-        assert {_json(r["payload_json"])["sandbox_mode"] for r in runs} == {"DOCKER_TIER_A"}
+        runs_by_card: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for run in runs:
+            runs_by_card[run["card_id"]].append(run)
         verdicts = _rows(
             conn,
             "SELECT v.* FROM verdicts v JOIN cards c ON c.card_id = v.card_id WHERE c.cycle_id = ?",
             cycle_id,
         )
-        assert {v["run_id"] for v in verdicts} == {r["run_id"] for r in runs}
-        run_cards = {r["run_id"]: r["card_id"] for r in runs}
-        assert all(run_cards[v["run_id"]] == v["card_id"] for v in verdicts)
-        finals = {
-            v["card_id"]: v for v in sorted(verdicts, key=lambda v: v["seq_id"])
-        }  # last stage verdict per card
-        assert set(finals) == card_ids
+        verdicts_by_run: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for verdict in verdicts:
+            verdicts_by_run[verdict["run_id"]].append(verdict)
+        finals = {}
+        for card in cards:
+            card_id = card["card_id"]
+            card_runs = runs_by_card[card_id]
+            assert [run["stage"] for run in card_runs] == [0, 1, 2, 3], (
+                f"{card_id}: expected runs in stage order 0, 1, 2, 3"
+            )
+            stage_verdicts = []
+            for run in card_runs:
+                assert run["spec_hash"] == card["spec_hash"]
+                assert _json(run["payload_json"])["sandbox_mode"] == "DOCKER_TIER_A"
+                matches = verdicts_by_run[run["run_id"]]
+                assert len(matches) == 1, run["run_id"]
+                verdict = matches[0]
+                assert verdict["stage"] == run["stage"]
+                assert verdict["card_id"] == run["card_id"] == card_id
+                assert verdict["card_version"] == run["card_version"] == card["version"]
+                assert verdict["root_id"] == run["root_id"] == card["root_id"]
+                stage_verdicts.append(verdict)
+            assert [v["seq_id"] for v in stage_verdicts] == sorted(
+                v["seq_id"] for v in stage_verdicts
+            )
+            finals[card_id] = stage_verdicts[-1]
+        assert len(runs) == len(verdicts) == run_count
+        assert Counter((v["evidence_status"], v["decision"]) for v in finals.values()) == {
+            ("INCONCLUSIVE", "REJECT"): reject_count,
+            ("SUPPORTED_IN_SCOPE", "ADVANCE"): 1,
+        }
 
+        versions = {c["card_id"]: f"{c['card_id']}:v{c['version']}" for c in cards}
         lessons = _rows(
             conn,
             "SELECT * FROM lessons WHERE hypothesis_version IN ("
             + ",".join("?" * len(card_ids))
             + ")",
-            *[f"{card_id}:v1" for card_id in sorted(card_ids)],
+            *versions.values(),
         )
-        assert len(lessons) == len(card_ids) == result["lessons"]
-        scope = _rows(
+        scopes = _rows(
             conn,
             "SELECT * FROM scope_verdicts WHERE hypothesis_version IN ("
             + ",".join("?" * len(card_ids))
             + ")",
-            *[f"{card_id}:v1" for card_id in sorted(card_ids)],
+            *versions.values(),
         )
-        assert len(scope) == len(card_ids)
-        final_ids = {v["verdict_id"] for v in finals.values()}
-        assert {s["verdict_id"] for s in scope} == final_ids
-        for lesson in lessons:
-            card_id = lesson["hypothesis_version"].rsplit(":v", 1)[0]
-            assert _json(lesson["source_runs_json"]) == [finals[card_id]["run_id"]]
-        assert {row["hypothesis_version"] for row in scope} == {
-            row["hypothesis_version"] for row in lessons
-        }
+        assert len(scopes) == len(lessons) == card_count == result["lessons"]
+        lessons_by_version = {row["hypothesis_version"]: row for row in lessons}
+        scopes_by_version = {row["hypothesis_version"]: row for row in scopes}
+        expected_versions = set(versions.values())
+        assert lessons_by_version.keys() == scopes_by_version.keys() == expected_versions
+        for card_id, version in versions.items():
+            final = finals[card_id]
+            trial = trials_by_card[card_id]
+            lesson = lessons_by_version[version]
+            scope = scopes_by_version[version]
+            assert trial["run_id"] == final["run_id"], f"{card_id}: trial must link to terminal run"
+            assert trial["card_version"] == final["card_version"]
+            assert trial["root_id"] == scope["root_id"] == final["root_id"]
+            assert _json(lesson["source_runs_json"]) == [final["run_id"]]
+            assert scope["verdict_id"] == final["verdict_id"], (
+                f"{card_id}: scope must link to terminal verdict"
+            )
+            assert _json(scope["payload_json"])["lessons"] == [lesson["lesson_id"]]
+            assert (
+                _json(lesson["scope_json"])
+                == _json(scope["scope_json"])
+                == _json(final["payload_json"])["evidence_scope"]
+            )
         freeze = [
-            row
+            _json(row["payload_json"])
             for row in _rows(conn, "SELECT * FROM events WHERE event_type = ?", "FREEZE_PENDING")
             if _json(row["payload_json"])["cycle_id"] == cycle_id
         ]
-        assert {_json(row["payload_json"])["card_id"] for row in freeze} == set(
-            result["freeze_pending"]
-        )
+        assert len(freeze) == 1
+        assert [row["card_id"] for row in freeze] == result["freeze_pending"]
+        assert [(row["card_id"], row["verdict_id"]) for row in freeze] == [
+            (card_id, final["verdict_id"])
+            for card_id, final in finals.items()
+            if final["decision"] == "ADVANCE"
+        ]
+    assert Counter(row["source"] for row in _rows(conn, "SELECT source FROM exposures")) == {
+        "FIXED_MONITORING": 10,
+        "EXPLORATORY_EDA": 2,
+        "IS_EXECUTION": 7,
+    }
 
 
 def _assert_no_forbidden_state(conn: sqlite3.Connection) -> None:
