@@ -2,23 +2,34 @@
 
 One replay run walks the whole Zone A procedure on synthetic data: fixed observation, a
 bounded EDA sub-loop, Card generation, triage, registration, Docker Tier A implementation,
-leakage audit, Stage 0-3 tests, one in-sample refinement, the pre-registered selection rule,
-freezing and a synthetic hold-out. A deterministic mock CLI stands in for the research
-models, and every step is written to a fresh, zone-local append-only ledger under
-``tmp_root``.
+leakage audit, Stage 0-3 judgement, refinement, the pre-registered selection rule, freezing
+and a synthetic hold-out. A deterministic mock CLI stands in for the research models.
 
-The replay does not drive ``research.cycle.controller.CycleController`` itself: that
-controller only accepts a mandate pre-registered under ``policies/`` and reads bars through
-the crypto data bridge, whose windows are pinned to the Campaign 1 calendar (2020-01-01
-onward). Synthetic data must carry no real date (09 §3.5b), so the replay applies the same
-steps, building blocks and ledger tables (Cross-EDA operations, Docker Tier A, the leakage
-audit, the pessimistic Stage 3 cost model, same-spec placebo, append-only Zone A ledger)
-on a bar-index clock instead.
+Campaign policy is shared, not copied. The replay calls the code the EVRL controller uses,
+unchanged: ``HypothesisCard`` validation, ``DeterministicTriageEngine.triage_batch``,
+``register_and_lock_spec`` (Card checks, spec lock, per-root refinement cap),
+``run_mvs_bundle``, ``OwnStage0To3Judge``, ``lifecycle_after_verdict`` and
+``record_verdict``. Those functions resolve their policy from
+``policies/mandates/synthetic_replay_t3_03.yaml``. It is C1's thresholds, cost model, lanes
+and refinement cap, with reduced batch budgets, on a fictional 1900s calendar where synthetic
+bar ``k`` is day ``1900-01-01 + k``.
+
+The replay does not drive ``research.cycle.controller.CycleController`` itself, because that
+controller reads bars only through the crypto data bridge, pinned to the 2020+ calendar.
+Each run gets its own Zone A append-only ledger under ``tmp_root``.
+
+Eligibility (UD-01): only a Card whose Stage 3 verdict is ``ADVANCE`` may be refined,
+selected, frozen or evaluated on the hold-out. A Card that ends ``INVALID``, ``INCONCLUSIVE +
+REJECT`` or ``REFUTED_IN_SCOPE`` is terminal. The F01 diagnostic deliberately tunes the
+in-sample leader on noise. It is recorded separately, never registered, never eligible and
+never frozen.
 
 T06 interpretation: one or two runs are a ``PIPELINE_SMOKE_TEST`` that checks the procedure
 (no leakage, selection rule applied, complete records). They never produce a false
-discovery number. Only ``REPEATED_FALSE_DISCOVERY_EXPERIMENT`` (20 runs or more) reports one,
-and even that is a property of this synthetic DGP, not of any real market.
+discovery number. Only a ``REPEATED_FALSE_DISCOVERY_EXPERIMENT`` reports one, and only when
+at least 20 runs were evaluable (no operational failure). Even then it is a property of this
+synthetic DGP, not of any real market. Every report notice is generated from fixed text and
+validated against it.
 """
 
 from __future__ import annotations
@@ -26,14 +37,15 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 import numpy as np
 import polars as pl
@@ -41,33 +53,54 @@ import yaml
 from numpy.typing import NDArray
 
 from core.contracts import (
-    EvidenceStatus,
     ExecutionStatus,
-    SiloId,
+    OwnLifecycleState,
     VerdictDecision,
     ZoneId,
     canonical_json_hash,
 )
-from core.schemas import LedgerEvent, VerdictRecord
+from core.schemas import HypothesisCard, LedgerEvent, ResearchMandate, VerdictRecord
+from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
 from evaluation.sandbox.docker_runner import DockerTierARunner
-from evaluation.statistics.cost_models import compute_pessimistic_cost_and_c_star
-from evaluation.statistics.same_spec_placebo import run_same_spec_placebo
+from evaluation.statistics.cost_models import (
+    CostFeasibilityResult,
+    compute_pessimistic_cost_and_c_star,
+)
+from evaluation.statistics.mvs import MVSBar, run_mvs_bundle
+from evaluation.statistics.nav_accounting import NAVMetrics, compute_nav_metrics
+from evaluation.statistics.same_spec_placebo import (
+    PlaceboDiagnosticResult,
+    run_same_spec_placebo,
+)
 from evaluation.synthetic.dgp import (
     BAR_MS,
     POSITIVE_FIXTURE_TRUTH,
     generate_null_garch_factor_panel,
     generate_positive_fixtures,
+    synthetic_date,
 )
 from registry.ledger import AppendOnlyLedger
+from research.hypothesis.registration import (
+    MandatePolicy,
+    RefinementLimitExceededError,
+    load_mandate_policy,
+    register_and_lock_spec,
+)
+from research.hypothesis.triage import DeterministicTriageEngine, TriageDecision
 from research.observation.cross_eda import compare_relationship, scan_response
 
 __all__ = [
     "CAVEAT_NOTICE",
     "LEDGER_FILENAME",
+    "MANDATE_PATH",
     "REPEATED_MIN_RUNS",
     "SMOKE_MAX_RUNS",
+    "ReplayConfigurationError",
     "ReplayReport",
+    "ledger_path",
+    "repeated_notice",
     "run_full_pipeline_replay",
+    "smoke_notice",
     "verify_replay_ledger",
 ]
 
@@ -77,53 +110,55 @@ CAVEAT_NOTICE: Final = (
 SMOKE_MAX_RUNS: Final = 2
 REPEATED_MIN_RUNS: Final = 20
 LEDGER_FILENAME: Final = "zone_a_synthetic_replay.sqlite"
-_FORBIDDEN_CLAIM: Final = "fdr verified"
 
 _ROOT: Final = Path(__file__).resolve().parents[2]
+MANDATE_PATH: Final = _ROOT / "policies" / "mandates" / "synthetic_replay_t3_03.yaml"
 _EXTERNAL_REPOS: Final = (
     Path.home() / "Desktop" / "crypto_research",
     Path.home() / "Desktop" / "GenomicWQB",
 )
-_FACTSHEET: Final = _ROOT / "silos" / "crypto" / "factsheet.yaml"
 _SANDBOX_DIR: Final = _ROOT / "evaluation" / "sandbox"
-_POLICY_VERSION: Final = "T3_03-synthetic-replay-v1"
 _ACTOR: Final = "synthetic_replay"
+_DATASET: Final = "synthetic_replay_bars"
 
-# Reduced campaign budget on the synthetic panel (same rules as Zone A, smaller sizes).
+# Synthetic panel and its windows (bar indices; bar k is the fictional day 1900-01-01 + k).
 _N_SYMBOLS: Final = 12
 _N_BARS: Final = 2_000
-_DISCOVERY_END: Final = 400  # bars [0, 400): observation and EDA only
+_DISCOVERY_END: Final = 400  # bars [0, 400): observation, EDA and Card evidence only
 _IS_END: Final = 1_400  # bars [400, 1400): Stage 0-3 and refinement
-_EDA_CAP: Final = 3
 _EDA_HORIZONS: Final = (1, 8, 16)
-_STAGE_T_MIN: Final = 2.0
+_EDA_T_MIN: Final = 2.0
 _HOLDOUT_T_MIN: Final = 2.0
 _PLACEBO_DRAWS: Final = 50
 _SYNTHETIC_TICK_BP: Final = 1.0  # assumed tick size of every SYNTH instrument, in bp
+_PERIODS_PER_YEAR: Final = 365
 _AUDIT_CUTS: Final = 3
 _AUDIT_TIMEOUT_SEC: Final = 600
 _QUERY_LIMIT: Final = 100_000
+_PANELS: Final = ("FP01_NEXT_BAR_RETURN", "FP02_VOLATILITY_PERSISTENCE", "FP03_COMMON_FACTOR")
 _GRID: Final = tuple(
     (family, lookback, horizon)
     for family in ("MOMENTUM", "REVERSAL")
-    for lookback in (1, 4, 16)
+    for lookback in (4, 16)
     for horizon in (1, 8)
 )
 _SELECTION_RULE: Final = (
-    "winner = VALID card version with the largest IS net t-statistic (ties: lowest card_id, "
-    "version); freeze the winner only if its Stage 3 verdict is ADVANCE; evaluate the frozen "
-    "candidate once on the untouched hold-out; HOLDOUT_CONFIRMED needs hold-out net t >= 2"
+    "eligible = registered card versions whose Stage 3 verdict is ADVANCE; winner = the "
+    "eligible version with the largest IS net t-statistic (ties: lowest card_id, version); "
+    "freeze the winner and evaluate it once on the untouched hold-out after a leakage audit on "
+    "the same history; HOLDOUT_CONFIRMED needs hold-out net t >= 2"
 )
 _BAR_COLUMNS: Final = ("ts", "symbol", "open", "high", "low", "close", "volume")
 _CLOCK: Final = ("event_ms", "available_ms", "decision_ms", "execution_ms")
+_KEY_COLUMNS: Final = ("ts", "symbol", "candidate_id", "target")
 
 # Trusted fixture strategy returned by the mock implement_and_debug skill. It computes every
-# registered candidate in one Tier A container: target = direction * sign(k-bar return) / N,
+# requested candidate in one Tier A container: target = direction * sign(k-bar return) / N,
 # decided at the first bar of each h-bar block and held to the end of the block.
 _STRATEGY_SOURCE = """\
 import polars as pl
 
-BAR_MS = 60000
+BAR_MS = 86400000
 
 
 def propose_orders(bars, params):
@@ -152,9 +187,12 @@ def propose_orders(bars, params):
         )
     return pl.concat(frames)
 """
+if f"\nBAR_MS = {BAR_MS}\n" not in _STRATEGY_SOURCE:
+    raise RuntimeError("the fixture strategy clock is out of step with the synthetic bar")
 
 _AUDIT_RUN: Final = """\
 import json
+import math
 import runpy
 import sys
 from dataclasses import asdict
@@ -162,7 +200,11 @@ from pathlib import Path
 
 import polars as pl
 
-from evaluation.sandbox.leakage_checks import audit_strategy_leakage
+from evaluation.sandbox.leakage_checks import (
+    audit_strategy_leakage,
+    run_future_perturbation_test,
+    run_prefix_truncation_test,
+)
 
 directory = Path(sys.argv[1])
 seed = int(sys.argv[2])
@@ -170,13 +212,31 @@ cuts = int(sys.argv[3])
 bars = pl.read_parquet(directory / "bars.parquet")
 params = json.loads((directory / "spec.json").read_text(encoding="utf-8"))["params"]
 propose = runpy.run_path(str(directory / "strategy.py"))["propose_orders"]
+stamps = sorted(bars["ts"].unique().to_list())
+
+
+def phase_cuts(subset):
+    # Evenly spaced cuts miss a leak that shows only at the first bar of a holding block.
+    # One cut at every phase of the longest common block, mid-sample and at the end.
+    period = math.lcm(*(int(c["horizon_bars"]) for c in subset))
+    middle = len(stamps) // 2
+    chosen = {*range(middle, middle + period), *range(len(stamps) - 1 - period, len(stamps) - 1)}
+    return sorted(stamps[i] for i in chosen if 0 <= i < len(stamps) - 1)
 
 
 def audit(subset):
     def signal(frame):
         return propose(frame, {**params, "candidates": subset})
 
-    return asdict(audit_strategy_leakage(signal, bars, n_cuts=cuts, seed=seed))
+    result = asdict(audit_strategy_leakage(signal, bars, n_cuts=cuts, seed=seed))
+    extra = phase_cuts(subset)
+    prefix_ok, prefix_detail = run_prefix_truncation_test(signal, bars, extra)
+    future_ok, future_detail = run_future_perturbation_test(signal, bars, extra, seed=seed)
+    result["details"] += [f"phase_cuts_ms={extra}", prefix_detail, future_detail]
+    result["prefix_truncation_passed"] = result["prefix_truncation_passed"] and prefix_ok
+    result["future_perturbation_passed"] = result["future_perturbation_passed"] and future_ok
+    result["passed"] = result["passed"] and prefix_ok and future_ok
+    return result
 
 
 # One audit of the whole batch; only a failed batch is re-audited per candidate.
@@ -191,6 +251,52 @@ if not batch["passed"]:
 
 class ReplayConfigurationError(ValueError):
     """The requested replay cannot be run as asked; nothing was written."""
+
+
+# --------------------------------------------------------------------------------------
+# report notices: generated from fixed text, and nothing else is accepted
+# --------------------------------------------------------------------------------------
+
+_SMOKE_TEMPLATE: Final = (
+    CAVEAT_NOTICE + ". PIPELINE_SMOKE_TEST: checks that the procedure runs without leakage, "
+    "applies the selection rule and keeps complete records; no false-discovery number is "
+    "estimated. Runs with an operational failure: {failed} of {runs}."
+)
+_REPORTED_TEMPLATE: Final = (
+    CAVEAT_NOTICE + ". REPEATED_FALSE_DISCOVERY_EXPERIMENT: estimated_fdr is the mean per-run "
+    "false discovery proportion of this procedure over {evaluable} evaluable runs of {runs} "
+    "on the synthetic {mode} DGP only; DGP misspecification is possible."
+)
+_WITHHELD_TEMPLATE: Final = (
+    CAVEAT_NOTICE + ". REPEATED_FALSE_DISCOVERY_EXPERIMENT: only {evaluable} of {runs} runs "
+    "were evaluable and at least " + str(REPEATED_MIN_RUNS) + " are required; estimated_fdr "
+    "is withheld."
+)
+
+
+def _pattern(template: str) -> re.Pattern[str]:
+    escaped = re.escape(template)
+    for name in ("failed", "runs", "evaluable"):
+        escaped = escaped.replace(re.escape("{" + name + "}"), f"(?P<{name}>0|[1-9][0-9]*)")
+    escaped = escaped.replace(re.escape("{mode}"), "(?P<mode>null|positive)")
+    return re.compile(escaped)
+
+
+_SMOKE_PATTERN: Final = _pattern(_SMOKE_TEMPLATE)
+_REPORTED_PATTERN: Final = _pattern(_REPORTED_TEMPLATE)
+_WITHHELD_PATTERN: Final = _pattern(_WITHHELD_TEMPLATE)
+
+
+def smoke_notice(*, failed: int, runs: int) -> str:
+    """The only notice a PIPELINE_SMOKE_TEST report may carry."""
+    return _SMOKE_TEMPLATE.format(failed=failed, runs=runs)
+
+
+def repeated_notice(*, evaluable: int, runs: int, mode: Literal["null", "positive"]) -> str:
+    """The only notices a REPEATED_FALSE_DISCOVERY_EXPERIMENT report may carry."""
+    if evaluable >= REPEATED_MIN_RUNS:
+        return _REPORTED_TEMPLATE.format(evaluable=evaluable, runs=runs, mode=mode)
+    return _WITHHELD_TEMPLATE.format(evaluable=evaluable, runs=runs)
 
 
 @dataclass(frozen=True)
@@ -227,10 +333,33 @@ class ReplayReport:
             raise ValueError("leakage_detected_count must be a non-negative int")
         if not isinstance(self.ledger_complete, bool):
             raise TypeError("ledger_complete must be a bool")
-        if CAVEAT_NOTICE not in self.caveat_notice:
-            raise ValueError("caveat_notice must state the fixed synthetic-replay caveat")
-        if _FORBIDDEN_CLAIM in self.caveat_notice.lower():
-            raise ValueError("caveat_notice must not claim a verified FDR")
+        if not isinstance(self.caveat_notice, str):
+            raise TypeError("caveat_notice must be a str")
+        self._check_notice()
+
+    def _check_notice(self) -> None:
+        notice = self.caveat_notice
+        if self.classification == "PIPELINE_SMOKE_TEST":
+            match = _SMOKE_PATTERN.fullmatch(notice)
+            if match is None:
+                raise ValueError("caveat_notice must be the fixed PIPELINE_SMOKE_TEST notice")
+            if int(match["runs"]) != self.n_runs or int(match["failed"]) > self.n_runs:
+                raise ValueError("caveat_notice counts do not match the report")
+            return
+        reported = _REPORTED_PATTERN.fullmatch(notice)
+        withheld = _WITHHELD_PATTERN.fullmatch(notice)
+        match = reported or withheld
+        if match is None:
+            raise ValueError("caveat_notice must be a fixed repeated-experiment notice")
+        evaluable = int(match["evaluable"])
+        if int(match["runs"]) != self.n_runs or evaluable > self.n_runs:
+            raise ValueError("caveat_notice counts do not match the report")
+        if reported is not None and (evaluable < REPEATED_MIN_RUNS or self.estimated_fdr is None):
+            raise ValueError("a reported estimate needs 20 evaluable runs and a value")
+        if withheld is not None and (
+            evaluable >= REPEATED_MIN_RUNS or self.estimated_fdr is not None
+        ):
+            raise ValueError("a withheld estimate must be None with fewer than 20 evaluable runs")
 
 
 # --------------------------------------------------------------------------------------
@@ -280,6 +409,29 @@ def _classification(
     return "REPEATED_FALSE_DISCOVERY_EXPERIMENT"
 
 
+def _bar_window(window: dict[str, Any]) -> tuple[int, int]:
+    """Synthetic bars covered by a mandate window: [first, last] inclusive."""
+    start = datetime.fromisoformat(str(window["start_utc"])).date()
+    end = datetime.fromisoformat(str(window["end_utc"])).date()
+    origin = synthetic_date(0)
+    return (start - origin).days, (end - origin).days
+
+
+def _load_policy() -> MandatePolicy:
+    """The synthetic mandate, checked against the replay's bar windows (fail closed)."""
+    policy = load_mandate_policy(MANDATE_PATH)
+    windows = {str(w["window"]): _bar_window(w) for w in policy.mandate.allowed_windows}
+    expected = {"discovery": (0, _DISCOVERY_END - 1), "is": (_DISCOVERY_END, _IS_END - 1)}
+    if windows != expected:
+        raise ReplayConfigurationError(
+            f"synthetic mandate windows {windows} differ from the replay bars {expected}"
+        )
+    oos = datetime.fromisoformat(policy.oos.start_utc).date()
+    if oos != synthetic_date(_IS_END) or policy.oos.allowed_in_zone_a:
+        raise ReplayConfigurationError("the synthetic hold-out must start after every window")
+    return policy
+
+
 # --------------------------------------------------------------------------------------
 # small numeric helpers
 # --------------------------------------------------------------------------------------
@@ -299,43 +451,68 @@ def _finite(value: float | None) -> float | None:
     return value if value is not None and math.isfinite(value) else None
 
 
+def _score(net_t: float | None) -> float:
+    """Selection score: an undefined t-statistic ranks below every defined one."""
+    return net_t if net_t is not None else -math.inf
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _window(start_bar: int, end_bar: int) -> dict[str, int]:
-    """Synthetic windows are bar-index milliseconds; no calendar date is ever attached."""
+    """Bar-index window in milliseconds (no calendar is attached outside the mandate)."""
     return {"start_ms": start_bar * BAR_MS, "end_ms_exclusive": end_bar * BAR_MS}
 
 
 # --------------------------------------------------------------------------------------
-# signals, P&L and stage tests
+# candidates, market, P&L
 # --------------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
-class _Candidate:
-    card_id: str
-    version: int
+class _Spec:
     family: str
     lookback: int
     horizon: int
-    signs: tuple[float, ...] | None = None  # per-symbol refinement of version 2
 
     @property
-    def key(self) -> str:
-        return f"{self.card_id}:v{self.version}"
+    def direction(self) -> float:
+        return 1.0 if self.family == "MOMENTUM" else -1.0
 
-    def spec(self, symbols: Sequence[str]) -> dict[str, Any]:
-        return {
-            "mechanism_family": self.family,
-            "lookback_bars": self.lookback,
-            "horizon_bars": self.horizon,
-            "universe": list(symbols),
-            "weighting": "EQUAL_SIGN",
-            "symbol_signs": list(self.signs) if self.signs is not None else None,
-            "cost_basis": "perp:stress/robust_1",
-        }
+
+def _key(card: HypothesisCard) -> str:
+    return f"{card.card_id}:v{card.version}"
+
+
+def _spec(card: HypothesisCard) -> _Spec:
+    estimand = card.primary_estimand
+    family = (card.map_cell or {}).get("mechanism_family")
+    lookback, horizon = estimand.get("lookback_bars"), estimand.get("horizon_bars")
+    if (
+        family not in ("MOMENTUM", "REVERSAL")
+        or type(lookback) is not int
+        or type(horizon) is not int
+        or lookback < 1
+        or horizon < 1
+    ):
+        raise ValueError(f"card {_key(card)} does not describe a replay grid strategy")
+    return _Spec(str(family), lookback, horizon)
+
+
+def _params(cards: Sequence[HypothesisCard]) -> dict[str, Any]:
+    out = []
+    for card in cards:
+        spec = _spec(card)
+        out.append(
+            {
+                "candidate_id": _key(card),
+                "family": spec.family,
+                "lookback_bars": spec.lookback,
+                "horizon_bars": spec.horizon,
+            }
+        )
+    return {"candidates": out}
 
 
 @dataclass(frozen=True)
@@ -348,6 +525,23 @@ class _Market:
         """Return earned by a position decided at bar t: bar t+1 open to close (t in window)."""
         realized = self.close[start + 1 : end + 1] / self.open_[start + 1 : end + 1] - 1.0
         return np.asarray(realized, dtype=np.float64)
+
+    def weights(self, spec: _Spec, start: int, end: int) -> NDArray[np.float64]:
+        """The fixture strategy's targets on bars [start, end), computed from history only.
+
+        Used by the mock researcher to measure Card economics on the discovery window.
+        """
+        n_bars, width = self.close.shape
+        past = np.full((n_bars, width), np.nan)
+        past[spec.lookback :] = self.close[spec.lookback :] / self.close[: -spec.lookback] - 1.0
+        raw = np.nan_to_num(spec.direction * np.sign(past) / width, nan=0.0)
+        held = np.zeros_like(raw)
+        current = np.zeros(width)
+        for t in range(end):
+            if t % spec.horizon == 0:
+                current = raw[t]
+            held[t] = current
+        return np.asarray(held[start:end], dtype=np.float64)
 
 
 def _market(panel: pl.DataFrame) -> _Market:
@@ -365,9 +559,10 @@ def _signal_problems(
 ) -> dict[str, str]:
     """Stage 0 execution contract: one finite target per bar, next-bar clock, bounded size.
 
-    Returns a reason for every candidate whose rows violate the contract.
+    Returns a reason for every candidate whose rows violate the contract. A missing (null)
+    key or clock value is a violation; it is never skipped by a comparison.
     """
-    required = {"ts", "symbol", "candidate_id", "target", *_CLOCK}
+    required = {*_KEY_COLUMNS, *_CLOCK}
     missing = sorted(required - set(signals.columns))
     if missing:
         return dict.fromkeys(candidate_ids, f"signal output lacks columns {missing}")
@@ -378,6 +573,10 @@ def _signal_problems(
         rows = signals.filter(pl.col("candidate_id") == candidate_id)
         if unknown:
             problems[candidate_id] = f"signal output names unregistered candidates {unknown}"
+            continue
+        nulls = [c for c in ("ts", "symbol", *_CLOCK) if rows[c].null_count()]
+        if nulls:
+            problems[candidate_id] = f"market clock columns must not be null: {nulls}"
             continue
         if rows.height != expected.height or rows.select("ts", "symbol").is_duplicated().any():
             problems[candidate_id] = "signal rows must cover every bar exactly once"
@@ -392,13 +591,17 @@ def _signal_problems(
         if bool((target.abs() > 1.0).any()):
             problems[candidate_id] = "targets must lie within [-1, 1] of capital"
             continue
-        offsets = rows.select(
-            (pl.col("event_ms") != pl.col("ts")).any(),
-            (pl.col("available_ms") != pl.col("ts") + BAR_MS - 1).any(),
-            (pl.col("decision_ms") != pl.col("ts") + BAR_MS - 1).any(),
-            (pl.col("execution_ms") != pl.col("ts") + BAR_MS).any(),
-        ).row(0)
-        if any(offsets):
+        violated = rows.select(
+            pl.any_horizontal(
+                pl.col("event_ms") != pl.col("ts"),
+                pl.col("available_ms") != pl.col("ts") + BAR_MS - 1,
+                pl.col("decision_ms") != pl.col("ts") + BAR_MS - 1,
+                pl.col("execution_ms") != pl.col("ts") + BAR_MS,
+            )
+            .fill_null(True)
+            .any()
+        ).item()
+        if violated:
             problems[candidate_id] = "market clock must be decision at bar close, next-bar fill"
     return problems
 
@@ -419,7 +622,8 @@ def _positions(
 class _Performance:
     gross: NDArray[np.float64]
     net: NDArray[np.float64]
-    cost: dict[str, Any]
+    turnover: NDArray[np.float64]
+    cost: CostFeasibilityResult
 
     @property
     def net_t(self) -> float | None:
@@ -450,72 +654,7 @@ def _performance(
     net = gross - per_bar
     if not math.isclose(float(gross.sum() - net.sum()), total_cost, rel_tol=1e-9, abs_tol=1e-12):
         raise RuntimeError("per-bar costs do not reconcile with the pessimistic cost model")
-    return _Performance(
-        gross,
-        net,
-        {
-            "scenario": cost.method,
-            "pessimistic_cost_ratio": total_cost,
-            "turnover_notional_ratio": total_turnover,
-            "feasible_under_pessimistic": cost.feasible_under_pessimistic,
-        },
-    )
-
-
-@dataclass(frozen=True)
-class _StageVerdict:
-    stage: int
-    execution: ExecutionStatus
-    evidence: EvidenceStatus | None
-    decision: VerdictDecision | None
-    tags: tuple[str, ...]
-    metrics: dict[str, Any]
-
-
-def _stage_verdicts(perf: _Performance) -> list[_StageVerdict]:
-    """Stage 0-3 under the replay policy; stop at the first stage that does not ADVANCE."""
-    gross_t, net_t = _t_stat(perf.gross), perf.net_t
-    half = perf.net.size // 2
-    halves = (_t_stat(perf.net[:half]), _t_stat(perf.net[half:]))
-    metrics = {
-        "gross_t": _finite(gross_t),
-        "net_t": _finite(net_t),
-        "half_net_t": [_finite(value) for value in halves],
-        "cost": perf.cost,
-    }
-    advance = (ExecutionStatus.VALID, EvidenceStatus.SUPPORTED_IN_SCOPE, VerdictDecision.ADVANCE)
-    checks: list[tuple[bool, str]] = [
-        (True, ""),
-        (gross_t is not None and gross_t >= _STAGE_T_MIN, "INSUFFICIENT_EVIDENCE"),
-        (
-            perf.cost["feasible_under_pessimistic"] is True
-            and net_t is not None
-            and net_t >= _STAGE_T_MIN,
-            "ECONOMIC_THRESHOLD_NOT_MET",
-        ),
-        (all(value is not None and value > 0 for value in halves), "INSUFFICIENT_EVIDENCE"),
-    ]
-    out: list[_StageVerdict] = []
-    for stage, (passed, tag) in enumerate(checks):
-        if passed:
-            out.append(_StageVerdict(stage, *advance, (), metrics))
-            continue
-        out.append(
-            _StageVerdict(
-                stage,
-                ExecutionStatus.VALID,
-                EvidenceStatus.INCONCLUSIVE,
-                VerdictDecision.REJECT,
-                (tag,),
-                metrics,
-            )
-        )
-        break
-    return out
-
-
-def _invalid_verdict(reason: str, tag: str) -> list[_StageVerdict]:
-    return [_StageVerdict(0, ExecutionStatus.INVALID, None, None, (tag,), {"failure": reason})]
+    return _Performance(gross, net, turnover, cost)
 
 
 # --------------------------------------------------------------------------------------
@@ -523,106 +662,18 @@ def _invalid_verdict(reason: str, tag: str) -> list[_StageVerdict]:
 # --------------------------------------------------------------------------------------
 
 
-class _MockResearchCli:
-    """Deterministic skill outputs; every invocation is recorded in the ledger."""
-
-    def __init__(self, writer: _RunWriter) -> None:
-        self._writer = writer
-        self._calls = 0
-
-    def invoke(self, skill: str, inputs: dict[str, Any], artifact: dict[str, Any]) -> Any:
-        self._calls += 1
-        job_id = f"{self._writer.campaign_id}:job:{self._calls:03d}:{skill}"
-        self._writer.event(
-            "MOCK_CLI_INVOCATION",
-            job_id,
-            {
-                "job_id": job_id,
-                "skill": skill,
-                "provider": "MOCK_CLI",
-                "input_sha256": canonical_json_hash(inputs),
-                "output_sha256": canonical_json_hash(artifact),
-            },
-        )
-        return artifact
-
-    def eda_plan(self, attempt: int, refs: list[str]) -> dict[str, Any]:
-        horizon = _EDA_HORIZONS[attempt]
-        artifact = {
-            "operation": "scan_response",
-            "statistic": "rank_ic",
-            "horizon_bars": horizon,
-            "question": f"Does the past {horizon}-bar return predict the next {horizon} bars?",
-            "expected_evaluated_cells": 1,
-        }
-        return dict(self.invoke("eda_plan", {"attempt": attempt, "refs": refs}, artifact))
-
-    def eda_interpret(self, request_id: str, measured: dict[str, Any]) -> str:
-        ic, count = measured.get("rank_ic"), measured.get("sample_count")
-        strong = (
-            ic is not None
-            and isinstance(count, int)
-            and count > 0
-            and abs(float(ic)) * math.sqrt(count) >= _STAGE_T_MIN
-        )
-        action = "PROPOSE_CARD" if strong else "REQUEST_ONE_EDA"
-        artifact = {"finding": f"rank_ic={ic}", "next_action": action}
-        return str(self.invoke("eda_interpret", {"request": request_id}, artifact)["next_action"])
-
-    def hypothesis_cards(self, cycle_id: str, evidence: list[str]) -> list[_Candidate]:
-        candidates = [
-            _Candidate(
-                "card_"
-                + canonical_json_hash({"cycle": cycle_id, "slot": slot, "grid": list(cell)})[:24],
-                1,
-                cell[0],
-                cell[1],
-                cell[2],
-            )
-            for slot, cell in enumerate(_GRID, start=1)
-        ]
-        cards = [
-            {
-                "card_id": c.card_id,
-                "family": c.family,
-                "lookback_bars": c.lookback,
-                "horizon_bars": c.horizon,
-                "slot": slot,
-            }
-            for slot, c in enumerate(candidates, start=1)
-        ]
-        self.invoke(
-            "hypothesis_card", {"cycle_id": cycle_id, "evidence": evidence}, {"cards": cards}
-        )
-        return candidates
-
-    def implement(self, keys: list[str]) -> str:
-        artifact = {"python_source": _STRATEGY_SOURCE}
-        return str(self.invoke("implement_and_debug", {"specs": keys}, artifact)["python_source"])
-
-    def refine(self, parent: _Candidate, symbol_pnl: list[float]) -> _Candidate:
-        signs = tuple(1.0 if value >= 0 else -1.0 for value in symbol_pnl)
-        artifact = {"parent": parent.key, "symbol_signs": list(signs)}
-        self.invoke("refine_card", {"parent": parent.key, "symbol_pnl": symbol_pnl}, artifact)
-        return _Candidate(parent.card_id, 2, parent.family, parent.lookback, parent.horizon, signs)
-
-
-# --------------------------------------------------------------------------------------
-# ledger writer
-# --------------------------------------------------------------------------------------
-
-
 @dataclass
 class _RunWriter:
     ledger: AppendOnlyLedger
-    campaign_id: str
+    mandate: ResearchMandate
+    cycle_id: str
 
     @property
-    def cycle_id(self) -> str:
-        return f"{self.campaign_id}:1"
+    def campaign_id(self) -> str:
+        return self.mandate.campaign_id
 
     def event(self, kind: str, key: str, payload: dict[str, Any]) -> None:
-        event_id = f"replay:{self.campaign_id}:{kind}:{key}"
+        event_id = f"replay:{self.cycle_id}:{kind}:{key}"
         self.ledger.append_event(
             LedgerEvent(
                 event_id=event_id,
@@ -631,9 +682,9 @@ class _RunWriter:
                 actor=_ACTOR,
                 node_id="local",
                 campaign_id=self.campaign_id,
-                silo=SiloId.CR,
+                silo=self.mandate.silo,
                 spec_hash=canonical_json_hash(payload),
-                policy_version=_POLICY_VERSION,
+                policy_version=self.mandate.policy_version,
                 visibility="LOCAL",
                 idempotency_key=event_id,
                 payload=payload,
@@ -656,16 +707,212 @@ class _RunWriter:
         )
 
 
-@dataclass
-class _RunOutcome:
-    leakage_detected: int
-    discovery: bool
-    false_discovery: bool
-    problems: list[str] = field(default_factory=list)
+class _MockResearchCli:
+    """Deterministic skill outputs; every invocation is recorded in the ledger."""
+
+    def __init__(self, writer: _RunWriter) -> None:
+        self._writer = writer
+        self._calls = 0
+
+    def invoke(self, skill: str, inputs: dict[str, Any], artifact: dict[str, Any]) -> Any:
+        self._calls += 1
+        job_id = f"{self._writer.cycle_id}:job:{self._calls:03d}:{skill}"
+        self._writer.event(
+            "MOCK_CLI_INVOCATION",
+            job_id,
+            {
+                "job_id": job_id,
+                "skill": skill,
+                "provider": "MOCK_CLI",
+                "input_sha256": canonical_json_hash(inputs),
+                "output_sha256": canonical_json_hash(artifact),
+                "output": artifact if skill == "refine_card" else None,
+            },
+        )
+        return artifact
+
+    def eda_plan(self, attempt: int, refs: list[str]) -> dict[str, Any]:
+        horizon = _EDA_HORIZONS[attempt]
+        artifact = {
+            "operation": "scan_response",
+            "statistic": "rank_ic",
+            "horizon_bars": horizon,
+            "question": f"Does the past {horizon}-bar return predict the next {horizon} bars?",
+            "expected_evaluated_cells": 1,
+        }
+        return dict(self.invoke("eda_plan", {"attempt": attempt, "refs": refs}, artifact))
+
+    def eda_interpret(self, request_id: str, measured: dict[str, Any]) -> str:
+        ic, count = measured.get("rank_ic"), measured.get("sample_count")
+        strong = (
+            ic is not None
+            and isinstance(count, int)
+            and count > 0
+            and abs(float(ic)) * math.sqrt(count) >= _EDA_T_MIN
+        )
+        action = "PROPOSE_CARD" if strong else "REQUEST_ONE_EDA"
+        artifact = {"finding": f"rank_ic={ic}", "next_action": action}
+        return str(self.invoke("eda_interpret", {"request": request_id}, artifact)["next_action"])
+
+    def hypothesis_cards(
+        self,
+        evidence: list[str],
+        market: _Market,
+        factsheet: dict[str, Any],
+    ) -> list[HypothesisCard]:
+        """One Card per grid cell, its economics measured on the discovery window only."""
+        writer = self._writer
+        raw = []
+        for slot, (family, lookback, horizon) in enumerate(_GRID, start=1):
+            spec = _Spec(family, lookback, horizon)
+            card_id = (
+                "card_"
+                + canonical_json_hash(
+                    {"cycle": writer.cycle_id, "slot": slot, "grid": [family, lookback, horizon]}
+                )[:24]
+            )
+            raw.append(_card_payload(writer, card_id, 1, spec, market, factsheet, []))
+        self.invoke(
+            "hypothesis_card", {"cycle_id": writer.cycle_id, "evidence": evidence}, {"cards": raw}
+        )
+        # Model output is validated exactly as the controller validates it.
+        return [HypothesisCard.model_validate(payload) for payload in raw]
+
+    def implement(self, keys: list[str]) -> str:
+        artifact = {"python_source": _STRATEGY_SOURCE}
+        return str(self.invoke("implement_and_debug", {"specs": keys}, artifact)["python_source"])
+
+    def refine(
+        self, parent: HypothesisCard, market: _Market, factsheet: dict[str, Any]
+    ) -> HypothesisCard:
+        """Neighbouring parameter refinement of an eligible parent: twice the lookback."""
+        spec = _spec(parent)
+        child = _Spec(spec.family, spec.lookback * 2, spec.horizon)
+        payload = _card_payload(
+            self._writer,
+            parent.card_id,
+            parent.version + 1,
+            child,
+            market,
+            factsheet,
+            [_key(parent)],
+            root_id=parent.root_id,
+        )
+        self.invoke("refine_card", {"parent": _key(parent)}, {"card": payload})
+        return HypothesisCard.model_validate(payload)
+
+
+def _card_payload(
+    writer: _RunWriter,
+    card_id: str,
+    version: int,
+    spec: _Spec,
+    market: _Market,
+    factsheet: dict[str, Any],
+    parents: list[str],
+    *,
+    root_id: str | None = None,
+) -> dict[str, Any]:
+    """A complete Card for one grid strategy, with economics measured on discovery bars."""
+    weights = market.weights(spec, 0, _DISCOVERY_END - 1)
+    measured = _performance(weights, market.forward(0, _DISCOVERY_END - 1), factsheet)
+    bars = float(weights.shape[0])
+    cost_ratio = measured.cost.pessimistic_cost_ratio
+    if cost_ratio is None:
+        raise RuntimeError("discovery cost could not be measured")
+    period = f"synthetic bars 0-{_DISCOVERY_END - 1} (discovery)"
+    return {
+        "card_id": card_id,
+        "version": version,
+        "root_id": root_id or card_id,
+        "parents": parents,
+        "campaign_id": writer.campaign_id,
+        "cycle_id": writer.cycle_id,
+        "slot": "SYNTHETIC_GRID" if version == 1 else "REFINEMENT",
+        "silo": writer.mandate.silo.value,
+        "profiles": ["A1"],
+        "entry_mode": "DATA_DRIVEN",
+        "lane": "L1",
+        "representation": "TargetPositionPolicy",
+        "mechanism_claim": "UNRESOLVED",
+        "mechanism": {},
+        "map_cell": {
+            "silo": writer.mandate.silo.value,
+            "mechanism_family": spec.family,
+            "data_category": "price",
+            "horizon_bucket": f"{spec.horizon}d",
+            "representation": "TargetPositionPolicy",
+        },
+        "primary_estimand": {
+            "target": f"net return of {spec.family} {spec.lookback}-bar sign positions",
+            "horizon": f"{spec.horizon}d",
+            "direction": "positive",
+            "null": "zero mean net return",
+            "metric": "net_sharpe_annualized",
+            "symbols": list(market.symbols),
+            "lookback_bars": spec.lookback,
+            "horizon_bars": spec.horizon,
+            "endogenous_position": False,
+        },
+        "minimal_trade_representation": (
+            f"{spec.family} sign of the {spec.lookback}-bar return, equal weight across the "
+            f"synthetic universe, rebalanced every {spec.horizon} bars"
+        ),
+        "auxiliary_predictions": [
+            {
+                "observable": "sign agreement of per-symbol IS P&L",
+                "expected": "most symbols contribute with the same sign",
+                "distinguishes_from": "CE1",
+                "status": "TESTABLE",
+                "basis": "per-symbol P&L is available from the IS run",
+            }
+        ],
+        "competing_explanations": [
+            {
+                "id": "CE1",
+                "text": "selection among grid cells on noise (multiple testing)",
+                "kind": "NON_MECHANISM",
+            }
+        ],
+        "falsification": "net Sharpe below 1.0 and net Calmar below 2.0 on the IS window",
+        "cost_feasibility": {
+            "method": "UNCONDITIONAL",
+            "basis": {
+                "period": period,
+                "capital_base": "NAV",
+                "leverage": 1.0,
+                "order_type": "TAKER",
+            },
+            "items": [
+                {
+                    "name": "gross_expected_pnl",
+                    "value": float(measured.gross.sum()) / bars,
+                    "unit": "ratio_of_nav_per_bar",
+                    "provenance": "MEASURED",
+                    "source": "discovery window",
+                    "period": period,
+                },
+                {
+                    "name": "cost_execution",
+                    "value": float(cost_ratio) / bars,
+                    "unit": "ratio_of_nav_per_bar",
+                    "provenance": "MEASURED",
+                    "source": f"{measured.cost.method} on discovery turnover",
+                    "period": period,
+                },
+            ],
+        },
+        "data_requirements": [
+            {"dataset": _DATASET, "fields": ["close"], "availability_status": "PIT_VERIFIED"}
+        ],
+        "activation_regime": "ALWAYS_ON",
+        "complexity": "C0",
+        "budget_estimate": {"compute": 1.0, "tokens": 0, "search_cells": 1},
+    }
 
 
 # --------------------------------------------------------------------------------------
-# replay steps
+# observation and EDA
 # --------------------------------------------------------------------------------------
 
 
@@ -679,7 +926,7 @@ def _observe(writer: _RunWriter, discovery: pl.DataFrame) -> list[str]:
         window_bars=50,
         max_lag=0,
     )
-    panels = {
+    measured = {
         "FP01_NEXT_BAR_RETURN": scan_response(frame, target_col="return", horizon_bars=1),
         "FP02_VOLATILITY_PERSISTENCE": scan_response(
             frame, target_col="volatility", horizon_bars=1
@@ -687,7 +934,7 @@ def _observe(writer: _RunWriter, discovery: pl.DataFrame) -> list[str]:
         "FP03_COMMON_FACTOR": {"pair": [first, second], "correlation": pair["correlations"][0]},
     }
     refs = []
-    for panel_id, measured in panels.items():
+    for panel_id in _PANELS:
         observation_id = f"{writer.cycle_id}:{panel_id}"
         writer.ledger.insert_record(
             "observations",
@@ -696,9 +943,9 @@ def _observe(writer: _RunWriter, discovery: pl.DataFrame) -> list[str]:
                 "query_id": observation_id,
                 "campaign_id": writer.campaign_id,
                 "cycle_id": writer.cycle_id,
-                "silo": SiloId.CR.value,
+                "silo": writer.mandate.silo.value,
                 "window_json": _window(0, _DISCOVERY_END),
-                "payload_json": {"panel_id": panel_id, "measured": measured},
+                "payload_json": {"panel_id": panel_id, "measured": measured[panel_id]},
             },
             idempotency_key=observation_id,
         )
@@ -708,11 +955,15 @@ def _observe(writer: _RunWriter, discovery: pl.DataFrame) -> list[str]:
 
 
 def _explore(
-    writer: _RunWriter, cli: _MockResearchCli, discovery: pl.DataFrame, refs: list[str]
+    writer: _RunWriter,
+    cli: _MockResearchCli,
+    discovery: pl.DataFrame,
+    refs: list[str],
+    cap: int,
 ) -> tuple[list[str], str]:
-    """Bounded EDA sub-loop (cap 3): scan k-bar returns against the next k bars."""
+    """Bounded EDA sub-loop (mandate cap): scan k-bar returns against the next k bars."""
     queries: list[str] = []
-    for attempt in range(_EDA_CAP):
+    for attempt in range(min(cap, len(_EDA_HORIZONS))):
         plan = cli.eda_plan(attempt, refs)
         horizon = int(plan["horizon_bars"])
         request_id = f"{writer.cycle_id}:eda:{attempt + 1}"
@@ -771,43 +1022,59 @@ def _explore(
     return queries, "EDA_CAP_REACHED"
 
 
-def _register(writer: _RunWriter, candidate: _Candidate, symbols: Sequence[str]) -> str:
-    spec = candidate.spec(symbols)
-    spec_hash = canonical_json_hash(spec)
-    root = candidate.card_id
-    writer.ledger.insert_record(
-        "cards",
-        {
-            "card_id": candidate.card_id,
-            "version": candidate.version,
-            "root_id": root,
-            "parents_json": [f"{root}:v1"] if candidate.version > 1 else [],
-            "campaign_id": writer.campaign_id,
-            "cycle_id": writer.cycle_id,
-            "slot": "REFINEMENT" if candidate.version > 1 else "SYNTHETIC_GRID",
-            "silo": SiloId.CR.value,
-            "representation": "TargetPositionPolicy",
-            "lifecycle_state": "REGISTERED",
-            "triage_class": "READY",
-            "spec_hash": spec_hash,
-            "is_refinement": int(candidate.version > 1),
-            "payload_json": {"spec": spec},
-        },
-        idempotency_key=candidate.key,
+# --------------------------------------------------------------------------------------
+# triage and registration (shared campaign policy)
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Registered:
+    card: HypothesisCard
+    spec_hash: str
+    lock_id: str
+
+
+def _admit(
+    writer: _RunWriter,
+    engine: DeterministicTriageEngine,
+    policy: MandatePolicy,
+    cards: list[HypothesisCard],
+    seed: int,
+) -> tuple[list[TriageDecision], list[_Registered]]:
+    """Triage the batch and register every card triage lets through (controller order)."""
+    decisions = engine.triage_batch(
+        cards, mandate=writer.mandate, m_limit=policy.budgets.ready_execute_m, seed=seed
     )
-    writer.event("SPEC_LOCKED", candidate.key, {"card": candidate.key, "spec_hash": spec_hash})
-    return spec_hash
+    registered: list[_Registered] = []
+    for card, decision in zip(cards, decisions, strict=True):
+        if decision.next_lifecycle_state is not OwnLifecycleState.TRIAGED:
+            continue
+        entry = _register(writer, card)
+        if entry is not None:
+            registered.append(entry)
+    return decisions, registered
 
 
-def _triage(cards: list[_Candidate], symbols: Sequence[str]) -> list[tuple[_Candidate, str]]:
-    """Deterministic triage: an exact duplicate spec is never executed twice."""
-    seen: set[str] = set()
-    out = []
-    for card in cards:
-        digest = canonical_json_hash(card.spec(symbols))
-        out.append((card, "EXACT_DUPLICATE" if digest in seen else "READY"))
-        seen.add(digest)
-    return out
+def _register(writer: _RunWriter, card: HypothesisCard) -> _Registered | None:
+    """Lock the spec through the shared registration; a card over the refinement cap is
+    recorded and skipped, never executed."""
+    try:
+        spec_hash, lock_id = register_and_lock_spec(
+            card, mandate=writer.mandate, ledger=writer.ledger, is_refinement=card.version > 1
+        )
+    except RefinementLimitExceededError as exc:
+        writer.event("REFINEMENT_LIMIT", _key(card), {"card": _key(card), "reason": str(exc)})
+        return None
+    return _Registered(card, spec_hash, lock_id)
+
+
+# --------------------------------------------------------------------------------------
+# implementation, leakage audit and Stage 0-3 judgement
+# --------------------------------------------------------------------------------------
+
+
+class _SandboxFailure(RuntimeError):
+    """The Tier A container did not return signals."""
 
 
 def _sandbox_signals(
@@ -838,14 +1105,10 @@ def _sandbox_signals(
         return pl.read_parquet(result.signals_path)
 
 
-class _SandboxFailure(RuntimeError):
-    """The Tier A container did not return signals."""
-
-
 def _audit(
     work: Path, source: str, params: dict[str, Any], bars: pl.DataFrame, seed: int
-) -> dict[str, dict[str, Any]]:
-    """Leakage audit of each candidate in an isolated interpreter (trusted fixture source)."""
+) -> dict[str, Any]:
+    """Leakage audit in an isolated interpreter (trusted fixture source, ``python -I``)."""
     with TemporaryDirectory(dir=work, prefix="audit-") as directory:
         base = Path(directory)
         bars.write_parquet(base / "bars.parquet")
@@ -919,120 +1182,367 @@ def _leakage_failures(
     return leaking, failures
 
 
-def _record_assessment(
-    writer: _RunWriter,
-    candidate: _Candidate,
-    spec_hash: str,
-    verdicts: list[_StageVerdict],
-    metadata: dict[str, Any],
-) -> None:
-    run_id = ""
-    for verdict in verdicts:
-        run_id = f"run_{candidate.card_id}_v{candidate.version}_s{verdict.stage}"
-        writer.ledger.insert_record(
-            "runs",
-            {
-                "run_id": run_id,
-                "attempt": 1,
-                "card_id": candidate.card_id,
-                "card_version": candidate.version,
-                "root_id": candidate.card_id,
-                "campaign_id": writer.campaign_id,
-                "stage": verdict.stage,
-                "spec_hash": spec_hash,
-                "execution_status": verdict.execution.value,
-                "policy_version": _POLICY_VERSION,
-                "code_hash": metadata["code_hash"],
-                "payload_json": metadata,
-            },
-            idempotency_key=run_id,
-        )
-        record = VerdictRecord(
-            verdict_id=f"verdict_{run_id}",
-            run_id=run_id,
-            execution_status=verdict.execution,
-            evidence_status=verdict.evidence,
-            decision=verdict.decision,
-            policy_version=_POLICY_VERSION,
-            failure_tags=list(verdict.tags),
-        )
-        writer.ledger.insert_record(
-            "verdicts",
-            {
-                "verdict_id": record.verdict_id,
-                "run_id": run_id,
-                "card_id": candidate.card_id,
-                "card_version": candidate.version,
-                "root_id": candidate.card_id,
-                "campaign_id": writer.campaign_id,
-                "stage": verdict.stage,
-                "execution_status": record.execution_status.value,
-                "evidence_status": verdict.evidence.value if verdict.evidence else None,
-                "decision": verdict.decision.value if verdict.decision else None,
-                "policy_version": _POLICY_VERSION,
-                "failure_tags_json": list(verdict.tags),
-                "payload_json": {"metrics": verdict.metrics},
-            },
-            idempotency_key=record.verdict_id,
-        )
-    writer.ledger.insert_record(
-        "trials",
-        {
-            "trial_id": candidate.key,
-            "run_id": run_id,
-            "card_id": candidate.card_id,
-            "card_version": candidate.version,
-            "root_id": candidate.card_id,
-            "campaign_id": writer.campaign_id,
-            "N_raw": 1,
-            "N_unique": 1,
-            "N_hypothesis": 1,
-            "payload_json": {"cycle_id": writer.cycle_id, "triage_class": "READY"},
-        },
-        idempotency_key=candidate.key,
-    )
+@dataclass(frozen=True)
+class _Execution:
+    """Signals of every candidate that passed the execution contract and the leakage audit."""
+
+    signals: pl.DataFrame
+    failures: dict[str, tuple[str, str]]
+    leakage: int
+
+
+def _execute(
+    runner: DockerTierARunner,
+    work: Path,
+    source: str,
+    cards: Sequence[HypothesisCard],
+    bars: pl.DataFrame,
+    seed: int,
+) -> _Execution:
+    """Tier A signals, the execution contract and a leakage audit on the same bars.
+
+    Every failure fails closed: a candidate without clean signals and a passed audit is
+    INVALID, never scored.
+    """
+    keys = [_key(card) for card in cards]
+    params = _params(cards)
+    try:
+        signals = _sandbox_signals(runner, work, source, params, bars)
+    except _SandboxFailure as exc:
+        return _Execution(pl.DataFrame(), dict.fromkeys(keys, (str(exc), "IMPL_DEFECT")), 0)
+    failures = {
+        key: (reason, "IMPL_DEFECT")
+        for key, reason in _signal_problems(signals, bars, keys).items()
+    }
+    pending = [key for key in keys if key not in failures]
+    leakage = 0
+    if pending:
+        try:
+            audits = _audit(work, source, params, bars, seed)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, TypeError) as exc:
+            stderr = getattr(exc, "stderr", None)
+            reason = f"leakage audit failed: {stderr[-1500:] if stderr else exc}"
+            failures.update(dict.fromkeys(pending, (reason, "IMPL_DEFECT")))
+        else:
+            leakage, found = _leakage_failures(audits, pending)
+            failures.update(found)
+    return _Execution(signals, failures, leakage)
 
 
 @dataclass(frozen=True)
 class _Assessed:
-    candidate: _Candidate
-    verdicts: list[_StageVerdict]
+    card: HypothesisCard
+    spec_hash: str
+    verdicts: list[VerdictRecord]
     weights: NDArray[np.float64] | None
     performance: _Performance | None
 
     @property
-    def valid(self) -> bool:
-        return self.verdicts[0].execution is ExecutionStatus.VALID
+    def key(self) -> str:
+        return _key(self.card)
 
     @property
-    def frozen_eligible(self) -> bool:
-        last = self.verdicts[-1]
-        return last.stage == 3 and last.decision is VerdictDecision.ADVANCE
+    def valid(self) -> bool:
+        return self.verdicts[0].execution_status is ExecutionStatus.VALID
+
+    @property
+    def lifecycle(self) -> OwnLifecycleState:
+        final = self.verdicts[-1]
+        return lifecycle_after_verdict(final, stage=_verdict_stage(final))
+
+    @property
+    def eligible(self) -> bool:
+        """UD-01: only a Stage 3 ADVANCE may be refined, selected or frozen."""
+        return self.lifecycle is OwnLifecycleState.IS_EVALUATED
+
+    @property
+    def net_t(self) -> float | None:
+        return self.performance.net_t if self.performance is not None else None
 
 
-def _score(net_t: float | None) -> float:
-    """Selection score: an undefined t-statistic ranks below every defined one."""
-    return net_t if net_t is not None else -math.inf
+def _verdict_stage(verdict: VerdictRecord) -> int:
+    stage = (verdict.evidence_scope or {}).get("stage")
+    if type(stage) is not int or stage not in (0, 1, 2, 3):
+        raise ValueError(f"verdict {verdict.verdict_id!r} has no Stage 0-3 scope")
+    return stage
+
+
+def _run_id(card: HypothesisCard, stage: int) -> str:
+    return f"run_{card.card_id}_v{card.version}_s{stage}"
+
+
+def _invalid(
+    writer: _RunWriter, card: HypothesisCard, reason: str, tag: str
+) -> list[VerdictRecord]:
+    """The controller's INVALID Stage 0 verdict for a candidate that never reached a test."""
+    run_id = _run_id(card, 0)
+    window: dict[str, Any] = _window(_DISCOVERY_END, _IS_END)
+    return [
+        VerdictRecord(
+            verdict_id=f"verdict_{run_id}",
+            run_id=run_id,
+            execution_status=ExecutionStatus.INVALID,
+            evidence_status=None,
+            decision=None,
+            policy_version=writer.mandate.policy_version,
+            evidence_scope={
+                "zone": ZoneId.ZONE_A.value,
+                "stage": 0,
+                "card_id": card.card_id,
+                "card_version": card.version,
+                "root_id": card.root_id,
+                "campaign_id": writer.campaign_id,
+                "window": window,
+            },
+            failure_tags=[tag],
+            uncertainty={"failure": reason},
+        )
+    ]
+
+
+def _nav(perf: _Performance, first_bar: int) -> NAVMetrics:
+    """NAV net of the primary pessimistic cost, dated on the fictional synthetic calendar."""
+    nav_series = np.r_[1.0, 1.0 + np.cumsum(perf.net)]
+    return compute_nav_metrics(
+        nav_series,
+        np.zeros(nav_series.size),
+        periods_per_year=_PERIODS_PER_YEAR,
+        period_start=synthetic_date(first_bar).isoformat(),
+        period_end=synthetic_date(first_bar + perf.net.size - 1).isoformat(),
+    )
+
+
+def _judge(
+    writer: _RunWriter,
+    judge: OwnStage0To3Judge,
+    card: HypothesisCard,
+    weights: NDArray[np.float64],
+    forward: NDArray[np.float64],
+    perf: _Performance,
+    seed: int,
+) -> list[VerdictRecord]:
+    """Stage 0-3 exactly as the controller judges: MVS bundle, then the Own judge, stopping
+    at the first stage that does not ADVANCE."""
+    first_bar = _DISCOVERY_END + 1  # positions decided at bar t are realized on bar t + 1
+    nav = _nav(perf, first_bar)
+    dates: list[date] = [synthetic_date(first_bar + i) for i in range(perf.net.size)]
+    split = len(dates) // 2
+    folds = [(dates[0], dates[split - 1]), (dates[split], dates[-1])]
+    previous = np.vstack([np.zeros((1, weights.shape[1])), weights[:-1]])
+    trades = np.count_nonzero(weights != previous, axis=1)
+    bars = [
+        MVSBar(day, float(pnl), int(count), float(traded))
+        for day, pnl, count, traded in zip(dates, perf.net, trades, perf.turnover, strict=True)
+    ]
+    spec = _spec(card)
+    placebo: PlaceboDiagnosticResult = run_same_spec_placebo(
+        weights,
+        forward,
+        endogenous_position=False,
+        unsynced_multileg=False,
+        is_cross_sectional=True,
+        lookback_bars=spec.lookback,
+        horizon_bars=spec.horizon,
+        draws=_PLACEBO_DRAWS,
+        seed=seed,
+    )
+    verdicts: list[VerdictRecord] = []
+    for stage in (0, 1, 2, 3):
+        mvs = run_mvs_bundle(
+            stage=cast(Literal[1, 2, 3], max(1, stage)),
+            # The execution contract and the leakage audit passed before any stage ran.
+            pit_clock_verified=True,
+            next_bar_execution_verified=True,
+            cost_result=perf.cost,
+            placebo_result=placebo,
+            nav_metrics=nav,
+            bars=bars,
+            # The synthetic calendar has no stress episodes; the factsheet's are real dates.
+            factsheet=None,
+            folds=folds,
+        )
+        mvs.update(run_id=_run_id(card, stage), nav_cost_model=perf.cost.method)
+        if stage >= 2:
+            mvs["evidence"] = {"sufficient": bool(trades.sum() > 0)}
+        verdict = judge.evaluate(
+            card=card,
+            stage=stage,
+            mvs_result=mvs,
+            cost_result=perf.cost,
+            nav_metrics=nav,
+            leakage_passed=True,
+            mandate=writer.mandate,
+        )
+        verdict = verdict.model_copy(
+            update={
+                "evidence_scope": {
+                    **(verdict.evidence_scope or {}),
+                    "window": _window(_DISCOVERY_END, _IS_END),
+                },
+                "uncertainty": {
+                    **verdict.uncertainty,
+                    "mvs": json.loads(json.dumps(mvs, allow_nan=False)),
+                    "is_net_t": _finite(perf.net_t),
+                },
+            }
+        )
+        verdicts.append(verdict)
+        if verdict.decision is not VerdictDecision.ADVANCE:
+            break
+    return verdicts
+
+
+def _assess(
+    writer: _RunWriter,
+    judge: OwnStage0To3Judge,
+    entries: Sequence[_Registered],
+    execution: _Execution,
+    market: _Market,
+    factsheet: dict[str, Any],
+    seed: int,
+) -> list[_Assessed]:
+    forward = market.forward(_DISCOVERY_END, _IS_END - 1)
+    out: list[_Assessed] = []
+    for entry in entries:
+        card = entry.card
+        key = _key(card)
+        if key in execution.failures:
+            reason, tag = execution.failures[key]
+            out.append(
+                _Assessed(card, entry.spec_hash, _invalid(writer, card, reason, tag), None, None)
+            )
+            continue
+        weights = _positions(execution.signals, key, market.symbols, _DISCOVERY_END, _IS_END - 1)
+        perf = _performance(weights, forward, factsheet)
+        verdicts = _judge(writer, judge, card, weights, forward, perf, seed)
+        out.append(_Assessed(card, entry.spec_hash, verdicts, weights, perf))
+    return out
+
+
+def _record_assessment(
+    writer: _RunWriter, item: _Assessed, metadata: dict[str, Any], triage_class: str
+) -> None:
+    """Runs, verdicts (``record_verdict``), the lifecycle event and the trial."""
+    card = item.card
+    for verdict in item.verdicts:
+        stage = _verdict_stage(verdict)
+        writer.ledger.insert_record(
+            "runs",
+            {
+                "run_id": verdict.run_id,
+                "attempt": 1,
+                "card_id": card.card_id,
+                "card_version": card.version,
+                "root_id": card.root_id,
+                "campaign_id": writer.campaign_id,
+                "stage": stage,
+                "spec_hash": item.spec_hash,
+                "execution_status": verdict.execution_status.value,
+                "policy_version": writer.mandate.policy_version,
+                "code_hash": metadata["code_hash"],
+                "payload_json": metadata,
+            },
+            idempotency_key=str(verdict.run_id),
+        )
+        record_verdict(writer.ledger, verdict, card=card, stage=stage)
+    state = item.lifecycle
+    if state is OwnLifecycleState.IS_EVALUATED:
+        state = OwnLifecycleState.FREEZE_PENDING
+    writer.event(
+        state.value,
+        item.key,
+        {
+            "card": item.key,
+            "verdict_id": item.verdicts[-1].verdict_id,
+            "cycle_id": writer.cycle_id,
+        },
+    )
+    writer.ledger.insert_record(
+        "trials",
+        {
+            "trial_id": item.key,
+            "run_id": item.verdicts[-1].run_id,
+            "card_id": card.card_id,
+            "card_version": card.version,
+            "root_id": card.root_id,
+            "campaign_id": writer.campaign_id,
+            "N_raw": 1,
+            "N_unique": int(item.valid),
+            "N_hypothesis": int(item.valid),
+            "payload_json": {"cycle_id": writer.cycle_id, "triage_class": triage_class},
+        },
+        idempotency_key=item.key,
+    )
+
+
+def _record_unexecuted_trials(
+    writer: _RunWriter,
+    cards: Sequence[HypothesisCard],
+    decisions: Sequence[TriageDecision],
+    executed: set[str],
+) -> None:
+    """A trial for every batch card that was not executed (controller accounting)."""
+    for card, decision in zip(cards, decisions, strict=True):
+        if _key(card) in executed:
+            continue
+        unique = int(
+            not decision.is_exact_duplicate
+            and decision.next_lifecycle_state is not OwnLifecycleState.INVALID
+        )
+        writer.ledger.insert_record(
+            "trials",
+            {
+                "trial_id": _key(card),
+                "run_id": None,
+                "card_id": card.card_id,
+                "card_version": card.version,
+                "root_id": card.root_id,
+                "campaign_id": writer.campaign_id,
+                "N_raw": 1,
+                "N_unique": unique,
+                "N_hypothesis": unique,
+                "payload_json": {
+                    "cycle_id": writer.cycle_id,
+                    "triage_class": decision.triage_class.value,
+                    "next_lifecycle_state": decision.next_lifecycle_state.value,
+                },
+            },
+            idempotency_key=_key(card),
+        )
+
+
+# --------------------------------------------------------------------------------------
+# selection, F01 diagnostic and hold-out
+# --------------------------------------------------------------------------------------
 
 
 def _selection_key(item: _Assessed) -> tuple[float, str, int]:
-    net_t = item.performance.net_t if item.performance is not None else None
-    return (-_score(net_t), item.candidate.card_id, item.candidate.version)
+    return (-_score(item.net_t), item.card.card_id, item.card.version)
+
+
+def _refinement_parent(assessed: Sequence[_Assessed]) -> _Assessed | None:
+    """The eligible first version to refine, if any; a rejected card is terminal (UD-01)."""
+    eligible = [item for item in assessed if item.eligible and item.card.version == 1]
+    return min(eligible, key=_selection_key) if eligible else None
+
+
+def _winner(assessed: Sequence[_Assessed]) -> _Assessed | None:
+    eligible = [item for item in assessed if item.eligible]
+    return min(eligible, key=_selection_key) if eligible else None
 
 
 def _selection_null(
-    base: list[_Assessed],
+    weights: Sequence[NDArray[np.float64]],
     forward: NDArray[np.float64],
     factsheet: dict[str, Any],
     rng: np.random.Generator,
 ) -> list[float]:
-    """Repeat refinement and selection on within-date label permutations of the returns.
+    """Repeat selection and in-sample tuning on within-date label permutations.
 
-    This is the selection-inclusive null of the replay: the same grid, the same in-sample
-    sign refinement and the same max-net-t rule, applied where no position can align with
-    its own instrument's future returns.
+    This is the selection-inclusive null of the F01 diagnostic: the same candidates, the same
+    per-symbol sign tuning and the same max-net-t rule, applied where no position can align
+    with its own instrument's future returns.
     """
-    weights = [item.weights for item in base if item.valid and item.weights is not None]
     draws: list[float] = []
     for _ in range(_PLACEBO_DRAWS):
         shuffled = rng.permuted(forward, axis=1)
@@ -1045,8 +1555,140 @@ def _selection_null(
     return draws
 
 
+def _f01_diagnostic(
+    assessed: Sequence[_Assessed],
+    forward: NDArray[np.float64],
+    factsheet: dict[str, Any],
+    seed: int,
+) -> dict[str, Any]:
+    """Deliberately overfit diagnostic (09 §6 F01): tune the IS leader's per-symbol signs on
+    the same data, then compare the fixed-strategy placebo with a selection-inclusive null.
+
+    The tuned positions are never registered, never eligible and never frozen.
+    """
+    executed = [item for item in assessed if item.valid and item.weights is not None]
+    if not executed:
+        return {"status": "NOT_APPLICABLE", "reason": "no candidate was executed validly"}
+    leader = min(executed, key=_selection_key)
+    assert leader.weights is not None
+    signs = np.where(np.sum(leader.weights * forward, axis=0) >= 0, 1.0, -1.0)
+    tuned = leader.weights * signs
+    tuned_t = _performance(tuned, forward, factsheet).net_t
+    placebo = run_same_spec_placebo(
+        tuned,
+        forward,
+        endogenous_position=False,
+        unsynced_multileg=False,
+        is_cross_sectional=True,
+        draws=_PLACEBO_DRAWS,
+        seed=seed,
+    )
+    rng = np.random.default_rng(np.random.SeedSequence([seed, 1]))
+    null_draws = _selection_null(
+        [item.weights for item in executed if item.weights is not None], forward, factsheet, rng
+    )
+    selection_p95 = float(np.quantile(null_draws, 0.95))
+    fixed_passed = (
+        placebo.real_sharpe is not None
+        and placebo.placebo_p95 is not None
+        and placebo.real_sharpe > placebo.placebo_p95
+    )
+    selection_passed = tuned_t is not None and tuned_t > selection_p95
+    return {
+        "status": "APPLICABLE",
+        "diagnostic_only": True,
+        "tuned_from": leader.key,
+        "tuned_net_t": _finite(tuned_t),
+        "fixed_strategy_placebo": {
+            "status": placebo.status,
+            "real_sharpe": placebo.real_sharpe,
+            "placebo_p95": placebo.placebo_p95,
+            "empirical_p_descriptive": placebo.empirical_p_descriptive,
+            "draws": placebo.draws,
+            "passed": fixed_passed,
+            "note": "same-spec placebo fixes the tuned positions and ignores selection",
+        },
+        "selection_inclusive_null": {
+            "draws": len(null_draws),
+            "p95_selected_net_t": selection_p95,
+            "passed": selection_passed,
+            "note": "selection and sign tuning repeated on label-permuted returns",
+        },
+        "selection_bias_flagged": bool(fixed_passed and not selection_passed),
+        "promotion": "NONE: diagnostics never promote a candidate",
+    }
+
+
+@dataclass
+class _Holdout:
+    status: Literal["HOLDOUT_CONFIRMED", "HOLDOUT_NOT_CONFIRMED", "INVALID"]
+    leakage: int
+    payload: dict[str, Any]
+
+
+def _holdout(
+    writer: _RunWriter,
+    runner: DockerTierARunner,
+    work: Path,
+    source: str,
+    bars: pl.DataFrame,
+    market: _Market,
+    winner: _Assessed,
+    factsheet: dict[str, Any],
+    seed: int,
+) -> _Holdout:
+    """Evaluate the frozen candidate once on bars the selection never saw.
+
+    The candidate runs alone on its actual hold-out history (IS warm-up plus hold-out), and
+    the same history is leakage-audited before any score is computed. An audit error, a
+    contract violation or detected leakage makes the hold-out INVALID.
+    """
+    card = winner.card
+    key = _key(card)
+    history = bars.filter(pl.col("ts") // BAR_MS >= _DISCOVERY_END)
+    window = _window(_IS_END, _N_BARS)
+    writer.exposure("HOLDOUT_EVALUATION", key, {"card": key, "window": window})
+    payload: dict[str, Any] = {"card": key, "window": window}
+    execution = _execute(runner, work, source, [card], history, seed)
+    if key in execution.failures:
+        reason, tag = execution.failures[key]
+        payload.update(status="INVALID", failure=reason, failure_tag=tag)
+        writer.event("HOLDOUT_EVALUATED", key, payload)
+        return _Holdout("INVALID", execution.leakage, payload)
+    weights = _positions(execution.signals, key, market.symbols, _IS_END, _N_BARS - 1)
+    perf = _performance(weights, market.forward(_IS_END, _N_BARS - 1), factsheet)
+    net_t = perf.net_t
+    confirmed = net_t is not None and net_t >= _HOLDOUT_T_MIN
+    status: Literal["HOLDOUT_CONFIRMED", "HOLDOUT_NOT_CONFIRMED"] = (
+        "HOLDOUT_CONFIRMED" if confirmed else "HOLDOUT_NOT_CONFIRMED"
+    )
+    payload.update(
+        status=status,
+        net_t=_finite(net_t),
+        gross_t=_finite(_t_stat(perf.gross)),
+        leakage_audit="PASSED",
+    )
+    writer.event("HOLDOUT_EVALUATED", key, payload)
+    return _Holdout(status, 0, payload)
+
+
+# --------------------------------------------------------------------------------------
+# one run
+# --------------------------------------------------------------------------------------
+
+
+@dataclass
+class _RunOutcome:
+    leakage_detected: int
+    evaluable: bool
+    discovery: bool
+    false_discovery: bool
+    problems: list[str] = field(default_factory=list)
+
+
 def _run_once(
     writer: _RunWriter,
+    policy: MandatePolicy,
     runner: DockerTierARunner,
     work: Path,
     panel: pl.DataFrame,
@@ -1057,264 +1699,170 @@ def _run_once(
     factsheet: dict[str, Any],
 ) -> _RunOutcome:
     market = _market(panel)
-    symbols = market.symbols
     bars = panel.select(_BAR_COLUMNS).sort("symbol", "ts")
     index = pl.col("ts") // BAR_MS
     discovery = panel.filter(index < _DISCOVERY_END)
     is_bars = bars.filter(index >= _DISCOVERY_END, index < _IS_END)
     writer.event(
         "REPLAY_RUN_STARTED",
-        writer.campaign_id,
+        writer.cycle_id,
         {
             "classification": classification,
             "dgp_mode": dgp_mode,
             "run_seed": run_seed,
-            "symbols": list(symbols),
+            "mandate_id": writer.mandate.mandate_id,
+            "symbols": list(market.symbols),
             "windows": {
                 "discovery": _window(0, _DISCOVERY_END),
                 "is": _window(_DISCOVERY_END, _IS_END),
                 "holdout": _window(_IS_END, _N_BARS),
             },
             "selection_rule": _SELECTION_RULE,
-            "stage_t_min": _STAGE_T_MIN,
             "holdout_t_min": _HOLDOUT_T_MIN,
         },
     )
     cli = _MockResearchCli(writer)
     refs = _observe(writer, discovery)
-    queries, eda_status = _explore(writer, cli, discovery, refs)
-    cards = cli.hypothesis_cards(writer.cycle_id, [*refs, *queries])
-    ready = [card for card, triage in _triage(cards, symbols) if triage == "READY"]
-    hashes = {card.key: _register(writer, card, symbols) for card in ready}
-    source = cli.implement([card.key for card in ready])
-    code_hash = canonical_json_hash({"python_source": source})
-    params = {
-        "candidates": [
-            {
-                "candidate_id": card.key,
-                "family": card.family,
-                "lookback_bars": card.lookback,
-                "horizon_bars": card.horizon,
-            }
-            for card in ready
-        ]
-    }
-    leakage = 0
-    failures: dict[str, tuple[str, str]] = {}
-    signals = pl.DataFrame()
-    try:
-        signals = _sandbox_signals(runner, work, source, params, is_bars)
-    except _SandboxFailure as exc:
-        failures = {card.key: (str(exc), "IMPL_DEFECT") for card in ready}
-    if not failures:
-        for key, reason in _signal_problems(signals, is_bars, list(hashes)).items():
-            failures[key] = (reason, "IMPL_DEFECT")
-        pending = [card.key for card in ready if card.key not in failures]
-        try:
-            audits = _audit(work, source, params, is_bars, run_seed)
-        except subprocess.CalledProcessError as exc:
-            reason = f"leakage audit failed: {exc.stderr[-1500:] if exc.stderr else exc}"
-            failures.update(dict.fromkeys(pending, (reason, "IMPL_DEFECT")))
-        else:
-            leakage, found = _leakage_failures(audits, pending)
-            failures.update(found)
-    for card in ready:
-        writer.exposure(
-            "IS_EXECUTION", card.key, {"card": card.key, "window": _window(_DISCOVERY_END, _IS_END)}
-        )
-
-    forward = market.forward(_DISCOVERY_END, _IS_END - 1)
-    assessed: list[_Assessed] = []
-    for card in ready:
-        if card.key in failures:
-            reason, tag = failures[card.key]
-            assessed.append(_Assessed(card, _invalid_verdict(reason, tag), None, None))
-            continue
-        weights = _positions(signals, card.key, symbols, _DISCOVERY_END, _IS_END - 1)
-        perf = _performance(weights, forward, factsheet)
-        assessed.append(_Assessed(card, _stage_verdicts(perf), weights, perf))
+    queries, eda_status = _explore(
+        writer, cli, discovery, refs, policy.budgets.max_eda_per_question
+    )
+    cards = cli.hypothesis_cards([*refs, *queries], market, factsheet)
+    if len(cards) > policy.budgets.batch_k:
+        raise RuntimeError("the mock CLI exceeded the mandate batch size")
+    engine = DeterministicTriageEngine(factsheet, writer.ledger)
+    decisions, registered = _admit(writer, engine, policy, cards, run_seed)
+    source = cli.implement([_key(entry.card) for entry in registered])
     metadata = {
-        "code_hash": code_hash,
+        "code_hash": canonical_json_hash({"python_source": source}),
         "sandbox_mode": "DOCKER_TIER_A",
         # The audit re-runs the trusted fixture source on truncated and perturbed bars in an
         # isolated host interpreter (python -I, minimal environment); signals come from Tier A.
         "leakage_audit_mode": "HOST_INTERPRETER_TRUSTED_FIXTURE",
         "run_seed": run_seed,
     }
-    for item in assessed:
-        _record_assessment(
-            writer, item.candidate, hashes[item.candidate.key], item.verdicts, metadata
+    judge = OwnStage0To3Judge()
+    triage_class = {d.card_id: d.triage_class.value for d in decisions}
+    assessed: list[_Assessed] = []
+    leakage = 0
+    if registered:
+        execution = _execute(
+            runner, work, source, [entry.card for entry in registered], is_bars, run_seed
         )
+        leakage += execution.leakage
+        for entry in registered:
+            writer.exposure(
+                "IS_EXECUTION",
+                _key(entry.card),
+                {"card": _key(entry.card), "window": _window(_DISCOVERY_END, _IS_END)},
+            )
+        assessed = _assess(writer, judge, registered, execution, market, factsheet, run_seed)
+        for item in assessed:
+            _record_assessment(writer, item, metadata, triage_class[item.card.card_id])
+    _record_unexecuted_trials(writer, cards, decisions, {item.key for item in assessed})
 
-    # Refinement: tune the per-symbol direction of the in-sample leader under the selection
-    # metric (one extra version for one root, within the refinement budget).
-    valid = [item for item in assessed if item.valid]
-    refined: _Assessed | None = None
-    if valid:
-        leader = min(valid, key=_selection_key)
-        assert leader.weights is not None
-        symbol_pnl = [float(v) for v in np.sum(leader.weights * forward, axis=0)]
-        child = cli.refine(leader.candidate, symbol_pnl)
-        child_hash = _register(writer, child, symbols)
-        writer.exposure(
-            "IS_EXECUTION",
-            child.key,
-            {"card": child.key, "window": _window(_DISCOVERY_END, _IS_END)},
-        )
-        signs = np.asarray(child.signs, dtype=np.float64)
-        weights = leader.weights * signs
-        perf = _performance(weights, forward, factsheet)
-        refined = _Assessed(child, _stage_verdicts(perf), weights, perf)
-        _record_assessment(writer, child, child_hash, refined.verdicts, metadata)
+    # Refinement: only an eligible (Stage 3 ADVANCE) parent; a rejected card is terminal.
+    parent = _refinement_parent(assessed)
+    if parent is not None:
+        child = cli.refine(parent.card, market, factsheet)
+        child_entry = _register(writer, child)
+        if child_entry is not None:
+            execution = _execute(runner, work, source, [child], is_bars, run_seed)
+            leakage += execution.leakage
+            writer.exposure(
+                "IS_EXECUTION",
+                _key(child),
+                {"card": _key(child), "window": _window(_DISCOVERY_END, _IS_END)},
+            )
+            [refined] = _assess(
+                writer, judge, [child_entry], execution, market, factsheet, run_seed
+            )
+            _record_assessment(writer, refined, metadata, "REFINEMENT")
+            assessed.append(refined)
 
-    candidates = [item for item in [*assessed, refined] if item is not None and item.valid]
-    outcome = _RunOutcome(leakage, discovery=False, false_discovery=False)
-    diagnostic: dict[str, Any] = {"classification": classification, "winner": None}
-    winner = min(candidates, key=_selection_key) if candidates else None
-    if winner is not None and winner.weights is not None and winner.performance is not None:
-        placebo = run_same_spec_placebo(
-            winner.weights,
-            forward,
-            endogenous_position=False,
-            unsynced_multileg=False,
-            is_cross_sectional=True,
-            draws=_PLACEBO_DRAWS,
-            seed=run_seed,
-        )
-        rng = np.random.default_rng(np.random.SeedSequence([run_seed, 1]))
-        null_draws = _selection_null(
-            [item for item in assessed if item.valid], forward, factsheet, rng
-        )
-        selection_p95 = float(np.quantile(null_draws, 0.95))
-        winner_t = winner.performance.net_t
-        fixed_passed = (
-            placebo.real_sharpe is not None
-            and placebo.placebo_p95 is not None
-            and placebo.real_sharpe > placebo.placebo_p95
-        )
-        selection_passed = winner_t is not None and winner_t > selection_p95
-        diagnostic.update(
-            winner=winner.candidate.key,
-            winner_family=winner.candidate.family,
-            winner_net_t=winner_t,
-            fixed_strategy_placebo={
-                "status": placebo.status,
-                "real_sharpe": placebo.real_sharpe,
-                "placebo_p95": placebo.placebo_p95,
-                "empirical_p_descriptive": placebo.empirical_p_descriptive,
-                "draws": placebo.draws,
-                "passed": fixed_passed,
-                "note": "same-spec placebo fixes the selected positions and ignores selection",
-            },
-            selection_inclusive_null={
-                "draws": len(null_draws),
-                "p95_selected_net_t": selection_p95,
-                "passed": selection_passed,
-                "note": "grid, refinement and selection repeated on label-permuted returns",
-            },
-            selection_bias_flagged=bool(fixed_passed and not selection_passed),
-            frozen=winner.frozen_eligible,
-            promotion="NONE: diagnostics never promote a candidate",
-        )
-    writer.event("REPLAY_SELECTION_DIAGNOSTIC", writer.campaign_id, diagnostic)
+    forward = market.forward(_DISCOVERY_END, _IS_END - 1)
+    diagnostic = _f01_diagnostic(
+        [item for item in assessed if item.card.version == 1], forward, factsheet, run_seed
+    )
+    writer.event(
+        "REPLAY_SELECTION_DIAGNOSTIC",
+        writer.cycle_id,
+        {"classification": classification, **diagnostic},
+    )
 
-    if winner is not None and winner.frozen_eligible:
-        writer.event(
-            "FREEZE_PENDING",
-            winner.candidate.key,
-            {"card": winner.candidate.key, "selection_rule": _SELECTION_RULE},
-        )
-        outcome = _holdout(writer, runner, work, source, params, bars, market, winner, factsheet)
-        outcome.leakage_detected = leakage
-        truth = POSITIVE_FIXTURE_TRUTH["weak_linear_alpha"]["mechanism_family"]
-        outcome.false_discovery = outcome.discovery and (
-            dgp_mode == "null" or winner.candidate.family != truth
-        )
+    failures = [
+        {"card": item.key, "failure_tags": list(item.verdicts[0].failure_tags)}
+        for item in assessed
+        if not item.valid
+    ]
+    eligible = sorted(item.key for item in assessed if item.eligible)
+    winner = _winner(assessed)
+    discovered = false_discovery = False
+    if winner is None:
+        writer.event("REPLAY_NO_FREEZE", writer.cycle_id, {"eligible": eligible})
     else:
-        writer.event("NO_FREEZE", writer.campaign_id, {"reason": "no Stage 3 survivor won"})
+        writer.event(
+            "REPLAY_FREEZE",
+            winner.key,
+            {
+                "card": winner.key,
+                "eligible": eligible,
+                "is_net_t": _finite(winner.net_t),
+                "selection_rule": _SELECTION_RULE,
+            },
+        )
+        held = _holdout(writer, runner, work, source, bars, market, winner, factsheet, run_seed)
+        leakage += held.leakage
+        if held.status == "INVALID":
+            failures.append({"card": winner.key, "failure_tags": [held.payload["failure_tag"]]})
+        discovered = held.status == "HOLDOUT_CONFIRMED"
+        truth = POSITIVE_FIXTURE_TRUTH["weak_linear_alpha"]["mechanism_family"]
+        false_discovery = discovered and (dgp_mode == "null" or _spec(winner.card).family != truth)
 
     writer.ledger.insert_record(
         "cycle_plans",
         {
             "cycle_id": writer.cycle_id,
             "campaign_id": writer.campaign_id,
+            "mandate_id": writer.mandate.mandate_id,
             "k_slots": len(cards),
             "status": "COMPLETED",
             "payload_json": {
                 "classification": classification,
+                "run_status": "OPERATIONAL_FAILURE" if failures else "EVALUABLE",
+                "operational_failures": failures,
                 "eda_status": eda_status,
                 "eda_queries": len(queries),
-                "registered": len(ready) + (1 if refined is not None else 0),
+                "candidates": len(cards),
+                "registered": len(assessed),
+                "refinements": sum(item.card.version > 1 for item in assessed),
                 "leakage_detected": leakage,
-                "discovery": outcome.discovery,
-                "false_discovery": outcome.false_discovery,
+                "discovery": discovered,
+                "false_discovery": false_discovery,
             },
         },
         idempotency_key=writer.cycle_id,
     )
-    outcome.problems = verify_replay_ledger(writer.ledger, writer.campaign_id)
-    return outcome
-
-
-def _holdout(
-    writer: _RunWriter,
-    runner: DockerTierARunner,
-    work: Path,
-    source: str,
-    params: dict[str, Any],
-    bars: pl.DataFrame,
-    market: _Market,
-    winner: _Assessed,
-    factsheet: dict[str, Any],
-) -> _RunOutcome:
-    """Evaluate the frozen candidate once on bars the selection never saw."""
-    candidate = winner.candidate
-    base_key = f"{candidate.card_id}:v1"
-    single = {"candidates": [c for c in params["candidates"] if c["candidate_id"] == base_key]}
-    history = bars.filter(pl.col("ts") // BAR_MS >= _DISCOVERY_END)
-    writer.exposure(
-        "HOLDOUT_EVALUATION",
-        candidate.key,
-        {"card": candidate.key, "window": _window(_IS_END, _N_BARS)},
-    )
-    payload: dict[str, Any] = {"card": candidate.key, "window": _window(_IS_END, _N_BARS)}
-    discovery = False
-    try:
-        signals = _sandbox_signals(runner, work, source, single, history)
-    except _SandboxFailure as exc:
-        payload.update(status="INVALID", failure=str(exc))
-    else:
-        problems = _signal_problems(signals, history, [base_key])
-        if problems:
-            payload.update(status="INVALID", failure=problems[base_key])
-        else:
-            weights = _positions(signals, base_key, market.symbols, _IS_END, _N_BARS - 1)
-            if candidate.signs is not None:
-                weights = weights * np.asarray(candidate.signs, dtype=np.float64)
-            perf = _performance(weights, market.forward(_IS_END, _N_BARS - 1), factsheet)
-            net_t = perf.net_t
-            discovery = net_t is not None and net_t >= _HOLDOUT_T_MIN
-            payload.update(
-                status="HOLDOUT_CONFIRMED" if discovery else "HOLDOUT_NOT_CONFIRMED",
-                net_t=_finite(net_t),
-                gross_t=_finite(_t_stat(perf.gross)),
-            )
-    writer.event("HOLDOUT_EVALUATED", candidate.key, payload)
-    return _RunOutcome(0, discovery=discovery, false_discovery=False)
+    problems = verify_replay_ledger(writer.ledger, writer.campaign_id)
+    return _RunOutcome(leakage, not failures, discovered, false_discovery, problems)
 
 
 # --------------------------------------------------------------------------------------
-# ledger completeness
+# ledger completeness: every record reconciled in both directions
 # --------------------------------------------------------------------------------------
+
+
+def _json(value: Any) -> Any:
+    return json.loads(value) if isinstance(value, str) else value
 
 
 def verify_replay_ledger(ledger: AppendOnlyLedger, campaign_id: str) -> list[str]:
-    """List every record a completed replay run must have left, but did not.
+    """List every way a completed replay run's ledger is incomplete or inconsistent.
 
-    An empty list means the run's ledger is complete: plan, observations, EDA requests with
-    queries, exposures and trials; and for every registered card version a lock, an IS
-    exposure, a trial and one verdict per run in stage order; plus the selection diagnostic,
-    the freeze decision and, after a freeze, the hold-out exposure and result.
+    Each expected record is checked from both sides: every fixed panel, EDA request, triaged
+    and refined card version must have its lock, exposure, runs, verdicts, lifecycle and trial,
+    and every such record must name an existing card, run or query. The refinement calls, the
+    UD-01 eligibility of refined parents, the eligible set, the freeze and the hold-out are
+    reconciled with each other. An empty list means the ledger is complete.
     """
     problems: list[str] = []
 
@@ -1323,98 +1871,240 @@ def verify_replay_ledger(ledger: AppendOnlyLedger, campaign_id: str) -> list[str
             table=table, filters={"campaign_id": campaign_id}, limit=_QUERY_LIMIT
         )
 
-    def payload(row: dict[str, Any], column: str = "payload_json") -> Any:
-        value = row[column]
-        return json.loads(value) if isinstance(value, str) else value
-
     events: dict[str, list[dict[str, Any]]] = {}
     for row in rows("events"):
-        events.setdefault(str(row["event_type"]), []).append(row)
+        events.setdefault(str(row["event_type"]), []).append(_json(row["payload_json"]))
+
     plans = rows("cycle_plans")
+    cycle_id = ""
     if len(plans) != 1 or plans[0]["status"] != "COMPLETED":
         problems.append("cycle_plans: exactly one COMPLETED plan is required")
-    for kind in ("REPLAY_RUN_STARTED", "REPLAY_SELECTION_DIAGNOSTIC"):
+        plan: dict[str, Any] = {}
+    else:
+        plan = _json(plans[0]["payload_json"])
+        cycle_id = str(plans[0]["cycle_id"])
+    for kind in ("REPLAY_RUN_STARTED", "REPLAY_SELECTION_DIAGNOSTIC", "TRIAGE_BATCH"):
         if len(events.get(kind, [])) != 1:
             problems.append(f"events: exactly one {kind} is required")
-    observations = rows("observations")
-    if not observations:
-        problems.append("observations: no fixed monitoring panel was recorded")
-    exposures: dict[str, set[str]] = {}
+
+    exposures: dict[str, list[str]] = {}
     for exposure in ledger.query_events(table="exposures", limit=_QUERY_LIMIT):
-        scope = payload(exposure, "evidence_scope_json")
-        if scope.get("campaign_id") == campaign_id:
-            exposures.setdefault(str(exposure["source"]), set()).add(payload(exposure)["key"])
-    for row in observations:
-        if row["observation_id"] not in exposures.get("FIXED_MONITORING", set()):
-            problems.append(f"exposures: observation {row['observation_id']} has no exposure")
-    requests = rows("eda_requests")
+        if _json(exposure["evidence_scope_json"]).get("campaign_id") == campaign_id:
+            key = _json(exposure["payload_json"])["key"]
+            exposures.setdefault(str(exposure["source"]), []).append(str(key))
+
+    def exposed(source: str, keys: set[str], what: str) -> None:
+        recorded = exposures.get(source, [])
+        for key in sorted(keys - set(recorded)):
+            problems.append(f"exposures: {what} {key} has no {source} exposure")
+        for key in sorted(set(recorded) - keys):
+            problems.append(f"exposures: {source} exposure {key} names no {what}")
+        for key in sorted({k for k in recorded if recorded.count(k) > 1}):
+            problems.append(f"exposures: {what} {key} has more than one {source} exposure")
+
+    # Fixed monitoring panels.
+    observations = rows("observations")
+    observed = {str(row["observation_id"]) for row in observations}
+    if plan:
+        expected = {f"{cycle_id}:{panel}" for panel in _PANELS}
+        for missing in sorted(expected - observed):
+            problems.append(f"observations: fixed panel {missing} is missing")
+        for extra in sorted(observed - expected):
+            problems.append(f"observations: {extra} is not a fixed panel")
+    exposed("FIXED_MONITORING", observed, "observation")
+
+    # Bounded EDA.
+    invocations: dict[str, list[dict[str, Any]]] = {}
+    for call in events.get("MOCK_CLI_INVOCATION", []):
+        invocations.setdefault(str(call["skill"]), []).append(call)
+    requests = {str(row["eda_request_id"]) for row in rows("eda_requests")}
+    # eda_queries carry no campaign column; each run has a ledger of its own.
+    queries = {
+        str(q["eda_query_id"]): str(q["eda_request_id"])
+        for q in ledger.query_events(table="eda_queries", limit=_QUERY_LIMIT)
+    }
     if not requests:
         problems.append("eda_requests: the bounded EDA sub-loop left no request")
+    for request in sorted(requests):
+        if list(queries.values()).count(request) != 1:
+            problems.append(f"eda_queries: request {request} needs exactly one query")
+    for query, request in sorted(queries.items()):
+        if request not in requests:
+            problems.append(f"eda_queries: query {query} names no request")
+    exposed("EXPLORATORY_EDA", set(queries), "EDA query")
     trials = {str(row["trial_id"]): row for row in rows("trials")}
-    query_rows = ledger.query_events(table="eda_queries", limit=_QUERY_LIMIT)
-    for request in requests:
-        linked = [q for q in query_rows if q["eda_request_id"] == request["eda_request_id"]]
-        if len(linked) != 1:
-            problems.append(f"eda_queries: request {request['eda_request_id']} needs one query")
-            continue
-        query_id = str(linked[0]["eda_query_id"])
-        if query_id not in exposures.get("EXPLORATORY_EDA", set()):
-            problems.append(f"exposures: EDA query {query_id} has no exposure")
-        if query_id not in trials:
-            problems.append(f"trials: EDA query {query_id} has no trial")
-    locks = {
-        payload(row)["card"]: payload(row)["spec_hash"] for row in events.get("SPEC_LOCKED", [])
+    for query in sorted(queries):
+        if query not in trials:
+            problems.append(f"trials: EDA query {query} has no trial")
+    for skill in ("eda_plan", "eda_interpret"):
+        if len(invocations.get(skill, [])) != len(requests):
+            problems.append(f"events: mock CLI skill {skill} calls differ from EDA requests")
+    if plan and plan.get("eda_queries") != len(requests):
+        problems.append("cycle_plans: eda_queries differs from the recorded EDA requests")
+
+    # Card generation, triage and registration.
+    for skill in ("hypothesis_card", "implement_and_debug"):
+        if len(invocations.get(skill, [])) != 1:
+            problems.append(f"events: mock CLI skill {skill} must be invoked exactly once")
+    batch = events.get("TRIAGE_BATCH", [{}])[0].get("decisions", [])
+    batch_keys = {f"{d['card_id']}:v{d['card_version']}" for d in batch}
+    triaged = {
+        f"{d['card_id']}:v{d['card_version']}"
+        for d in batch
+        if d["next_lifecycle_state"] == OwnLifecycleState.TRIAGED.value
     }
-    invocations = {payload(row)["skill"] for row in events.get("MOCK_CLI_INVOCATION", [])}
-    for skill in ("eda_plan", "eda_interpret", "hypothesis_card", "implement_and_debug"):
-        if skill not in invocations:
-            problems.append(f"events: mock CLI skill {skill} was never invoked")
-    cards = rows("cards")
+    limited = {str(e["card"]) for e in events.get("REFINEMENT_LIMIT", [])}
+    cards = {f"{row['card_id']}:v{row['version']}": row for row in rows("cards")}
+    first = {key for key, row in cards.items() if int(row["version"]) == 1}
+    refined = {key for key, row in cards.items() if int(row["version"]) > 1}
     if not cards:
         problems.append("cards: no card was registered")
-    runs = rows("runs")
-    verdicts = {str(row["run_id"]): row for row in rows("verdicts")}
-    for card in cards:
-        key = f"{card['card_id']}:v{card['version']}"
-        if locks.get(key) != card["spec_hash"]:
+    for key in sorted((triaged - limited) - first):
+        problems.append(f"cards: triaged card {key} was not registered")
+    for key in sorted(first - triaged):
+        problems.append(f"cards: card {key} was registered without passing triage")
+    if plan and plan.get("candidates") != len(batch):
+        problems.append("cycle_plans: candidates differs from the triage batch")
+    if plan and plan.get("registered") != len(cards):
+        problems.append("cycle_plans: registered differs from the card versions")
+    if plan and plan.get("refinements") != len(refined):
+        problems.append("cycle_plans: refinements differs from the refined card versions")
+
+    # Refinement: one call per refined or capped version, only from an eligible parent.
+    lifecycle: dict[str, list[str]] = {}
+    for state in OwnLifecycleState:
+        for event in events.get(state.value, []):
+            lifecycle.setdefault(str(event["card"]), []).append(state.value)
+    calls = [_json(c["output"])["card"] for c in invocations.get("refine_card", [])]
+    called = {f"{c['card_id']}:v{c['version']}" for c in calls}
+    if len(calls) != len(called):
+        problems.append("events: refine_card returned the same card version twice")
+    for key in sorted(called - refined - limited):
+        problems.append(f"cards: refine_card output {key} was neither registered nor capped")
+    for key in sorted((refined | (limited - batch_keys)) - called):
+        problems.append(f"events: refined card {key} has no refine_card invocation")
+    for call in calls:
+        for parent in call["parents"]:
+            if lifecycle.get(parent) != [OwnLifecycleState.FREEZE_PENDING.value]:
+                problems.append(
+                    f"UD-01: card {call['card_id']}:v{call['version']} refines {parent}, "
+                    "which did not end Stage 3 ADVANCE"
+                )
+
+    # Locks, exposures, runs, verdicts, lifecycle and trials of every card version.
+    locks: dict[str, str] = {}
+    for lock in events.get("SPEC_LOCKED", []):
+        lock_key = f"{lock['card_id']}:v{lock['version']}"
+        if lock_key in locks:
+            problems.append(f"events: card {lock_key} has more than one SPEC_LOCKED event")
+        locks[lock_key] = str(lock["spec_hash"])
+    for key, row in sorted(cards.items()):
+        if locks.get(key) != row["spec_hash"]:
             problems.append(f"events: card {key} has no matching SPEC_LOCKED event")
-        if key not in exposures.get("IS_EXECUTION", set()):
-            problems.append(f"exposures: card {key} has no IS execution exposure")
-        own = sorted(
-            (
-                r
-                for r in runs
-                if r["card_id"] == card["card_id"] and r["card_version"] == card["version"]
-            ),
-            key=lambda r: int(r["stage"]),
-        )
-        if [int(r["stage"]) for r in own] != list(range(len(own))) or not own:
+    for key in sorted(set(locks) - set(cards)):
+        problems.append(f"events: SPEC_LOCKED {key} names no card")
+    exposed("IS_EXECUTION", set(cards), "card")
+
+    runs: dict[str, list[dict[str, Any]]] = {}
+    run_ids: dict[str, dict[str, Any]] = {}
+    for run in rows("runs"):
+        run_key = f"{run['card_id']}:v{run['card_version']}"
+        runs.setdefault(run_key, []).append(run)
+        run_ids[str(run["run_id"])] = run
+    verdicts: dict[str, list[dict[str, Any]]] = {}
+    for verdict in rows("verdicts"):
+        verdicts.setdefault(str(verdict["run_id"]), []).append(verdict)
+    for key in sorted(set(runs) - set(cards)):
+        problems.append(f"runs: run of {key} names no card")
+    for run_id in sorted(set(verdicts) - set(run_ids)):
+        problems.append(f"verdicts: verdict of {run_id} names no run")
+    for key in sorted(set(lifecycle) - set(cards)):
+        problems.append(f"events: lifecycle event of {key} names no card")
+    finals: dict[str, dict[str, Any]] = {}
+    for key, row in sorted(cards.items()):
+        own = sorted(runs.get(key, []), key=lambda r: int(r["stage"]))
+        if not own or [int(r["stage"]) for r in own] != list(range(len(own))):
             problems.append(f"runs: card {key} needs runs in stage order from Stage 0")
             continue
         for run in own:
-            verdict = verdicts.get(str(run["run_id"]))
-            if verdict is None or verdict["stage"] != run["stage"]:
+            matched = verdicts.get(str(run["run_id"]), [])
+            if len(matched) != 1 or int(matched[0]["stage"]) != int(run["stage"]):
                 problems.append(f"verdicts: run {run['run_id']} has no verdict")
-            elif run["spec_hash"] != card["spec_hash"]:
+            if run["spec_hash"] != row["spec_hash"]:
                 problems.append(f"runs: run {run['run_id']} does not use the locked spec")
+        terminal = verdicts.get(str(own[-1]["run_id"]), [])
+        if len(terminal) == 1:
+            finals[key] = terminal[0]
+            record = VerdictRecord.model_validate(_json(terminal[0]["payload_json"]))
+            state = lifecycle_after_verdict(record, stage=int(own[-1]["stage"]))
+            if state is OwnLifecycleState.IS_EVALUATED:
+                state = OwnLifecycleState.FREEZE_PENDING
+            if lifecycle.get(key) != [state.value]:
+                problems.append(f"events: card {key} needs one {state.value} lifecycle event")
         trial = trials.get(key)
         if trial is None or trial["run_id"] != own[-1]["run_id"]:
             problems.append(f"trials: card {key} has no trial linked to its terminal run")
-    freezes = events.get("FREEZE_PENDING", [])
-    if len(freezes) + len(events.get("NO_FREEZE", [])) != 1:
-        problems.append("events: exactly one FREEZE_PENDING or NO_FREEZE decision is required")
-    for freeze in freezes:
-        key = payload(freeze)["card"]
-        if key not in exposures.get("HOLDOUT_EVALUATION", set()):
-            problems.append(f"exposures: frozen card {key} has no hold-out exposure")
-        if len(events.get("HOLDOUT_EVALUATED", [])) != 1:
-            problems.append(f"events: frozen card {key} needs one hold-out result")
+    for key in sorted(batch_keys - set(cards)):
+        trial = trials.get(key)
+        if trial is None or trial["run_id"] is not None:
+            problems.append(f"trials: unexecuted batch card {key} needs a trial without a run")
+    for trial_id, trial in sorted(trials.items()):
+        if trial_id in queries:
+            continue
+        if trial_id not in batch_keys and trial_id not in cards:
+            problems.append(f"trials: trial {trial_id} names no batch card or card version")
+        if trial["run_id"] is not None and str(trial["run_id"]) not in run_ids:
+            problems.append(f"trials: trial {trial_id} names a missing run")
+
+    # Selection, freeze and hold-out.
+    eligible = {key for key, states in lifecycle.items() if states == ["FREEZE_PENDING"]}
+    freezes = events.get("REPLAY_FREEZE", [])
+    no_freeze = events.get("REPLAY_NO_FREEZE", [])
+    if len(freezes) + len(no_freeze) != 1:
+        problems.append("events: exactly one REPLAY_FREEZE or REPLAY_NO_FREEZE is required")
+    for decision in [*freezes, *no_freeze]:
+        if set(decision["eligible"]) != eligible:
+            problems.append("events: the freeze decision's eligible set differs from Stage 3")
+    if no_freeze and eligible:
+        problems.append("events: REPLAY_NO_FREEZE recorded although a card is eligible")
+    holdouts = events.get("HOLDOUT_EVALUATED", [])
+    frozen = {str(f["card"]) for f in freezes}
+    for key in sorted(frozen):
+        if key not in eligible:
+            problems.append(f"events: frozen card {key} did not end Stage 3 ADVANCE")
+        net_ts = {
+            k: _json(finals[k]["payload_json"])["uncertainty"].get("is_net_t")
+            for k in eligible
+            if k in finals
+        }
+        best = max(net_ts.values(), key=_score, default=None)
+        if net_ts.get(key) != best:
+            problems.append(f"events: frozen card {key} is not the selection-rule winner")
+    exposed("HOLDOUT_EVALUATION", frozen, "frozen card")
+    if {str(h["card"]) for h in holdouts} != frozen or len(holdouts) != len(frozen):
+        problems.append("events: every frozen card needs exactly one hold-out result, and only it")
+
+    # Run status reconciles with the recorded failures.
+    invalid = sorted(
+        key for key, verdict in finals.items() if verdict["execution_status"] == "INVALID"
+    )
+    invalid += sorted(str(h["card"]) for h in holdouts if h.get("status") == "INVALID")
+    if plan:
+        recorded = sorted(str(f["card"]) for f in plan.get("operational_failures", []))
+        status = "OPERATIONAL_FAILURE" if invalid else "EVALUABLE"
+        if recorded != sorted(invalid) or plan.get("run_status") != status:
+            problems.append("cycle_plans: run_status and operational failures differ from records")
     return problems
 
 
 # --------------------------------------------------------------------------------------
 # public entry point
 # --------------------------------------------------------------------------------------
+
+
+def ledger_path(root: Path, run_index: int) -> Path:
+    """Ledger of run ``run_index`` (1-based) under a replay's ``tmp_root``."""
+    return root / f"run_{run_index:02d}" / LEDGER_FILENAME
 
 
 def _run_seed(seed: int, run_index: int) -> int:
@@ -1440,7 +2130,9 @@ def run_full_pipeline_replay(
     - n_runs >= 20 -> REPEATED_FALSE_DISCOVERY_EXPERIMENT.
 
     Every argument is validated before anything is written. Runs 3-19 are refused: they are
-    more than a smoke test but too few to say anything about false discoveries.
+    more than a smoke test but too few to say anything about false discoveries. A repeated
+    experiment reports an estimate only over at least 20 evaluable runs; a run with any
+    INVALID execution (in sample or on the hold-out) is an operational failure.
     """
     classification = _classification(n_runs)
     if dgp_mode not in ("null", "positive"):
@@ -1448,21 +2140,27 @@ def run_full_pipeline_replay(
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise ReplayConfigurationError(f"seed must be a non-negative int, got {seed!r}")
     root = _validated_root(tmp_root)
-    factsheet = yaml.safe_load(_FACTSHEET.read_text(encoding="utf-8"))
+    policy = _load_policy()
+    factsheet: dict[str, Any] = yaml.safe_load(
+        (_ROOT / policy.cost.factsheet).read_text(encoding="utf-8")
+    )
 
     runner = DockerTierARunner()
     runner.build_image_if_needed(_SANDBOX_DIR)
-    ledger = AppendOnlyLedger(root / LEDGER_FILENAME, ZoneId.ZONE_A)
-    ledger.initialize()
     work = root / "work"
     work.mkdir()
     outcomes: list[_RunOutcome] = []
-    for run_index in range(n_runs):
-        run_seed = _run_seed(seed, run_index)
-        campaign_id = f"SYNTH_REPLAY_S{seed}_{dgp_mode.upper()}_R{run_index + 1:02d}"
+    for run_index in range(1, n_runs + 1):
+        run_seed = _run_seed(seed, run_index - 1)
+        path = ledger_path(root, run_index)
+        path.parent.mkdir()
+        ledger = AppendOnlyLedger(path, ZoneId.ZONE_A)
+        ledger.initialize()
+        cycle_id = f"{policy.mandate.campaign_id}:S{seed}_{dgp_mode.upper()}_R{run_index:02d}"
         outcomes.append(
             _run_once(
-                _RunWriter(ledger, campaign_id),
+                _RunWriter(ledger, policy.mandate, cycle_id),
+                policy,
                 runner,
                 work,
                 _panel(dgp_mode, run_seed),
@@ -1473,25 +2171,20 @@ def run_full_pipeline_replay(
             )
         )
 
+    evaluable = [o for o in outcomes if o.evaluable]
     estimated_fdr: float | None = None
-    caveat = f"{CAVEAT_NOTICE}. "
     if classification == "PIPELINE_SMOKE_TEST":
-        caveat += (
-            "PIPELINE_SMOKE_TEST: checks that the procedure runs without leakage, applies the "
-            "selection rule and keeps complete records; no false-discovery number is estimated."
-        )
+        notice = smoke_notice(failed=n_runs - len(evaluable), runs=n_runs)
     else:
-        # Benjamini-Hochberg convention per run: V / max(R, 1), averaged over runs.
-        estimated_fdr = float(np.mean([float(o.false_discovery) for o in outcomes]))
-        caveat += (
-            "estimated_fdr is the mean per-run false discovery proportion of this procedure on "
-            f"the synthetic {dgp_mode} DGP only; DGP misspecification is possible."
-        )
+        if len(evaluable) >= REPEATED_MIN_RUNS:
+            # Benjamini-Hochberg convention per run: V / max(R, 1), averaged over runs.
+            estimated_fdr = float(np.mean([float(o.false_discovery) for o in evaluable]))
+        notice = repeated_notice(evaluable=len(evaluable), runs=n_runs, mode=dgp_mode)
     return ReplayReport(
         n_runs=n_runs,
         classification=classification,
         estimated_fdr=estimated_fdr,
         leakage_detected_count=sum(o.leakage_detected for o in outcomes),
         ledger_complete=all(not o.problems for o in outcomes),
-        caveat_notice=caveat,
+        caveat_notice=notice,
     )

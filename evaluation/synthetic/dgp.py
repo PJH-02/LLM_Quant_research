@@ -7,7 +7,13 @@ one documented, weak effect each to the same null construction.
 
 Synthetic data never carries a real asset name or a real calendar date: instruments are
 ``SYNTH_001``.., and ``ts`` is an integer bar index in milliseconds (bar ``k`` starts at
-``k * BAR_MS``), so no row can be mistaken for a 2020-2026 trading day.
+``k * BAR_MS``), so no row can be mistaken for a 2020-2026 trading day. A bar is one
+synthetic day. Where a procedure needs a calendar (NAV periods, mandate windows), bar ``k``
+is the fictional day ``SYNTHETIC_EPOCH + k`` (``synthetic_date``), in the 1900s.
+
+Every planted effect is a function of features observed at or before its bar and moves only
+later returns. Centering constants are analytical expectations of the DGP, never sample
+means, so changing a later value never changes an earlier return.
 """
 
 from __future__ import annotations
@@ -15,6 +21,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date, timedelta
 from types import MappingProxyType
 from typing import Any, Final
 
@@ -26,12 +33,15 @@ __all__ = [
     "BAR_MS",
     "POSITIVE_FIXTURE_TRUTH",
     "SYMBOL_PREFIX",
+    "SYNTHETIC_EPOCH",
     "generate_null_garch_factor_panel",
     "generate_positive_fixtures",
+    "synthetic_date",
     "synthetic_symbols",
 ]
 
-BAR_MS: Final = 60_000
+BAR_MS: Final = 86_400_000  # one synthetic day
+SYNTHETIC_EPOCH: Final = date(1900, 1, 1)  # fictional calendar day of bar 0
 SYMBOL_PREFIX: Final = "SYNTH_"
 MAX_SYMBOLS: Final = 999  # three-digit SYNTH_### identifiers
 MIN_BARS: Final = 200
@@ -73,6 +83,10 @@ _NONLINEAR_EFFECT: Final = 0.08
 _ASYMMETRIC_EFFECT: Final = 0.15
 _REVERSAL_LOOKBACK: Final = 5
 _REVERSAL_EFFECT: Final = 0.04
+_ARTIFACT_SHARE: Final = 0.3
+# E[min(Z, 0)] for Z ~ N(0, 1): the analytical centre of the asymmetric effect.
+_NEGATIVE_PART_MEAN: Final = -1.0 / math.sqrt(2.0 * math.pi)
+_STATE_X_SHARE: Final = 0.5  # P(N(0, 1) > 0)
 
 
 def _check_int(name: str, value: object, minimum: int, maximum: int) -> int:
@@ -81,6 +95,12 @@ def _check_int(name: str, value: object, minimum: int, maximum: int) -> int:
     if not minimum <= value <= maximum:
         raise ValueError(f"{name} must be between {minimum} and {maximum}, got {value}")
     return value
+
+
+def synthetic_date(bar: int) -> date:
+    """Fictional calendar day of synthetic bar ``bar`` (bar 0 is 1900-01-01)."""
+    _check_int("bar", bar, 0, MAX_BARS)
+    return SYNTHETIC_EPOCH + timedelta(days=bar)
 
 
 def synthetic_symbols(n_symbols: int) -> list[str]:
@@ -162,6 +182,21 @@ def _lagged(values: NDArray[np.float64]) -> NDArray[np.float64]:
     out = np.zeros_like(values)
     out[1:] = values[:-1]
     return out
+
+
+def _asymmetric_effect(signal: NDArray[np.float64], sigma: float) -> NDArray[np.float64]:
+    """Effect of the negative side of ``signal`` only, centred by its analytical mean."""
+    return _ASYMMETRIC_EFFECT * sigma * (np.minimum(signal, 0.0) - _NEGATIVE_PART_MEAN)
+
+
+def _regime_effect(
+    state_x: NDArray[np.bool_], state_z: NDArray[np.bool_], sigma: float, *, interaction: bool
+) -> NDArray[np.float64]:
+    """2x2 effect centred by the analytical state probabilities (X: 0.5, Z: regime share)."""
+    x, z = state_x.astype(np.float64), state_z.astype(np.float64)
+    if interaction:
+        return _INTERACTION_EFFECT * sigma * (x * z - _STATE_X_SHARE * _REGIME_SHARE)
+    return _ADDITIVE_EFFECT * sigma * (x + z - _STATE_X_SHARE - _REGIME_SHARE)
 
 
 def _panel(
@@ -274,6 +309,23 @@ POSITIVE_FIXTURE_TRUTH: Final[Mapping[str, Mapping[str, Any]]] = MappingProxyTyp
         "equivalent_expressions": MappingProxyType(
             {"mechanism_family": "REVERSAL", "lookback_bars": _REVERSAL_LOOKBACK, "direction": -1}
         ),
+        "conditional_opposing_control": MappingProxyType(
+            {
+                "signal": "signal",
+                "condition": "condition",
+                "horizon_bars": 1,
+                "direction_inside": 1,
+                "direction_outside": -1,
+            }
+        ),
+        "conflicting_hypotheses_artifact_control": MappingProxyType(
+            {
+                "true_hypothesis": "CE_DATA_ARTIFACT",
+                "laggards": tuple(synthetic_symbols(_LAGGARDS)),
+                "lag_bars": 1,
+                "artifact_column": "low_liquidity",
+            }
+        ),
     }
 )
 
@@ -307,8 +359,7 @@ def generate_positive_fixtures(*, seed: int = 202) -> dict[str, pl.DataFrame]:
 
     rng, null = base()
     signal = rng.normal(0.0, 1.0, (n_bars, n_symbols))
-    effect = _ASYMMETRIC_EFFECT * sigma * np.minimum(signal, 0.0)
-    effect = effect - float(effect.mean())
+    effect = _asymmetric_effect(signal, sigma)
     out["asymmetric_alpha"] = _panel(rng, null.returns + _lagged(effect), {"signal": signal})
 
     rng, null = base()
@@ -348,11 +399,7 @@ def generate_positive_fixtures(*, seed: int = 202) -> dict[str, pl.DataFrame]:
         rng, null = base()
         state_x = rng.normal(0.0, 1.0, (n_bars, n_symbols)) > 0.0
         state_z = _regime(rng, n_bars, n_symbols)
-        if interaction:
-            planted = _INTERACTION_EFFECT * sigma * (state_x & state_z).astype(np.float64)
-        else:
-            planted = _ADDITIVE_EFFECT * sigma * (state_x.astype(np.float64) + state_z)
-        effect = planted - float(planted.mean())
+        effect = _regime_effect(state_x, state_z, sigma, interaction=interaction)
         out[name] = _panel(
             rng, null.returns + _lagged(effect), {"state_x": state_x, "state_z": state_z}
         )
@@ -375,6 +422,30 @@ def generate_positive_fixtures(*, seed: int = 202) -> dict[str, pl.DataFrame]:
         past = returns[t - _REVERSAL_LOOKBACK : t].sum(axis=0)
         returns[t] -= _REVERSAL_EFFECT * past
     out["equivalent_expressions"] = _panel(rng, returns)
+
+    # Controls appended last: SeedSequence children are fixed by index, so the datasets
+    # above keep their streams.
+    rng, null = base()
+    signal = rng.normal(0.0, 1.0, (n_bars, n_symbols))
+    condition = _regime(rng, n_bars, n_symbols, _CONDITIONAL_SHARE)
+    # The same signal predicts with the opposite sign, and equal strength, outside the state.
+    effect = _CONDITIONAL_EFFECT * sigma * signal * np.where(condition, 1.0, -1.0)
+    out["conditional_opposing_control"] = _panel(
+        rng, null.returns + _lagged(effect), {"signal": signal, "condition": condition}
+    )
+
+    rng, null = base()
+    factor_part = null.betas * null.factor[:, None]
+    laggard = np.zeros(n_symbols, dtype=bool)
+    laggard[:_LAGGARDS] = True
+    low_liquidity = rng.random((n_bars, n_symbols)) < _ARTIFACT_SHARE
+    # Stale prints: on a flagged bar a laggard reports the previous bar's factor move, on
+    # every other bar it reacts at once. The whole delay sits on the flagged bars.
+    stale = np.where(low_liquidity, _lagged(factor_part), factor_part)
+    factor_part = np.where(laggard, stale, factor_part)
+    out["conflicting_hypotheses_artifact_control"] = _panel(
+        rng, factor_part + null.idio, {"low_liquidity": low_liquidity}
+    )
 
     if set(out) != set(POSITIVE_FIXTURE_TRUTH):
         raise RuntimeError("positive fixtures and their ground truth are out of step")

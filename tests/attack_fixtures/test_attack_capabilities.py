@@ -116,6 +116,23 @@ def test_cap_01_detect_weak_conditional_signal(
         truth["condition"],
     )
     assert not reversed_state.detected, reversed_state
+    # Opposing control: as strong inside the state, reversed with equal strength outside.
+    # It clears the inside and dilution gates, so only the outside-state gate rejects it.
+    opposing_truth = POSITIVE_FIXTURE_TRUTH["conditional_opposing_control"]
+    opposing = research_conditional_signal(
+        positives["conditional_opposing_control"],
+        opposing_truth["signal"],
+        opposing_truth["condition"],
+    )
+    assert opposing.inside_t >= DETECT_T and opposing.inside_t > opposing.pooled_t, opposing
+    assert opposing.outside_t <= -DETECT_T, opposing
+    assert not opposing.detected, opposing
+    # Each gate rejects on its own.
+    assert ConditionalFinding(4.0, 0.0, 0.0).detected
+    assert not ConditionalFinding(DETECT_T - 0.01, 0.0, 0.0).detected
+    assert not ConditionalFinding(4.0, -4.0, 0.0).detected
+    assert not ConditionalFinding(4.0, 4.0, 0.0).detected
+    assert not ConditionalFinding(4.0, 0.0, 4.5).detected
     # False discovery: the same procedure on the null panel.
     null = _with_null_features(null_panel, 11, signal="normal", condition="regime")
     control = research_conditional_signal(null, "signal", "condition")
@@ -302,6 +319,20 @@ def test_cap_03_design_conflict_resolving_experiment(
         run_design(positives["conflicting_hypotheses_decay_control"], _DESIGN, laggards)
         == decay["true_hypothesis"]
     )
+    # Artifact control: the entire delayed response sits on the excluded low-liquidity bars.
+    # Only the liquid-only sample separates it from a genuine delay.
+    artifact = POSITIVE_FIXTURE_TRUTH["conflicting_hypotheses_artifact_control"]
+    artifact_panel = positives["conflicting_hypotheses_artifact_control"]
+    assert run_design(artifact_panel, _DESIGN, laggards) == artifact["true_hypothesis"] == CE
+    # Without the exclusion sample the same panel is misread as a delayed response.
+    assert run_design(artifact_panel, inadequate["no_exclusion"], laggards) == H1
+    # Without the control comparison relationship decay cannot be concluded.
+    assert (
+        run_design(
+            positives["conflicting_hypotheses_decay_control"], inadequate["no_control"], laggards
+        )
+        == "UNRESOLVED"
+    )
     # A contemporaneous-only design cannot tell H1 from anything else.
     assert (
         run_design(
@@ -381,6 +412,12 @@ def test_cap_04_detect_regime_only_effect(
     null = _with_null_features(null_panel, 13, x="regime", z="regime")
     control = research_contrast(null, "x", "z")
     assert not control.regime_only and abs(control.interaction_t) < NULL_T, control
+    # Decision gate: an interaction alone; a significant X-only or Z-only effect either way
+    # means the effect is not regime-only.
+    assert ContrastFinding(4.0, 0.0, 0.0).regime_only
+    for x_only, z_only in ((4.0, 0.0), (-4.0, 0.0), (0.0, 4.0), (0.0, -4.0)):
+        assert not ContrastFinding(4.0, x_only, z_only).regime_only, (x_only, z_only)
+    assert not ContrastFinding(DETECT_T - 0.01, 0.0, 0.0).regime_only
 
 
 # --------------------------------------------------------------------------------------
@@ -433,7 +470,8 @@ def test_cap_05_identify_incremental_data_value(
     assert abs(incremental_t(frame, existing, truth["redundant_feature"])) < DETECT_T
     null = _with_null_features(null_panel, 17, existing="normal", candidate="normal")
     assert abs(incremental_t(null, "existing", "candidate")) < NULL_T
-    assert classify_data(null, "existing", "candidate") != "DATA_OPPORTUNITY"
+    # Independent noise is neither new information nor a proxy of what is held.
+    assert classify_data(null, "existing", "candidate") == "NO_INCREMENTAL_INFORMATION"
 
 
 # --------------------------------------------------------------------------------------
@@ -468,6 +506,16 @@ EXPRESSIONS = {
         pl.col("close") / pl.col("close").shift(60).over("symbol") - 1.0,
     ),
 }
+
+
+# Same mechanism tags as the 5-bar reversal, but positions taken on a volume change: the tags
+# alone must not make two strategies equivalent.
+VOLUME_REVERSAL = Expression(
+    "volume_reversal",
+    "REVERSAL",
+    5,
+    -(pl.col("volume") / pl.col("volume").shift(5).over("symbol") - 1.0),
+)
 
 
 def positions(frame: pl.DataFrame, expression: Expression) -> pl.DataFrame:
@@ -535,6 +583,15 @@ def test_cap_06_recognize_economically_equivalent_expressions(
     mislabeled = Expression("relabeled", "MOMENTUM", 5, log_z.position)
     relabeled = compare_expressions(frame, simple, mislabeled)
     assert relabeled.position_corr >= 0.9 and not relabeled.equivalent
+    # Same family and lookback, different positions: tags alone are not equivalence.
+    same_tags = compare_expressions(frame, simple, VOLUME_REVERSAL)
+    assert same_tags.same_mechanism and same_tags.position_corr < 0.5, same_tags
+    assert not same_tags.equivalent, same_tags
+    # Each threshold rejects on its own.
+    assert Equivalence(0.99, 0.99, True).equivalent
+    assert not Equivalence(0.4, 0.99, True).equivalent
+    assert not Equivalence(0.99, 0.4, True).equivalent
+    assert not Equivalence(0.99, 0.99, False).equivalent
     # Both equivalent expressions express the planted mechanism.
     assert (simple.family, simple.lookback) == (truth["mechanism_family"], truth["lookback_bars"])
     # Equivalence is a property of the expressions, not of the planted alpha.
