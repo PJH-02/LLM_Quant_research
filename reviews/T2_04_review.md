@@ -1,3 +1,102 @@
+---
+task_id: T2_04
+implementer_family: openai
+reviewer_family: anthropic
+reviewer_agent: claude
+reviewer_model: claude-opus-5-5
+verdict: PASS
+blocker_count: 0
+major_count: 0
+minor_count: 0
+nit_count: 3
+---
+# T2_04 Review · Cross-family adversarial
+
+**Final: PASS · blocker_count 0 · major_count 0 · minor_count 0 · nit_count 3** (Attempt 2, commit `6129a0b`)
+
+The Attempt 2 re-review comes first, directly below. The Attempt 1 review of `ad829f8` (FAIL: 0 BLOCKER, 5 MAJOR, 4 MINOR, 2 NIT) is kept unchanged after it as history. All five MAJORs and all four MINORs are closed. NIT-1 is closed, and NIT-2 carries forward. There are two new NITs.
+
+## Attempt 2 re-review (`6129a0b`)
+
+- Implementer: openai / codex / gpt-6-luna, commit `6129a0b` on top of the Attempt 1 review `80d488d`.
+- Reviewer: anthropic / claude / claude-opus-5-5. This was a read-only audit. I edited production files in place only for the probes, and reverted each one with `git checkout -- <file>`. I did not edit the owned test files.
+- Diff since `80d488d`: `tests/pipeline/test_o2_acceptance.py` (+62) and `tests/security/test_canary_leakage.py` (+663/−95) only.
+
+### Commands run (actual output)
+
+| Command | Result |
+|---|---|
+| `uv run pytest tests/security tests/pipeline/test_o2_acceptance.py -q -rA` (Docker server 29.7.2) | `10 passed in 261.32s (0:04:21)`, every test PASSED, none skipped |
+| `uv run mypy --strict tests/security tests/pipeline/test_o2_acceptance.py` | `Success: no issues found in 3 source files` |
+| `uv run python tools/dev_gate.py --task T2_04` | steps 1–7 `[ OK ]` (including 6. external repos clean, and 7. acceptance), `GATE PASSED`, exit 0 |
+| `git diff --name-only main...HEAD` | the 3 owned paths plus this review file |
+| `git diff --check main...HEAD` | exit 0 |
+| `docker ps -a --filter name=quant-os` (after the suite, after each probe batch, after the gate) | empty (header only) |
+| `git status --porcelain` after every probe batch | empty |
+| grep both owned files for `skip|xfail|except|approx|monkeypatch|mock|private_key|BEGIN|noqa|type: ignore` | one hit: the `core.exceptions` import line. No skips, xfails, broad excepts, ignores or mocks |
+
+### Mutation probes (production file edited in place, target tests run, file reverted)
+
+| Probe | Guard neutralized | Target test(s) | Result |
+|---|---|---|---|
+| P1 (MAJOR-3) | `docker_runner.py` `--network none` → `bridge` | network exfiltration | FAILED: `assert 'VALID' == 'INVALID'` (`:1114`) |
+| P5 (MAJOR-4) | runner `_approved_view` → `view = bars` (all raw columns go to the sandbox) | raw data; strategy error | raw data FAILED: `assert 'INVALID' == 'VALID'` (`:836`) |
+| P3 (MAJOR-5, MAJOR-2 release projection) | `ReleaseFilter._release` also returns the full stored verdict `payload_json` | PASS bit / success ID / failure summary | FAILED: canary found in `json.dumps(release)` (`:861`) |
+| P7 (MAJOR-2 firewall) | ContextCompiler Zone B / sealed firewall `if False:` | prompt trace; retrospective | both FAILED: `'zone-b-prompt-trace' in []` (`:1023`) and `DID NOT RAISE ContextContaminationError` (`:1077`) |
+| P9 (MAJOR-1 ranking) | `CROSS_RESEARCH` ranking exclusion `if False:` | ranking | FAILED: `'zone-b-ranking-import' in []` (`:931`) |
+| P10 (MAJOR-1 peer import) | `FRESH` peer-performance exclusion `if False:` | peer import | FAILED: `'peer-import-derived-observation' in []` (`:980`) |
+| P2 (MINOR-3/4) | runner `"error": REDACTED_STRATEGY_ERROR + sandbox.stderr_snippet` | strategy error; network | both FAILED: `...rror: 100.0\n' == '...RROR_REDACTED'` (`:1047`, the Zone B `close` value) and `...unreachable\n' == ...` (`:1115`) |
+| P11 (MAJOR-2 positive control) | `exclusion_reasons` rejects every item | PASS bit (shared `_zone_a_consumers`) | FAILED: `assert []` at `pack.items` (`:700`) |
+
+I also called `exclusion_reasons` directly on the three channel items, in a scratch script outside the repo. Ranking gives only `CROSS_RESEARCH_EXCLUDES_UNRELATED_RANKING`, peer import only `FRESH_PEER_PERF_PROVENANCE`, and prompt trace only `ZONE_B_OOS_PASS_BIT_FIREWALL`. A plain Zone A item holding only the canary string gives `[]`. So the token text does not trip a guard by itself, and each test depends on the guard it names.
+
+### Findings recheck
+
+| Attempt 1 finding | Status | Evidence |
+|---|---|---|
+| MAJOR-1 ranking / routing change / peer import / prompt trace | **closed** | Ranking (`:889-936`): the canary is a Zone B ledger `leaderboard` event, imported as a ranking-tagged ContextItem into a real `CROSS_RESEARCH` compile, and asserted in `excluded_item_ids` and absent from the FTS hits, pack and prompt (P9 red). Peer import (`:939-985`): the canary is a Zone B vault file plus a real `ExposureGraph.record_manifest_exposure(source_kind="PEER_IMPORT")`, then a `derived_from_peer_perf` item in a `FRESH` compile (P10 red). Prompt trace (`:988-1030`): a Zone B item is excluded, then the compiled prompt goes through the real `ModelGateway.select_route` / `execute_job` with a real budget reservation, and the written transcript JSON is asserted to be canary-free and to hold release and report content (P7 red). Routing change: see the absence audit below. In every test the canary starts on the Zone B side. |
+| MAJOR-2 vacuous ContextCompiler / PromptCompiler / Skill input | **closed** | `_zone_a_consumers` (`:625-753`) now feeds a handoff summary (card_id, decision, evidence_class, effective_disposition) that the firewall admits, and asserts `pack.items` is non-empty and holds `verified-release`. A finalized Candidate Report is added as a second item. `task_inputs.research_focus` and `observation_refs` are built from release values (decision, candidate_id, cohort_id) and the report filename, and the test asserts they appear in `prompt.text()`. A scratch run of the non-Docker path showed `pack ids: ['verified-release', 'candidate-report'], excluded: []`, with `evidence_class`, `released_projection`, `effective_disposition` and the report line `Evidence class: HISTORICAL_PASS` in the prompt and no canary. P3, P7 and P11 turn it red. |
+| MAJOR-3 network test passes with the network enabled | **closed** | The strategy (`:1104-1109`) returns a valid forecast only if `create_connection` succeeds. The test asserts `INVALID`, `DOCKER_TIER_A` and the redacted error (P1 red). |
+| MAJOR-4 raw OOS guard never exercised | **closed** | The strategy (`:820-825`) raises with `bars['canary_trace'][5]` if that column is visible. The test asserts `VALID` and canary absence through result, release, handoff, Candidate Report and the consumers (P5 red). |
+| MAJOR-5 ReleaseFilter projection not tested against a canary | **closed** | `release_from_zone_b_verdict_fixture` (`:441-595`) seeds an append-only Zone B `VerdictRecord` whose `evidence_scope.zone_b_private_fields` carries the PASS-bit, success-ID and failure-summary canaries, before the default `filter_and_record_release` and `issue_freeze_handoff` run. The test asserts the canary is in the Zone B verdict rows and absent from release, handoff and consumers (P3 red). The widen refusal is still asserted. |
+| MINOR-1 Docker isolation not asserted in O2 | **closed** | `result["isolation"] == "DOCKER_TIER_A"` (`test_o2_acceptance.py:78`, `:142`). |
+| MINOR-2 Candidate Report not fed to Zone A consumers | **closed** | `build_zone_a_candidate_report` runs finalize → LIVE_PILOT_READY → report. The report text is indexed into FTS, compiled as a `REPORT` item and checked in the prompt in five tests. |
+| MINOR-3 traceback canary from Zone A, wrong guard named | **closed** | The error is now built from Zone B data (`bars['close'][0]`, or `canary_trace` if visible). The test asserts `result["error"] == REDACTED_STRATEGY_ERROR` and is renamed `..._redacted_before_release` (P2 red, with leaked text `100.0`). |
+| MINOR-4 network test does not check result | **closed** | `CANARY_TOKEN not in json.dumps(result)` and redacted error (`:1115-1116`; P2 red). |
+| NIT-1 underscore helpers imported across modules | **closed** | The helpers are now public (`make_case`, `approve_case`, `run_zone_b_release`). |
+| NIT-2 `tmp_path_factory` instead of spec `tmp_path` | **carried forward** | `git log -1 --format=%B` of `6129a0b` does not record the deviation. Still acceptable under coordinator decision 3. |
+
+### Absence audit (coordinator decision: routing change)
+
+I searched production code (`core research skills evaluation adapters silos registry collaboration policies knowledge scripts tools`, `*.py`) for `routing.?change|route.?change|leaderboard|ranking|peer.?import|PEER_IMPORT|prompt.?trace|transcript|select_route|model_routing|static_routing`.
+
+- **Routing change: absent, the claim is true.** `ModelGateway.__init__` builds `self._routes` once from `config["static_routing"]` (`core/model_gateway.py:85-98`). `select_route` depends only on those routes, `exclude_family`, `attempt` and `BudgetManager.is_cli_available` (`:110-130`). Its callers are `research/cycle/autopsy.py:97,101`, `research/cycle/cli.py:396` and `silos/worldquant/w1_seeder.py:550`. Nothing under `evaluation/zone_b/` imports `ModelGateway` or `BudgetManager`. The only budget user under `evaluation/` is the Zone A `evaluation/cohort.py`. No code reads or writes a routing-change record.
+- **Invariance test** (`test_o2_acceptance.py:37-112`): it snapshots `model_routing.yaml` bytes and `select_route` for every `static_routing` role around a full Docker O2 chain, with a Zone B routing-change canary event present. It asserts the bytes and routes are unchanged and the canary is absent from both. It is meaningful as a regression tripwire, because it would catch a future O2-chain write to the routing config or a budget change that flips CLI availability. Today it is close to tautological (NIT-4).
+- **Ranking and peer import:** there is no production producer. `collaboration/` holds only `__init__.py`, and `PEER_IMPORT` appears only as an exposure `source_kind` (`evaluation/exposure.py:30`). The only production guard is the consumer side in `core/context_compiler.py:346,365,373`, and the tests exercise exactly those guards.
+- **Prompt trace:** the only producer is `ModelGateway._record` (Zone A transcripts, plus the WQ Zone C check in `w1_seeder.py:477-481`). Zone B never calls the gateway. The test covers the real transcript writer.
+
+### New findings
+
+#### NIT-3 — `"ADVANCE" in prompt.text()` does not on its own prove the release item is rendered
+- **Where:** `tests/security/test_canary_leakage.py:740`, `:847`, `:885`, `:934`, `:983`.
+- **Note:** `research_focus` already contains the decision, so this check passes on the task input alone. The release item's presence is asserted through `pack.items` (`:701`), and the report line check proves that pack items are rendered. My scratch run confirmed that `released_projection` and `evidence_class` do appear. An explicit `'"released_projection"' in prompt.text()` would make the positive control self-contained.
+
+#### NIT-4 — The Zone B "ranking", "prompt trace" and "routing change" ledger events are inert
+- **Where:** `:894-909`, `:993-1008`, `test_o2_acceptance.py:37-52`.
+- **Note:** no production code reads these event types, and the hop to Zone A is done by the test. That is the right shape given there is no producer (see the absence audit), and the consumer guards are what the tests exercise. If a producer is added later, these tests should route the canary through it.
+
+### Production leak check
+
+No probe and no run showed the canary reaching Zone A through unmodified production code. `crypto_research` / `GenomicWQB` cleanliness was checked by gate step 6 (`[ OK ]`).
+
+### Attestation
+
+blocker_count 0 and major_count 0, so the attestation is issued with `uv run python tools/review_attest.py --task T2_04 --implementer-family openai --reviewer-family anthropic` and checked with `--verify`.
+
+---
+
+# Attempt 1 (history, unchanged)
+
 # T2_04 Review — Attempt 1 (cross-family adversarial)
 
 - Task: `T2_04` Zone B canary leakage security tests and O2 acceptance
