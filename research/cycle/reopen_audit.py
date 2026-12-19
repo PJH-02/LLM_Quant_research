@@ -37,15 +37,19 @@ class ReopenAuditor:
     ) -> dict[str, Any] | None:
         """Sample a scope uniformly and return its highest-ranked eligible past Card."""
         current: dict[str, dict[str, Any]] = {}
+        conflicts: set[str] = set()
         for row in sorted(scope_verdicts, key=lambda entry: entry.get("seq_id", 0)):
             identity = row.get("verdict_id") or canonical_json_hash(row)
+            if identity in current and current[identity].get("outcome") != row.get("outcome"):
+                conflicts.add(identity)
             current[identity] = row
         best: dict[str, tuple[tuple[float, str], dict[str, Any]]] = {}
-        for row in current.values():
+        for identity, row in current.items():
             payload = _object(row.get("payload_json", row.get("payload")))
             if (
-                row.get("outcome") != "REFUTED"
-                or row.get("status", payload.get("status")) == "SUSPECT"
+                identity in conflicts
+                or row.get("outcome") != "REFUTED"
+                or "SUSPECT" in (row.get("status"), payload.get("status"))
             ):
                 continue
             scope = _object(row.get("scope_json", row.get("scope")))

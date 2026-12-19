@@ -1,4 +1,10 @@
-"""Maintain scope verdicts and the current projection of their map cells."""
+"""Maintain scope verdicts and the current projection of their map cells.
+
+Similarity is a Triage input contract. The T1B_07 Triage producer should persist
+its similarity-link decision as a boolean in ``cards.payload_json.similar_link``.
+The existing producer records exact duplicates only. Until similarity evidence is
+recorded, a missing flag contributes no link and cannot trigger CROWDED by itself.
+"""
 
 from __future__ import annotations
 
@@ -42,7 +48,9 @@ def _require_dev(ledger: AppendOnlyLedger) -> None:
 @contextmanager
 def _atomic(ledger: AppendOnlyLedger) -> Iterator[_CycleLedger]:
     # A controller UPDATE already runs on a private snapshot that it publishes as a
-    # whole. Standalone callers need one writer transaction around the same registry APIs.
+    # whole. Registry exposes single writes publicly. Until it offers public batch
+    # transactions and Controller exposes a projection hook, reuse its snapshot journal
+    # so the append-only records and current projection always publish together.
     if isinstance(ledger, _CycleLedger):
         yield ledger
     else:
@@ -81,13 +89,6 @@ def _card_key(row: _Row) -> _Cell | None:
 
 def _scope_key(scope: _Row) -> _Cell | None:
     return _key({**(scope.get("map_cell") or {}), **scope})
-
-
-def _episode(cycle: str | None) -> tuple[str, int, str]:
-    if cycle is None:
-        return "", -1, ""
-    campaign, _, suffix = cycle.rpartition(":")
-    return campaign, int(suffix) if suffix.isdecimal() else -1, cycle
 
 
 def _refs(payload: _Row, *keys: str) -> set[str]:
@@ -149,6 +150,8 @@ class DeterministicResearchMap:
         lessons: list[LessonRecord],
         ledger: AppendOnlyLedger,
     ) -> dict[str, Any]:
+        # Distinct handles can name the same path and request different zones.
+        # Reject the foreign handle before accessing its initialization or SQLite state.
         _require_dev(ledger)
         if ledger.db_path != self._ledger.db_path:
             raise ValueError("map update requires the same local ledger")
@@ -228,8 +231,10 @@ class DeterministicResearchMap:
                     sources.setdefault(row["run_id"], "INVALID run")
             events = {row["event_id"]: row for row in _rows(staged, "events")}
             for row in events.values():
-                if (old := events.get(row["supersedes_event_id"])) and (
-                    run := _payload(old).get("run_id")
+                if (
+                    row["event_type"] == "PEER_IMPORT"
+                    and (old := events.get(row["supersedes_event_id"]))
+                    and (run := _payload(old).get("run_id"))
                 ):
                     sources.setdefault(run, f"superseded event {old['event_id']}")
             for run_id, reason in sorted(sources.items()):
@@ -277,6 +282,8 @@ class DeterministicResearchMap:
                 continue
             payload = _payload(old) if old else {}
             if key in suspect:
+                # Keep invalidated provenance visible as an audit marker while the
+                # label and usable references are recalculated from surviving evidence.
                 runs = sorted(set(payload.get("suspect_run_ids", [])) | {suspect[key]})
                 payload.update(status="SUSPECT", suspect_run_ids=runs)
             members = cards[key]
@@ -336,12 +343,23 @@ class DeterministicResearchMap:
         eligible_cards = [
             row for row in cards if _version(row["card_id"], row["version"]) not in flagged_versions
         ]
+        # The scope-level flag records the disposition at decision time. Only
+        # currently usable scopes are passed in, so a SUSPECT flag cannot promote a cell.
         if any(_payload(row).get("active_candidate") is True for row in scopes) or any(
             row["lifecycle_state"] in _CANDIDATE for row in eligible_cards
         ):
             return "ACTIVE_CANDIDATE"
-        recent = max((_episode(row["cycle_id"]) for row in cards), default=None)
-        sample = [row for row in eligible_cards if _episode(row["cycle_id"]) == recent]
+        latest = max(cards, key=lambda row: row["seq_id"], default=None)
+        sample = (
+            [
+                row
+                for row in eligible_cards
+                if (row["campaign_id"], row["cycle_id"])
+                == (latest["campaign_id"], latest["cycle_id"])
+            ]
+            if latest is not None
+            else []
+        )
         if (
             sample
             and sum(_payload(row).get("similar_link") is True for row in sample) / len(sample)
@@ -491,8 +509,21 @@ class DeterministicResearchMap:
                 key := _key(row)
             ):
                 suspect_cells[key] = run_id
-        for version in sorted(derived):
-            self._mark_card(ledger, cards[version], version, marker)
+        if derived:
+            contexts = {
+                (event["campaign_id"], event["silo"]): event
+                for event in _rows(ledger, "events")
+                if event["event_type"] not in {"CARD_SUSPECT", "PEER_IMPORT"}
+            }
+            for version in sorted(derived):
+                card = cards[version]
+                self._mark_card(
+                    ledger,
+                    card,
+                    version,
+                    marker,
+                    contexts.get((card["campaign_id"], card["silo"]), {}),
+                )
         changed = self._refresh_cells(ledger, suspect_cells, reason) if suspect_cells else []
         return {
             "scope_verdicts": sorted(scope_ids),
@@ -503,7 +534,9 @@ class DeterministicResearchMap:
         }
 
     @staticmethod
-    def _mark_card(ledger: _CycleLedger, card: _Row, version: str, marker: _Row) -> None:
+    def _mark_card(
+        ledger: _CycleLedger, card: _Row, version: str, marker: _Row, context: _Row
+    ) -> None:
         payload = {
             **marker,
             "hypothesis_version": version,
@@ -515,17 +548,20 @@ class DeterministicResearchMap:
         )
         if ledger.query_events(filters={"event_id": event_id}):
             return
+        metadata = _payload(card)
         ledger.append_event(
             LedgerEvent(
                 event_id=event_id,
                 event_type="CARD_SUSPECT",
                 timestamp=utc_stamp(),
                 actor="research_map",
-                node_id="local",
+                node_id=context.get("node_id") or metadata.get("node_id") or "UNKNOWN",
                 campaign_id=card["campaign_id"],
                 silo=card["silo"],
                 spec_hash=card["spec_hash"],
-                policy_version="T3_01",
+                policy_version=metadata.get("lock", {}).get("policy_version")
+                or context.get("policy_version")
+                or "UNKNOWN",
                 visibility="LOCAL",
                 idempotency_key=event_id,
                 payload=payload,
@@ -542,15 +578,18 @@ class DeterministicResearchMap:
         replication_conflict: bool,
     ) -> bool:
         rows = _rows(self._ledger, "scope_verdicts")
-        # Resolve a historical row reference to its current logical verdict.
-        logical_id = next(
-            (row["verdict_id"] for row in rows if str(row["seq_id"]) == scope_verdict_id),
-            scope_verdict_id,
-        )
-        current = next((row for row in reversed(rows) if row["verdict_id"] == logical_id), None)
+        # An exact logical identifier takes precedence over a legacy numeric row reference.
+        history = [row for row in rows if row["verdict_id"] == scope_verdict_id]
+        if not history:
+            logical_id = next(
+                (row["verdict_id"] for row in rows if str(row["seq_id"]) == scope_verdict_id), None
+            )
+            history = [row for row in rows if row["verdict_id"] == logical_id]
+        current = history[-1] if history else None
         return bool(
             current is not None
             and current["outcome"] == "REFUTED"
+            and all(row["outcome"] == current["outcome"] for row in history)
             and _payload(current).get("status") != "SUSPECT"
             and (new_data_months >= 6 or cost_changed or structural_event or replication_conflict)
         )

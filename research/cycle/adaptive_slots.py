@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from typing import Any
 
 from core.contracts import ZoneId, canonical_json_hash
@@ -13,6 +14,10 @@ from registry.ledger import AppendOnlyLedger
 from .slot_allocator import EVRL_LITE_DEFAULT_SLOTS, FixedSlotAllocator
 
 _MIN_CARDS = 30
+
+
+class AdaptiveSlotInputError(ValueError):
+    """An observed arm cannot be used to calculate the next campaign plan."""
 
 
 def _validate_slots(slots: dict[str, int]) -> None:
@@ -31,39 +36,62 @@ def _fraction(value: float, name: str) -> None:
         raise ValueError(f"{name} must be between zero and one")
 
 
-def _number(value: object) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-        return float(value)
-    return None
+def _number(row: dict[str, Any], field: str) -> float:
+    value = row.get(field)
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        raise AdaptiveSlotInputError(f"arm {row.get('route')!r}: {field} must be a finite number")
+    return float(value)
 
 
 def _performance(row: dict[str, Any]) -> tuple[float, float, float, float] | None:
-    cards = _number(row.get("cards_generated"))
-    if cards is None or cards < _MIN_CARDS:
+    cards = row.get("cards_generated")
+    if type(cards) is not int or cards < 0:
+        raise AdaptiveSlotInputError(
+            f"arm {row.get('route')!r}: cards_generated must be a non-negative integer"
+        )
+    if cards < _MIN_CARDS:
         return None
-    survivors = _number(row.get("stage2_survivors"))
-    cost = _number(row.get("compute_cost"))
-    valid = _number(row.get("valid_card_ratio"))
-    similar = _number(row.get("similar_link_ratio"))
-    if survivors is None or cost is None or valid is None or similar is None:
-        return None
-    if not (0 <= survivors <= cards and cost > 0 and 0 <= valid <= 1 and 0 <= similar <= 1):
-        return None
+    route = row.get("route")
+    survivors = row.get("stage2_survivors")
+    if type(survivors) is not int or not 0 <= survivors <= cards:
+        raise AdaptiveSlotInputError(
+            f"arm {route!r}: stage2_survivors must be an integer from 0 to {cards}"
+        )
+    if row.get("compute_cost") is None:
+        raise AdaptiveSlotInputError(
+            f"arm {route!r}: SKIPPED_MISSING_COST: compute_cost was not measured"
+        )
+    cost = _number(row, "compute_cost")
+    if cost <= 0:
+        raise AdaptiveSlotInputError(f"arm {route!r}: compute_cost must be positive")
+    valid = _number(row, "valid_card_ratio")
+    similar = _number(row, "similar_link_ratio")
+    for field, value in (("valid_card_ratio", valid), ("similar_link_ratio", similar)):
+        if not 0 <= value <= 1:
+            raise AdaptiveSlotInputError(f"arm {route!r}: {field} must be between zero and one")
     return cards, survivors / cost, valid, 1.0 - similar
 
 
-def _concentration(rows: list[dict[str, Any]]) -> dict[str, int]:
-    by_route: dict[str, Counter[str]] = defaultdict(Counter)
-    for row in rows:
-        route = row.get("route")
-        family_counts = row.get("mechanism_family_counts", {})
-        if route in EVRL_LITE_DEFAULT_SLOTS:
-            by_route[route].update(family_counts)
+def _family_counts(row: dict[str, Any]) -> Mapping[str, int]:
+    counts = row.get("mechanism_family_counts", {})
+    if not isinstance(counts, Mapping) or any(
+        not isinstance(family, str) or not family.strip() or type(count) is not int or count < 0
+        for family, count in counts.items()
+    ):
+        raise AdaptiveSlotInputError(
+            f"arm {row.get('route')!r}: mechanism_family_counts must map family names to non-negative integers"
+        )
+    return counts
+
+
+def _concentration(by_route: dict[str, Counter[str]]) -> dict[str, int]:
     total: Counter[str] = Counter()
     for counts in by_route.values():
         total.update(counts)
     if not total or max(total.values()) <= 0:
-        raise ValueError("concentration adjustment requires mechanism family counts by route")
+        raise AdaptiveSlotInputError(
+            "concentration adjustment requires mechanism family counts by route"
+        )
     dominant = min(total, key=lambda family: (-total[family], family))
     return {route: counts[dominant] for route, counts in by_route.items()}
 
@@ -103,8 +131,23 @@ class AdaptiveSlotAllocator:
         _fraction(concentration_cap, "concentration_cap")
         slots = current_slots.copy()
         touched = {"RANDOM"}
+        by_route: dict[str, Counter[str]] = defaultdict(Counter)
+        arms: dict[str, list[tuple[float, float, float, float]]] = defaultdict(list)
+        for row in process_stats:
+            route = row.get("route")
+            counts = _family_counts(row)
+            score = _performance(row)
+            if not isinstance(route, str) or route not in slots:
+                if score is not None:
+                    raise AdaptiveSlotInputError(
+                        f"eligible arm route {route!r} is outside the EVRL slot policy"
+                    )
+                continue
+            by_route[route].update(counts)
+            if score is not None:
+                arms[route].append(score)
         if concentration_share > concentration_cap:
-            concentration = _concentration(process_stats)
+            concentration = _concentration(by_route)
             donors = [route for route, count in slots.items() if count > 1]
             if donors:
                 donor = min(donors, key=lambda route: (-concentration.get(route, 0), route))
@@ -113,13 +156,6 @@ class AdaptiveSlotAllocator:
                 slots[recipient] += 1
                 touched.update((donor, recipient))
 
-        arms: dict[str, list[tuple[float, float, float, float]]] = defaultdict(list)
-        for row in process_stats:
-            route = row.get("route")
-            if route in slots and route not in touched:
-                score = _performance(row)
-                if score is not None:
-                    arms[route].append(score)
         # Mean arm-level efficiency is weighted by generated Card count; validity
         # and novelty use the same denominator across arms.
         scores = {
@@ -132,6 +168,7 @@ class AdaptiveSlotAllocator:
                 / math.fsum(cards for cards, _, _, _ in metrics),
             )
             for route, metrics in arms.items()
+            if route not in touched
         }
         donors = [route for route in scores if slots[route] > 1]
         if donors:

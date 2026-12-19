@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from typing import Any
 
 from core.contracts import ZoneId, canonical_json_hash
+from core.exceptions import ZoneAccessDeniedError
 from registry.ledger import AppendOnlyLedger
 
 _ARM = ("route", "operator", "model_manifest", "skill_version", "context_mode")
@@ -56,15 +57,17 @@ def _payload(row: _Row) -> _Row:
     return value
 
 
-def _number(value: object) -> float | None:
+def _measured_cost(value: object, field: str) -> float | None:
+    if value is None:
+        return None
     if (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(value)
+        or value < 0
     ):
-        return float(value)
-    return None
+        raise ValueError(f"{field} must be a finite non-negative measurement")
+    return float(value)
 
 
 def _ratio(count: int, total: int) -> float | None:
@@ -78,7 +81,7 @@ def _card_key(row: _Row) -> _CardKey:
 class ProcessStatsAggregator:
     def compute_stats(self, ledger: AppendOnlyLedger, campaign_id: str) -> list[dict[str, Any]]:
         if ledger.zone is not ZoneId.ZONE_A:
-            return []
+            raise ZoneAccessDeniedError("process statistics require a Zone A ledger")
         with ledger._reader() as connection:
             cards = {
                 (row["card_id"], row["version"]): dict(row)
@@ -138,9 +141,7 @@ class ProcessStatsAggregator:
                         "model_manifest": None,
                         "skill_version": None,
                         "context_mode": None,
-                        "lifecycle_state": triage.get(key, {}).get(
-                            "next_lifecycle_state", "PROPOSED"
-                        ),
+                        "lifecycle_state": "GENERATED",
                         "triage_class": _payload(dict(row)).get("triage_class"),
                         "payload_json": "{}",
                     }
@@ -192,9 +193,9 @@ class ProcessStatsAggregator:
                 row = dict(record)
                 payload = _payload(row)
                 for field in ("compute_cost", "tokens", "usd_cost"):
-                    value = _number(payload.get(field))
+                    value = _measured_cost(payload.get(field), field)
                     if value is None and field == "compute_cost":
-                        value = _number(row["measured_cpu_sec"])
+                        value = _measured_cost(row["measured_cpu_sec"], "settled cpu_sec")
                     if value is not None:
                         run_costs[_card_key(row)][field].append(value)
 
@@ -211,12 +212,19 @@ class ProcessStatsAggregator:
                 row = cards[key]
                 payload = _payload(row)
                 decision = triage.get(key, {})
-                state = decision.get("next_lifecycle_state", row["lifecycle_state"])
+                triage_state = decision.get("next_lifecycle_state")
                 duplicates = (
-                    state == "EXACT_DUPLICATE" or decision.get("is_exact_duplicate") is True
+                    triage_state or row["lifecycle_state"]
+                ) == "EXACT_DUPLICATE" or decision.get("is_exact_duplicate") is True
+                # The SQL projection strips evaluation lifecycle states. Only
+                # generation status or an eligible triage decision informs validity.
+                valid = (
+                    triage_state != "INVALID"
+                    if triage_state is not None
+                    else row["lifecycle_state"] == "GENERATED"
                 )
                 counts["exact_duplicate_cards"] += int(duplicates)
-                counts["valid_cards"] += int(state != "INVALID" and not duplicates)
+                counts["valid_cards"] += int(valid and not duplicates)
                 counts["triage_passed_cards"] += int(
                     decision.get("triage_class", row["triage_class"])
                     in {"READY", "PROBE_REQUIRED", "REPLICATION"},

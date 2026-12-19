@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from core.contracts import (
     EvidenceStatus,
@@ -22,7 +23,7 @@ from core.contracts import (
 from core.exceptions import AppendOnlyViolationError, ZoneAccessDeniedError
 from core.schemas import HypothesisCard, LedgerEvent, LessonRecord, VerdictRecord
 from registry.ledger import AppendOnlyLedger
-from research.cycle.adaptive_slots import AdaptiveSlotAllocator
+from research.cycle.adaptive_slots import AdaptiveSlotAllocator, AdaptiveSlotInputError
 from research.cycle.controller import _CycleLedger
 from research.cycle.process_stats import ProcessStatsAggregator
 from research.cycle.reopen_audit import ReopenAuditor
@@ -59,6 +60,9 @@ def _card(
     similar: bool = False,
     state: str = "REGISTERED",
     cycle: int = 1,
+    campaign: str = "dev",
+    silo: str = "CR",
+    payload: dict[str, Any] | None = None,
 ) -> None:
     ledger.insert_record(
         "cards",
@@ -67,9 +71,9 @@ def _card(
             "version": 1,
             "root_id": card,
             "spec_hash": card,
-            "campaign_id": "dev",
-            "cycle_id": f"dev:{cycle}",
-            "silo": "CR",
+            "campaign_id": campaign,
+            "cycle_id": f"{campaign}:{cycle}",
+            "silo": silo,
             "representation": CELL["representation"],
             "parents_json": list(parents),
             "lifecycle_state": state,
@@ -78,7 +82,11 @@ def _card(
             "model_manifest": "model",
             "skill_version": "v1",
             "context_mode": "FRESH",
-            "payload_json": {"card": {"map_cell": CELL}, "similar_link": similar},
+            "payload_json": {
+                "card": {"map_cell": CELL},
+                "similar_link": similar,
+                **(payload or {}),
+            },
         },
     )
 
@@ -146,8 +154,13 @@ def _lesson(ledger: AppendOnlyLedger, verdict: VerdictRecord) -> LessonRecord:
 def test_suspect_propagation_marks_downstream_verdicts_lessons_atoms_cards(tmp_path: Path) -> None:
     ledger = _ledger(tmp_path)
     updater = DeterministicResearchMap(ledger)
-    _card(ledger, "base")
-    _card(ledger, "derived", parents=("base:v1",))
+    _card(ledger, "base", payload={"card": {"map_cell": CELL, "source_runs": ["run-base"]}})
+    _card(
+        ledger,
+        "derived",
+        parents=("base:v1",),
+        payload={"lock": {"policy_version": "dev-v2"}, "node_id": "node-a"},
+    )
     _card(ledger, "grandchild", parents=("derived:v1",))
     _card(ledger, "unrelated")
     base = _verdict("base")
@@ -176,6 +189,12 @@ def test_suspect_propagation_marks_downstream_verdicts_lessons_atoms_cards(tmp_p
     assert impacted["lessons"] == ["lesson-1"]
     assert impacted["atoms"] == ["atom-1"]
     assert impacted["cards"] == ["derived:v1", "grandchild:v1"]
+    derived_event = next(
+        row
+        for row in ledger.query_events(filters={"event_type": "CARD_SUSPECT"})
+        if _payload(row)["card_id"] == "derived"
+    )
+    assert (derived_event["policy_version"], derived_event["node_id"]) == ("dev-v2", "node-a")
     assert len(impacted["map_cells"]) == 1
     scopes = ledger.query_events(table="scope_verdicts", filters={"verdict_id": "verdict-base"})
     assert [r["outcome"] for r in scopes] == ["REFUTED", "REFUTED"]
@@ -237,6 +256,91 @@ def test_map_rejects_non_development_ledger(tmp_path: Path) -> None:
     with pytest.raises(ZoneAccessDeniedError, match="Zone A ledger"):
         DeterministicResearchMap(ledger)
     assert not ledger.query_events(table="map_cells")
+
+
+def test_update_rejects_foreign_zone_alias_of_same_ledger(tmp_path: Path) -> None:
+    path = tmp_path / "research.sqlite3"
+    ledger = AppendOnlyLedger(path, ZoneId.ZONE_A)
+    ledger.initialize()
+    alias = AppendOnlyLedger(path, ZoneId.ZONE_B)
+    with pytest.raises(ZoneAccessDeniedError, match="research map requires a Zone A ledger"):
+        DeterministicResearchMap(ledger).update_from_verdicts([_verdict("base")], [], alias)
+    assert ledger.query_events(table="scope_verdicts") == []
+
+
+def test_invalid_cell_silo_rolls_back_scope_and_projection(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    _card(ledger, "base", silo="UNKNOWN")
+    with pytest.raises(ValidationError, match=r"(?s)MapCellRecord.*silo"):
+        DeterministicResearchMap(ledger).update_from_verdicts([_verdict("base")], [], ledger)
+    for table in ("scope_verdicts", "map_cells", "map_cells_history"):
+        assert ledger.query_events(table=table) == []
+
+
+def test_stale_map_projection_aborts_publish_and_rolls_back_history(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    _card(ledger, "base")
+    updater = DeterministicResearchMap(ledger)
+    updater.update_from_verdicts([], [], ledger)
+    tables = ("scope_verdicts", "map_cells", "map_cells_history")
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
+        connection.row_factory = sqlite3.Row
+        with ledger._reader() as original:
+            original.backup(connection)
+        staged = _CycleLedger(ledger, connection)
+        updater.update_from_verdicts([_verdict("base")], [], staged)
+        assert staged.query_events(table="map_cells")[0]["label"] == "HAS_REJECTED_SCOPES"
+        _card(ledger, "live", cycle=2, similar=True)
+        updater.update_from_verdicts([], [], ledger)
+        assert ledger.query_events(table="map_cells")[0]["label"] == "CROWDED"
+        before = {table: ledger.query_events(table=table) for table in tables}
+        with pytest.raises(
+            AppendOnlyViolationError, match="map cell projection changed during publication"
+        ):
+            staged.publish(ledger)
+    assert {table: ledger.query_events(table=table) for table in tables} == before
+
+
+def test_crowding_uses_latest_campaign_even_if_id_sorts_before_old_one(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    updater = DeterministicResearchMap(ledger)
+    _card(ledger, "old", campaign="CR_C9", cycle=5, similar=True)
+    updater.update_from_verdicts([], [], ledger)
+    assert ledger.query_events(table="map_cells")[0]["label"] == "CROWDED"
+    _card(ledger, "new", campaign="CR_C10", cycle=1)
+    updater.update_from_verdicts([], [], ledger)
+    assert ledger.query_events(table="map_cells")[0]["label"] == "OPEN"
+
+
+def test_local_event_supersession_does_not_invalidate_a_run(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    updater = DeterministicResearchMap(ledger)
+    _card(ledger, "base")
+    updater.update_from_verdicts([_verdict("base")], [], ledger)
+    for event_id, payload in (
+        ("local-run", {"run_id": "run-base"}),
+        ("local-correction", {"supersedes_event_id": "local-run"}),
+    ):
+        ledger.append_event(
+            LedgerEvent(
+                event_id=event_id,
+                event_type="LOCAL_ANNOTATION",
+                timestamp="2024-01-01T00:00:00Z",
+                actor="local_researcher",
+                node_id="node-a",
+                campaign_id="dev",
+                silo=SiloId.CR,
+                spec_hash=event_id,
+                policy_version="dev",
+                visibility="LOCAL",
+                idempotency_key=event_id,
+                payload=dict(payload),
+            )
+        )
+    before = ledger.query_events(table="scope_verdicts")
+    updater.update_from_verdicts([], [], ledger)
+    assert ledger.query_events(table="scope_verdicts") == before
+    assert ledger.query_events(table="map_cells")[0]["label"] == "HAS_REJECTED_SCOPES"
 
 
 def test_scope_conflict_rolls_back_the_whole_update(tmp_path: Path) -> None:
@@ -560,6 +664,85 @@ def test_slot_lookups_reject_foreign_zone(tmp_path: Path) -> None:
     assert not ledger.query_events(table="cycle_plans")
 
 
+def test_invalid_slot_constructor_plan_never_changes_random() -> None:
+    slots = {**EVRL_LITE_DEFAULT_SLOTS, "RANDOM": 2, "R01": 2}
+    before = slots.copy()
+    with pytest.raises(ValueError, match="RANDOM must have exactly one slot"):
+        AdaptiveSlotAllocator(slots)
+    assert slots == before
+
+
+def test_equal_arm_scores_do_not_transfer_a_slot() -> None:
+    plan = EVRL_LITE_DEFAULT_SLOTS.copy()
+    arms = [_stats("OPEN_DISCOVERY", 30, 3), _stats("R01", 30, 3)]
+    assert AdaptiveSlotAllocator().compute_next_campaign_slots(plan, arms, 0.0) == plan
+
+
+def test_blocked_cells_are_excluded_from_seeded_context() -> None:
+    blocked = {"label": "BLOCKED", "pool": "A", "observation_refs": ["blocked"]}
+    ready = {"label": "HAS_REJECTED_SCOPES", "pool": "A", "observation_refs": ["ready"]}
+    slots = AdaptiveSlotAllocator().allocate(
+        campaign_id="dev",
+        cycle_idx=1,
+        seed=42,
+        available_map_cells=[blocked, ready],
+        open_contradictions=[],
+        lessons=[],
+    )
+    contexts = [cell for slot in slots for cell in slot["context"]]
+    assert ready in contexts
+    assert blocked not in contexts
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("cards_generated", 30.5, "cards_generated"),
+        ("cards_generated", -1, "cards_generated"),
+        ("stage2_survivors", 31, "stage2_survivors"),
+        ("stage2_survivors", "3", "stage2_survivors"),
+        ("stage2_survivors", 1.5, "stage2_survivors"),
+        ("compute_cost", None, "SKIPPED_MISSING_COST"),
+        ("compute_cost", float("inf"), "compute_cost"),
+        ("compute_cost", 0, "compute_cost"),
+        ("compute_cost", -1, "compute_cost"),
+        ("valid_card_ratio", 1.1, "valid_card_ratio"),
+        ("similar_link_ratio", -0.1, "similar_link_ratio"),
+        ("similar_link_ratio", float("nan"), "similar_link_ratio"),
+    ],
+)
+def test_corrupt_eligible_arm_raises_without_changing_plans(
+    field: str, value: object, message: str
+) -> None:
+    current = EVRL_LITE_DEFAULT_SLOTS.copy()
+    stats = [dict(_stats("R01", 30, 2), **{field: value}), _stats("R04", 30, 20)]
+    before = [row.copy() for row in stats]
+    with pytest.raises(AdaptiveSlotInputError, match=message):
+        AdaptiveSlotAllocator().compute_next_campaign_slots(current, stats, 0.0)
+    assert current == EVRL_LITE_DEFAULT_SLOTS
+    assert stats == before
+
+
+@pytest.mark.parametrize(
+    "counts", [["MOMENTUM"], {"MOMENTUM": -1}, {"MOMENTUM": 1.5}, {"MOMENTUM": True}]
+)
+def test_corrupt_concentration_counts_raise_without_changing_plan(counts: object) -> None:
+    current = EVRL_LITE_DEFAULT_SLOTS.copy()
+    arm = {**_stats("R01", 29, 2), "mechanism_family_counts": counts}
+    with pytest.raises(AdaptiveSlotInputError, match="mechanism_family_counts"):
+        AdaptiveSlotAllocator().compute_next_campaign_slots(current, [arm], 0.0)
+    assert current == EVRL_LITE_DEFAULT_SLOTS
+
+
+def test_unknown_eligible_arm_route_raises_without_changing_plan() -> None:
+    current = EVRL_LITE_DEFAULT_SLOTS.copy()
+    with pytest.raises(AdaptiveSlotInputError, match="eligible arm route 'UNKNOWN'"):
+        AdaptiveSlotAllocator().compute_next_campaign_slots(
+            current, [_stats("UNKNOWN", 30, 3)], 0.0
+        )
+    assert current == EVRL_LITE_DEFAULT_SLOTS
+
+
 @pytest.mark.parametrize(
     ("modifications", "message"),
     [
@@ -615,6 +798,43 @@ def test_reopen_audit_uses_best_card_in_selected_scope_and_honors_amendments() -
     invalid = {**higher, "payload_json": '{"status":"SUSPECT"}', "seq_id": 3}
     assert auditor.select_audit_target([higher, lower], seed=0) == higher
     assert auditor.select_audit_target([invalid, lower, higher], seed=0) == lower
+
+
+def test_reopen_rejects_conflicting_outcomes_for_the_same_verdict(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    row = {
+        "verdict_id": "conflict",
+        "hypothesis_version": "base:v1",
+        "scope_json": {"zone": "ZONE_A"},
+    }
+    ledger.insert_record("scope_verdicts", {**row, "outcome": "REJECTED_INCONCLUSIVE"})
+    ledger.insert_record("scope_verdicts", {**row, "outcome": "REFUTED"})
+    rows = ledger.query_events(table="scope_verdicts")
+    assert ReopenAuditor().select_audit_target(rows, seed=1) is None
+    assert not DeterministicResearchMap(ledger).is_refuted_scope_reopenable(
+        "conflict",
+        new_data_months=6,
+        cost_changed=False,
+        structural_event=False,
+        replication_conflict=False,
+    )
+    assert ledger.query_events(table="scope_verdicts") == rows
+
+
+def test_numeric_verdict_id_precedes_legacy_sequence_reference(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    row = {"hypothesis_version": "base:v1", "scope_json": {"zone": "ZONE_A"}}
+    ledger.insert_record("scope_verdicts", {**row, "verdict_id": "other", "outcome": "REFUTED"})
+    ledger.insert_record(
+        "scope_verdicts", {**row, "verdict_id": "1", "outcome": "REJECTED_INCONCLUSIVE"}
+    )
+    assert not DeterministicResearchMap(ledger).is_refuted_scope_reopenable(
+        "1",
+        new_data_months=6,
+        cost_changed=False,
+        structural_event=False,
+        replication_conflict=False,
+    )
 
 
 @pytest.mark.parametrize("change", ["months", "cost", "structure", "replication"])
@@ -726,4 +946,241 @@ def test_process_stats_measures_dev_costs_and_flags_underpowered_arms(tmp_path: 
 def test_process_stats_never_uses_non_development_ledgers(tmp_path: Path, zone: ZoneId) -> None:
     ledger = _ledger(tmp_path, zone)
     _card(ledger, "foreign")
-    assert ProcessStatsAggregator().compute_stats(ledger, "dev") == []
+    before = ledger.query_events(table="cards")
+    with pytest.raises(ZoneAccessDeniedError, match="process statistics require a Zone A ledger"):
+        ProcessStatsAggregator().compute_stats(ledger, "dev")
+    assert ledger.query_events(table="cards") == before
+
+
+def _process_stats(ledger: AppendOnlyLedger) -> dict[str, Any]:
+    (row,) = ProcessStatsAggregator().compute_stats(ledger, "dev")
+    return row
+
+
+def _stats_run(ledger: AppendOnlyLedger, run: str, *, stage: int = 2, **fields: Any) -> None:
+    ledger.insert_record(
+        "runs",
+        {
+            "run_id": run,
+            "attempt": 1,
+            "card_id": "base",
+            "card_version": 1,
+            "campaign_id": "dev",
+            "stage": stage,
+            "spec_hash": "base",
+            **fields,
+        },
+    )
+
+
+def _stats_verdict(
+    ledger: AppendOnlyLedger, verdict: str, *, stage: int = 2, **fields: Any
+) -> None:
+    ledger.insert_record(
+        "verdicts",
+        {
+            "verdict_id": verdict,
+            "card_id": "base",
+            "card_version": 1,
+            "campaign_id": "dev",
+            "stage": stage,
+            "execution_status": "VALID",
+            "decision": "ADVANCE",
+            **fields,
+        },
+    )
+
+
+def test_stats_does_not_count_cards_with_incompatible_payload(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    _card(ledger, "base")
+    baseline = _process_stats(ledger)
+    _card(ledger, "foreign", payload={"zone": "ZONE_B"}, similar=True)
+    stats = _process_stats(ledger)
+    assert stats["cards_generated"] == 1
+    assert stats["similar_link_cards"] == 0
+    assert stats == baseline
+
+
+def test_stats_masks_post_evaluation_lifecycle_before_counting_valid_cards(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    _card(ledger, "base", state="REJECTED")
+    _card(ledger, "oos", state="OOS_EVALUATED")
+    _card(ledger, "pilot", state="LIVE_PILOT_READY")
+    _card(ledger, "invalid", state="INVALID")
+    stats = _process_stats(ledger)
+    assert stats["cards_generated"] == 4
+    assert stats["valid_cards"] == 3
+    assert stats["valid_card_ratio"] == 0.75
+
+
+def test_stats_does_not_apply_oos_triage_event(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    _card(ledger, "base")
+    baseline = _process_stats(ledger)
+    ledger.append_event(
+        LedgerEvent(
+            event_id="triage",
+            event_type="TRIAGE_BATCH",
+            timestamp="2024-01-01T00:00:00Z",
+            actor="triage",
+            node_id="local",
+            campaign_id="dev",
+            silo=SiloId.CR,
+            spec_hash="triage",
+            policy_version="dev",
+            visibility="LOCAL",
+            idempotency_key="triage",
+            payload={
+                "window": "OOS",
+                "decisions": [{"card_id": "base", "card_version": 1, "triage_class": "READY"}],
+            },
+        )
+    )
+    stats = _process_stats(ledger)
+    assert stats["triage_passed_cards"] == 0
+    assert stats == baseline
+
+
+@pytest.mark.parametrize("source", ["payload", "run-stage", "run-payload"])
+def test_stats_excludes_trials_with_incompatible_provenance(tmp_path: Path, source: str) -> None:
+    ledger = _ledger(tmp_path)
+    _card(ledger, "base")
+    baseline = _process_stats(ledger)
+    if source == "run-stage":
+        _stats_run(ledger, "oos", stage=4)
+    elif source == "run-payload":
+        _stats_run(ledger, "oos", payload_json={"window": "OOS"})
+    ledger.insert_record(
+        "trials",
+        {
+            "trial_id": "trial",
+            "card_id": "base",
+            "card_version": 1,
+            "campaign_id": "dev",
+            "run_id": "oos",
+            "N_raw": 1,
+            "N_unique": 1,
+            "N_hypothesis": 1,
+            "payload_json": {"zone": "ZONE_B"} if source == "payload" else {},
+        },
+    )
+    stats = _process_stats(ledger)
+    assert (stats["N_raw"], stats["N_unique"], stats["N_hypothesis"]) == (0, 0, 0)
+    assert stats == baseline
+
+
+@pytest.mark.parametrize(
+    ("stage", "extra"),
+    [
+        (4, {}),
+        (5, {}),
+        (None, {}),
+        (2, {"evidence_class": "INDEPENDENT_OOS"}),
+        (2, {"evidence_class": "HISTORICAL_PASS"}),
+        (2, {"payload_json": {"evidence_scope": {"stage": 4}}}),
+        (2, {"payload_json": {"window": {"prospective": True}}}),
+        (2, {"payload_json": {"data_window": {"window": "OOS_2025"}}}),
+        (2, {"payload_json": {"data_window": {"window": "PROSPECTIVE_COHORT"}}}),
+        (2, {"payload_json": {"evidence_scope": {"zone": "ZONE_B"}}}),
+    ],
+)
+def test_stats_excludes_verdict_before_it_can_add_an_implementation_defect(
+    tmp_path: Path,
+    stage: int | None,
+    extra: dict[str, Any],
+) -> None:
+    ledger = _ledger(tmp_path)
+    _card(ledger, "base")
+    baseline = _process_stats(ledger)
+    _stats_verdict(
+        ledger, "excluded", **{"stage": stage, "failure_tags_json": ["IMPL_DEFECT"], **extra}
+    )
+    stats = _process_stats(ledger)
+    assert stats["implementation_defects"] == 0
+    assert stats["stage2_evaluated"] == 0
+    assert stats == baseline
+
+
+def test_stats_invalid_advance_counts_as_evaluation_but_never_survival(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    _card(ledger, "base")
+    _stats_verdict(ledger, "invalid", execution_status="INVALID")
+    stats = _process_stats(ledger)
+    assert stats["stage2_evaluated"] == 1
+    assert stats["stage2_survivors"] == 0
+    assert stats["stage2_pass_rate"] == 0.0
+
+
+@pytest.mark.parametrize("source", ["request", "query"])
+def test_stats_excludes_foreign_eda_requests_and_cells(tmp_path: Path, source: str) -> None:
+    ledger = _ledger(tmp_path)
+    _card(ledger, "base")
+    ledger.insert_record(
+        "eda_requests",
+        {
+            "eda_request_id": "request",
+            "question_id": "question",
+            "campaign_id": "dev",
+            "card_id": "base",
+            "card_version": 1,
+            "status": "REJECTED",
+            "expected_evaluated_cells": 5,
+            "payload_json": {"zone": "ZONE_B"} if source == "request" else {},
+        },
+    )
+    ledger.insert_record(
+        "eda_queries",
+        {
+            "eda_query_id": "query",
+            "eda_request_id": "request",
+            "evaluated_cells": 4,
+            "payload_json": {"zone": "ZONE_B"} if source == "query" else {},
+        },
+    )
+    stats = _process_stats(ledger)
+    assert stats["eda_requests"] == (source == "query")
+    assert stats["eda_denied"] == (source == "query")
+    assert stats["eda_expected_cells"] == (5 if source == "query" else 0)
+    assert stats["eda_cells"] == 0
+
+
+def test_stats_excludes_foreign_budget_settlement_cost(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    _card(ledger, "base")
+    _stats_run(ledger, "base-run", budget_reservation_id="reservation")
+    for zone, cpu in [("ZONE_A", 2), ("ZONE_B", 90)]:
+        ledger.insert_record(
+            "budget_reservations",
+            {
+                "reservation_id": "reservation",
+                "request_id": "request",
+                "campaign_id": "dev",
+                "event_type": "SETTLE",
+                "status": "SETTLED",
+                "cpu_sec": cpu,
+                "payload_json": {"zone": zone},
+            },
+        )
+    assert _process_stats(ledger)["compute_cost"] == 2.0
+
+
+@pytest.mark.parametrize("field", ["compute_cost", "tokens", "usd_cost"])
+def test_stats_rejects_negative_measured_cost(tmp_path: Path, field: str) -> None:
+    ledger = _ledger(tmp_path)
+    _card(ledger, "base")
+    _stats_run(ledger, "bad-run", payload_json={field: -0.5})
+    before = ledger.query_events(table="runs")
+    with pytest.raises(ValueError, match=field):
+        _process_stats(ledger)
+    assert ledger.query_events(table="runs") == before
+
+
+@pytest.mark.parametrize(("count", "status"), [(29, "INSUFFICIENT"), (30, "SUFFICIENT")])
+def test_stats_arm_boundary_is_thirty_cards(tmp_path: Path, count: int, status: str) -> None:
+    ledger = _ledger(tmp_path)
+    for n in range(count):
+        _card(ledger, f"card-{n}")
+    stats = _process_stats(ledger)
+    assert stats["cards_generated"] == count
+    assert stats["status"] == status
