@@ -1,0 +1,13 @@
+# Peer ACL for the private Git research exchange (07 §3, §6; Q9).
+# Until every participant signs the collaboration charter (usage rights, ACL, shared evaluation
+# policy), only the solo pilot's independent sessions exchange files. External peers stay refused
+# for export and import even when listed, until external_peers_charter_signed is true and mode is
+# MULTI_RESEARCHER.
+schema_version: "1.0"
+mode: "SOLO_INDEPENDENT_SESSIONS"   # SOLO_INDEPENDENT_SESSIONS | MULTI_RESEARCHER
+external_peers_charter_signed: false
+allowed_solo_nodes: ["node_a", "node_b"]
+external_peers: []                  # refused for import/export until charter_signed is true
+repos:
+  own_exchange_dir: "C:/QuantResearchOS/exchange/own-research-exchange"
+  wq_exchange_dir: "C:/QuantResearchOS/exchange/wq-research-exchange"
