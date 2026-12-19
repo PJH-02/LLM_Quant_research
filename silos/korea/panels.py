@@ -13,7 +13,7 @@ from typing import Any
 import polars as pl
 import yaml
 
-from .data_adapter import _DAY, _KST
+from .data_adapter import _DAILY_DATE_COLUMNS, _DAY, _KST
 
 _OPEN = time(9)
 _CASH_CLOSE = time(15, 30)
@@ -38,9 +38,8 @@ class _Session:
     def open_price(self) -> float | None:
         if self.daily is not None:
             return self.daily.opening
-        quote = self.quotes.get(_OPEN)
-        if quote is None and self.uses_bar_end:
-            quote = self.quotes.get(time(9, 1))
+        # The first research minute ends at 09:01 on a bar-end feed.
+        quote = self.quotes.get(time(9, 1) if self.uses_bar_end else _OPEN)
         return quote.opening if quote is not None else None
 
     def close_price(self, closing_time: time | None) -> float | None:
@@ -54,10 +53,14 @@ class _Session:
 
 
 def _positive_price(value: object) -> float | None:
-    if not isinstance(value, (int, float, str)) or isinstance(value, bool):
+    if value is None:
         return None
+    if not isinstance(value, (int, float, str)) or isinstance(value, bool):
+        raise TypeError("Korea panel price must be numeric")
     number = float(value.replace(",", "") if isinstance(value, str) else value)
-    return number if isfinite(number) and number > 0 else None
+    if not isfinite(number) or number <= 0:
+        raise ValueError("Korea panel price must be finite and positive")
+    return number
 
 
 def _sessions(frame: pl.DataFrame) -> dict[date, _Session]:
@@ -69,9 +72,7 @@ def _sessions(frame: pl.DataFrame) -> dict[date, _Session]:
         return {}
     open_col = names.get("open") or names.get("시가") or names.get("tdd_opnprc")
     uses_bar_end = "bar_end" in names or "bar_end_kst" in names
-    date_col = next(
-        (names[name] for name in ("bas_dd", "date", "일자", "날짜") if name in names), None
-    )
+    date_col = next((name for key, name in names.items() if key in _DAILY_DATE_COLUMNS), None)
     sessions: dict[date, _Session] = {}
     for row in frame.iter_rows(named=True):
         ts = row[time_col]
@@ -214,7 +215,7 @@ def _session_returns(bars: dict[date, _Session]) -> list[dict[str, Any]]:
 
 def _correlation_breakdown(
     bars: dict[date, _Session], usdkrw: dict[date, _Session], ktb: dict[date, _Session]
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
     days = sorted(bars.keys() & usdkrw.keys() & ktb.keys())
     closes: dict[date, tuple[float, float, float]] = {}
     for day in days:
@@ -229,6 +230,7 @@ def _correlation_breakdown(
         for (_, previous), (day, current) in pairwise(closes.items())
     ]
     rows: list[dict[str, Any]] = []
+    skipped_pairs: dict[str, int] = {}
     for end in range(2 * _CORRELATION_WINDOW, len(returns) + 1):
         latest = returns[end - _CORRELATION_WINDOW : end]
         baseline = returns[end - 2 * _CORRELATION_WINDOW : end - _CORRELATION_WINDOW]
@@ -237,6 +239,7 @@ def _correlation_breakdown(
                 prior_corr = correlation([r[x] for _, r in baseline], [r[y] for _, r in baseline])
                 recent_corr = correlation([r[x] for _, r in latest], [r[y] for _, r in latest])
             except StatisticsError:  # Pearson correlation is undefined for a constant series.
+                skipped_pairs[name] = skipped_pairs.get(name, 0) + 1
                 continue
             rows.append(
                 {
@@ -247,7 +250,7 @@ def _correlation_breakdown(
                     "absolute_correlation_change": abs(recent_corr) - abs(prior_corr),
                 }
             )
-    return rows
+    return rows, skipped_pairs
 
 
 def _result(panel_id: str, rows: list[dict[str, Any]], **metadata: Any) -> dict[str, Any]:
@@ -262,19 +265,27 @@ def _result(panel_id: str, rows: list[dict[str, Any]], **metadata: Any) -> dict[
 def run_korea_fixed_panels(
     bars: pl.DataFrame, usdkrw: pl.DataFrame, ktb: pl.DataFrame
 ) -> list[dict[str, Any]]:
-    """Observe three single-instrument series over their available KST sessions."""
+    """Run the four panels supported by KOSPI, USD/KRW and KTB inputs.
+
+    The Nasdaq beta-relative gap and leveraged ETF closing-flow proxy require
+    their own source series.
+    """
     kospi_sessions = _sessions(bars)
     usdkrw_sessions = _sessions(usdkrw)
     ktb_sessions = _sessions(ktb)
     decomposition = _decompose(kospi_sessions)
     gaps, conditional = _usdkrw_gaps(kospi_sessions, usdkrw_sessions, decomposition)
+    correlations, skipped_pairs = _correlation_breakdown(
+        kospi_sessions, usdkrw_sessions, ktb_sessions
+    )
     return [
         _result("overnight_intraday", decomposition),
         _result("usdkrw_0900_gap", gaps, conditional=conditional),
         _result("b14_session_windows", _session_returns(kospi_sessions)),
         _result(
             "ktb_kospi_usd_correlation",
-            _correlation_breakdown(kospi_sessions, usdkrw_sessions, ktb_sessions),
+            correlations,
             window_sessions=_CORRELATION_WINDOW,
+            skipped_pairs=skipped_pairs,
         ),
     ]

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from types import SimpleNamespace
+from typing import Any, BinaryIO, cast
 
 import polars as pl
 import pytest
@@ -131,7 +133,7 @@ def test_skipped_source_does_not_invalidate_an_audited_source(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("through_alias", [False, True])
-def test_sealed_path_and_resolved_alias_are_rejected_before_open(
+def test_restricted_path_and_resolved_alias_are_rejected_before_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, through_alias: bool
 ) -> None:
     target = tmp_path / "sealed" / "daily.csv"
@@ -357,23 +359,54 @@ def test_excel_missing_optional_reader_reports_conversion(
     assert path.read_text(encoding="utf-8") == "fixture remains unread"
 
 
-def test_excel_reader_audits_only_is_rows_when_installed(tmp_path: Path) -> None:
-    engine = pytest.importorskip("openpyxl")
-    path = tmp_path / "flows.xlsx"
-    workbook = engine.Workbook()
-    sheet = workbook.active
-    sheet.append(["일자", "외국인"])
-    sheet.append([date(2025, 1, 2), "out of scope"])
-    sheet.append([date(2024, 12, 30), -12])
-    workbook.save(path)
-    workbook.close()
+@pytest.mark.parametrize("suffix", ["xlsx", "xls"])
+def test_excel_reader_enforces_cut_and_refuses_legacy_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    path = _csv(tmp_path, f"flows.{suffix}", "synthetic reader input")
     before = path.read_bytes()
+    calls: list[str] = []
+
+    def iter_rows(*, values_only: bool) -> Iterator[tuple[object, ...]]:
+        assert values_only is True
+        calls.append("rows")
+        yield ("일자", "외국인")
+        yield (datetime(2025, 1, 2), 14)
+        yield (datetime(2024, 12, 30), -12)
+
+    def load_workbook(
+        source: BinaryIO, *, read_only: bool, data_only: bool, keep_links: bool
+    ) -> SimpleNamespace:
+        assert read_only and data_only and not keep_links
+        assert source.read() == before
+        calls.append("open")
+        return SimpleNamespace(
+            active=SimpleNamespace(iter_rows=iter_rows), close=lambda: calls.append("close")
+        )
+
+    def installed_reader(name: str) -> SimpleNamespace:
+        assert name == "openpyxl"
+        calls.append("import")
+        return SimpleNamespace(load_workbook=load_workbook)
+
+    monkeypatch.setattr("silos.korea.pit_audit.import_module", installed_reader)
     report = audit_korea_sources([path])
-    assert report.pit_audit_passed
-    assert report.issues == []
-    assert report.verified_sources[0]["rows"] == 1
-    assert report.verified_sources[0]["first_ts"] == "2024-12-30T00:00:00+00:00"
+    if suffix == "xlsx":
+        assert report.pit_audit_passed and report.issues == []
+        assert report.verified_sources[0]["rows"] == 1
+        assert report.verified_sources[0]["first_ts"] == "2024-12-30T00:00:00+00:00"
+        assert report.verified_sources[0]["last_ts"] == "2024-12-30T00:00:00+00:00"
+        assert calls == ["import", "open", "rows", "close"]
+    else:
+        assert report.silo_effective_status is SiloStatus.BLOCKED_DATA
+        assert report.verified_sources == []
+        assert report.issues == [
+            "MISSING_EXCEL_READER: convert BIFF .xls to CSV (flows.xls)",
+            "NO_VERIFIED_SOURCES",
+        ]
+        assert calls == []
     assert path.read_bytes() == before
+    assert set(tmp_path.iterdir()) == {path}
 
 
 def _prices(rows: list[tuple[int, int, int, float, float]]) -> pl.DataFrame:
@@ -482,3 +515,263 @@ def test_factsheet_has_confirmed_clocks_costs_and_data_gaps() -> None:
     ] == [12, 4, 3.2]
     assert sheet["costs"]["domestic_etf"]["b07_stock_reference"][-2] == [200000, 500]
     assert set(sheet["unavailable"].values()) == {"NOT_AVAILABLE"}
+
+
+@pytest.mark.parametrize(
+    ("defect", "issue"),
+    [
+        ("resolve", "SOURCE_PATH_ERROR: bad.csv (OSError)"),
+        ("missing", "SOURCE_READ_ERROR: bad.csv (FileNotFoundError)"),
+        ("post_is", "NO_IS_ROWS: bad.csv"),
+        ("suffix", "UNSUPPORTED_SOURCE_TYPE (bad.txt)"),
+    ],
+)
+def test_one_unaudited_source_blocks_activation_despite_a_valid_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str, issue: str
+) -> None:
+    good = _csv(tmp_path, "good.csv", "date,close\n2024-12-30,100\n")
+    bad = tmp_path / ("bad.txt" if defect == "suffix" else "bad.csv")
+    if defect != "missing":
+        stamp = "2025-01-02" if defect == "post_is" else "2024-12-30"
+        bad.write_text(f"date,close\n{stamp},101\n", encoding="utf-8")
+    if defect == "resolve":
+        resolve = Path.resolve
+
+        def fail_bad_path(path: Path) -> Path:
+            if path == bad:
+                raise OSError("synthetic path resolution failure")
+            return resolve(path)
+
+        monkeypatch.setattr(Path, "resolve", fail_bad_path)
+    before = {file: file.read_bytes() for file in tmp_path.iterdir()}
+    report = audit_korea_sources([good, bad], external_execution_confirmed=True)
+    assert report.pit_audit_passed is False
+    assert report.silo_effective_status is SiloStatus.BLOCKED_DATA
+    assert [item["path"] for item in report.verified_sources] == [str(good)]
+    assert report.issues == [issue]
+    assert {file: file.read_bytes() for file in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "reason"),
+    [
+        ("2025/daily.csv", "SKIP_SEALED_BY_PATH"),
+        ("year=2025/daily.csv", "SKIP_SEALED_BY_PATH"),
+        ("sealed_2025/daily.csv", "SKIP_SEALED_BY_PATH"),
+        ("data_2026/daily.csv", "SKIP_SEALED_BY_PATH"),
+        ("sealed_archive/daily.csv", "SKIP_SEALED_BY_PATH"),
+        ("flow_２０２６.csv", "SKIP_SEALED_BY_NAME"),
+        ("KQ150fut_1m_ｓealed_2025.csv", "SKIP_SEALED_BY_NAME"),
+        ("data_２０２６/daily.csv", "SKIP_SEALED_BY_PATH"),
+    ],
+)
+def test_zone_a_rejects_restricted_components_before_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative_path: str, reason: str
+) -> None:
+    path = tmp_path / relative_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    contents = "date,close\n2024-12-30,100\n"
+    path.write_text(contents, encoding="utf-8")
+
+    def fail_if_opened(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("restricted source was opened")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", fail_if_opened)
+        patch.setattr("builtins.open", fail_if_opened)
+        with pytest.raises(SealedAccessError, match=reason):
+            load_korea_csv_pit_safe(path, date_col="date")
+        report = audit_korea_sources([path], external_execution_confirmed=True)
+    assert report.issues == [f"{reason}: {path.name}", "NO_VERIFIED_SOURCES"]
+    assert report.verified_sources == []
+    assert report.silo_effective_status is SiloStatus.BLOCKED_DATA
+    assert path.read_text(encoding="utf-8") == contents
+
+
+@pytest.mark.parametrize("offset", ["Z", "+00:00"])
+def test_bar_end_explicit_offset_still_obeys_kst_cutoff(tmp_path: Path, offset: str) -> None:
+    contents = (
+        f"bar_end,close\n2024-12-31T14:59:59.999{offset},101\n2024-12-31T20:00:00{offset},102\n"
+    )
+    path = _csv(tmp_path, "TOSS_1m.csv", contents)
+    frame = load_korea_csv_pit_safe(path, date_col="bar_end", is_bar_end_kst=True)
+    assert frame["close"].to_list() == [101]
+    report = audit_korea_sources([path])
+    assert report.verified_sources[0]["rows"] == 1
+    assert report.verified_sources[0]["last_ts"] == "2024-12-31T14:59:59.999000+00:00"
+    assert path.read_text(encoding="utf-8") == contents
+
+
+@pytest.mark.parametrize(
+    ("contents", "column", "issue"),
+    [
+        ("date,,close\n2024-12-30,,100\n", "date", "INVALID_HEADER"),
+        ("open,date,close\n100\n", "date", "INVALID_ROW_WIDTH"),
+        (
+            "ts,close\n2024-12-30T00:00:00.0000001Z,100\n",
+            "ts",
+            "UNSUPPORTED_TIMESTAMP_PRECISION",
+        ),
+    ],
+)
+def test_csv_rejection_is_specific_and_audit_is_fail_closed(
+    tmp_path: Path, contents: str, column: str, issue: str
+) -> None:
+    path = _csv(tmp_path, "bad.csv", contents)
+    good = _csv(tmp_path, "good.csv", "date,close\n2024-12-30,100\n")
+    before = {file: file.read_bytes() for file in tmp_path.iterdir()}
+    with pytest.raises(ValueError, match=issue):
+        load_korea_csv_pit_safe(path, date_col=column)
+    report = audit_korea_sources([good, path], external_execution_confirmed=True)
+    assert report.pit_audit_passed is False
+    assert report.silo_effective_status is SiloStatus.BLOCKED_DATA
+    assert [item["path"] for item in report.verified_sources] == [str(good)]
+    assert len(report.issues) == 1 and report.issues[0].startswith(issue)
+    assert {file: file.read_bytes() for file in tmp_path.iterdir()} == before
+
+
+def _panel(name: str, bars: pl.DataFrame, usd: pl.DataFrame) -> dict[str, Any]:
+    return next(
+        panel
+        for panel in run_korea_fixed_panels(bars, usd, pl.DataFrame())
+        if panel["panel_id"] == name
+    )
+
+
+def test_gap_excludes_a_prior_close_unavailable_at_0900() -> None:
+    bars = _prices([(30, 6, 30, 100, 100), (31, 0, 0, 105, 105), (31, 6, 30, 110, 110)])
+    usd = _prices([(30, 6, 45, 1300, 1300), (31, 0, 0, 1313, 1313)])
+    late = usd.with_columns(
+        pl.Series(
+            "available_time",
+            [datetime(2024, 12, 31, 0, 1, tzinfo=UTC), datetime(2024, 12, 31, 0, 0, tzinfo=UTC)],
+        )
+    )
+    before = late.clone()
+    assert len(_panel("usdkrw_0900_gap", bars, usd)["rows"]) == 1
+    result = _panel("usdkrw_0900_gap", bars, late)
+    assert result["status"] == "NOT_AVAILABLE" and result["rows"] == []
+    assert result["conditional"] == {}
+    assert late.equals(before)
+
+
+@pytest.mark.parametrize("late_endpoint", [25, 35], ids=["first", "last"])
+def test_b14_excludes_quotes_unavailable_at_window_endpoint(late_endpoint: int) -> None:
+    bars = _prices([(30, 1, 25, 106, 106), (30, 1, 35, 108, 108)])
+    late = bars.with_columns(
+        pl.when(pl.col("ts").dt.minute() == late_endpoint)
+        .then(pl.col("ts") + pl.duration(minutes=1))
+        .otherwise(pl.col("ts"))
+        .alias("available_time")
+    )
+    before = late.clone()
+    assert len(_panel("b14_session_windows", bars, pl.DataFrame())["rows"]) == 1
+    result = _panel("b14_session_windows", late, pl.DataFrame())
+    assert result["status"] == "NOT_AVAILABLE" and result["rows"] == []
+    assert late.equals(before)
+
+
+@pytest.mark.parametrize(
+    ("timestamps", "availability", "error_type", "message"),
+    [
+        (["2024-12-30"], None, TypeError, "ts must be Date"),
+        ([datetime(2024, 12, 30, 0)], None, ValueError, "ts must be timezone-aware"),
+        (
+            [datetime(2024, 12, 30, 0, tzinfo=UTC)],
+            [datetime(2024, 12, 30, 1)],
+            ValueError,
+            "available_time must be timezone-aware",
+        ),
+        (
+            [datetime(2024, 12, 30, 1, tzinfo=UTC)],
+            [datetime(2024, 12, 30, 0, tzinfo=UTC)],
+            ValueError,
+            "available_time precedes ts",
+        ),
+        ([date(2024, 12, 30)] * 2, None, ValueError, "single instrument per session"),
+        (
+            [datetime(2024, 12, 30, 0, tzinfo=UTC)] * 2,
+            None,
+            ValueError,
+            "single instrument per timestamp",
+        ),
+    ],
+)
+def test_panels_reject_invalid_clocks_and_ambiguous_instruments(
+    timestamps: list[str | date | datetime],
+    availability: list[datetime] | None,
+    error_type: type[Exception],
+    message: str,
+) -> None:
+    bars = pl.DataFrame(
+        {"ts": timestamps, "close": [100 + index for index in range(len(timestamps))]}
+    )
+    if availability is not None:
+        bars = bars.with_columns(pl.Series("available_time", availability))
+    before = bars.clone()
+    with pytest.raises(error_type, match=message):
+        run_korea_fixed_panels(bars, pl.DataFrame(), pl.DataFrame())
+    assert bars.equals(before)
+
+
+def test_bar_end_research_open_uses_the_minute_starting_at_0900(tmp_path: Path) -> None:
+    contents = (
+        "bar_end,open,close\n"
+        "2024-12-30 15:45,100,100\n"
+        "2024-12-31 08:46,101,101\n"
+        "2024-12-31 09:00,102,104\n"
+        "2024-12-31 09:01,105,106\n"
+        "2024-12-31 15:45,110,110\n"
+    )
+    path = _csv(tmp_path, "bars.csv", contents)
+    bars = load_korea_csv_pit_safe(path, date_col="bar_end", is_bar_end_kst=True)
+    before = bars.clone()
+    rows = _panel("overnight_intraday", bars, pl.DataFrame())["rows"]
+    assert rows == [
+        {
+            "session_date": "2024-12-31",
+            "overnight_return": pytest.approx(105 / 100 - 1),
+            "intraday_return": pytest.approx(110 / 105 - 1),
+        }
+    ]
+    assert bars.equals(before)
+    assert path.read_text(encoding="utf-8") == contents
+
+
+@pytest.mark.parametrize("price", [0.0, -1.0, float("nan"), float("inf")])
+def test_panels_raise_on_nonpositive_or_nonfinite_price(price: float) -> None:
+    bars = pl.DataFrame({"ts": [date(2024, 12, 30)], "close": [price]})
+    before = bars.clone()
+    with pytest.raises(ValueError, match="price must be finite and positive"):
+        run_korea_fixed_panels(bars, pl.DataFrame(), pl.DataFrame())
+    assert bars.equals(before)
+
+
+def test_audit_rejects_undeclared_intraday_clock_but_loader_uses_utc(tmp_path: Path) -> None:
+    contents = "datetime,close\n2024-12-30 09:01,100\n"
+    path = _csv(tmp_path, "daily.csv", contents)
+    assert load_korea_csv_pit_safe(path, date_col="datetime")["ts"].to_list() == [
+        datetime(2024, 12, 30, 9, 1, tzinfo=UTC)
+    ]
+    report = audit_korea_sources([path], external_execution_confirmed=True)
+    assert report.silo_effective_status is SiloStatus.BLOCKED_DATA
+    assert report.issues == [
+        "UNDECLARED_INTRADAY_CLOCK: datetime at row 2 (daily.csv)",
+        "NO_VERIFIED_SOURCES",
+    ]
+    assert report.verified_sources == []
+    assert path.read_text(encoding="utf-8") == contents
+
+
+def test_constant_returns_report_why_correlation_is_unavailable() -> None:
+    days = [date(2024, 10, 1) + timedelta(days=index) for index in range(41)]
+    bars = pl.DataFrame({"ts": days, "close": [100.0] * len(days)})
+    before = bars.clone()
+    result = next(
+        panel
+        for panel in run_korea_fixed_panels(bars, bars, bars)
+        if panel["panel_id"] == "ktb_kospi_usd_correlation"
+    )
+    assert result["rows"] == [] and result["status"] == "NOT_AVAILABLE"
+    assert result["skipped_pairs"] == {"ktb_kospi": 1, "kospi_usdkrw": 1, "ktb_usdkrw": 1}
+    assert bars.equals(before)

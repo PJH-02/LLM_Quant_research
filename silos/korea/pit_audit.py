@@ -40,13 +40,19 @@ class KoreaPitAuditReport:
     issues: list[str]
 
 
+class _ExcelReaderUnavailable(ValueError):
+    """An optional Excel format or reader is unavailable."""
+
+
 def _read_excel(path: Path, cutoff: date) -> pl.DataFrame:
     if path.suffix.casefold() == ".xls":
-        raise ValueError("MISSING_EXCEL_READER: convert BIFF .xls to CSV")
+        raise _ExcelReaderUnavailable("MISSING_EXCEL_READER: convert BIFF .xls to CSV")
     try:
         engine = import_module("openpyxl")
     except ModuleNotFoundError as exc:
-        raise ValueError("MISSING_EXCEL_READER: install openpyxl or convert to CSV") from exc
+        raise _ExcelReaderUnavailable(
+            "MISSING_EXCEL_READER: install openpyxl or convert to CSV"
+        ) from exc
     with path.open("rb") as source:
         try:
             workbook = engine.load_workbook(
@@ -75,7 +81,11 @@ def audit_korea_sources(
     is_end_date: str = "2024-12-31",
     external_execution_confirmed: bool = False,
 ) -> KoreaPitAuditReport:
-    """Verify usable IS data. Activation also requires explicit execution confirmation."""
+    """Verify admitted IS rows and apply the activation gate.
+
+    The cutoff applies before row payload validation. The caller supplies the
+    execution confirmation from the KR entry in policies/silo_backlog.yaml.
+    """
     if type(external_execution_confirmed) is not bool:
         raise TypeError("external_execution_confirmed must be a bool")
     cutoff = date.fromisoformat(is_end_date)
@@ -98,7 +108,7 @@ def audit_korea_sources(
         try:
             suffix = path.suffix.casefold()
             if suffix == ".csv":
-                stem = path.stem.casefold()
+                stem = source.stem.casefold()
                 toss_minute = "toss" in stem and "1m" in stem
                 data = _read_csv(
                     source,
