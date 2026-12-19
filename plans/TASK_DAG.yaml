@@ -794,6 +794,7 @@ tasks:
       - "evaluation/synthetic/full_pipeline_replay.py"
       - "tests/attack_fixtures/"
       - "tests/pipeline/test_synthetic_replay.py"
+      - "policies/mandates/synthetic_replay_t3_03.yaml"
     readonly_refs:
       - "research/cycle/controller.py"
       - "06_attack_engine_v4_3_1.md"
