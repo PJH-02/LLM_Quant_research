@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from datetime import datetime
+from datetime import UTC, datetime, time
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal, Self
 
@@ -18,12 +18,14 @@ __all__ = [
     "EVALUATION_ACCOUNTING_FIELDS",
     "EVIDENCE_WARNING_CODES",
     "NAMESPACE_CLASSIFICATION",
+    "ArtifactVerificationError",
     "CollaborationPolicyError",
     "CommitRevealError",
     "EvaluationAccounting",
     "EvidencePeriod",
     "EvidenceScope",
     "EvidenceWarning",
+    "ExchangePathError",
     "ExchangeRepos",
     "ExportArtifact",
     "ExportBlockedError",
@@ -32,16 +34,22 @@ __all__ = [
     "ExportHypothesis",
     "ExportProvenance",
     "ExportSharing",
+    "ExposureLineageError",
+    "LedgerMismatchError",
     "Namespace",
     "NamespaceMismatchError",
     "PeerAcl",
     "PeerNotAllowedError",
     "ResearchExport",
+    "RestrictedContentError",
     "load_peer_acl",
+    "path_key",
+    "period_bound",
     "record_key_for",
 ]
 
 Namespace = Literal["OWN_DEV", "WQ_COMMERCIAL"]
+NAMESPACES: Final[tuple[Namespace, ...]] = ("OWN_DEV", "WQ_COMMERCIAL")
 EvidenceWarning = Literal[
     "SHARED_EVALUATION_EXPOSURE",
     "OVERLAPPING_MARKET_SAMPLE",
@@ -55,6 +63,10 @@ EVIDENCE_WARNING_CODES: Final[tuple[str, ...]] = (
     "CROSS_RESEARCH_MULTIPLE_TESTING",
     "UNKNOWN_NETWORK_TRIAL_COUNT",
     "POST_SELECTION_COMPARISON",
+)
+# Declared warnings that contradict an INDEPENDENT_OOS claim (04 §3: tags never restore it).
+_EXPOSED_WARNINGS: Final = frozenset(
+    {"SHARED_EVALUATION_EXPOSURE", "OVERLAPPING_MARKET_SAMPLE", "POST_SELECTION_COMPARISON"}
 )
 NAMESPACE_CLASSIFICATION: Final[dict[str, str]] = {
     "OWN_DEV": "OWN_DEVELOPMENT",
@@ -82,7 +94,7 @@ EVALUATION_ACCOUNTING_FIELDS: Final[tuple[str, ...]] = (
     "evidence_warnings",
 )
 
-# Researcher, run and challenge IDs become path components of the exchange repository.
+# Researcher, run, challenge and artifact object IDs become path components.
 _PATH_ID: Final = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
 _RECORD_KEY: Final = re.compile(
     r"^(OWN_DEV|WQ_COMMERCIAL):([A-Za-z0-9][A-Za-z0-9_.-]{0,127}):"
@@ -101,6 +113,14 @@ class ExportBlockedError(CollaborationPolicyError):
     """A record may not leave the local ledger (secret, sealed data, or unregistered repo)."""
 
 
+class RestrictedContentError(ExportBlockedError):
+    """Evaluation content outside a shareable scope, stage or reference (04 §4)."""
+
+
+class ExchangePathError(ExportBlockedError):
+    """A write path leaves its registered exchange, or passes a symlink or junction."""
+
+
 class NamespaceMismatchError(CollaborationPolicyError):
     """An OWN_DEV record met the WQ_COMMERCIAL exchange, or the reverse."""
 
@@ -117,6 +137,23 @@ class CommitRevealError(CollaborationPolicyError):
     """A challenge commitment would be overwritten or does not verify."""
 
 
+class LedgerMismatchError(CollaborationPolicyError):
+    """The exposure graph does not read the importer's local ledger."""
+
+
+class ExposureLineageError(CollaborationPolicyError):
+    """The local exposure graph did not resolve the imported record's exposure."""
+
+
+class ArtifactVerificationError(CollaborationPolicyError):
+    """A referenced artifact is unavailable or differs from its declared size or hash."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
 def _path_id(value: str) -> str:
     if value in {".", ".."} or value.endswith("."):
         raise ValueError(f"{value!r} is not a safe path identifier")
@@ -127,6 +164,7 @@ _PathId = Annotated[str, Field(strict=True, pattern=_PATH_ID), AfterValidator(_p
 _NonBlank = Annotated[str, Field(strict=True, pattern=r"\S")]
 _Sha256 = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{64}$")]
 _NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
+_StrictBool = Annotated[bool, Field(strict=True)]
 
 
 def _date(value: str) -> str:
@@ -137,6 +175,28 @@ def _date(value: str) -> str:
 
 
 _Date = Annotated[str, Field(strict=True), AfterValidator(_date)]
+
+
+def period_bound(value: str, *, end: bool) -> datetime:
+    """UTC instant of a period bound; a date-only end covers its whole day (inclusive)."""
+    point = datetime.fromisoformat(value)
+    if point.tzinfo is not None:
+        return point.astimezone(UTC)
+    return datetime.combine(point.date(), time.max if end else time.min, UTC)
+
+
+def _relative_ref(value: str) -> str:
+    """A metrics/trials reference is a relative POSIX path inside the export bundle."""
+    if "\\" in value:
+        raise ValueError(f"{value!r} must use '/' separators")
+    if ":" in value:
+        raise ValueError(f"{value!r} must not name a drive or scheme")
+    if any(segment in {"", ".", ".."} for segment in value.split("/")):
+        raise ValueError(f"{value!r} must be a relative path without empty, '.' or '..' parts")
+    return value
+
+
+_RelativeRef = Annotated[str, Field(strict=True), AfterValidator(_relative_ref)]
 
 
 def record_key_for(namespace: str, researcher_id: str, run_id: str, version: int) -> str:
@@ -154,7 +214,8 @@ class EvidencePeriod(_Strict):
 
     @model_validator(mode="after")
     def ordered(self) -> Self:
-        if datetime.fromisoformat(self.start).date() > datetime.fromisoformat(self.end).date():
+        # Complete UTC bounds: a date-only end includes its whole day.
+        if period_bound(self.start, end=False) > period_bound(self.end, end=True):
             raise ValueError("period start must not be after its end")
         return self
 
@@ -178,7 +239,7 @@ class ExportHypothesis(_Strict):
 
 class ExportProvenance(_Strict):
     parents: list[_NonBlank]
-    code_hash: _NonBlank
+    code_hash: _Sha256
     data_manifest_id: _NonBlank
     policy_version: _NonBlank
     model_manifest_id: _NonBlank
@@ -194,8 +255,8 @@ class ExportEvaluation(_Strict):
     evidence_status: EvidenceStatus | None
     decision: VerdictDecision | None
     failure_tags: list[_NonBlank]
-    metrics_ref: str | None = None
-    trials_ref: str | None = None
+    metrics_ref: _RelativeRef | None = None
+    trials_ref: _RelativeRef | None = None
 
     @model_validator(mode="after")
     def inconclusive_reject_needs_tag(self) -> Self:
@@ -221,11 +282,11 @@ class EvaluationAccounting(_Strict):
     windows: dict[Literal["development", "is", "oos", "evaluation"], EvidencePeriod] = Field(
         min_length=1
     )
-    window_exposed_before_evaluation: bool | Literal["UNKNOWN"]
+    window_exposed_before_evaluation: _StrictBool | Literal["UNKNOWN"]
     search_trials_total: _NonNegativeInt | Literal["UNKNOWN"]
     evaluation_count: _NonNegativeInt
     evaluation_policy_version: _NonBlank
-    cohort_id: str | None
+    cohort_id: Annotated[str, Field(strict=True)] | None
     evidence_scope: EvidenceScope
     evidence_class: EvidenceClass
     parent_ids: list[_NonBlank]
@@ -235,27 +296,45 @@ class EvaluationAccounting(_Strict):
     statistical_limitations: list[_NonBlank]
     evidence_warnings: list[EvidenceWarning]
 
+    @model_validator(mode="after")
+    def independence_claim(self) -> Self:
+        # 04 §3: an exposed or possibly exposed window cannot carry an independent claim, and
+        # warnings attached to it never restore independence.
+        if self.evidence_class is not EvidenceClass.INDEPENDENT_OOS:
+            return self
+        if self.window_exposed_before_evaluation is not False:
+            raise ValueError(
+                "INDEPENDENT_OOS requires window_exposed_before_evaluation false, got "
+                f"{self.window_exposed_before_evaluation!r}"
+            )
+        if self.peer_evaluation_info_used:
+            raise ValueError("INDEPENDENT_OOS cannot use peer evaluation information")
+        declared = _EXPOSED_WARNINGS.intersection(self.evidence_warnings)
+        if declared:
+            raise ValueError(f"INDEPENDENT_OOS contradicts declared warnings {sorted(declared)}")
+        return self
+
 
 class ExportArtifact(_Strict):
     kind: _NonBlank
-    object_id: _NonBlank
+    object_id: _PathId
     sha256: _Sha256
     bytes: _NonNegativeInt
 
 
 class ExportSharing(_Strict):
     classification: Literal["OWN_DEVELOPMENT", "WQ_COMMERCIAL"]
-    eligible_for_peer_import: bool
+    eligible_for_peer_import: _StrictBool
 
 
 class ResearchExport(_Strict):
     """07 §3 Research Export with the UD-02 ``evaluation_accounting`` block."""
 
-    schema_version: Literal["1.0"] = "1.0"
+    schema_version: Literal["1.0"]
     researcher_id: _PathId
     run_id: _PathId
     version: Annotated[int, Field(strict=True, ge=1)] = 1
-    supersedes: str | None = None
+    supersedes: Annotated[str, Field(strict=True)] | None = None
     namespace: Namespace
     campaign_id: _NonBlank
     hypothesis: ExportHypothesis
@@ -281,13 +360,27 @@ class ResearchExport(_Strict):
                 f"namespace {self.namespace}"
             )
         accounting = self.evaluation_accounting
+        if self.provenance.data_manifest_id != accounting.dataset_manifest_id:
+            raise ValueError(
+                f"provenance.data_manifest_id {self.provenance.data_manifest_id!r} differs from "
+                f"evaluation_accounting.dataset_manifest_id {accounting.dataset_manifest_id!r}"
+            )
         if self.evaluation is None:
             if accounting.evaluation_count != 0:
                 raise ValueError("a record without evaluation must report evaluation_count 0")
             if accounting.evidence_class is not EvidenceClass.NOT_EVALUATED:
                 raise ValueError("a record without evaluation must be NOT_EVALUATED")
-        elif accounting.evaluation_count < 1:
-            raise ValueError("an evaluated record must report evaluation_count >= 1")
+        else:
+            if accounting.evaluation_count < 1:
+                raise ValueError("an evaluated record must report evaluation_count >= 1")
+            if accounting.evidence_class is EvidenceClass.NOT_EVALUATED:
+                raise ValueError("an evaluated record cannot claim NOT_EVALUATED")
+        trials = accounting.search_trials_total
+        if isinstance(trials, int) and accounting.evaluation_count > trials:
+            raise ValueError(
+                f"evaluation_count {accounting.evaluation_count} exceeds "
+                f"search_trials_total {trials}"
+            )
         if self.version == 1:
             if self.supersedes is not None:
                 raise ValueError("version 1 cannot supersede another version")
@@ -308,27 +401,45 @@ class ResearchExport(_Strict):
         return self
 
 
+def path_key(path: Path) -> str:
+    """Case- and separator-normalized key of a path, for containment comparisons."""
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def _nested(first: str, second: str) -> bool:
+    return first == second or first.startswith(second + os.sep) or second.startswith(first + os.sep)
+
+
 class ExchangeRepos(_Strict):
     own_exchange_dir: _NonBlank
     wq_exchange_dir: _NonBlank
+    # Optional trusted artifact stores (07 §5 ``<namespace>/artifacts``); without one, records
+    # that reference artifacts cannot be verified and are refused.
+    own_artifact_dir: _NonBlank | None = None
+    wq_artifact_dir: _NonBlank | None = None
 
     @model_validator(mode="after")
     def separate_repos(self) -> Self:
         own, wq = Path(self.own_exchange_dir), Path(self.wq_exchange_dir)
-        if not (own.is_absolute() and wq.is_absolute()):
-            raise ValueError("exchange repository paths must be absolute")
-        own_key, wq_key = _path_key(own), _path_key(wq)
-        if (
-            own_key == wq_key
-            or own_key.startswith(wq_key + os.sep)
-            or wq_key.startswith(own_key + os.sep)
-        ):
+        if not own.is_absolute():
+            raise ValueError("exchange repository paths must be absolute (own_exchange_dir)")
+        if not wq.is_absolute():
+            raise ValueError("exchange repository paths must be absolute (wq_exchange_dir)")
+        if _nested(path_key(own), path_key(wq)):
             raise ValueError("OWN and WQ exchange repositories must be separate directories")
+        # Junctions and symlinks: the resolved repositories must be disjoint as well.
+        if _nested(path_key(own.resolve(strict=False)), path_key(wq.resolve(strict=False))):
+            raise ValueError(
+                "OWN and WQ exchange repositories must be separate directories once resolved"
+            )
+        stores = (
+            ("own_artifact_dir", self.own_artifact_dir),
+            ("wq_artifact_dir", self.wq_artifact_dir),
+        )
+        for label, raw in stores:
+            if raw is not None and not Path(raw).is_absolute():
+                raise ValueError(f"artifact store paths must be absolute ({label})")
         return self
-
-
-def _path_key(path: Path) -> str:
-    return os.path.normcase(os.path.normpath(str(path)))
 
 
 class PeerAcl(_Strict):
@@ -336,7 +447,7 @@ class PeerAcl(_Strict):
 
     schema_version: Literal["1.0"]
     mode: Literal["SOLO_INDEPENDENT_SESSIONS", "MULTI_RESEARCHER"]
-    external_peers_charter_signed: bool
+    external_peers_charter_signed: _StrictBool
     allowed_solo_nodes: list[_PathId] = Field(min_length=1)
     external_peers: list[_PathId]
     repos: ExchangeRepos
@@ -355,12 +466,15 @@ class PeerAcl(_Strict):
         raw = self.repos.own_exchange_dir if namespace == "OWN_DEV" else self.repos.wq_exchange_dir
         return Path(raw).resolve(strict=False)
 
+    def artifact_dir(self, namespace: Namespace) -> Path | None:
+        raw = self.repos.own_artifact_dir if namespace == "OWN_DEV" else self.repos.wq_artifact_dir
+        return None if raw is None else Path(raw).resolve(strict=False)
+
     def namespace_of(self, exchange_root: Path) -> Namespace | None:
         """Return the namespace whose registered repository is exactly ``exchange_root``."""
-        key = _path_key(exchange_root.resolve(strict=False))
-        namespaces: tuple[Namespace, ...] = ("OWN_DEV", "WQ_COMMERCIAL")
-        for namespace in namespaces:
-            if _path_key(self.exchange_dir(namespace)) == key:
+        key = path_key(exchange_root.resolve(strict=False))
+        for namespace in NAMESPACES:
+            if path_key(self.exchange_dir(namespace)) == key:
                 return namespace
         return None
 

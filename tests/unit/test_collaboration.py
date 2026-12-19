@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import os
+import sys
 from collections.abc import Callable
+from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -10,22 +14,34 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from collaboration.export import exporter as exporter_module
 from collaboration.export.commit_reveal import (
     card_commit_hash,
     commit_challenge_hashes,
     reveal_and_verify_challenge,
 )
-from collaboration.export.exporter import export_research_record, find_sensitive_markers
+from collaboration.export.exporter import (
+    export_research_record,
+    find_restricted_content,
+    find_sensitive_markers,
+)
+from collaboration.ingest import importer as importer_module
 from collaboration.ingest.importer import PeerImporter
 from collaboration.matcher.fts_matcher import FTSPeerMatcher, candidate_from_export, card_tags
 from collaboration.schema.export_models import (
     EVALUATION_ACCOUNTING_FIELDS,
+    ArtifactVerificationError,
+    CollaborationPolicyError,
     CommitRevealError,
+    ExchangePathError,
     ExportBlockedError,
     ExportConflictError,
+    ExposureLineageError,
+    LedgerMismatchError,
     NamespaceMismatchError,
     PeerNotAllowedError,
     ResearchExport,
+    RestrictedContentError,
     load_peer_acl,
 )
 from core.contracts import ZoneId, canonical_json_hash
@@ -38,7 +54,8 @@ from research.hypothesis.registration import compute_spec_hash
 REPO_ROOT = Path(__file__).resolve().parents[2]
 POLICY_ACL = REPO_ROOT / "policies" / "peer_acl.yaml"
 CODE_HASH = canonical_json_hash({"fixture": "code"})
-ARTIFACT_HASH = canonical_json_hash({"fixture": "trades"})
+ARTIFACT_BYTES = b"ts,side,qty\n2022-01-03T00:00:00Z,buy,1\n"
+ARTIFACT_HASH = hashlib.sha256(ARTIFACT_BYTES).hexdigest()
 ALL_WARNINGS = {
     "SHARED_EVALUATION_EXPOSURE",
     "OVERLAPPING_MARKET_SAMPLE",
@@ -57,22 +74,27 @@ def _write_acl(
     external: tuple[str, ...] = (),
     own: Path | None = None,
     wq: Path | None = None,
+    stores: bool = True,
 ) -> Path:
     own_dir = own if own is not None else root / "exchange" / "own"
     wq_dir = wq if wq is not None else root / "exchange" / "wq"
     for directory in (own_dir, wq_dir):
-        if directory.is_absolute():
+        if directory.is_absolute() and not directory.exists():
             directory.mkdir(parents=True, exist_ok=True)
+    repos: dict[str, str] = {
+        "own_exchange_dir": own_dir.as_posix(),
+        "wq_exchange_dir": wq_dir.as_posix(),
+    }
+    if stores:
+        repos["own_artifact_dir"] = (root / "artifacts" / "own").as_posix()
+        repos["wq_artifact_dir"] = (root / "artifacts" / "wq").as_posix()
     acl = {
         "schema_version": "1.0",
         "mode": mode,
         "external_peers_charter_signed": charter,
         "allowed_solo_nodes": ["node_a", "node_b"],
         "external_peers": list(external),
-        "repos": {
-            "own_exchange_dir": own_dir.as_posix(),
-            "wq_exchange_dir": wq_dir.as_posix(),
-        },
+        "repos": repos,
     }
     path = root / "peer_acl.yaml"
     path.write_text(yaml.safe_dump(acl, sort_keys=False), encoding="utf-8")
@@ -153,7 +175,7 @@ def _record_data(
                 "kind": "trades",
                 "object_id": "drive_object_1",
                 "sha256": ARTIFACT_HASH,
-                "bytes": 2048,
+                "bytes": len(ARTIFACT_BYTES),
             }
         ],
         "sharing": {
@@ -190,12 +212,32 @@ def _place(exchange: Path, researcher: str, name: str, payload: bytes) -> Path:
     return path
 
 
+def _link_dir(link: Path, target: Path) -> None:
+    """Directory junction on Windows (no privilege needed), symlink elsewhere."""
+    target.mkdir(parents=True, exist_ok=True)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def _files(root: Path) -> list[Path]:
+    return sorted(p for p in root.rglob("*") if p.is_file()) if root.exists() else []
+
+
 class Env:
     def __init__(self, root: Path, zone: ZoneId = ZoneId.ZONE_A, **acl: Any) -> None:
         self.root = root
         self.acl = _write_acl(root, **acl)
         self.own = root / "exchange" / "own"
         self.wq = root / "exchange" / "wq"
+        self.stores = {
+            "OWN_DEV": root / "artifacts" / "own",
+            "WQ_COMMERCIAL": root / "artifacts" / "wq",
+        }
         local = root / "local"
         local.mkdir(exist_ok=True)
         self.ledger = AppendOnlyLedger(local / "research.sqlite", zone)
@@ -204,8 +246,33 @@ class Env:
         self.quarantine = root / "quarantine"
         self.importer = PeerImporter(self.acl, self.ledger, self.graph, self.quarantine)
 
+    def artifact_path(self, record: ResearchExport, object_id: str = "drive_object_1") -> Path:
+        store = self.stores[record.namespace]
+        return store / record.researcher_id / record.run_id / f"v{record.version}" / object_id
+
+    def stage(self, record: ResearchExport) -> None:
+        """Put the fixture artifact bytes in the trusted store for ``record``."""
+        for artifact in record.artifacts:
+            path = self.artifact_path(record, artifact.object_id)
+            if artifact.sha256 == ARTIFACT_HASH and not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(ARTIFACT_BYTES)
+
     def export(self, record: ResearchExport, exchange: Path | None = None) -> Path:
+        if isinstance(record, ResearchExport):
+            self.stage(record)
         return export_research_record(record, exchange_root=exchange or self.own, acl_path=self.acl)
+
+    def place(self, data: dict[str, Any], name: str | None = None) -> tuple[Path, bytes]:
+        """Stage artifacts and write ``data`` as an envelope at its own exchange path."""
+        record = ResearchExport.model_validate(data)
+        self.stage(record)
+        raw = _envelope_bytes(data)
+        exchange = self.own if record.namespace == "OWN_DEV" else self.wq
+        return _place(exchange, record.researcher_id, name or record.file_name, raw), raw
+
+    def import_(self, path: Path) -> tuple[bool, dict[str, Any]]:
+        return self.importer.import_peer_file(path, active_namespace="OWN_DEV")
 
     def exposures(self) -> list[dict[str, Any]]:
         return self.ledger.query_events(table="exposures", limit=1000)
@@ -234,6 +301,7 @@ def _assert_quarantined(
     sidecar = json.loads(Path(result["reason_path"]).read_text(encoding="utf-8"))
     assert sidecar["reason"] == reason
     assert sidecar["source_path"] == str(path)
+    assert sidecar["sha256"] == hashlib.sha256(raw).hexdigest()
     assert env.exposures() == []
 
 
@@ -482,29 +550,56 @@ def _cards(*names: str) -> list[dict[str, Any]]:
     return [{"card_id": name, "mechanism": {"family": "forced_flow_reversal"}} for name in names]
 
 
-def test_commit_reveal_verifies_hashes_and_computes_overlap(tmp_path: Path) -> None:
+def _commit(env: Env, researcher: str, challenge: str, hashes: list[str]) -> Path:
+    return commit_challenge_hashes(
+        researcher, challenge, hashes, exchange_root=env.own, acl_path=env.acl
+    )
+
+
+def _reveal(env: Env, commit: Path, cards: list[dict[str, Any]]) -> tuple[bool, float]:
+    return reveal_and_verify_challenge(commit, cards, acl_path=env.acl)
+
+
+def test_commit_reveal_verifies_hashes_and_computes_overlap(env: Env) -> None:
     cards = _cards("c1", "c2", "c3")
     hashes = [card_commit_hash(card) for card in cards]
-    commit = commit_challenge_hashes("node_a", "challenge_01", hashes, exchange_root=tmp_path)
-    assert commit == tmp_path / "export" / "node_a" / "challenges" / "challenge_01.commit.json"
+    commit = _commit(env, "node_a", "challenge_01", hashes)
+    assert (
+        commit
+        == env.own.resolve() / "export" / "node_a" / "challenges" / "challenge_01.commit.json"
+    )
     stored = json.loads(commit.read_text(encoding="utf-8"))
     assert stored["card_hashes"] == sorted(hashes)
-    assert stored["commitment"] == canonical_json_hash({"card_hashes": sorted(hashes)})
+    assert (stored["namespace"], stored["researcher_id"], stored["challenge_id"]) == (
+        "OWN_DEV",
+        "node_a",
+        "challenge_01",
+    )
+    # The commitment binds the hash set to its namespace, committer, challenge and time.
+    assert stored["commitment"] == canonical_json_hash(
+        {
+            "namespace": "OWN_DEV",
+            "researcher_id": "node_a",
+            "challenge_id": "challenge_01",
+            "card_hashes": sorted(hashes),
+            "committed_at_utc": stored["committed_at_utc"],
+        }
+    )
 
-    assert reveal_and_verify_challenge(commit, list(reversed(cards))) == (True, 1.0)
-    assert reveal_and_verify_challenge(commit, cards[:2] + _cards("other")) == (False, 0.5)
-    matched, overlap = reveal_and_verify_challenge(commit, cards[:2])
+    assert _reveal(env, commit, list(reversed(cards))) == (True, 1.0)
+    assert _reveal(env, commit, cards[:2] + _cards("other")) == (False, 0.5)
+    matched, overlap = _reveal(env, commit, cards[:2])
     assert matched is False and overlap == pytest.approx(2 / 3)
-    assert reveal_and_verify_challenge(commit, cards + cards[:1]) == (False, 1.0)
+    assert _reveal(env, commit, cards + cards[:1]) == (False, 1.0)
     assert card_commit_hash({"b": 1, "a": 2}) == card_commit_hash({"a": 2, "b": 1})
 
 
-def test_commit_never_overwrites_and_validates_inputs(tmp_path: Path) -> None:
+def test_commit_never_overwrites_and_validates_inputs(env: Env) -> None:
     hashes = [card_commit_hash(card) for card in _cards("c1")]
-    first = commit_challenge_hashes("node_a", "challenge_01", hashes, exchange_root=tmp_path)
+    first = _commit(env, "node_a", "challenge_01", hashes)
     original = first.read_bytes()
     with pytest.raises(CommitRevealError, match="already committed"):
-        commit_challenge_hashes("node_a", "challenge_01", hashes * 1, exchange_root=tmp_path)
+        _commit(env, "node_a", "challenge_01", hashes * 1)
     assert first.read_bytes() == original
     for bad, message in (
         ([], "at least one"),
@@ -512,34 +607,30 @@ def test_commit_never_overwrites_and_validates_inputs(tmp_path: Path) -> None:
         (hashes + hashes, "duplicate"),
     ):
         with pytest.raises(ValueError, match=message):
-            commit_challenge_hashes("node_a", "challenge_02", bad, exchange_root=tmp_path)
+            _commit(env, "node_a", "challenge_02", bad)
     with pytest.raises(ValueError, match="safe path identifier"):
-        commit_challenge_hashes("node_a", "../escape", hashes, exchange_root=tmp_path)
+        _commit(env, "node_a", "../escape", hashes)
     with pytest.raises(ValueError, match="safe path identifier"):
-        commit_challenge_hashes("..", "challenge_03", hashes, exchange_root=tmp_path)
+        _commit(env, "..", "challenge_03", hashes)
     with pytest.raises(ValueError, match="safe path identifier"):
-        commit_challenge_hashes("node_a", "challenge.", hashes, exchange_root=tmp_path)
-    assert sorted(p.name for p in tmp_path.rglob("*.json")) == ["challenge_01.commit.json"]
+        _commit(env, "node_a", "challenge.", hashes)
+    assert [p.name for p in _files(env.root / "exchange")] == ["challenge_01.commit.json"]
 
 
-def test_reveal_rejects_tampered_commitment_and_non_card_payloads(tmp_path: Path) -> None:
+def test_reveal_rejects_tampered_commitment_and_non_card_payloads(env: Env) -> None:
     cards = _cards("c1", "c2")
-    commit = commit_challenge_hashes(
-        "node_a", "challenge_01", [card_commit_hash(c) for c in cards], exchange_root=tmp_path
-    )
+    commit = _commit(env, "node_a", "challenge_01", [card_commit_hash(c) for c in cards])
     stored = json.loads(commit.read_text(encoding="utf-8"))
     stored["card_hashes"] = stored["card_hashes"][:1]
     commit.write_text(json.dumps(stored), encoding="utf-8")
     with pytest.raises(CommitRevealError, match="commitment does not match"):
-        reveal_and_verify_challenge(commit, cards[:1])
+        _reveal(env, commit, cards[:1])
 
-    fresh = commit_challenge_hashes(
-        "node_b", "challenge_01", [card_commit_hash(c) for c in cards], exchange_root=tmp_path
-    )
+    fresh = _commit(env, "node_b", "challenge_01", [card_commit_hash(c) for c in cards])
     with pytest.raises(ValueError, match="non-empty card objects"):
-        reveal_and_verify_challenge(fresh, [{}])
+        _reveal(env, fresh, [{}])
     with pytest.raises(ValueError, match="non-empty card objects"):
-        reveal_and_verify_challenge(fresh, [])
+        _reveal(env, fresh, [])
 
 
 # ----------------------------------------------------------------------------- import: ACL + quarantine
@@ -1063,6 +1154,8 @@ def test_candidate_from_export_maps_hypothesis_fields() -> None:
         ([{"candidate_id": "a", "tags": {}}, {"candidate_id": "a", "tags": {}}], "duplicate"),
         ([{"candidate_id": "a", "tags": {"color": ["red"]}}], "unknown tag"),
         ([{"candidate_id": "a", "tags": {"time": "4h"}}], "list of strings"),
+        ([{"candidate_id": "a", "tags": {"time": [4]}}], "list of strings"),
+        ([{"candidate_id": "  ", "tags": {}}], "candidate_id"),
         ([{"candidate_id": "a", "tags": {}, "spec_hash": "nothex"}], "spec_hash"),
         ([{"candidate_id": "a", "tags": {}, "extra": 1}], "unexpected"),
     ],
@@ -1091,3 +1184,1045 @@ def test_matcher_threshold_must_be_a_fraction() -> None:
     for bad in (0.0, 1.5):
         with pytest.raises(ValueError, match="min_fts_term_overlap"):
             FTSPeerMatcher(min_fts_term_overlap=bad)
+
+
+# ============================================================================= attempt 2 regressions
+def _no_side_effects(env: Env) -> None:
+    """Nothing reached either exchange, the quarantine or the ledger."""
+    assert [p for p in _files(env.root / "exchange") if p.suffix == ".json"] == []
+    assert env.quarantined() == []
+    assert env.exposures() == []
+
+
+# ----------------------------------------------------------------------------- B1 restricted content
+_RESTRICTED_CASES = [
+    pytest.param(_set("evaluation.scope", "ZONE_B"), "not a shareable scope", id="zone_b_scope"),
+    pytest.param(
+        _set("evaluation.scope", "PROSPECTIVE"), "not a shareable scope", id="prospective"
+    ),
+    pytest.param(_set("evaluation.stage", 4), "stage 4 results are restricted", id="stage_4"),
+    pytest.param(
+        _set("evaluation.metrics_ref", "unreleased/result.json"),
+        "metrics_ref .* names restricted content",
+        id="unreleased_metrics",
+    ),
+    pytest.param(
+        _set("evaluation.trials_ref", "zone_b/trials.jsonl"),
+        "trials_ref .* names restricted content",
+        id="zone_b_trials",
+    ),
+]
+
+
+@pytest.mark.parametrize(("mutate", "message"), _RESTRICTED_CASES)
+def test_export_refuses_restricted_evaluation_content(
+    env: Env, mutate: Callable[[dict[str, Any]], None], message: str
+) -> None:
+    data = _record_data()
+    mutate(data)
+    with pytest.raises(RestrictedContentError, match=message):
+        env.export(ResearchExport.model_validate(data))
+    _no_side_effects(env)
+
+
+@pytest.mark.parametrize(("mutate", "message"), _RESTRICTED_CASES)
+def test_import_quarantines_restricted_evaluation_content(
+    env: Env, mutate: Callable[[dict[str, Any]], None], message: str
+) -> None:
+    data = _record_data()
+    mutate(data)
+    path, raw = env.place(data)
+    imported, result = env.import_(path)
+    assert imported is False
+    _assert_quarantined(env, path, raw, result, "RESTRICTED_CONTENT")
+
+
+def test_shareable_scopes_and_unevaluated_records_are_not_restricted() -> None:
+    for scope in ("DISCOVERY", "ADAPTIVE_DEV", "LOCKED_HISTORICAL", "INTERNAL_ROBUSTNESS_GATE"):
+        data = _record_data()
+        data["evaluation"]["scope"] = scope
+        assert find_restricted_content(ResearchExport.model_validate(data)) == []
+    data = _record_data()
+    data["evaluation"]["metrics_ref"] = None
+    assert find_restricted_content(ResearchExport.model_validate(data)) == []
+    unevaluated = ResearchExport.model_validate(_not_evaluated(_record_data()))
+    assert find_restricted_content(unevaluated) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "marker"),
+    [
+        ("access_token=<redacted>", "access_token"),
+        ("refresh-token value", "access_token"),
+        ("token: abc", "token_assignment"),
+        ("api key: <redacted>", "api_key"),
+        ("pass word hunter2", "password"),
+        ("passphrase hunter2", "password"),
+        ("\uff30assword=<redacted>", "password"),
+        ("pass\u200bword=<redacted>", "password"),
+        ("pass&#119;ord=<redacted>", "password"),
+        ("data%2Fsealed%2Fresult.json", "sealed_data_path"),
+        ("x%25252525252541", "encoding_obfuscation"),
+        ("person@example.invalid", "pii_email"),
+        ("contact=<redacted>", "pii_contact"),
+        ("phone <redacted>", "pii_contact"),
+        ("id 900101-1234567", "pii_national_id"),
+        ("my secret", "secret"),
+        ("credentials file", "credential"),
+        ("private key material", "private_key"),
+    ],
+)
+def test_export_blocks_obfuscated_credentials_and_personal_data(
+    env: Env, text: str, marker: str
+) -> None:
+    data = _record_data()
+    data["evaluation_accounting"]["statistical_limitations"] = ["fine", text]
+    with pytest.raises(ExportBlockedError, match=marker):
+        env.export(ResearchExport.model_validate(data))
+    _no_side_effects(env)
+    raw = _envelope_bytes(data)
+    path = _place(env.own, "node_b", "run_001_v1.json", raw)
+    imported, result = env.import_(path)
+    assert imported is False
+    _assert_quarantined(env, path, raw, result, "SECRET_DETECTED")
+    assert marker in result["detail"]
+
+
+def test_ineligible_record_is_still_scanned_before_export(env: Env) -> None:
+    # 07 §3 shares failures and successes alike; ineligibility never bypasses the scans.
+    data = _record_data()
+    data["sharing"]["eligible_for_peer_import"] = False
+    data["evaluation"]["stage"] = 4
+    with pytest.raises(RestrictedContentError, match="stage 4"):
+        env.export(ResearchExport.model_validate(data))
+    _no_side_effects(env)
+
+
+# ----------------------------------------------------------------------------- B2 namespace isolation
+def test_export_refuses_junction_redirect_into_the_other_namespace(env: Env) -> None:
+    (env.own / "export").mkdir(parents=True)
+    _link_dir(env.own / "export" / "node_b", env.wq / "export" / "node_b")
+    with pytest.raises(ExchangePathError, match="symlink or junction"):
+        env.export(_record())
+    assert _files(env.wq / "export" / "node_b") == []
+    assert [p for p in _files(env.own) if p.suffix == ".json"] == []
+
+
+def test_export_refuses_a_junction_inside_its_own_exchange(env: Env) -> None:
+    _link_dir(env.own / "export", env.own / "elsewhere")
+    with pytest.raises(ExchangePathError, match="symlink or junction"):
+        env.export(_record())
+    assert _files(env.own) == []
+
+
+def test_export_refuses_a_file_in_place_of_a_directory(env: Env) -> None:
+    (env.own / "export").write_text("not a directory", encoding="utf-8")
+    with pytest.raises(ExchangePathError, match="not a directory"):
+        env.export(_record())
+    assert [p.name for p in _files(env.own)] == ["export"]
+
+
+def test_export_refuses_a_linked_predecessor(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.export(_record())
+    real = exporter_module._is_link
+    monkeypatch.setattr(
+        exporter_module, "_is_link", lambda path: path.name == "run_001_v1.json" or real(path)
+    )
+    with pytest.raises(ExportConflictError, match="has not been exported"):
+        env.export(_record(version=2))
+    assert not (env.own / "export" / "node_b" / "run_001_v2.json").exists()
+
+
+def test_acl_rejects_exchange_roots_that_resolve_to_one_directory(tmp_path: Path) -> None:
+    wq = tmp_path / "exchange" / "wq"
+    link = tmp_path / "exchange" / "own_link"
+    _link_dir(link, wq)
+    with pytest.raises(SchemaValidationError, match="separate directories once resolved"):
+        load_peer_acl(_write_acl(tmp_path, own=link, wq=wq))
+
+
+def test_commit_refuses_junction_redirect_into_the_other_namespace(env: Env) -> None:
+    (env.own / "export" / "node_a").mkdir(parents=True)
+    _link_dir(env.own / "export" / "node_a" / "challenges", env.wq / "export" / "node_a")
+    hashes = [card_commit_hash(card) for card in _cards("c1")]
+    with pytest.raises(ExchangePathError, match="symlink or junction"):
+        _commit(env, "node_a", "challenge_01", hashes)
+    assert _files(env.root / "exchange") == []
+
+
+# ----------------------------------------------------------------------------- M1 challenge identity
+def test_commit_refuses_researchers_outside_the_acl(env: Env) -> None:
+    hashes = [card_commit_hash(card) for card in _cards("c1")]
+    with pytest.raises(PeerNotAllowedError, match="peer_ext"):
+        _commit(env, "peer_ext", "challenge_01", hashes)
+    assert _files(env.root / "exchange") == []
+
+
+def test_commit_refuses_unregistered_exchange_roots(env: Env) -> None:
+    hashes = [card_commit_hash(card) for card in _cards("c1")]
+    elsewhere = env.root / "elsewhere"
+    with pytest.raises(ExportBlockedError, match="not a registered exchange"):
+        commit_challenge_hashes(
+            "node_a", "challenge_01", hashes, exchange_root=elsewhere, acl_path=env.acl
+        )
+    assert _files(elsewhere) == [] and _files(env.root / "exchange") == []
+
+
+def test_commit_defaults_to_the_repository_peer_acl(tmp_path: Path) -> None:
+    hashes = [card_commit_hash(card) for card in _cards("c1")]
+    with pytest.raises(ExportBlockedError, match="not a registered exchange"):
+        commit_challenge_hashes("node_a", "challenge_01", hashes, exchange_root=tmp_path)
+    assert _files(tmp_path) == []
+
+
+def _rewrite_commit(commit: Path, **changes: Any) -> dict[str, Any]:
+    stored: dict[str, Any] = json.loads(commit.read_text(encoding="utf-8"))
+    stored.update(changes)
+    bound = ("namespace", "researcher_id", "challenge_id", "card_hashes", "committed_at_utc")
+    stored["commitment"] = canonical_json_hash({key: stored[key] for key in bound})
+    commit.write_text(json.dumps(stored), encoding="utf-8")
+    return stored
+
+
+@pytest.fixture
+def committed(env: Env) -> tuple[Path, list[dict[str, Any]]]:
+    cards = _cards("c1", "c2")
+    return _commit(env, "node_a", "challenge_01", [card_commit_hash(c) for c in cards]), cards
+
+
+def test_reveal_rejects_identity_changed_without_the_commitment(
+    env: Env, committed: tuple[Path, list[dict[str, Any]]]
+) -> None:
+    commit, cards = committed
+    original = commit.read_text(encoding="utf-8")
+    stored = json.loads(original)
+    # The reviewer's case: identity, challenge and time all changed.
+    stored.update(researcher_id="node_b", challenge_id="elsewhere", committed_at_utc="invalid")
+    commit.write_text(json.dumps(stored), encoding="utf-8")
+    with pytest.raises(CommitRevealError):
+        _reveal(env, commit, cards)
+    # Identity alone changed: the bound commitment no longer matches.
+    stored = json.loads(original)
+    stored["researcher_id"] = "node_b"
+    commit.write_text(json.dumps(stored), encoding="utf-8")
+    with pytest.raises(CommitRevealError, match="commitment does not match"):
+        _reveal(env, commit, cards)
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"researcher_id": "node_b"}, "does not match its path"),
+        ({"challenge_id": "elsewhere"}, "does not match its path"),
+        ({"namespace": "WQ_COMMERCIAL"}, "is not inside the WQ_COMMERCIAL exchange"),
+    ],
+)
+def test_reveal_rejects_identity_that_does_not_match_the_commit_path(
+    env: Env, committed: tuple[Path, list[dict[str, Any]]], changes: dict[str, Any], message: str
+) -> None:
+    commit, cards = committed
+    _rewrite_commit(commit, **changes)
+    with pytest.raises(CommitRevealError, match=message):
+        _reveal(env, commit, cards)
+
+
+def test_reveal_requires_a_valid_utc_commit_time(
+    env: Env, committed: tuple[Path, list[dict[str, Any]]]
+) -> None:
+    commit, cards = committed
+    _rewrite_commit(commit, committed_at_utc="2026-13-45T00:00:00.000000Z")
+    with pytest.raises(CommitRevealError, match="not a UTC timestamp"):
+        _reveal(env, commit, cards)
+
+
+def test_reveal_requires_a_sorted_unique_hash_set(
+    env: Env, committed: tuple[Path, list[dict[str, Any]]]
+) -> None:
+    commit, cards = committed
+    stored = json.loads(commit.read_text(encoding="utf-8"))
+    _rewrite_commit(commit, card_hashes=[stored["card_hashes"][0]] * 2)
+    with pytest.raises(CommitRevealError, match="sorted and unique"):
+        _reveal(env, commit, cards)
+
+
+def test_reveal_rejects_malformed_commit_records(
+    env: Env, committed: tuple[Path, list[dict[str, Any]]]
+) -> None:
+    commit, cards = committed
+    stored = json.loads(commit.read_text(encoding="utf-8"))
+    stored["extra"] = 1
+    commit.write_text(json.dumps(stored), encoding="utf-8")
+    with pytest.raises(CommitRevealError, match="invalid commit file"):
+        _reveal(env, commit, cards)
+
+
+def test_reveal_rejects_a_commit_copied_outside_the_exchange(
+    env: Env, committed: tuple[Path, list[dict[str, Any]]]
+) -> None:
+    commit, cards = committed
+    copy_path = env.root / "copy" / commit.name
+    copy_path.parent.mkdir()
+    copy_path.write_bytes(commit.read_bytes())
+    with pytest.raises(CommitRevealError, match="is not inside"):
+        _reveal(env, copy_path, cards)
+
+
+def test_reveal_rejects_a_commit_by_a_researcher_outside_the_acl(
+    env: Env, committed: tuple[Path, list[dict[str, Any]]]
+) -> None:
+    commit, cards = committed
+    target = env.own / "export" / "peer_ext" / "challenges" / commit.name
+    target.parent.mkdir(parents=True)
+    target.write_bytes(commit.read_bytes())
+    _rewrite_commit(target, researcher_id="peer_ext")
+    with pytest.raises(PeerNotAllowedError, match="peer_ext"):
+        _reveal(env, target, cards)
+
+
+# ----------------------------------------------------------------------------- M2 malformed envelopes
+def _raw_envelope(record_text: str, digest: str = "0" * 64) -> bytes:
+    text = '{"envelope_version": "1.0", "record": ' + record_text
+    return (text + f', "record_sha256": "{digest}"}}').encode("utf-8")
+
+
+def _with_member(data: dict[str, Any], path: str, raw_value: str) -> str:
+    """Record JSON where ``path`` holds literal JSON text (e.g. NaN)."""
+    marker = "__RAW_MARKER__"
+    _set(path, marker)(data)
+    return json.dumps(data).replace(f'"{marker}"', raw_value)
+
+
+def _lone_surrogate_value(data: dict[str, Any]) -> bytes:
+    path = "evaluation_accounting.statistical_limitations"
+    return _raw_envelope(_with_member(data, path, '["\\ud800"]'))
+
+
+def _lone_surrogate_key(data: dict[str, Any]) -> bytes:
+    return _raw_envelope(json.dumps(data)[:-1] + ', "\\udfff": 1}')
+
+
+def _nan(data: dict[str, Any]) -> bytes:
+    return _raw_envelope(_with_member(data, "evaluation.stage", "NaN"))
+
+
+def _overflowing_float(data: dict[str, Any]) -> bytes:
+    return _raw_envelope(_with_member(data, "evaluation.stage", "1e999"))
+
+
+def _duplicate_member(data: dict[str, Any]) -> bytes:
+    return _raw_envelope(json.dumps(data)[:-1] + ', "schema_version": "1.0"}')
+
+
+def _deep_nesting(data: dict[str, Any]) -> bytes:
+    return _raw_envelope("[" * 70 + "]" * 70)
+
+
+def _parser_recursion(data: dict[str, Any]) -> bytes:
+    return _raw_envelope("[" * 200_000 + "]" * 200_000)
+
+
+@pytest.mark.parametrize(
+    ("build", "reason"),
+    [
+        (_lone_surrogate_value, "INVALID_UNICODE"),
+        (_lone_surrogate_key, "INVALID_UNICODE"),
+        (_nan, "NONFINITE_NUMBER"),
+        (_overflowing_float, "NONFINITE_NUMBER"),
+        (_duplicate_member, "DUPLICATE_KEY"),
+        (_deep_nesting, "NESTING_TOO_DEEP"),
+        (_parser_recursion, "NESTING_TOO_DEEP"),
+    ],
+)
+def test_malformed_envelopes_are_quarantined_with_a_specific_reason(
+    env: Env, build: Callable[[dict[str, Any]], bytes], reason: str
+) -> None:
+    raw = build(_record_data())
+    path = _place(env.own, "node_b", "run_001_v1.json", raw)
+    imported, result = env.import_(path)
+    assert imported is False
+    _assert_quarantined(env, path, raw, result, reason)
+
+
+def test_duplicate_eligibility_member_is_never_applied(env: Env) -> None:
+    data = _record_data()
+    data["sharing"]["eligible_for_peer_import"] = "__ELIGIBLE__"
+    text = json.dumps(data).replace('"__ELIGIBLE__"', 'false, "eligible_for_peer_import": true')
+    final = json.loads(text)  # a permissive parser keeps the last member
+    raw = _raw_envelope(text, canonical_json_hash(final))
+    path = _place(env.own, "node_b", "run_001_v1.json", raw)
+    imported, result = env.import_(path)
+    assert imported is False
+    _assert_quarantined(env, path, raw, result, "DUPLICATE_KEY")
+
+
+def test_oversized_peer_file_is_quarantined(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(importer_module, "_MAX_FILE_BYTES", 64)
+    raw = _envelope_bytes(_record_data())
+    path = _place(env.own, "node_b", "run_001_v1.json", raw)
+    imported, result = env.import_(path)
+    assert imported is False
+    _assert_quarantined(env, path, raw, result, "FILE_TOO_LARGE")
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        pytest.param(["envelope_version", "record", "record_sha256"], id="list_of_envelope_keys"),
+        pytest.param({"envelope_version": "2.0", "record": {}, "record_sha256": ""}, id="version"),
+        pytest.param({"envelope_version": "1.0", "record": [], "record_sha256": ""}, id="record"),
+        pytest.param({"envelope_version": "1.0", "record": {}, "record_sha256": 0}, id="hash"),
+        pytest.param({"envelope_version": "1.0", "record": {}}, id="missing_key"),
+    ],
+)
+def test_each_envelope_shape_check_quarantines(env: Env, envelope: Any) -> None:
+    raw = json.dumps(envelope).encode("utf-8")
+    path = _place(env.own, "node_b", "run_001_v1.json", raw)
+    imported, result = env.import_(path)
+    assert imported is False
+    _assert_quarantined(env, path, raw, result, "ENVELOPE_INVALID")
+
+
+def test_import_refuses_a_missing_file_inside_the_exchange(env: Env) -> None:
+    with pytest.raises(FileNotFoundError, match="is not a file"):
+        env.import_(env.own / "export" / "node_b" / "run_001_v1.json")
+    _no_side_effects(env)
+
+
+# ----------------------------------------------------------------------------- M3 contradictory records
+def _drop(key: str) -> Callable[[dict[str, Any]], None]:
+    def mutate(data: dict[str, Any]) -> None:
+        del data[key]
+
+    return mutate
+
+
+def _independent(**changes: Any) -> Callable[[dict[str, Any]], None]:
+    def mutate(data: dict[str, Any]) -> None:
+        accounting = data["evaluation_accounting"]
+        accounting["evidence_class"] = "INDEPENDENT_OOS"
+        accounting.update(changes)
+
+    return mutate
+
+
+def _version_zero(data: dict[str, Any]) -> None:
+    # The separate predecessor check cannot mask a missing lower bound here.
+    data["version"] = 0
+    data["supersedes"] = "OWN_DEV:node_b:run_001:v-1"
+
+
+_UNSAFE_OBJECT = [{"kind": "t", "object_id": "../o", "sha256": ARTIFACT_HASH, "bytes": 1}]
+_REVERSED_TIMES = {"start": "2023-03-01T16:00:00Z", "end": "2023-03-01T09:00:00Z"}
+_CONTRADICTIONS = [
+    pytest.param(
+        _set("evaluation_accounting.periods_used", _REVERSED_TIMES),
+        "start must not be after",
+        id="reversed_same_day_times",
+    ),
+    pytest.param(_drop("schema_version"), "schema_version", id="missing_schema_version"),
+    pytest.param(
+        _set("sharing.eligible_for_peer_import", "yes"),
+        "eligible_for_peer_import",
+        id="string_eligibility",
+    ),
+    pytest.param(
+        _set("evaluation_accounting.window_exposed_before_evaluation", "true"),
+        "window_exposed_before_evaluation",
+        id="string_window_exposure",
+    ),
+    pytest.param(
+        _set("evaluation_accounting.evidence_class", "NOT_EVALUATED"),
+        "cannot claim NOT_EVALUATED",
+        id="evaluated_but_not_evaluated",
+    ),
+    pytest.param(
+        _set("evaluation_accounting.evaluation_count", 31),
+        "exceeds search_trials_total 30",
+        id="more_evaluations_than_trials",
+    ),
+    pytest.param(
+        _independent(window_exposed_before_evaluation=True),
+        "INDEPENDENT_OOS requires window_exposed_before_evaluation false",
+        id="independent_after_exposure",
+    ),
+    pytest.param(
+        _independent(window_exposed_before_evaluation="UNKNOWN"),
+        "INDEPENDENT_OOS requires window_exposed_before_evaluation false",
+        id="independent_with_unknown_exposure",
+    ),
+    pytest.param(
+        _independent(peer_evaluation_info_used=["node_a_release"]),
+        "cannot use peer evaluation information",
+        id="independent_with_peer_evaluation",
+    ),
+    pytest.param(
+        _independent(evidence_warnings=["POST_SELECTION_COMPARISON"]),
+        "contradicts declared warnings",
+        id="independent_with_exposure_warning",
+    ),
+    pytest.param(_set("provenance.code_hash", "invalid"), "code_hash", id="code_hash"),
+    pytest.param(
+        _set("provenance.data_manifest_id", "other"),
+        "differs from evaluation_accounting.dataset_manifest_id",
+        id="manifest_mismatch",
+    ),
+    pytest.param(_set("evaluation.metrics_ref", "a\\b.json"), "separators", id="backslash_ref"),
+    pytest.param(_set("evaluation.metrics_ref", "C:x.json"), "drive or scheme", id="drive_ref"),
+    pytest.param(_set("evaluation.trials_ref", "../x.jsonl"), "relative path", id="parent_ref"),
+    pytest.param(_set("evaluation.trials_ref", "/abs.jsonl"), "relative path", id="absolute_ref"),
+    pytest.param(_set("artifacts", _UNSAFE_OBJECT), "object_id", id="artifact_object_path"),
+    pytest.param(_version_zero, "version", id="version_zero"),
+]
+
+
+@pytest.mark.parametrize(("mutate", "message"), _CONTRADICTIONS)
+def test_schema_rejects_contradictory_records(
+    mutate: Callable[[dict[str, Any]], None], message: str
+) -> None:
+    data = _record_data()
+    mutate(data)
+    with pytest.raises(ValidationError, match=message):
+        ResearchExport.model_validate(data)
+
+
+@pytest.mark.parametrize(("mutate", "message"), _CONTRADICTIONS)
+def test_import_quarantines_contradictory_records(
+    env: Env, mutate: Callable[[dict[str, Any]], None], message: str
+) -> None:
+    data = _record_data()
+    mutate(data)
+    raw = _envelope_bytes(data)
+    path = _place(env.own, "node_b", "run_001_v1.json", raw)
+    imported, result = env.import_(path)
+    assert imported is False
+    _assert_quarantined(env, path, raw, result, "SCHEMA_INVALID")
+
+
+def test_period_compares_complete_utc_bounds_with_inclusive_date_end() -> None:
+    data = _record_data()
+    data["evaluation_accounting"]["periods_used"] = {
+        "start": "2023-03-01T16:00:00Z",
+        "end": "2023-03-01",
+    }
+    record = ResearchExport.model_validate(data)
+    assert record.evaluation_accounting.periods_used.end == "2023-03-01"
+
+
+def _edit_acl(path: Path, edit: Callable[[dict[str, Any]], None]) -> Path:
+    acl = yaml.safe_load(path.read_text(encoding="utf-8"))
+    edit(acl)
+    path.write_text(yaml.safe_dump(acl), encoding="utf-8")
+    return path
+
+
+def test_acl_requires_a_strict_charter_boolean(tmp_path: Path) -> None:
+    path = _edit_acl(_write_acl(tmp_path), _set("external_peers_charter_signed", "yes"))
+    with pytest.raises(SchemaValidationError, match="external_peers_charter_signed"):
+        load_peer_acl(path)
+
+
+def test_acl_requires_absolute_artifact_stores(tmp_path: Path) -> None:
+    path = _edit_acl(_write_acl(tmp_path), _set("repos.wq_artifact_dir", "relative/store"))
+    with pytest.raises(SchemaValidationError, match="artifact store paths must be absolute"):
+        load_peer_acl(path)
+
+
+# ----------------------------------------------------------------------------- M4 rewritten ineligible
+def test_ineligible_rewrite_of_an_imported_version_is_a_conflict(env: Env) -> None:
+    path = env.export(_record())
+    assert env.import_(path)[1]["status"] == "IMPORTED"
+    rewritten = _record_data()
+    rewritten["sharing"]["eligible_for_peer_import"] = False
+    raw = _envelope_bytes(rewritten)
+    path.write_bytes(raw)
+    imported, result = env.import_(path)
+    assert imported is False and result["reason"] == "VERSION_CONFLICT"
+    assert not path.exists() and Path(result["quarantine_path"]).read_bytes() == raw
+    assert len(env.exposures()) == 1
+
+
+# ----------------------------------------------------------------------------- M5 ledger consistency
+def test_importer_requires_the_graph_of_its_own_ledger(tmp_path: Path) -> None:
+    first, second = Env(tmp_path / "a"), Env(tmp_path / "b")
+    with pytest.raises(LedgerMismatchError, match="not the importer ledger"):
+        PeerImporter(first.acl, first.ledger, second.graph, first.quarantine)
+
+
+def test_importer_requires_the_graph_zone_of_its_ledger(env: Env) -> None:
+    other = ExposureGraph(AppendOnlyLedger(env.ledger.db_path, ZoneId.ZONE_C))
+    with pytest.raises(LedgerMismatchError, match="zone"):
+        PeerImporter(env.acl, env.ledger, other, env.quarantine)
+
+
+def test_importer_requires_ledger_and_graph_types(env: Env) -> None:
+    with pytest.raises(TypeError, match="AppendOnlyLedger"):
+        PeerImporter(env.acl, object(), env.graph, env.quarantine)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="ExposureGraph"):
+        PeerImporter(env.acl, env.ledger, object(), env.quarantine)  # type: ignore[arg-type]
+
+
+def test_graph_failure_leaves_the_ledger_and_file_unchanged(env: Env) -> None:
+    env.ledger.insert_record(
+        "exposures",
+        {
+            "exposure_id": "local_bad",
+            "evidence_scope_json": {"data_accessed": True},
+            "source": "RUN_MANIFEST",
+            "payload_json": {"artifact_refs": 123},
+        },
+    )
+    path = env.export(_record())
+    raw = path.read_bytes()
+    with pytest.raises(PolicyViolationError, match="string arrays"):
+        env.import_(path)
+    assert len(env.exposures()) == 1
+    assert path.read_bytes() == raw and env.quarantined() == []
+
+
+class _DroppingGraph(ExposureGraph):
+    """A graph whose walk loses peer exposures, to reach the post-insert lineage check."""
+
+    def propagate_system_exposure(
+        self, target_artifact_id: str, *, used_artifact_refs: list[str], parent_card_ids: list[str]
+    ) -> tuple[list[str], list[str]]:
+        evidence, warnings = super().propagate_system_exposure(
+            target_artifact_id,
+            used_artifact_refs=used_artifact_refs,
+            parent_card_ids=parent_card_ids,
+        )
+        return [ref for ref in evidence if not ref.startswith("peer_import:")], warnings
+
+
+def test_result_missing_the_new_exposure_is_rejected(env: Env) -> None:
+    importer = PeerImporter(env.acl, env.ledger, _DroppingGraph(env.ledger), env.quarantine)
+    with pytest.raises(ExposureLineageError, match="did not resolve"):
+        importer.import_peer_file(env.export(_record()), active_namespace="OWN_DEV")
+
+
+# ----------------------------------------------------------------------------- M6 supersede lineage
+def _run_versions() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    v1 = _record_data(researcher="node_a", run="v")
+    v2 = _not_evaluated(_record_data(researcher="node_a", run="v", version=2))
+    child = _not_evaluated(_record_data(researcher="node_b", run="child"))
+    child["evaluation_accounting"]["peer_records_referenced"] = ["OWN_DEV:node_a:v:v2"]
+    return v1, v2, child
+
+
+def test_superseding_version_keeps_the_superseded_exposure(env: Env) -> None:
+    v1, v2, child = _run_versions()
+    first = _import(env, v1)
+    second = _import(env, v2)
+    assert first["exposure_id"] in second["inherited_exposure_ids"]
+    assert "SHARED_EVALUATION_EXPOSURE" in second["evidence_warnings"]
+    descendant = _import(env, child)
+    inherited = set(descendant["inherited_exposure_ids"])
+    assert {first["exposure_id"], second["exposure_id"]} <= inherited
+    assert "SHARED_EVALUATION_EXPOSURE" in descendant["evidence_warnings"]
+    rows = env.ledger.query_events(
+        table="exposures", filters={"exposure_id": descendant["exposure_id"]}
+    )
+    assert rows[0]["source"] == "PEER_IMPORT"
+
+
+def test_out_of_order_supersede_lineage_stays_conservative_then_resolves(env: Env) -> None:
+    v1, v2, child = _run_versions()
+    paths = [env.export(ResearchExport.model_validate(d)) for d in (v1, v2, child)]
+    imported, early = env.import_(paths[2])
+    assert imported is True
+    assert "UNKNOWN_EXPOSURE" in early["exposure_warnings"]
+    assert early["network_trial_count"] == "UNKNOWN"
+    imported, middle = env.import_(paths[1])
+    assert imported is True and "UNKNOWN_EXPOSURE" in middle["exposure_warnings"]
+    imported, last = env.import_(paths[0])
+    assert imported is True
+    evidence, warnings = env.graph.propagate_system_exposure(
+        early["record_key"], used_artifact_refs=[], parent_card_ids=[]
+    )
+    assert last["exposure_id"] in evidence and middle["exposure_id"] in evidence
+    assert "SHARED_EVALUATION_EXPOSURE" in warnings and "UNKNOWN_EXPOSURE" not in warnings
+
+
+# ----------------------------------------------------------------------------- M7 network uncertainty
+def test_declared_unknown_network_count_is_kept_and_propagated(env: Env) -> None:
+    declared = _not_evaluated(_record_data(researcher="node_a"))
+    declared["evaluation_accounting"]["evidence_warnings"] = ["UNKNOWN_NETWORK_TRIAL_COUNT"]
+    first = _import(env, declared)
+    assert first["network_trial_count"] == "UNKNOWN" and first["has_unknown_peers"] is True
+    assert first["network_trials_sum"] == 30
+    second = _import(env, _not_evaluated(_record_data(researcher="node_b")))
+    assert second["network_trials_sum"] == 60
+    assert second["network_trial_count"] == "UNKNOWN" and second["has_unknown_peers"] is True
+    assert "UNKNOWN_NETWORK_TRIAL_COUNT" in second["evidence_warnings"]
+
+
+def test_reference_to_an_unknown_older_version_keeps_the_count_unknown(env: Env) -> None:
+    v1 = _not_evaluated(_record_data(researcher="node_a"))
+    v1["evaluation_accounting"]["search_trials_total"] = "UNKNOWN"
+    _import(env, v1)
+    _import(env, _not_evaluated(_record_data(researcher="node_a", version=2)))
+    child = _not_evaluated(_record_data(researcher="node_b"))
+    child["evaluation_accounting"]["peer_records_referenced"] = ["OWN_DEV:node_a:run_001:v1"]
+    result = _import(env, child)
+    assert result["network_trials_sum"] == 60
+    assert result["network_trial_count"] == "UNKNOWN" and result["has_unknown_peers"] is True
+    assert "UNKNOWN_NETWORK_TRIAL_COUNT" in result["evidence_warnings"]
+
+
+def test_superseding_version_inherits_the_unknown_count_of_its_predecessor(env: Env) -> None:
+    v1 = _not_evaluated(_record_data(researcher="node_a"))
+    v1["evaluation_accounting"]["search_trials_total"] = "UNKNOWN"
+    _import(env, v1)
+    result = _import(env, _not_evaluated(_record_data(researcher="node_a", version=2)))
+    # The superseded version stays in the lineage, so its uncertainty is inherited.
+    assert result["network_trials_sum"] == 30
+    assert result["network_trial_count"] == "UNKNOWN" and result["has_unknown_peers"] is True
+
+
+def test_duplicate_result_reflects_uncertainty_inherited_later(env: Env) -> None:
+    v1 = _not_evaluated(_record_data(researcher="node_a"))
+    v1["evaluation_accounting"]["evidence_warnings"] = ["UNKNOWN_NETWORK_TRIAL_COUNT"]
+    v2 = _not_evaluated(_record_data(researcher="node_a", version=2))
+    env.stage(ResearchExport.model_validate(v1))
+    export_research_record(
+        ResearchExport.model_validate(v1), exchange_root=env.own, acl_path=env.acl
+    )
+    v2_path = env.export(ResearchExport.model_validate(v2))
+    imported, first = env.import_(v2_path)
+    assert imported is True and first["has_unknown_peers"] is False
+    imported, _ = env.import_(env.own / "export" / "node_a" / "run_001_v1.json")
+    assert imported is True
+    imported, again = env.import_(v2_path)
+    assert again["status"] == "DUPLICATE_IGNORED"
+    assert again["has_unknown_peers"] is True and again["network_trial_count"] == "UNKNOWN"
+    assert "UNKNOWN_NETWORK_TRIAL_COUNT" in again["evidence_warnings"]
+
+
+# ----------------------------------------------------------------------------- M8 paging
+def test_accounting_and_duplicates_cover_every_ledger_page(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(importer_module, "_PAGE_SIZE", 1)
+    paths = [env.export(_record(run=f"run_{n}")) for n in (1, 2, 3)]
+    counts = [env.import_(path)[1]["network_trial_count"] for path in paths]
+    assert counts == [30, 60, 90]
+    imported, retry = env.import_(paths[2])
+    assert imported is True and retry["status"] == "DUPLICATE_IGNORED"
+    changed = _record_data(run="run_1")
+    changed["evaluation_accounting"]["search_trials_total"] = 31
+    paths[0].write_bytes(_envelope_bytes(changed))
+    imported, conflict = env.import_(paths[0])
+    assert imported is False and conflict["reason"] == "VERSION_CONFLICT"
+    assert len(env.exposures()) == 3
+
+
+# ----------------------------------------------------------------------------- M9 artifact validity
+def _corrupt_artifact(env: Env, how: str) -> None:
+    path = env.artifact_path(_record())
+    if how == "missing":
+        path.unlink()
+    elif how == "size":
+        path.write_bytes(ARTIFACT_BYTES + b"x")
+    elif how == "hash":
+        path.write_bytes(bytes(reversed(ARTIFACT_BYTES)))
+    else:
+        real = env.root / "real_run"
+        path.parent.rename(real)
+        _link_dir(path.parent, real)
+
+
+_ARTIFACT_CASES = [
+    ("missing", "ARTIFACT_MISSING"),
+    ("size", "ARTIFACT_SIZE_MISMATCH"),
+    ("hash", "ARTIFACT_HASH_MISMATCH"),
+    ("junction", "ARTIFACT_PATH_INVALID"),
+]
+
+
+@pytest.mark.parametrize(("how", "reason"), _ARTIFACT_CASES)
+def test_export_verifies_artifacts_against_the_trusted_store(
+    env: Env, how: str, reason: str
+) -> None:
+    env.stage(_record())
+    _corrupt_artifact(env, how)
+    with pytest.raises(ArtifactVerificationError, match=reason):
+        export_research_record(_record(), exchange_root=env.own, acl_path=env.acl)
+    _no_side_effects(env)
+
+
+@pytest.mark.parametrize(("how", "reason"), _ARTIFACT_CASES)
+def test_import_quarantines_artifacts_that_do_not_verify(env: Env, how: str, reason: str) -> None:
+    path, raw = env.place(_record_data())
+    _corrupt_artifact(env, how)
+    imported, result = env.import_(path)
+    assert imported is False
+    _assert_quarantined(env, path, raw, result, reason)
+
+
+def test_unreadable_artifact_is_refused(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(path: Path) -> tuple[int, str]:
+        raise PermissionError(f"access denied: {path}")
+
+    monkeypatch.setattr(exporter_module, "_artifact_digest", denied)
+    with pytest.raises(ArtifactVerificationError, match="ARTIFACT_UNREADABLE"):
+        env.export(_record())
+    _no_side_effects(env)
+
+
+def test_artifacts_without_a_registered_store_are_unverifiable(tmp_path: Path) -> None:
+    env = Env(tmp_path, stores=False)
+    with pytest.raises(ArtifactVerificationError, match="ARTIFACT_UNVERIFIABLE"):
+        env.export(_record())
+    _no_side_effects(env)
+    data = _record_data()
+    data["artifacts"] = []
+    assert env.export(ResearchExport.model_validate(data)).is_file()
+
+
+# ----------------------------------------------------------------------------- M10 comparability
+def test_peers_with_other_data_or_versions_are_not_comparable(env: Env) -> None:
+    first = _import(env, _record_data(researcher="node_a"))
+    assert first["comparable"] is False and first["comparison"]["counterparts"] == []
+    other = _record_data(researcher="node_b")
+    other["hypothesis"]["id"] = "node_a_h001"
+    other["provenance"]["data_manifest_id"] = "another"
+    other["evaluation_accounting"]["dataset_manifest_id"] = "another"
+    other["evaluation_accounting"]["evaluation_policy_version"] = "v2"
+    second = _import(env, other)
+    assert second["comparable"] is False
+    assert second["comparison"]["mismatches"] == {
+        first["record_key"]: [
+            "dataset_manifest_id",
+            "data_manifest_id",
+            "evaluation_policy_version",
+        ]
+    }
+    # Exposure accounting does not depend on comparability.
+    assert second["network_trial_count"] == 60
+
+
+def test_peers_with_the_same_data_and_versions_are_comparable(env: Env) -> None:
+    first = _import(env, _record_data(researcher="node_a"))
+    same = _record_data(researcher="node_b")
+    same["evaluation_accounting"]["hypothesis_root_id"] = "node_a_root"
+    result = _import(env, same)
+    assert result["comparable"] is True
+    assert result["comparison"]["counterparts"] == [first["record_key"]]
+    _, again = env.import_(env.own / "export" / "node_b" / "run_001_v1.json")
+    assert again["status"] == "DUPLICATE_IGNORED" and again["comparable"] is True
+
+
+def test_comparison_matches_hypotheses_by_spec_hash(env: Env) -> None:
+    spec = canonical_json_hash({"spec": 1})
+    first = _record_data(researcher="node_a")
+    first["hypothesis"]["spec_hash"] = spec
+    _import(env, first)
+    other = _record_data(researcher="node_b")
+    other["hypothesis"]["spec_hash"] = spec
+    other["provenance"]["policy_version"] = "v9"
+    result = _import(env, other)
+    assert result["comparison"]["mismatches"] == {"OWN_DEV:node_a:run_001:v1": ["policy_version"]}
+    unrelated = _record_data(researcher="node_b", run="run_002")
+    unrelated["hypothesis"]["id"] = "different"
+    unrelated["evaluation_accounting"]["hypothesis_root_id"] = "different_root"
+    assert _import(env, unrelated)["comparison"]["counterparts"] == []
+
+
+def test_comparison_uses_latest_versions_of_other_runs_only(env: Env) -> None:
+    _import(env, _record_data(researcher="node_a"))
+    revised = _record_data(researcher="node_a", version=2)
+    revised["evaluation_accounting"]["evaluation_policy_version"] = "v2"
+    _import(env, revised)
+    result = _import(env, _record_data(researcher="node_a", version=3))
+    assert result["comparison"]["counterparts"] == []
+    peer = _record_data(researcher="node_b")
+    peer["evaluation_accounting"]["hypothesis_root_id"] = "node_a_root"
+    peer["evaluation_accounting"]["evaluation_policy_version"] = "v2"
+    outcome = _import(env, peer)
+    assert outcome["comparison"]["counterparts"] == ["OWN_DEV:node_a:run_001:v3"]
+    assert outcome["comparison"]["mismatches"] == {
+        "OWN_DEV:node_a:run_001:v3": ["evaluation_policy_version"]
+    }
+
+
+# ----------------------------------------------------------------------------- M11 named removals
+def test_acl_requires_absolute_wq_exchange_with_absolute_own(tmp_path: Path) -> None:
+    with pytest.raises(SchemaValidationError, match="must be absolute \\(wq_exchange_dir\\)"):
+        load_peer_acl(_write_acl(tmp_path, wq=Path("relative/wq")))
+
+
+def test_importer_refuses_quarantine_that_contains_an_exchange(env: Env) -> None:
+    with pytest.raises(CollaborationPolicyError, match="must not contain the OWN_DEV exchange"):
+        PeerImporter(env.acl, env.ledger, env.graph, env.root / "exchange")
+    with pytest.raises(CollaborationPolicyError, match="must lie outside the OWN_DEV exchange"):
+        PeerImporter(env.acl, env.ledger, env.graph, env.own / "quarantine")
+
+
+@pytest.mark.parametrize(
+    "token", ["unreleased", "sealed", "zone_b", "vault", "prospective", "restricted", "private"]
+)
+def test_every_restricted_reference_token_is_refused(env: Env, token: str) -> None:
+    data = _record_data()
+    data["evaluation"]["metrics_ref"] = f"bundle/{token}/metrics.json"
+    with pytest.raises(RestrictedContentError, match="names restricted content"):
+        env.export(ResearchExport.model_validate(data))
+    _no_side_effects(env)
+
+
+@pytest.mark.parametrize(
+    "warning",
+    ["SHARED_EVALUATION_EXPOSURE", "OVERLAPPING_MARKET_SAMPLE", "POST_SELECTION_COMPARISON"],
+)
+def test_independent_claim_contradicts_each_exposure_warning(warning: str) -> None:
+    data = _record_data()
+    _independent(evidence_warnings=[warning])(data)
+    with pytest.raises(ValidationError, match="contradicts declared warnings"):
+        ResearchExport.model_validate(data)
+
+
+def test_acl_rejects_lexically_nested_roots_even_when_they_resolve_apart(tmp_path: Path) -> None:
+    wq = tmp_path / "exchange" / "wq"
+    _link_dir(wq / "own_link", tmp_path / "elsewhere" / "own")
+    with pytest.raises(SchemaValidationError, match="must be separate directories"):
+        load_peer_acl(_write_acl(tmp_path, own=wq / "own_link", wq=wq))
+
+
+def test_mutually_referencing_peer_records_resolve_without_looping(env: Env) -> None:
+    first = _not_evaluated(_record_data(researcher="node_a"))
+    first["evaluation_accounting"]["peer_records_referenced"] = ["OWN_DEV:node_b:run_001:v1"]
+    second = _not_evaluated(_record_data(researcher="node_b"))
+    second["evaluation_accounting"]["peer_records_referenced"] = ["OWN_DEV:node_a:run_001:v1"]
+    assert _import(env, first)["network_trial_count"] == "UNKNOWN"
+    result = _import(env, second)
+    assert result["network_trials_sum"] == 60
+    # The first record's stored UNKNOWN stays in its lineage (append-only, conservative) ...
+    assert result["network_trial_count"] == "UNKNOWN"
+    # ... while a record outside that lineage sees the now fully resolved network.
+    later = _import(env, _not_evaluated(_record_data(researcher="node_a", run="run_009")))
+    assert later["network_trial_count"] == 90 and later["has_unknown_peers"] is False
+
+
+def test_card_tags_include_map_cell_family_list_values_and_data_fields() -> None:
+    card = _card(
+        mechanism={
+            "family": ["forced_flow_reversal", 7],
+            "mechanism": "constrained selling",
+            "inputs": "negative_return_shock",
+        },
+        map_cell={"mechanism_family": "liquidity_provision"},
+        data_requirements=[{"field": "funding_rate", "fields": ["open_interest"]}],
+    )
+    tags = card_tags(card)
+    assert tags["mechanism"] == frozenset(
+        {"forced_flow_reversal", "constrained_selling", "liquidity_provision"}
+    )
+    assert tags["input"] == frozenset({"negative_return_shock", "funding_rate", "open_interest"})
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        # strict=True: no lax coercion of bytes to str or of numeric strings to int.
+        ("researcher_id", b"node_b", "researcher_id"),
+        ("campaign_id", b"challenge_01", "campaign_id"),
+        ("provenance.code_hash", CODE_HASH.encode("ascii"), "code_hash"),
+        ("evaluation_accounting.periods_used.start", b"2022-01-01", "start"),
+        ("evaluation.metrics_ref", b"metrics.json", "metrics_ref"),
+        ("evaluation_accounting.evaluation_count", "1", "evaluation_count"),
+        ("evaluation_accounting.cohort_id", b"cohort_1", "cohort_id"),
+        ("version", True, "version"),
+        ("supersedes", b"OWN_DEV:node_b:run_000:v1", "supersedes"),
+        # bounds and patterns of the shared field types
+        ("evaluation.stage", -1, "greater than or equal to 0"),
+        ("evaluation_accounting.search_trials_total", -1, "greater than or equal to 0"),
+        ("campaign_id", "   ", "String should match pattern"),
+        ("evaluation_accounting.evidence_scope.instruments", [], "instruments"),
+        ("evaluation_accounting.windows", {}, "windows"),
+    ],
+)
+def test_shared_field_types_are_strict(path: str, value: Any, message: str) -> None:
+    data = _record_data()
+    _set(path, value)(data)
+    with pytest.raises(ValidationError, match=message):
+        ResearchExport.model_validate(data)
+
+
+def test_acl_requires_at_least_one_solo_node(tmp_path: Path) -> None:
+    path = _edit_acl(_write_acl(tmp_path), _set("allowed_solo_nodes", []))
+    with pytest.raises(SchemaValidationError, match="allowed_solo_nodes"):
+        load_peer_acl(path)
+
+
+def test_commit_rejects_non_string_identifiers(env: Env) -> None:
+    hashes = [card_commit_hash(card) for card in _cards("c1")]
+    with pytest.raises(ValueError, match="researcher_id 7 is not a safe path identifier"):
+        _commit(env, 7, "challenge_01", hashes)  # type: ignore[arg-type]
+    assert _files(env.root / "exchange") == []
+
+
+@pytest.mark.parametrize("card_hashes", [[], ["XYZ"]], ids=["empty", "not_hex"])
+def test_reveal_rejects_commit_records_with_invalid_hash_sets(
+    env: Env, committed: tuple[Path, list[dict[str, Any]]], card_hashes: list[str]
+) -> None:
+    commit, cards = committed
+    _rewrite_commit(commit, card_hashes=card_hashes)
+    with pytest.raises(CommitRevealError, match="invalid commit file"):
+        _reveal(env, commit, cards)
+
+
+def test_commit_rejects_non_string_card_hashes(env: Env) -> None:
+    with pytest.raises(ValueError, match="is not a lowercase SHA-256 hex digest"):
+        _commit(env, "node_a", "challenge_01", [7])  # type: ignore[list-item]
+    assert _files(env.root / "exchange") == []
+
+
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> _FrozenDatetime:
+        return cls(2026, 1, 2, 3, 4, 5, 6, tzinfo=tz)
+
+
+@pytest.mark.parametrize("existing", ["entry", "sidecar"])
+def test_quarantine_never_overwrites_an_existing_entry(
+    env: Env, monkeypatch: pytest.MonkeyPatch, existing: str
+) -> None:
+    monkeypatch.setattr(importer_module, "datetime", _FrozenDatetime)
+    raw = _envelope_bytes(_record_data(researcher="peer_ext"))
+    path = _place(env.own, "peer_ext", "run_001_v1.json", raw)
+    name = f"20260102T030405000006Z_{hashlib.sha256(raw).hexdigest()[:16]}_run_001_v1.json"
+    occupied = env.quarantine / (name if existing == "entry" else name + ".reason.json")
+    occupied.parent.mkdir(parents=True)
+    occupied.write_text("earlier", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="already exists"):
+        env.import_(path)
+    assert path.read_bytes() == raw
+    assert occupied.read_text(encoding="utf-8") == "earlier"
+    assert [p.name for p in _files(env.quarantine)] == [occupied.name]
+
+
+def test_fts_card_text_includes_nested_mechanism_and_return_source_text() -> None:
+    card = _card(
+        mechanism_claim="UNRESOLVED",
+        mechanism={"description": "orderbook imbalance"},
+        return_source={"drivers": ["queue depletion"]},
+    )
+    candidates = [
+        {"candidate_id": "from_mechanism", "tags": {}, "text": "orderbook imbalance"},
+        {"candidate_id": "from_return_source", "tags": {}, "text": "queue depletion"},
+    ]
+    labels = [r["label"] for r in FTSPeerMatcher().match(card, candidates)]
+    assert labels == ["same_mechanism", "same_mechanism"]
+
+
+def test_tag_overlap_is_undefined_when_either_side_has_no_tags() -> None:
+    card = _card(mechanism={"family": "forced_flow_reversal", "mechanism": "constrained selling"})
+    candidates = [
+        {
+            "candidate_id": "peer_inputs",
+            "tags": {"mechanism": ["forced_flow_reversal"], "input": ["x"]},
+        },
+        {"candidate_id": "no_inputs", "tags": {"mechanism": ["forced_flow_reversal"]}},
+    ]
+    results = FTSPeerMatcher().match(_card(), candidates[1:]) + FTSPeerMatcher().match(
+        card, candidates[:1]
+    )
+    assert [r["tag_overlap"]["input"] for r in results] == [None, None]

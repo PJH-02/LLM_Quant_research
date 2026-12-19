@@ -11,3 +11,8 @@ external_peers: []                  # refused for import/export until charter_si
 repos:
   own_exchange_dir: "C:/QuantResearchOS/exchange/own-research-exchange"
   wq_exchange_dir: "C:/QuantResearchOS/exchange/wq-research-exchange"
+  # Optional trusted artifact stores (07 §5 <namespace>/artifacts/<researcher>/<run>/v<n>/<id>).
+  # Until one is registered for a namespace, records that reference artifacts cannot be
+  # verified and are refused on export and import (07 §3: real hash/size/file checks).
+  # own_artifact_dir: "G:/QuantResearch/own_development/artifacts"
+  # wq_artifact_dir: "G:/QuantResearch/wq_commercial/artifacts"
