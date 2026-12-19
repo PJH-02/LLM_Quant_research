@@ -1,0 +1,39 @@
+schema_version: "1.0"
+silo: KR
+timezone: Asia/Seoul
+utc_offset: "+09:00"
+sessions:
+  research_regular: ["09:00", "15:45"]
+  krx_cash: ["09:00", "15:30"]
+  krx_index_futures:
+    # The research window remains anchored at 09:00 throughout IS.
+    standard_current: ["08:45", "15:45"]
+    source: https://global.krx.co.kr/contents/GLB/02/0201/0201040201/GLB0201040201.jsp
+  b14:
+    taiwan_open: "10:00"
+    china_hong_kong_open: "10:30"
+    japan_lunch: ["11:30", "12:30"]
+    taiwan_close: "14:30"
+  b14_sources:
+    taiwan: https://www.twse.com.tw/en/products/system/trading.html
+    china_and_hong_kong: https://www.hkex.com.hk/en/Services/Trading-hours-and-Severe-Weather-Arrangements/Trading-Hours/Securities-Market?sc_lang=en
+    japan: https://www.jpx.co.jp/english/systems/equities-trading/
+costs:
+  kosdaq150_futures:
+    pessimistic_round_trip_ticks: 12
+    reference_round_trip_ticks: 4
+  kospi200_futures:
+    pessimistic_round_trip_ticks: 4
+  usdkrw_futures:
+    pessimistic_round_trip_ticks: 3.2
+  domestic_etf:
+    components: [transaction_value_fee, spread_ticks]
+    etf_tick_bands_krw: [[0, 1], [2000, 5]]
+    etf_source: https://regulation.krx.co.kr/contents/RGL/03/03060101/RGL03060101.jsp
+    # Inclusive price-band floor and quote increment, both in KRW.
+    b07_stock_reference: [[0, 1], [2000, 5], [5000, 10], [20000, 50], [50000, 100], [200000, 500], [500000, 1000]]
+    b07_stock_source: https://global.krx.co.kr/contents/GLB/06/0602/0602010201/GLB0602010201T3.jsp
+unavailable:
+  pre_2025_futures_1m: NOT_AVAILABLE
+  intraday_investor_flow_is: NOT_AVAILABLE
+  options_iv_history: NOT_AVAILABLE
