@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import sqlite3
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -18,6 +21,7 @@ from core.schemas import LedgerEvent
 from core.zones import assert_zone_boundary
 from evaluation.candidate_report import SchemaValidationError
 from evaluation.exposure import ExposureGraph
+from evaluation.freeze import ledger_payload
 from evaluation.freeze_trust import GUARD_CODES as TRUST_CODES
 from evaluation.freeze_trust import (
     HANDOFF_PURPOSE,
@@ -40,8 +44,13 @@ from evaluation.zone_b.freeze_handoff import (
     issue_freeze_handoff,
     provision_handoff_key,
 )
-from evaluation.zone_b.release_filter import RELEASE_EVENT_TYPE
-from evaluation.zone_b.trusted_judge import ZoneBTrustedJudge
+from evaluation.zone_b.release_filter import RELEASE_EVENT_TYPE, ReleaseFilter
+from evaluation.zone_b.trusted_judge import (
+    CLAIM_EVENT_TYPE,
+    COHORT_EVENT_TYPE,
+    ZoneBTrustedJudge,
+    completion_event,
+)
 from evaluation.zone_b.trusted_runner import (
     RestrictedSubprocessRunner,
     ZoneBTrustedRunner,
@@ -52,6 +61,7 @@ from tests.unit.test_freeze_and_report import (
     CARD_ID,
     EVALUATED,
     ISSUED,
+    POLICY,
     REGISTERED,
     START,
     Case,
@@ -639,6 +649,58 @@ GUARD_TESTS: dict[str, str] = {
 }
 
 
+REVIEW_GUARD_TESTS: dict[str, tuple[str, str]] = {
+    "freeze_trust.py:280": ("T_ANCHOR_SCHEMA", "test_anchor_size_limit_rejects_valid_yaml_prefix"),
+    "freeze_trust.py:297": (
+        "T_ANCHOR_SCHEMA",
+        "test_anchor_refuses_row_with_extra_key_or_wrong_value_type",
+    ),
+    "candidate_report.py:326": ("R_SCHEMA", "test_report_refuses_beta_for_factor_absent_from_card"),
+    "candidate_report.py:339": ("R_SCHEMA", "test_report_refuses_invalid_recorded_metrics"),
+    "candidate_report.py:342": ("R_SCHEMA", "test_report_refuses_invalid_recorded_metrics"),
+    "candidate_report.py:347": ("R_SCHEMA", "test_report_refuses_invalid_recorded_metrics"),
+    "candidate_report.py:513": (
+        "R_OUTCOME",
+        "test_report_refuses_two_outcomes_even_if_first_is_authentic",
+    ),
+    "freeze_handoff.py:230": (
+        "H_RELEASE",
+        "test_recovery_rejects_valid_but_changed_release_policy",
+    ),
+    "freeze_handoff.py:246": ("H_RELEASE", "test_recovery_rejects_duplicate_matching_releases"),
+    "freeze_handoff.py:249": ("H_RELEASE", "test_recovery_rejects_corrupted_recorded_release"),
+    "freeze_handoff.py:302": (
+        "H_KEY",
+        "test_producer_requires_preexisting_lock_even_with_valid_key",
+    ),
+    "freeze_handoff.py:375": ("H_CHRONO", "test_producer_refuses_claim_bound_to_another_contract"),
+    "freeze_handoff.py:398": (
+        "H_VERDICT",
+        "test_producer_refuses_completion_bound_to_another_claim",
+    ),
+    "freeze.py:732": (
+        "F_IS_DRIFT",
+        "test_each_signed_is_identity_field_is_checked_against_the_ledger",
+    ),
+    "freeze_handoff.py:156": (
+        "H_AUTH",
+        "test_producer_refuses_forged_human_signature_on_valid_record",
+    ),
+    "freeze_trust.py:447": (
+        "A_HANDOFF_DOMAIN",
+        "test_signed_handoff_rejects_projection_contradictions_and_metric_domains",
+    ),
+    "freeze.py:761": (
+        "F_AUTH_BINDING",
+        "test_finalize_refuses_independently_mismatched_handoff_binding",
+    ),
+    "freeze.py:769": (
+        "F_AUTH_BINDING",
+        "test_finalize_refuses_independently_mismatched_handoff_binding",
+    ),
+}
+
+
 def test_every_guard_code_has_isolated_test() -> None:
     import inspect
     import re
@@ -650,7 +712,8 @@ def test_every_guard_code_has_isolated_test() -> None:
 
     declared = TRUST_CODES | FREEZE_CODES | REPORT_CODES | PRODUCER_CODES
     assert GUARD_TESTS.keys() == declared
-    for code, name in GUARD_TESTS.items():
+    for code, name in (*GUARD_TESTS.items(), *REVIEW_GUARD_TESTS.values()):
+        assert code in declared
         test = globals().get(name, getattr(test_freeze_and_report, name, None))
         assert callable(test)
         assert re.search(
@@ -697,3 +760,255 @@ def test_anchor_bad_approver_id_rejected(
         load_trust_anchors(path)
     assert exc.value.code == "T_ANCHOR_SCHEMA"
     assert path.read_bytes() == before
+
+
+def test_anchor_size_limit_rejects_valid_yaml_prefix(
+    tmp_path: Path,
+    keys: tuple[Ed25519PrivateKey, Ed25519PrivateKey],
+) -> None:
+    path = write_anchors(tmp_path / "anchors.yaml", anchor_data(*keys))
+    load_trust_anchors(path)
+    with path.open("ab") as stream:
+        stream.write(b"#" + b" " * (70 * 1024))
+    before = path.read_bytes()
+    with pytest.raises(TrustAnchorError) as exc:
+        load_trust_anchors(path)
+    assert exc.value.code == "T_ANCHOR_SCHEMA"
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    "changed_fields",
+    [{"role": "researcher"}, {"display_name": 42}],
+)
+def test_anchor_refuses_row_with_extra_key_or_wrong_value_type(
+    tmp_path: Path,
+    keys: tuple[Ed25519PrivateKey, Ed25519PrivateKey],
+    changed_fields: dict[str, Any],
+) -> None:
+    data = anchor_data(*keys)
+    data["human_approvers"][0].update(changed_fields)
+    path = write_anchors(tmp_path / "anchors.yaml", data)
+    before = path.read_bytes()
+    with pytest.raises(TrustAnchorError) as exc:
+        load_trust_anchors(path)
+    assert exc.value.code == "T_ANCHOR_SCHEMA"
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    "projection",
+    [
+        {"decision": "REJECT"},
+        {"evidence_class": "INDEPENDENT_OOS"},
+        {"metrics_summary": {"max_drawdown": 0.5}},
+        {"metrics_summary": {"trade_count": 1.5}},
+    ],
+)
+def test_signed_handoff_rejects_projection_contradictions_and_metric_domains(
+    tmp_path: Path,
+    keys: tuple[Ed25519PrivateKey, Ed25519PrivateKey],
+    projection: dict[str, Any],
+) -> None:
+    key, human = keys
+    path = write_anchors(tmp_path / "anchors.yaml", anchor_data(key, human))
+    before = path.read_bytes()
+    envelope = sign_handoff(handoff_payload(projection), key)
+    with pytest.raises(HandoffInvalidError) as exc:
+        verify_freeze_handoff(envelope, anchors=load_trust_anchors(path))
+    assert exc.value.code == "A_HANDOFF_DOMAIN"
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.fixture(scope="module")
+def recorded_judgment(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build one real Stage 4 judgment for the producer refusal fixtures."""
+    source = make_case(tmp_path_factory.mktemp("recorded-judgment"))
+    evaluate(source)
+    return source.b.db_path
+
+
+@pytest.fixture
+def judged_case(tmp_path: Path, recorded_judgment: Path) -> Case:
+    policy = tmp_path / "release-policy.yaml"
+    policy.write_bytes(POLICY.read_bytes())
+    case = make_case(tmp_path, policy=policy, producer_key=True)
+    with (
+        closing(sqlite3.connect(recorded_judgment.as_uri() + "?mode=ro", uri=True)) as source,
+        closing(sqlite3.connect(case.b.db_path)) as destination,
+    ):
+        source.backup(destination)
+    case.approve()
+    return case
+
+
+def _record_filter_release(case: Case) -> dict[str, Any]:
+    completion = completion_event(case.b, case.cohort.cohort_id)
+    assert completion is not None
+    return ReleaseFilter(
+        case.release_policy,
+        case.b,
+        zone_b_paths=case.layout[ZoneId.ZONE_B],
+        zone_map=case.layout,
+        clock=lambda: utc_time(ISSUED),
+    ).filter_and_record_release(
+        verdict_id=completion["verdict_ids"][CARD_ID],
+        recipient=HANDOFF_RECIPIENT,
+        purpose=HANDOFF_PURPOSE,
+    )
+
+
+def _producer_state(case: Case) -> tuple[Any, ...]:
+    return (
+        case.state(),
+        case.a.query_events(table="verdicts"),
+        case.b.query_events(table="verdicts"),
+        sorted(
+            path.relative_to(case.root)
+            for path in case.root.rglob("*")
+            if path.is_file() and path.suffix not in {".sqlite-shm", ".sqlite-wal"}
+        ),
+    )
+
+
+def test_recovery_rejects_valid_but_changed_release_policy(judged_case: Case) -> None:
+    case = judged_case
+    _record_filter_release(case)
+    with case.release_policy.open("ab") as stream:
+        stream.write(b"\n# Changes bytes while preserving the release rules.\n")
+    before = _producer_state(case)
+    with pytest.raises(HandoffRefusedError) as exc:
+        issue(case)
+    assert exc.value.code == "H_RELEASE"
+    assert _producer_state(case) == before
+
+
+def test_recovery_rejects_duplicate_matching_releases(judged_case: Case) -> None:
+    case = judged_case
+    first = _record_filter_release(case)
+    assert _record_filter_release(case) == first
+    assert len(case.b.query_events(filters={"event_type": RELEASE_EVENT_TYPE})) == 2
+    before = _producer_state(case)
+    with pytest.raises(HandoffRefusedError) as exc:
+        issue(case)
+    assert exc.value.code == "H_RELEASE"
+    assert _producer_state(case) == before
+
+
+@pytest.mark.parametrize("field", ["released", "released_sha256"])
+def test_recovery_rejects_corrupted_recorded_release(
+    judged_case: Case,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+) -> None:
+    case = judged_case
+    append = AppendOnlyLedger.append_event
+
+    def record_corrupted_release(ledger: AppendOnlyLedger, event: LedgerEvent) -> str:
+        if ledger is case.b and event.event_type == RELEASE_EVENT_TYPE:
+            payload = {**event.payload}
+            payload[field] = {"decision": "REJECT"} if field == "released" else "0" * 64
+            event = event.model_copy(update={"payload": payload})
+        return append(ledger, event)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AppendOnlyLedger, "append_event", record_corrupted_release)
+        _record_filter_release(case)
+
+    before = _producer_state(case)
+    with pytest.raises(HandoffRefusedError) as exc:
+        issue(case)
+    assert exc.value.code == "H_RELEASE"
+    assert _producer_state(case) == before
+
+
+def test_producer_requires_preexisting_lock_even_with_valid_key(judged_case: Case) -> None:
+    case = judged_case
+    paths = case.layout[ZoneId.ZONE_B]
+    assert paths.secrets_dir is not None
+    assert (paths.secrets_dir / "freeze_handoff_ed25519.pem").is_file()
+    lock = paths.secrets_dir / "freeze_handoff.lock"
+    lock.unlink()
+    before = _producer_state(case)
+    with pytest.raises(HandoffRefusedError) as exc:
+        issue(case)
+    assert exc.value.code == "H_KEY"
+    assert not lock.exists()
+    assert _producer_state(case) == before
+
+
+def _change_one_judge_event_read(
+    case: Case,
+    patch: pytest.MonkeyPatch,
+    event_type: str,
+    field: str,
+    value: str,
+) -> None:
+    query = AppendOnlyLedger.query_events
+
+    def query_changed_payload(
+        ledger: AppendOnlyLedger,
+        *,
+        table: str = "events",
+        filters: dict[str, Any] | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        rows = query(ledger, table=table, filters=filters, limit=limit)
+        if (
+            ledger is case.b
+            and table == "events"
+            and (filters or {}).get("event_type") == event_type
+        ):
+            assert len(rows) == 1
+            payload = ledger_payload(rows[0])
+            rows[0]["payload_json"] = json.dumps({**payload, field: value})
+        return rows
+
+    patch.setattr(AppendOnlyLedger, "query_events", query_changed_payload)
+
+
+def test_producer_refuses_claim_bound_to_another_contract(
+    judged_case: Case,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = judged_case
+    _change_one_judge_event_read(
+        case, monkeypatch, CLAIM_EVENT_TYPE, "cohort_contract_sha256", "0" * 64
+    )
+    before = _producer_state(case)
+    with pytest.raises(HandoffRefusedError) as exc:
+        issue(case)
+    assert exc.value.code == "H_CHRONO"
+    assert _producer_state(case) == before
+
+
+def test_producer_refuses_completion_bound_to_another_claim(
+    judged_case: Case,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = judged_case
+    _change_one_judge_event_read(case, monkeypatch, COHORT_EVENT_TYPE, "claim_id", "other-claim")
+    before = _producer_state(case)
+    with pytest.raises(HandoffRefusedError) as exc:
+        issue(case)
+    assert exc.value.code == "H_VERDICT"
+    assert _producer_state(case) == before
+
+
+def test_producer_refuses_forged_human_signature_on_valid_record(judged_case: Case) -> None:
+    case = judged_case
+    record = case.record()
+    payload = record["authorization"]["payload"]
+    record["authorization"] = sign_freeze_authorization(
+        payload,
+        Ed25519PrivateKey.generate(),
+        APPROVER,
+    ).envelope()
+    before = _producer_state(case)
+    with pytest.raises(HandoffRefusedError) as exc:
+        issue(case, record=record)
+    assert exc.value.code == "H_AUTH"
+    assert _producer_state(case) == before

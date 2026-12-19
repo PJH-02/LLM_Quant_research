@@ -537,26 +537,131 @@ def test_consumption_rejects_duplicate_frozen_records(case: Case) -> None:
     assert case.state() == before
 
 
-def test_sole_frozen_record_copied_from_other_ledger_rejected(case: Case) -> None:
-    bundle = case.approve()
-    other_root = case.root / "other"
-    other_root.mkdir()
-    other = make_case(
-        other_root, pending_id="different-pending", shared_keys=(case.key, case.human)
-    )
+def _copy_sole_freeze(case: Case, record: dict[str, Any]) -> None:
+    assert not case.a.query_events(filters={"event_type": "FROZEN"})
     append_card_event(
-        other.a,
-        other.card,
+        case.a,
+        case.card,
         event_type="FROZEN",
         key=f"own_freeze:{CARD_ID}:1",
+        actor="own.freeze_workflow",
         at=APPROVED,
-        payload=case.record(),
+        payload=record,
     )
-    before = other.state()
+    assert len(case.a.query_events(filters={"event_type": "FROZEN"})) == 1
+
+
+def test_sole_frozen_record_copied_from_other_ledger_rejected(tmp_path: Path) -> None:
+    source = make_case(tmp_path / "source", stage3={"metrics": {**METRICS, "net_sharpe": 1.3}})
+    bundle = source.approve()
+    metrics = {**METRICS, "net_sharpe": 777.0, "sharpe": 777.0}
+    target = make_case(
+        tmp_path / "target", stage3={"metrics": metrics}, shared_keys=(source.key, source.human)
+    )
+
+    record = source.record()
+    # Reproduce the old sibling field and recompute the digest from the copied bundle.
+    # Keep the actual signed authorization unchanged so only the ledger-backed IS identity differs.
+    record["is_evidence"] = {"metrics": {"net_sharpe": 777.0}}
+    record["bundle_digest"] = canonical_json_hash(record["bundle"])
+    assert record["bundle_digest"] == bundle_digest(bundle)
+    signed = record["authorization"]["payload"]["is_evidence"]
+    current = target.request()["is_evidence"]
+    assert {key for key in signed if signed[key] != current[key]} == {"metrics_digest"}
+    _copy_sole_freeze(target, record)
+    before = target.state()
     with pytest.raises(FreezeApprovalError) as exc:
-        other.finalize(bundle, case.handoff())
+        target.finalize(bundle, source.handoff())
+        target.report(bundle)
     assert exc.value.code == "F_IS_DRIFT"
-    assert other.state() == before
+    assert target.state() == before
+
+
+def test_copied_frozen_record_with_another_pending_id_rejected(case: Case) -> None:
+    bundle = case.approve()
+    target = make_case(
+        case.root / "other", pending_id="different-pending", shared_keys=(case.key, case.human)
+    )
+    _copy_sole_freeze(target, case.record())
+    before = target.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        target.finalize(bundle, case.handoff())
+    assert exc.value.code == "F_IS_DRIFT"
+    assert target.state() == before
+
+
+IS_IDENTITY_VARIANTS = {
+    "card_id": "other-card",
+    "card_version": 2,
+    "root_id": "other-root",
+    "campaign_id": "other-campaign",
+    "pending_event_id": "other-pending",
+    "verdict_id": "other-verdict",
+    "run_id": "other-run",
+    "attempt": 2,
+    "stage": 2,
+    "spec_hash": "a" * 64,
+    "code_hash": "b" * 64,
+    "data_manifest_id": "other-manifest",
+    "seed": 474,
+    "metrics_digest": "c" * 64,
+    "uncertainty_digest": "d" * 64,
+    "trials.trial_ids": ["other-trial"],
+    "trials.N_raw": 6,
+    "trials.N_unique": 3,
+    "trials.N_hypothesis": 1,
+    "trials.family_N_raw": 7,
+    "trials.family_N_unique": 5,
+    "trials.family_N_hypothesis": 3,
+}
+
+
+@pytest.mark.parametrize("field", IS_IDENTITY_VARIANTS)
+def test_each_signed_is_identity_field_is_checked_against_the_ledger(
+    case: Case,
+    field: str,
+) -> None:
+    bundle = case.approve()
+    target = make_case(case.root / "other", shared_keys=(case.key, case.human))
+    record = case.record()
+    request = record["authorization"]["payload"]
+    identity = request["is_evidence"]
+    baseline = target.request()["is_evidence"]
+    assert identity == baseline
+    assert IS_IDENTITY_VARIANTS.keys() == {
+        *(key for key in baseline if key != "trials"),
+        *(f"trials.{key}" for key in baseline["trials"]),
+    }
+    path = field.split(".")
+    if len(path) == 1:
+        identity[field] = IS_IDENTITY_VARIANTS[field]
+    else:
+        identity[path[0]][path[1]] = IS_IDENTITY_VARIANTS[field]
+    assert identity != baseline
+    record["authorization"] = sign_freeze_authorization(request, case.human, APPROVER).envelope()
+    _copy_sole_freeze(target, record)
+    handoff = target.handoff()  # Bind the handoff to the re-signed authorization.
+    before = target.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        target.finalize(bundle, handoff)
+    assert exc.value.code == "F_IS_DRIFT"
+    assert target.state() == before
+
+
+def test_signed_top_level_pending_id_is_checked_independently(case: Case) -> None:
+    bundle = case.approve()
+    target = make_case(case.root / "other", shared_keys=(case.key, case.human))
+    record = case.record()
+    request = record["authorization"]["payload"]
+    assert request["is_evidence"] == target.request()["is_evidence"]
+    request["pending_event_id"] = "other-pending"
+    record["authorization"] = sign_freeze_authorization(request, case.human, APPROVER).envelope()
+    _copy_sole_freeze(target, record)
+    before = target.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        target.finalize(bundle)
+    assert exc.value.code == "F_IS_DRIFT"
+    assert target.state() == before
 
 
 def test_freeze_rejects_signature_after_cohort_frozen_at(case: Case) -> None:
@@ -1418,3 +1523,102 @@ def test_second_outcome_with_later_valid_handoff_conflicts(case: Case) -> None:
         case.workflow().finalize_oos_and_mark_ready(frozen_bundle=bundle, handoff=handoff)
     assert exc.value.code == "F_OUTCOME_CONFLICT"
     assert case.state() == before
+
+
+def test_report_refuses_beta_for_factor_absent_from_card(case: Case) -> None:
+    bundle = case.ready()
+    inputs = CandidateReportInputs.model_validate(
+        {**INPUTS.model_dump(), "factor_betas": {"ETH": 0.5}}
+    )
+    assert case.card.primary_estimand["benchmark"] == "BTC"
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle, inputs=inputs)
+    assert exc.value.code == "R_SCHEMA"
+    assert exc.value.field == "factor_betas"
+    assert case.state() == before
+
+
+@pytest.mark.parametrize(
+    ("metric", "value", "field"),
+    [
+        ("stress_episodes", [], "stress_episodes"),
+        ("yearly_returns", {"FY24": 0.1}, "yearly_returns"),
+        ("net_exposure", 0.9, "exposures_and_factor_betas"),
+    ],
+)
+def test_report_refuses_invalid_recorded_metrics(
+    tmp_path: Path,
+    metric: str,
+    value: Any,
+    field: str,
+) -> None:
+    case = make_case(tmp_path, stage3={"metrics": {**METRICS, metric: value}})
+    bundle = case.ready()
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_SCHEMA"
+    assert exc.value.field == field
+    assert case.state() == before
+
+
+def test_report_refuses_two_outcomes_even_if_first_is_authentic(case: Case) -> None:
+    bundle = case.ready()
+    rows = case.a.query_events(filters={"event_type": OUTCOME_EVENT_TYPE})
+    assert len(rows) == 1
+    append_card_event(
+        case.a,
+        case.card,
+        event_type=OUTCOME_EVENT_TYPE,
+        key="duplicate-outcome",
+        at=FINALIZED,
+        payload=ledger_payload(rows[0]),
+    )
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_OUTCOME"
+    assert case.state() == before
+
+
+@pytest.mark.parametrize("change", ["authorization_digest", "released_field"])
+def test_finalize_refuses_independently_mismatched_handoff_binding(case: Case, change: str) -> None:
+    bundle = case.approve()
+    if change == "authorization_digest":
+        handoff = case.handoff(authorization_digest="b" * 64)
+    else:
+        assert "candidate_id" not in case.cohort.release_fields
+        handoff = case.handoff(released_projection={"candidate_id": CARD_ID})
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.finalize(bundle, handoff)
+    assert exc.value.code == "F_AUTH_BINDING"
+    assert case.state() == before
+
+
+@pytest.mark.parametrize("wrong_metadata", ["actor", "idempotency_key"])
+def test_report_refuses_unauthorized_ready_event_metadata(
+    case: Case,
+    wrong_metadata: str,
+) -> None:
+    bundle = case.ready()
+    target = make_case(case.root / "other", shared_keys=(case.key, case.human))
+    _copy_sole_freeze(target, case.record())
+    row = case.a.query_events(filters={"event_type": OUTCOME_EVENT_TYPE})[0]
+    append_card_event(
+        target.a,
+        target.card,
+        event_type=OUTCOME_EVENT_TYPE,
+        at=FINALIZED,
+        key="unauthorized-outcome"
+        if wrong_metadata == "idempotency_key"
+        else outcome_key(target.card),
+        actor="own.untrusted_actor" if wrong_metadata == "actor" else row["actor"],
+        payload=ledger_payload(row),
+    )
+    before = target.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        target.report(bundle)
+    assert exc.value.code == "R_OUTCOME"
+    assert target.state() == before
