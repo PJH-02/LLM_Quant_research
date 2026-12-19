@@ -197,7 +197,7 @@ def test_smoke_replay_1_to_2_runs_classified_as_smoke_test_with_none_fdr(
                 "DOCKER_TIER_A"
             }
             assert {_json(r["payload_json"])["leakage_audit_mode"] for r in runs_rows} == {
-                "ISOLATED_INTERPRETER_TRUSTED_FIXTURE"
+                "HOST_INTERPRETER_TRUSTED_FIXTURE"
             }
             assert {r["execution_status"] for r in runs_rows} == {"VALID"}
         # T06: no path writes a false-discovery number or a verified-FDR claim.

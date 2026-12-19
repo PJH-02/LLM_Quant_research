@@ -1138,7 +1138,7 @@ def _run_once(
         "sandbox_mode": "DOCKER_TIER_A",
         # The audit re-runs the trusted fixture source on truncated and perturbed bars in an
         # isolated host interpreter (python -I, minimal environment); signals come from Tier A.
-        "leakage_audit_mode": "ISOLATED_INTERPRETER_TRUSTED_FIXTURE",
+        "leakage_audit_mode": "HOST_INTERPRETER_TRUSTED_FIXTURE",
         "run_seed": run_seed,
     }
     for item in assessed:
