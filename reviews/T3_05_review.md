@@ -1,4 +1,155 @@
-# T3_05 Review — Attempt 1
+---
+task_id: T3_05
+implementer_family: openai
+reviewer_family: anthropic
+reviewer_agent: claude
+reviewer_model: claude-opus-5-5
+verdict: PASS
+blocker_count: 0
+major_count: 0
+minor_count: 1
+nit_count: 5
+---
+# T3_05 Review — Attempt 2
+
+- **Task**: `T3_05` Korea silo PIT audit, data adapter (reverse order / KST / IS_END cut), activation gate
+- **Implementer**: openai / codex / gpt-6.2-sol, commit `b76d0d641415d5ea3ec2f12db17653bad313101b` (on top of the Attempt 1 review `e1c9ef1`)
+- **Reviewer**: anthropic / claude / claude-opus-5-5 (read-only audit; no owned-path file was modified)
+- **Base**: `main`
+- **Implementer report**: none. The codex session hit its usage limit after committing, so the reviewer's own mutation pass below is the evidence for check coverage.
+
+## Verdict
+
+**PASS**
+
+- `blocker_count`: 0
+- `major_count`: 0
+- `minor_count`: 1
+- `nit_count`: 5
+
+All four Attempt 1 MAJORs are resolved. All 23 Attempt 1 mutation survivors are now killed by named tests that assert the specific error, issue string or exclusion. The one remaining MINOR and the five NITs do not block attestation.
+
+## Commands run (actual output)
+
+| Command | Result |
+|---|---|
+| `uv run pytest tests/unit/test_korea_silo.py -q -rs` | `77 passed in 11.15s`, no skips, no xfails |
+| `uv run mypy --strict silos/korea/pit_audit.py silos/korea/data_adapter.py silos/korea/panels.py tests/unit/test_korea_silo.py` | `Success: no issues found in 4 source files` |
+| `uv run python tools/dev_gate.py --task T3_05` | all 8 checks `[ OK ]`, `GATE PASSED`, `EXIT=0` |
+| `git diff --name-only main...HEAD` | the six `owned_paths` plus `reviews/T3_05_review.md` (the Attempt 1 review commit) |
+| `git diff --check main...HEAD` | no output, exit 0 |
+| `crypto_research` / `GenomicWQB` `git status --porcelain` and `rev-parse --short HEAD` | clean, `59e13d6` / `2f57dd2` |
+| `uv run python -c "import openpyxl"` | `ModuleNotFoundError: No module named 'openpyxl'` (the gate environment has no openpyxl) |
+| `git status --porcelain` after the mutation pass and probes | empty |
+
+## Mutation pass (re-run against `b76d0d6`)
+
+The Attempt 1 harness was re-run with the same 57 mutations. Patterns were updated only where the guarded line itself changed (A1, A2, A3, C11), and 13 new mutations were added for the Attempt 2 code: A2 split into A2 (sealed marker in a directory) and A2b (`oos` directory), plus N1–N12. Each mutation was applied in place, one at a time, with `pytest tests/unit/test_korea_silo.py -q -x`. The original bytes were restored in a `finally` block, and `git status --porcelain` was empty afterwards.
+
+**Result: 70 mutations, 65 killed, 5 survived.** All 23 Attempt 1 survivors are killed:
+
+| Attempt 1 survivor | Guard | Killing test (assertion) |
+|---|---|---|
+| B3 | `SOURCE_PATH_ERROR` sets `failed` | `test_one_unaudited_source_blocks_activation_despite_a_valid_source[resolve]`: `BLOCKED_DATA`, `issues == ["SOURCE_PATH_ERROR: bad.csv (OSError)"]` |
+| B4 | `SOURCE_READ_ERROR` sets `failed` | same test `[missing]`: `"SOURCE_READ_ERROR: bad.csv (FileNotFoundError)"` |
+| B6 | `NO_IS_ROWS` sets `failed` | same test `[post_is]`: `"NO_IS_ROWS: bad.csv"` |
+| B10 | `UNSUPPORTED_SOURCE_TYPE` | same test `[suffix]`: `"UNSUPPORTED_SOURCE_TYPE (bad.txt)"` |
+| A3 | `_ZONE_PARTITION` directory | `test_zone_a_rejects_restricted_components_before_open[2025/daily.csv, year=2025/daily.csv]`: `SealedAccessError` matching `SKIP_SEALED_BY_PATH`, with `open` patched to fail |
+| A7 | KST cap for local-clock files | `test_bar_end_explicit_offset_still_obeys_kst_cutoff[Z]` (line 598): only the `14:59:59.999Z` row is kept |
+| A9 | `UNSUPPORTED_TIMESTAMP_PRECISION` | `test_csv_rejection_is_specific_and_audit_is_fail_closed`: `DID NOT RAISE ValueError` under mutation |
+| A18 | empty header cell | same test `[date,,close]`: `INVALID_HEADER` |
+| A24 | `date_index >= len(row)` | same test `[open,date,close / 100]`: `INVALID_ROW_WIDTH` |
+| B9 | `.xls` refusal | `test_excel_reader_enforces_cut_and_refuses_legacy_format[xls]` (line 401): `BLOCKED_DATA`, `MISSING_EXCEL_READER: convert BIFF .xls to CSV`, engine never imported |
+| B12 | Excel `cutoff=cutoff` | `test_excel_reader_enforces_cut_and_refuses_legacy_format[xlsx]` (line 396): only the 2024-12-30 row is audited |
+| C2 | prior-day USD/KRW availability | `test_gap_excludes_a_prior_close_unavailable_at_0900` (line 653): `NOT_AVAILABLE` |
+| C3 / C4 | B14 first / last endpoint availability | `test_b14_excludes_quotes_unavailable_at_window_endpoint[first/last]` (line 670): `NOT_AVAILABLE` |
+| C5 / C6 / C7 / C8 / C9 / C10 | panel clock, availability and instrument guards | `test_panels_reject_invalid_clocks_and_ambiguous_instruments[...]`: the specific `ValueError` / `TypeError` message for each |
+| C11 | non-positive / non-finite price | `test_panels_raise_on_nonpositive_or_nonfinite_price`: `ValueError` matching `price must be finite and positive` |
+
+The Attempt 1 review counted 23 survivors but named only the 21 listed above. All 57 Attempt 1 mutation points are now killed, so the two unnamed survivors are killed as well.
+
+New Attempt 2 mutations killed: N1 (NFKC normalisation), N2 and N3 (`UNDECLARED_INTRADAY_CLOCK` raise and its audit-only flag), N4 (Excel midnight datetime to date), N5 (bar-end 09:00 open uses the 09:01 bar), N7 (`skipped_pairs`), N9 (missing-openpyxl typed error) and N10 (`workbook.close()`).
+
+Survivors: A2b (MINOR-A2-1), N6, N8, N11 and N12 (NITs below).
+
+## Attempt 1 findings: disposition
+
+- **MAJOR-1: RESOLVED.** `test_one_unaudited_source_blocks_activation_despite_a_valid_source` pairs a valid source with each of the four defects (resolve `OSError`, missing file, post-cut only, `.txt` suffix). It uses `external_execution_confirmed=True` and asserts `pit_audit_passed is False`, `BLOCKED_DATA`, the exact single issue string, and that the valid source alone is verified. B3, B4, B6 and B10 are killed.
+- **MAJOR-2: RESOLVED.** A3, A7 and A9 are killed by the tests named in the table above.
+- **MAJOR-3: RESOLVED.**
+  - **Real code path**: `tests/unit/test_korea_silo.py:362-409` monkeypatches only `silos.korea.pit_audit.import_module`. `audit_korea_sources` then calls the real `_read_excel` (`pit_audit.py:47-75`), which calls the real `_source_frame(..., cutoff=cutoff)`. This is not a parallel copy: mutation B12 (`cutoff=None` in `_read_excel`) fails it at line 396, and N10 (no `close()`) fails it at line 399.
+  - **Missing openpyxl in production**: `_read_excel` raises `_ExcelReaderUnavailable` (a `ValueError` subclass) with `MISSING_EXCEL_READER: install openpyxl or convert to CSV`. The audit records the issue, sets `failed`, and returns `BLOCKED_DATA`. Probed for real in the gate environment (no openpyxl): `('BLOCKED_DATA', False, [], ['MISSING_EXCEL_READER: install openpyxl or convert to CSV (flows.xlsx)', 'NO_VERIFIED_SOURCES'])`. N9 (replacing the raise with an empty frame) is killed at line 358. This is an explicit typed issue, not a silent skip.
+  - **Legacy `.xls`**: refused before any import, including for an upper-case `.XLS`. Probe: `MISSING_EXCEL_READER: convert BIFF .xls to CSV (old2.XLS)`, `BLOCKED_DATA`. The test asserts `calls == []`, so the engine is never imported.
+  - **`importorskip`**: removed. There are no skips anywhere in the file.
+- **MAJOR-4: RESOLVED.** C2–C10 are killed by `test_gap_excludes_a_prior_close_unavailable_at_0900`, `test_b14_excludes_quotes_unavailable_at_window_endpoint` and `test_panels_reject_invalid_clocks_and_ambiguous_instruments`.
+- **MINOR-1: RESOLVED.** `_checked_zone_a_path` applies `normalize("NFKC")`, `casefold()` and `rstrip(" .")` to the name and to every directory component, and treats any `sealed` substring as sealed. Eight new parametrised cases assert refusal before `open`. Probes also refused: `x_ＳＥＡＬＥＤ_2025.csv`, `ＵＤＸＵＳＤ_2025.csv`, `udxusd_2025.csv`, `Ｓｅａｌｅｄ/`, `２０２５/`, `year=２０２５/`, `sealed./`, `OOS/`, a real NTFS junction to a `sealed_store/` directory, and a junction to a `.../2025/` directory. One sub-guard is untested; see MINOR-A2-1.
+- **MINOR-2: RESOLVED.** A18, A24 and B9 are killed.
+- **MINOR-3: RESOLVED.** In audit mode, a naive intraday timestamp with no declared clock raises `UNDECLARED_INTRADAY_CLOCK`, and the audit is `BLOCKED_DATA`. The public loader keeps the documented UTC default (`load_korea_csv_pit_safe` docstring), and that default is tested in `test_audit_rejects_undeclared_intraday_clock_but_loader_uses_utc`. The check runs only on rows that survive the cut. A probe file whose naive intraday row is post-cut, plus a date-only IS row, still verifies. The alias half (TOSS detection via `source.stem`) is untested; see NIT-A2-3.
+- **MINOR-4: RESOLVED.** `open_price()` uses the 09:01 bar on a bar-end feed and has no fallback to the 08:59–09:00 bar. `test_bar_end_research_open_uses_the_minute_starting_at_0900` uses an 08:46 pre-open bar and asserts the 105 open. N5 is killed.
+- **MINOR-5: RESOLVED.** A non-positive or non-finite price raises `ValueError`. A null price is still treated as missing; probe: all four panels `NOT_AVAILABLE`, no rows. C11 is killed. The non-numeric type branch is untested; see NIT-A2-2.
+- **NIT-1: ADDRESSED.** The module docstring states that a hard link is classified by its own path.
+- **NIT-2: ADDRESSED.** A comment at `IS_END_KST` records the UTC-versus-KST end-of-day reading for the spec owner.
+- **NIT-3: ADDRESSED.** The `audit_korea_sources` docstring binds the confirmation to the KR entry in `policies/silo_backlog.yaml`.
+- **NIT-4: ADDRESSED.** The `run_korea_fixed_panels` docstring names the Nasdaq beta-relative gap and the leveraged ETF closing-flow proxy as needing their own series.
+- **NIT-5: ADDRESSED.** The docstring states that the cut applies before payload validation (accepted hard-cut design).
+- **NIT-6: ADDRESSED.** `skipped_pairs` counts constant-series pairs, and this is tested (N7 is killed).
+
+## Regression probes (synthetic data under the scratchpad only)
+
+- **PIT and KST**:
+  - TOSS `bar_end` `2024-12-31 23:59` KST is kept as `14:59 UTC`, and `2025-01-01 00:00` KST is dropped. `09:01` KST maps to `00:01 UTC`.
+  - UTC `2024-12-31T23:59:59.999Z` is kept, while `.9991Z` and `2025-01-01T00:00:00Z` are dropped.
+  - Explicit `+09:00` `2024-12-31T23:59:59` is kept, and `2025-01-01T00:00:00+09:00` is dropped.
+  - Reverse-ordered rows mixed with 2025/2026 rows and an exact duplicate return ascending 2024-12-30 and 2024-12-31 only.
+- **Activation gate**:
+  - A good source gives `STAGED` with `ext=False` and `ACTIVE` with `ext=True`.
+  - `ext=1` raises `TypeError`, and `is_end_date="2025-01-01"` raises `ZoneAccessDeniedError`.
+  - An empty list, a directory, and a `.parquet` file paired with a good one each give `BLOCKED_DATA`.
+  - A sealed file plus a good file gives `ACTIVE` with a `SKIP_SEALED_BY_NAME` issue (unchanged, tested design).
+- **Excel**, with an injected engine through the real `_read_excel`:
+  - Mixed `datetime(2025,1,2)`, `datetime(2024,12,31)` and `date(2024,12,30)` cells in `일자` give 2 rows.
+  - A naive intraday `datetime` column gives `UNDECLARED_INTRADAY_CLOCK`, `BLOCKED_DATA`.
+  - A `bar_end` column keeps `23:59` KST and drops `00:00` KST.
+  - Post-cut-only rows give `NO_IS_ROWS`, `BLOCKED_DATA`.
+  - A 2025 row with a garbage payload is ignored, and the 2024 row is verified.
+- **Skips, xfails and broad excepts**: `grep` for `skip|xfail|except Exception|except:|BaseException|# type: ignore|noqa` over the three modules and the test file finds none. The only assertions removed from the test diff belong to the replaced `importorskip` Excel test, and they are re-asserted (with `last_ts` added) in its replacement. No tolerance was loosened: `pytest.approx` uses its defaults, as in Attempt 1.
+
+## Attempt 2 findings
+
+### MINOR-A2-1 — The `oos` directory-component guard is untested
+
+- **Where**: `silos/korea/data_adapter.py:125`, `or name.split("=", 1)[-1] == "oos"`.
+- **Reproduction**: mutation A2b deletes the line, and the suite stays at `77 passed`. The behaviour itself is correct (probe: `OOS/daily.csv` is refused with `SKIP_SEALED_BY_PATH` before `open`). In Attempt 1 this guard shared a line with the `sealed` directory check and was killed together with it. The Attempt 2 rewrite split it out, and no case covers it on its own.
+- **Impact**: under the mutation, a file under an `oos/` or `zone=oos/` directory would be opened in Zone A. The row-level cut would still drop 2025+ rows, so nothing leaks. This is the same class as Attempt 1 MINOR-1.
+- **Suggested fix**: add `("oos/daily.csv", "SKIP_SEALED_BY_PATH")` and `("zone=OOS/daily.csv", "SKIP_SEALED_BY_PATH")` to `test_zone_a_rejects_restricted_components_before_open`.
+
+### NIT-A2-1
+
+The Excel error branches are untested. `INVALID_EXCEL_WORKBOOK` (`pit_audit.py:61-62`, N11) and the no-active-sheet check (`:65-66`, N12) both survive. Under either mutation, the audit raises a raw `KeyError` or `AttributeError` instead of returning a `BLOCKED_DATA` report. That fails loud, not open, and the path is only reachable with openpyxl installed.
+
+### NIT-A2-2
+
+The `TypeError("Korea panel price must be numeric")` branch (`panels.py:59`, N6) is untested. Under the mutation, a bool or object price is silently dropped. The probe confirms the unmutated code raises for `True`.
+
+### NIT-A2-3
+
+TOSS detection through the resolved stem (`pit_audit.py:111`, `source.stem`, N8) is untested. Under the mutation, an alias without `toss`/`1m` in its name falls back to auto-detection. A naive intraday clock is now refused there as `UNDECLARED_INTRADAY_CLOCK`, so the effect is fail-closed.
+
+### NIT-A2-4
+
+The `sealed` substring marker also refuses names such as `unsealed.csv` (probe: `SKIP_SEALED_BY_NAME`). This over-blocks but is fail-safe. Worth a comment if real inventories use such names.
+
+### NIT-A2-5
+
+A CSV daily file whose `date` column holds `2024-12-30 00:00:00` strings is blocked in audit mode with `UNDECLARED_INTRADAY_CLOCK` (probe). Excel midnight `datetime` cells in a daily date column, by contrast, are normalised to dates (`data_adapter.py:274-283`). The behaviour is explicit and fail-closed, but inconsistent across formats. Consider applying the same midnight-to-date rule to CSV strings in `_DAILY_DATE_COLUMNS`, or documenting the asymmetry.
+
+## Disposition
+
+PASS with 0 BLOCKER, 0 MAJOR, 1 MINOR and 5 NIT. Attestation is issued with `uv run python tools/review_attest.py --task T3_05 --implementer-family openai --reviewer-family anthropic`.
+
+---
+
+# T3_05 Review — Attempt 1 (historical)
 
 - **Task**: `T3_05` Korea silo PIT audit, data adapter (reverse order / KST / IS_END cut), activation gate
 - **Implementer**: openai / codex / gpt-6.2-sol, commit `f29c680`
