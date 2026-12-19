@@ -32,9 +32,7 @@ _LABEL = "WQ_COMMERCIAL_ONLY_NOT_OWN_OOS"
 
 
 def _notes(*arms: str, block: str = "TB1", phase: str = "BEFORE_MANUAL_SUBMIT") -> list[str]:
-    return [
-        f"arm={a} time_block_id={block} manual_submit_phase={phase} (수동 제출 전)" for a in arms
-    ]
+    return [f"arm={a} time_block_id={block} manual_submit_phase={phase}" for a in arms]
 
 
 _NOTES = _notes("CONTROL_W05", "TREATMENT_1_SEEDING", "RANDOM_GRAMMAR_DIAG")
@@ -253,8 +251,8 @@ def test_w2_metrics_compute_eligible_per_sim_and_corr_blocked_ratio(tmp_path: Pa
     assert m.submittable_count == 3
     assert m.eligible_per_sim == pytest.approx(3 / 8)
     assert m.distinct_families == 2  # fam_a, fam_b (eligible only)
-    # Official tier-2 results: 3 submittable + corr + fail + pending = 6 (FALLBACK excluded)
-    assert m.corr_blocked_ratio == pytest.approx(1 / 6)
+    # Three eligible outcomes and one complete correlation failure.
+    assert m.corr_blocked_ratio == pytest.approx(1 / 4)
     assert m.cli_calls_used == 12
     assert m.eligible_per_cli_call == pytest.approx(3 / 12)
     assert m.realized_reward_usd is None and m.roi_reported is None
@@ -384,6 +382,7 @@ def _tamper_snapshot(outcome: WQSimOutcome, **update: Any) -> WQSimOutcome:
         {"checks": {}},
         {"checks": {"IS_SHARPE": "PENDING", "SELF_CORRELATION": "PASS"}},
         {"checks": {"IS_SHARPE": "ERROR", "SELF_CORRELATION": "PASS"}},
+        {"checks": {"IS_SHARPE": "FAIL", "SELF_CORRELATION": "PASS"}},
         {"required_checks": []},
         {"required_checks": ["IS_SHARPE", "SELF_CORRELATION", "MISSING_CHECK"]},
     ],
@@ -401,11 +400,8 @@ def test_corr_blocked_requires_a_failing_official_check(tmp_path: Path) -> None:
     forged = _tamper_snapshot(
         _outcome(1, "corr"), checks={"IS_SHARPE": "PASS", "SELF_CORRELATION": "PASS"}
     )
-    with pytest.raises(PolicyViolationError, match="no failing official check"):
+    with pytest.raises(PolicyViolationError, match="no failing official correlation check"):
         runner.compute_arm_metrics(_cfg(), [forged])
-    empty = _tamper_snapshot(_outcome(2, "corr"), checks={})
-    with pytest.raises(PolicyViolationError, match="no failing official check"):
-        runner.compute_arm_metrics(_cfg(), [empty])
 
 
 def test_snapshot_block_must_match_arm(tmp_path: Path) -> None:
@@ -467,14 +463,18 @@ def test_result_and_snapshot_must_identify_same_alpha(tmp_path: Path) -> None:
     base = _outcome(1, "submittable")
     with pytest.raises(PolicyViolationError, match="snapshot alpha_id"):
         runner.compute_arm_metrics(_cfg(), [_tamper_snapshot(base, alpha_id="other_alpha")])
-    with pytest.raises(PolicyViolationError, match="tier-1 alpha_id"):
-        runner.compute_arm_metrics(_cfg(), [dataclasses.replace(base, tier1_alpha_id="zzz")])
 
 
-def test_tier1_pool_account_is_independent_of_arm_account(tmp_path: Path) -> None:
-    out = dataclasses.replace(_outcome(1, "submittable"), tier1_account="wq_std_worker_1")
+def test_tier1_pool_account_and_alpha_are_independent_of_tier2(tmp_path: Path) -> None:
+    out = dataclasses.replace(
+        _outcome(1, "submittable"),
+        tier1_account="wq_std_worker_1",
+        tier1_alpha_id="tier1_alpha",
+        sim_slots_consumed=2,
+    )
     m = _runner(tmp_path).compute_arm_metrics(_cfg(), [out])
     assert m.submittable_count == 1
+    assert m.sims_executed == 2
 
 
 # ------------------------------------------------------------------ M1: confounding
@@ -576,11 +576,16 @@ def test_report_requires_record_for_every_reported_arm(tmp_path: Path) -> None:
 
 
 def test_report_shows_per_arm_blocks_and_phases(tmp_path: Path) -> None:
+    runner = _runner(tmp_path)
+    control = runner.compute_arm_metrics(_cfg(), _mixed())
+    treatment = runner.compute_arm_metrics(
+        _cfg("TREATMENT_1_SEEDING", time_block_id="TB2"), _mixed()
+    )
     notes = _notes("CONTROL_W05") + _notes(
         "TREATMENT_1_SEEDING", block="TB2", phase="AFTER_MANUAL_SUBMIT"
     )
     text = render_w2_comparison_report(
-        [_metrics(), _metrics("TREATMENT_1_SEEDING")],
+        [control, treatment],
         confounding_notes=notes,
         out_path=tmp_path / "r.md",
     )
@@ -792,12 +797,16 @@ def test_record_arm_metrics_stores_family_attempts(tmp_path: Path) -> None:
     outs = _mixed()
     m = runner.compute_arm_metrics(cfg, outs, cli_calls_used=12)
     fam = runner.family_attempts(cfg, outs)
+    before = _events(ledger)
     first = runner.record_arm_metrics(cfg, m, family_attempts=fam)
     second = runner.record_arm_metrics(cfg, m, family_attempts=fam)
     rows = ledger.query_events(table="events", filters={"event_type": "W2_ARM_METRICS"})
     assert first == second and len(rows) == 1
+    assert _events(ledger) == before + 1
     payload = json.loads(str(rows[0]["payload_json"]))
     assert payload["evidence_label"] == _LABEL
+    assert payload["account_alias"] == cfg.account_alias
+    assert payload["account_role"] == "research_consultant"
     assert payload["family_attempts"]["fam_a"]["simulations"] == 2
     assert payload["time_block_id"] == "TB1"
 
@@ -842,18 +851,18 @@ def test_record_rejects_mismatched_arm(tmp_path: Path) -> None:
 def test_report_renders_table_label_and_na_reward(tmp_path: Path) -> None:
     runner = _runner(tmp_path)
     m = runner.compute_arm_metrics(_cfg(), _mixed(), cli_calls_used=12)
-    t1 = dataclasses.replace(m, arm_name="TREATMENT_1_SEEDING")
+    t1 = runner.compute_arm_metrics(_cfg("TREATMENT_1_SEEDING"), _mixed(), cli_calls_used=12)
     out = tmp_path / "out" / "w2.md"
     text = render_w2_comparison_report(
         [m, t1],
-        confounding_notes=_notes("CONTROL_W05", "TREATMENT_1_SEEDING"),
+        confounding_notes=_notes("CONTROL_W05", "TREATMENT_1_SEEDING") + ["수동 제출 전"],
         out_path=out,
     )
     assert out.read_text(encoding="utf-8") == text
     assert _LABEL in text
     assert "CONTROL_W05" in text and "TREATMENT_1_SEEDING" in text
     assert "0.3750" in text  # eligible/sim
-    assert "0.1667" in text  # corr blocked ratio 1/6
+    assert "0.2500" in text  # corr blocked ratio 1/4
     assert "N/A" in text
     assert "time_block_id" in text and "수동 제출" in text
 
@@ -888,16 +897,14 @@ def test_report_reward_and_roi_cells(
 
 
 def test_report_separates_random_grammar_diag_section(tmp_path: Path) -> None:
-    diag = _metrics(
-        "RANDOM_GRAMMAR_DIAG",
-        sims_executed=2,
-        submittable_count=1,
-        eligible_per_sim=0.5,
-        distinct_families=1,
-        eligible_per_cli_call=1 / 12,
+    runner = _runner(tmp_path)
+    control = runner.compute_arm_metrics(_cfg(), _mixed())
+    diag = runner.compute_arm_metrics(
+        _cfg("RANDOM_GRAMMAR_DIAG", sim_quota_budget=2),
+        [_outcome(1, "submittable"), _outcome(2, "fail")],
     )
     text = render_w2_comparison_report(
-        [_metrics("CONTROL_W05"), diag],
+        [control, diag],
         confounding_notes=_notes("CONTROL_W05", "RANDOM_GRAMMAR_DIAG"),
         out_path=tmp_path / "r.md",
     )
@@ -975,4 +982,258 @@ def test_report_and_ledger_reject_each_malformed_metric(
     before = _events(ledger)
     with pytest.raises(PolicyViolationError, match=f"malformed metrics.*{field}"):
         runner.record_arm_metrics(_cfg(), bad, family_attempts={})
+    assert _events(ledger) == before
+
+
+@pytest.mark.parametrize(
+    "kind, update",
+    [
+        ("pending", {"checks": {}}),
+        ("fail", {"checks": {}}),
+        ("corr", {"checks": {}}),
+        ("corr", {"required_checks": []}),
+        ("corr", {"required_checks": ["IS_SHARPE", "SELF_CORRELATION", "MISSING"]}),
+        ("corr", {"checks": {"IS_SHARPE": "PASS", "SELF_CORRELATION": "PENDING"}}),
+        ("corr", {"checks": {"IS_SHARPE": "PASS", "SELF_CORRELATION": "ERROR"}}),
+        ("corr", {"checks": {"IS_SHARPE": "PASS", "SELF_CORRELATION": "UNVERIFIED"}}),
+        ("pending", {}),
+        ("fail", {}),
+    ],
+)
+def test_uncountable_official_evidence_keeps_slots_only(
+    tmp_path: Path, kind: str, update: dict[str, Any]
+) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    cfg = _cfg()
+    outcomes = [_outcome(1, "corr"), _tamper_snapshot(_outcome(2, kind, "suspect"), **update)]
+    metrics = runner.compute_arm_metrics(cfg, outcomes)
+    assert (metrics.sims_executed, metrics.submittable_count, metrics.corr_blocked_ratio) == (
+        2,
+        0,
+        1.0,
+    )
+    breakdown = runner.family_attempts(cfg, outcomes)
+    assert breakdown["suspect"] == {
+        "simulations": 1,
+        "cache_hits": 0,
+        "eligible": 0,
+        "corr_blocked": 0,
+    }
+    runner.record_arm_metrics(cfg, metrics, family_attempts=breakdown)
+    (row,) = ledger.query_events(table="events", filters={"event_type": "W2_ARM_METRICS"})
+    payload = json.loads(str(row["payload_json"]))
+    assert payload["family_attempts"] == breakdown
+    assert payload["corr_blocked_ratio"] == 1.0
+    text = render_w2_comparison_report(
+        [metrics], confounding_notes=_notes(cfg.arm_name), out_path=tmp_path / "r.md"
+    )
+    assert _row_cells(text, cfg.arm_name)[5] == "1.0000"
+
+
+def test_noncorrelation_failure_cannot_support_corr_blocked(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    before = _events(ledger)
+    outcome = _tamper_snapshot(
+        _outcome(1, "corr"), checks={"IS_SHARPE": "FAIL", "SELF_CORRELATION": "PASS"}
+    )
+    for tally in (runner.compute_arm_metrics, runner.family_attempts):
+        with pytest.raises(PolicyViolationError, match="no failing official correlation check"):
+            tally(_cfg(), [outcome])
+    assert _events(ledger) == before
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("account_alias", "rc_other"),
+        ("region", "EUR"),
+        ("universe", "TOP1000"),
+        ("delay", 0),
+        ("sim_quota_budget", 1),
+        ("cli_call_budget", 1),
+        ("time_block_id", "TB2"),
+    ],
+)
+def test_record_rejects_relabeling_scored_arm(tmp_path: Path, field: str, value: Any) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    cfg = _cfg()
+    outcomes = _mixed()
+    metrics = runner.compute_arm_metrics(cfg, outcomes, cli_calls_used=12)
+    family = runner.family_attempts(cfg, outcomes)
+    before = _events(ledger)
+    with pytest.raises(PolicyViolationError, match=field):
+        runner.record_arm_metrics(
+            dataclasses.replace(cfg, **{field: value}), metrics, family_attempts=family
+        )
+    assert _events(ledger) == before
+
+
+def test_outputs_require_arm_bound_outcome_evidence(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    cfg = _cfg()
+    bad = _metrics()
+    before = _events(ledger)
+    with pytest.raises(PolicyViolationError, match="arm-bound outcome evidence"):
+        runner.record_arm_metrics(cfg, bad, family_attempts=runner.family_attempts(cfg, _mixed()))
+    out = tmp_path / "report" / "r.md"
+    with pytest.raises(PolicyViolationError, match="arm-bound outcome evidence"):
+        render_w2_comparison_report([bad], confounding_notes=_notes(cfg.arm_name), out_path=out)
+    assert _events(ledger) == before
+    assert not out.parent.exists()
+
+
+def test_outputs_reject_changed_scored_metrics(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    cfg = _cfg()
+    scored = runner.compute_arm_metrics(cfg, _mixed())
+    changed = dataclasses.replace(scored, corr_blocked_ratio=1.0)
+    before = _events(ledger)
+    with pytest.raises(PolicyViolationError, match="arm-bound outcome evidence"):
+        runner.record_arm_metrics(
+            cfg, changed, family_attempts=runner.family_attempts(cfg, _mixed())
+        )
+    out = tmp_path / "r.md"
+    with pytest.raises(PolicyViolationError, match="arm-bound outcome evidence"):
+        render_w2_comparison_report([changed], confounding_notes=_notes(cfg.arm_name), out_path=out)
+    assert not out.exists()
+    assert _events(ledger) == before
+
+
+def test_report_rejects_mismatched_account_and_block(tmp_path: Path) -> None:
+    runner = _runner(tmp_path)
+    control = runner.compute_arm_metrics(_cfg(), [_outcome(1, "submittable")])
+    other = "another_consultant"
+    candidate = _tamper_snapshot(_outcome(2, "submittable"), account=other)
+    assert candidate.tier2_result is not None
+    candidate = dataclasses.replace(
+        candidate, tier2_result=dataclasses.replace(candidate.tier2_result, account_alias=other)
+    )
+    treatment_cfg = _cfg("TREATMENT_1_SEEDING", account_alias=other)
+    treatment = runner.compute_arm_metrics(treatment_cfg, [candidate])
+    out = tmp_path / "r.md"
+    with pytest.raises(PolicyViolationError, match="account_alias"):
+        render_w2_comparison_report(
+            [control, treatment],
+            confounding_notes=_notes("CONTROL_W05", treatment_cfg.arm_name),
+            out_path=out,
+        )
+    with pytest.raises(PolicyViolationError, match="time_block_id"):
+        render_w2_comparison_report(
+            [control], confounding_notes=_notes("CONTROL_W05", block="TB2"), out_path=out
+        )
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda f: (f["fam_a"].update(eligible=0), f["fam_d"].update(eligible=2)),
+        lambda f: f["fam_e"].update(corr_blocked=99),
+        lambda f: (f["fam_b"].update(eligible=0), f["fam_d"].update(eligible=1)),
+    ],
+)
+def test_record_rejects_family_counts_inconsistent_with_outcomes(
+    tmp_path: Path, mutate: Any
+) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    cfg = _cfg()
+    outcomes = _mixed()
+    metrics = runner.compute_arm_metrics(cfg, outcomes)
+    breakdown = runner.family_attempts(cfg, outcomes)
+    mutate(breakdown)
+    before = _events(ledger)
+    with pytest.raises(PolicyViolationError, match="family_attempts do not match scored outcomes"):
+        runner.record_arm_metrics(cfg, metrics, family_attempts=breakdown)
+    assert _events(ledger) == before
+
+
+@pytest.mark.parametrize(
+    "tail",
+    ["time_block_id=TB2", "manual_submit_phase=AFTER_MANUAL_SUBMIT", "arm=TREATMENT_1_SEEDING"],
+)
+def test_report_rejects_repeated_structured_keys(tmp_path: Path, tail: str) -> None:
+    cfg = _cfg()
+    metrics = _runner(tmp_path).compute_arm_metrics(cfg, _mixed())
+    (valid,) = _notes(cfg.arm_name)
+    out = tmp_path / "r.md"
+    with pytest.raises(PolicyViolationError, match="repeated structured key"):
+        render_w2_comparison_report(
+            [metrics], confounding_notes=[f"{valid} ({tail})"], out_path=out
+        )
+    assert not out.exists()
+
+
+def test_report_rejects_non_string_note(tmp_path: Path) -> None:
+    out = tmp_path / "r.md"
+    with pytest.raises(PolicyViolationError, match="must record time_block_id"):
+        render_w2_comparison_report([_metrics()], confounding_notes=[None], out_path=out)  # type: ignore[list-item]
+    assert not out.exists()
+
+
+def test_outputs_reject_non_string_arm_name(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    metrics = _metrics(arm_name=[])
+    before = _events(ledger)
+    out = tmp_path / "r.md"
+    with pytest.raises(PolicyViolationError, match="arm_name"):
+        render_w2_comparison_report([metrics], confounding_notes=_NOTES, out_path=out)
+    with pytest.raises(PolicyViolationError, match="arm_name"):
+        runner.record_arm_metrics(_cfg(), metrics, family_attempts={})
+    assert not out.exists()
+    assert _events(ledger) == before
+
+
+def test_record_rejects_non_string_family_key(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    cfg = _cfg()
+    outcomes = [_outcome(1, "submittable")]
+    metrics = runner.compute_arm_metrics(cfg, outcomes)
+    counts = runner.family_attempts(cfg, outcomes)["fam_a"]
+    before = _events(ledger)
+    with pytest.raises(PolicyViolationError, match="family_attempts key must be non-blank"):
+        runner.record_arm_metrics(cfg, metrics, family_attempts={1: counts})  # type: ignore[dict-item]
+    assert _events(ledger) == before
+
+
+def test_non_passing_tier1_excludes_stale_tier2_evidence(tmp_path: Path) -> None:
+    runner = _runner(tmp_path)
+    stale = dataclasses.replace(
+        _outcome(1, "submittable"), tier1_state=WQLifecycleState.CHECKS_FAIL
+    )
+    m = runner.compute_arm_metrics(_cfg(), [stale, _outcome(2, "corr")])
+    assert (m.submittable_count, m.corr_blocked_ratio) == (0, 1.0)
+
+
+def test_report_rejects_conflicting_structured_fragment(tmp_path: Path) -> None:
+    cfg = _cfg()
+    m = _runner(tmp_path).compute_arm_metrics(cfg, _mixed())
+    out = tmp_path / "r.md"
+    with pytest.raises(PolicyViolationError, match="complete arm record"):
+        render_w2_comparison_report(
+            [m],
+            confounding_notes=_notes(cfg.arm_name) + ["manual_submit_phase=AFTER_MANUAL_SUBMIT"],
+            out_path=out,
+        )
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("family", [" ", 1])
+def test_tally_rejects_invalid_candidate_family(tmp_path: Path, family: Any) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    outcome = _outcome(1, "submittable")
+    bad = dataclasses.replace(
+        outcome, candidate=dataclasses.replace(outcome.candidate, family=family)
+    )
+    before = _events(ledger)
+    with pytest.raises(PolicyViolationError, match="family_attempts key must be non-blank"):
+        runner.compute_arm_metrics(_cfg(), [bad])
     assert _events(ledger) == before

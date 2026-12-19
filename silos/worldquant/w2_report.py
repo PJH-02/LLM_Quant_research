@@ -10,6 +10,7 @@ from silos.worldquant.w2_benchmark import (
     W2ArmMetrics,
     parse_confounding_notes,
     validate_arm_metrics,
+    validate_report_evidence,
 )
 
 __all__ = ["render_w2_comparison_report"]
@@ -45,7 +46,7 @@ def _row(m: W2ArmMetrics) -> str:
 def render_w2_comparison_report(
     arms: list[W2ArmMetrics], *, confounding_notes: list[str], out_path: Path
 ) -> str:
-    """Render and write the comparison report; nothing is written when a guard fails."""
+    """Render scored arm metrics and write the comparison after validating its evidence."""
     if not arms:
         raise PolicyViolationError("arms must be non-empty")
     for arm in arms:
@@ -58,7 +59,8 @@ def render_w2_comparison_report(
     if not main:
         raise PolicyViolationError(f"{_DIAG_ARM} cannot be reported as a standalone comparison")
     records = parse_confounding_notes(confounding_notes, names)
-    notes = [" ".join(n.split()) for n in confounding_notes if isinstance(n, str) and n.strip()]
+    validate_report_evidence(arms, records)
+    notes = [" ".join(n.split()) for n in confounding_notes if n.strip()]
 
     lines = [
         "# WQ W2 순차 증분 비교 리포트",
