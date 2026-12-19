@@ -4,12 +4,123 @@ implementer_family: openai
 reviewer_family: anthropic
 reviewer_agent: claude
 reviewer_model: claude-opus-5-5
-verdict: FAIL
+verdict: PASS
 blocker_count: 0
-major_count: 2
+major_count: 0
 minor_count: 3
 ---
 # T2_03 Attempt 3 · Cross-family review
+
+**Final: PASS · blocker_count 0 · major_count 0 · minor_count 3** (after the test-only fix pass `61f8637`)
+
+The re-review of `61f8637` comes first, directly below. The original Attempt 3 review of `fe8914a` (FAIL: 0 BLOCKER, 2 MAJOR, 3 MINOR) is kept unchanged after it as history. Both of its MAJORs are now closed. Its three MINORs and NIT 1 carry forward unchanged: the coordinator deferred them, and they do not block.
+
+## Re-review after the test-only fix pass (`61f8637`)
+
+The implementer is openai (codex / gpt-6.2-sol) and the reviewer is anthropic (claude / claude-opus-5-5). The user authorized one test-only pass after the `8057400` FAIL. I re-ran every mutation myself in a scratch copy (`git archive HEAD`), using the worktree's virtualenv with the scratch directory first on `sys.path`. I did not rely on the implementer's results file.
+
+### 1. Scope and assertion strength
+
+- `git diff --name-only 8057400..HEAD` lists only `tests/unit/test_freeze_and_report.py` and `tests/unit/test_freeze_handoff.py`. `git diff --name-only fe8914a..HEAD` adds only this review file, so the production code is byte-identical to `fe8914a`.
+- The diff removes 16 lines, in three groups:
+  - The old B4 test body. It survives as `test_copied_frozen_record_with_another_pending_id_rejected`, with the same `pending_id="different-pending"` setup, the same `F_IS_DRIFT` code and the same before/after state assertion.
+  - Two import lines, each replaced by a wider import.
+  - The `GUARD_TESTS` loop header. The loop now iterates `GUARD_TESTS` plus `REVIEW_GUARD_TESTS` and adds `assert code in declared`. `GUARD_TESTS.keys() == declared` is unchanged.
+
+  No negative test was deleted.
+- No `skip`, `skipif`, `xfail` or `importorskip` was added. No `pytest.raises` was widened: every new one names `FreezeApprovalError`, `SchemaValidationError`, `TrustAnchorError`, `HandoffInvalidError` or `HandoffRefusedError`, and then asserts the exact `code`. Every new refusal test also asserts that nothing else changed:
+  - Zone A/Zone B rows and files, through `Case.state()`.
+  - For producer tests, also both `verdicts` tables and the file listing, through `_producer_state`.
+  - For anchor tests, the anchors bytes and the directory listing.
+- The new producer fixture `judged_case` copies one real Stage 4 judgment through `sqlite3.backup`. I added a scratch-only control: the unmodified `judged_case` issues a handoff for `card-own`. Each producer refusal test therefore changes exactly one thing from a fixture that otherwise succeeds.
+
+### 2. MAJOR 1 re-run: all 13 former survivors are now killed
+
+Each guard was disabled alone (`If.test` → `False`), and I ran only its named test with `-m "not docker"`. Where a guard has several clauses, I also removed each clause the new test targets, one at a time.
+
+| Site | Code | Killing test (failing parameter) | Failure under the mutant |
+|---|---|---|---|
+| `freeze_trust.py:280` | `T_ANCHOR_SCHEMA` | `test_anchor_size_limit_rejects_valid_yaml_prefix` | DID NOT RAISE |
+| `freeze_trust.py:297` | `T_ANCHOR_SCHEMA` | `test_anchor_refuses_row_with_extra_key_or_wrong_value_type`. Key clause alone → `[changed_fields0]`; type clause alone → `[changed_fields1]` | DID NOT RAISE / uncaught `AttributeError` |
+| `candidate_report.py:326` | `R_SCHEMA` | `test_report_refuses_beta_for_factor_absent_from_card` | DID NOT RAISE |
+| `candidate_report.py:339` | `R_SCHEMA` | `test_report_refuses_invalid_recorded_metrics[stress_episodes…]` only | uncaught exception |
+| `candidate_report.py:342` | `R_SCHEMA` | `…[yearly_returns…]` only | DID NOT RAISE |
+| `candidate_report.py:347` | `R_SCHEMA` | `…[net_exposure…]` only (fixture gross 0.5, net 0.9) | DID NOT RAISE |
+| `candidate_report.py:513` | `R_OUTCOME` | `test_report_refuses_two_outcomes_even_if_first_is_authentic` | DID NOT RAISE |
+| `freeze_handoff.py:230` | `H_RELEASE` | `test_recovery_rejects_valid_but_changed_release_policy` | DID NOT RAISE |
+| `freeze_handoff.py:246` | `H_RELEASE` | `test_recovery_rejects_duplicate_matching_releases` | DID NOT RAISE |
+| `freeze_handoff.py:249` | `H_RELEASE` | `test_recovery_rejects_corrupted_recorded_release`. Both parameters fail under the whole-guard mutant; the `released_sha256` clause alone → `[released_sha256]`; the byte-comparison clause alone → `[released]` | DID NOT RAISE |
+| `freeze_handoff.py:302` | `H_KEY` | `test_producer_requires_preexisting_lock_even_with_valid_key`, which also asserts that no lock is created | DID NOT RAISE |
+| `freeze_handoff.py:375` | `H_CHRONO` | `test_producer_refuses_claim_bound_to_another_contract`, for the whole guard and for the `cohort_contract_sha256` clause alone | DID NOT RAISE |
+| `freeze_handoff.py:398` | `H_VERDICT` | `test_producer_refuses_completion_bound_to_another_claim`, for the whole guard and for the `claim_id` clause alone | DID NOT RAISE |
+
+The tests for `:375` and `:398` change what the producer reads, through a `query_events` seam over a real recorded judgment. That is the only way to reach these guards, because the judge writes exactly one claim and one completion per cohort (`trusted_judge.py:332-347`). I accept it as the single-condition test §10.10 asks for.
+
+### 3. MAJOR 2 re-run: B4 is now pinned, and so are the other decisive checks
+
+- **`freeze.py:732` removed** (the `evidence.identity != approved["is_evidence"]` clause). These all fail under the mutant:
+  - `test_sole_frozen_record_copied_from_other_ledger_rejected`: DID NOT RAISE, because both finalize and report succeed.
+  - All 22 parameters of `test_each_signed_is_identity_field_is_checked_against_the_ledger`.
+  - My scratch-only exact A2 reproduction: case A approves; case B differs only in IS metrics (`net_sharpe`/`sharpe` 777); A's FROZEN payload is copied to B **unchanged** as `own_freeze:card-own:1`; then `B.finalize(bundle, A.handoff())`. Under the mutant it returned `LIVE_PILOT_READY` and B wrote `report.md`. Unmodified, it raised `F_IS_DRIFT` with B's state unchanged.
+
+  As intended, `test_copied_frozen_record_with_another_pending_id_rejected` still passes under this mutant, because `:733` catches it.
+- **`freeze.py:733` removed** (the pending-id clause) → `test_signed_top_level_pending_id_is_checked_independently` fails.
+- **`freeze_handoff.py:156`, the human signature check, replaced by `True`** → `test_producer_refuses_forged_human_signature_on_valid_record` fails. That test uses the real record re-signed with an unregistered key, and the bundle digest is untouched.
+- **`freeze_trust.py:447`, `_valid_projection`:**
+  - Made always true → all four parameters fail.
+  - Each clause removed alone (decision, evidence_class, `max_drawdown ≤ 0`, integer `trade_count`) → exactly its own parameter fails.
+- **`freeze.py:761` (`authorization_digest` binding) and `freeze.py:769` (projection ⊆ `release_fields`)**, each removed alone → `test_finalize_refuses_independently_mismatched_handoff_binding[authorization_digest]` and `[released_field]` respectively.
+
+**Spot-checks of the implementer's other kills (6 of their 55).** Each was disabled alone and is killed by the test their results file names:
+- `freeze.py:817` (made always true) → `test_report_refuses_unauthorized_ready_event_metadata[idempotency_key]`
+- `freeze_trust.py:552` → `test_handoff_disposition_contradicts_verdict_rejected`
+- `freeze.py:791` → `test_evaluation_equal_to_freeze_rejected`
+- `freeze_handoff.py:418` → `test_producer_rejects_unbound_stage4_card_version[2]`
+- `candidate_report.py:527` → `test_report_rejects_actual_rejected_outcome`
+- `freeze.py:773` → `test_historical_cohort_with_independent_handoff_rejected`
+
+For `:552`, `:791`, `:418`, `:527` and `:773` the mutation replaced the `raise` with `pass`.
+
+### 4. Are H10, H16 and H17 redundant?
+
+- **H16 (finalize: an INDEPENDENT result requires `max(F, A) < W0`) is implied by an earlier guard.** In `finalize_oos_and_mark_ready`, `read_frozen` (`freeze.py:908`) runs before `outcome_payload` (`:916`), on the same FROZEN row and the same cohort object. `outcome_payload` first refuses INDEPENDENT unless `window_exposed_before_evaluation is False` (`:772-773`, `F_CLASS_CONTRADICTION`). For such a cohort, `_approval_chronology` has already required `max(at, frozen_at) < window start` (`:659-662`), where `at` is the FROZEN row timestamp (= `approved_at`) and `frozen_at`/`start` come from the same cohort. The clause cannot fail on its own, so removing it is an equivalent mutant.
+- **H17 (`approved_at < evaluated`) is implied by an earlier guard.** `_approval_chronology` requires `at < cohort.evaluation_at` (`:652-653`). `outcome_payload` requires `cohort.evaluation_at ≤ evaluated` within the same condition. The implementer's claim is correct for H16 and H17.
+- **H10 (`freeze_handoff.py:416`: verdict-scope `card_version` equals the cohort-scope `card_version`) is redundant for a different reason.** No earlier guard implies it. What implies it is how the judge writes verdicts: the scope is `{**terms.cohort.evidence_scope, …}`, and no later key overrides `card_version` (`trusted_judge.py:677-687`). So every verdict the judge writes satisfies H10 exactly. The clause can be reached only through a Zone B verdict row that the judge did not write. Anyone who can forge such a row can also forge `decision` and the metrics, and can satisfy H10 trivially, so the clause adds no protection. The enclosing guard at `:407` is pinned (`test_producer_rejects_unbound_stage4_card_version`, `:418` killed above), and coordinator decision 1 already records the redundancy. It is acceptable as documented. A one-line code comment would make it self-explaining: NIT 3.
+
+### 5. Observations below the §10.10 unit (not counted)
+
+§10.10 counts each `if …: raise` as one guard. I applied that unit to all 82 sites in the Attempt 3 review, and all of those guards are now pinned. Out of thoroughness I also removed, one at a time, four individual clauses inside three compound producer guards (`:249`, `:375` and `:398`) that are already pinned. These four clauses survive the suite:
+
+| Clause | Location | Note |
+|---|---|---|
+| completion `cohort_contract_sha256` | `freeze_handoff.py:401` | My scratch probe through the implementer's own seam, a completion that keeps the `claim_id` but names another contract, refuses with `H_VERDICT` on unmodified code and passes under the mutant. The clause is reachable through a forged completion row and is untested. |
+| recorded-release `release_policy_sha256` | `:252` | |
+| recorded-release `cohort_id` | `:253` | `_prior_release` selects rows by `node_id == cohort_id`, so the payload's `cohort_id` can differ only in a row the filter did not write. |
+| `claim_id` type check | `:378` | |
+
+Each clause can be reached only through a Zone B judge or filter row that those components did not write. Compound guards in the other modules (for example the about 20-clause `F_AUTH_BINDING` condition in `read_frozen`) have similar clauses that I never counted. I record these four for completeness and do not raise them to a MAJOR (NIT 3).
+
+### 6. New NITs (not counted)
+
+- **NIT 2.** `test_sole_frozen_record_copied_from_other_ledger_rejected` adds a top-level `is_evidence` key to the copied FROZEN payload. Its comment says "Reproduce the old sibling field", but the FROZEN payload has no such key (`freeze.py:887-895`) and the code never reads it. The test also recomputes `bundle_digest` to the value it already has. Neither step changes the outcome: my unchanged-copy reproduction behaves the same with and without the `:732` mutant. Remove both steps, or correct the comment.
+- **NIT 3.** Add a code comment that H10 is guaranteed by how the judge writes verdicts, and consider pinning the `:401` completion-contract clause with the existing `_change_one_judge_event_read` seam.
+
+### 7. Verification (actual outputs, against `61f8637`)
+
+- `uv run pytest tests/unit/test_freeze_and_report.py tests/unit/test_freeze_handoff.py -q` (no marker filter, so the Docker end-to-end test ran) → `171 passed in 707.06s (0:11:47)`, exit 0.
+- `uv run mypy --strict evaluation/freeze.py evaluation/candidate_report.py evaluation/freeze_trust.py evaluation/zone_b/freeze_handoff.py tests/unit/test_freeze_and_report.py tests/unit/test_freeze_handoff.py` → `Success: no issues found in 6 source files`, exit 0.
+- `uv run python tools/dev_gate.py --task T2_03` → all eight checks `[ OK ]` (validate_dag, owned_paths boundary, ruff check, ruff format --check, mypy, forbidden path/import AST audit, external repos clean, acceptance/invariant tests), `GATE PASSED`, exit 0.
+- Mutation runs: 40 single mutants in total, every one on the scratch copy only:
+  - 20 for MAJOR 1: 13 whole guards plus 7 clauses.
+  - 10 for MAJOR 2.
+  - 6 spot-checks.
+  - 4 for section 5: the `:401` mutant re-run against my scratch probe, plus the `:252`, `:253` and `:378` clauses.
+
+  The suite killed 35 mutants: all 13 whole-guard mutants, 6 of the 7 clause mutants from section 2, all 10 MAJOR 2 mutants and all 6 spot-checks. Four mutants survive the suite: the 7th clause mutant (`:401`) and the `:252`, `:253` and `:378` clauses, all listed in section 5. The `:401` mutant is killed only by my scratch-only probe. The worktree's tracked files were never modified by a probe. The scratch-only tests (exact A2 reproduction, `judged_case` control, `:401` probe) exist only in the scratch copy.
+
+---
+
+## Attempt 3 review of `fe8914a` (history, superseded by the re-review above)
 
 FAIL · blocker_count 0 · major_count 2 · minor_count 3
 
@@ -44,7 +155,7 @@ The task still fails the §10.10 test-strength contract. 13 guards can be disabl
 3. **Signed fixture plus real integration.** The historical-ready unit tests use test-signed handoffs. The real restricted runner, judge, filter and producer chain yields `INVALID`/`NOT_EVALUATED` with `NON_ISOLATED_EXECUTION` and can never report. `test_docker_runner_to_candidate_report` covers the ready path end to end.
 4. **Banner.** Verified as described in the M4 row above.
 
-## MAJOR 1 · 13 guard mutants survive the §10.10 contract
+## MAJOR 1 · 13 guard mutants survive the §10.10 contract (closed by `61f8637`; see the re-review, section 2)
 
 `evaluation/freeze_trust.py:280,297` · `evaluation/candidate_report.py:326,339,342,347,513` · `evaluation/zone_b/freeze_handoff.py:230,246,249,302,375,398`
 
@@ -78,7 +189,7 @@ I ran the unmodified code on the first eight inputs: every one was refused with 
 
 **Required fix.** For each listed guard, add a test that violates only that condition from a valid fixture and asserts the exact `code` plus unchanged Zone A/Zone B rows and files (§10.10 (a)–(c)). For the producer-recovery guards, build the prior release with the public `ReleaseFilter` (`approved_fields` narrowed, or called twice) or edit the policy file between calls. Where a guard is truly unreachable or equivalent (the `None` branches at `:375` and `:398`), remove it or note why, as §10.10 requires. Then rerun single-guard mutations.
 
-## MAJOR 2 · The named B4 test does not reproduce B4; other decisive checks are unpinned
+## MAJOR 2 · The named B4 test does not reproduce B4; other decisive checks are unpinned (closed by `61f8637`; see the re-review, section 3)
 
 `tests/unit/test_freeze_and_report.py:540-559`, `evaluation/freeze.py:730-735`; also `evaluation/zone_b/freeze_handoff.py:154-163`, `evaluation/freeze_trust.py:447-476`, `evaluation/freeze.py:769`
 
@@ -96,7 +207,7 @@ Equivalent mutants, not findings: H10 (the cohort-scope `card_version` compariso
 
 **Required fix.** Make the named B4 test the A2 reproduction: same pending id, run, verdict and trial IDs, and only the IS metrics changed. Keep the pending-id variant as a separate test. Add single-condition tests for: a producer authorization with a valid shape but a forged signature (`H_AUTH`); a signed handoff whose projection contradicts `decision`/`evidence_class` or carries out-of-domain metrics (`A_HANDOFF_DOMAIN`); and a signed projection with a field outside `release_fields` (`F_AUTH_BINDING`).
 
-## MINOR 1 · Resuming publication trusts any REPORTED row with the report actor
+## MINOR 1 (open, deferred) · Resuming publication trusts any REPORTED row with the report actor
 
 `evaluation/candidate_report.py:543-559`
 
@@ -104,7 +215,7 @@ Equivalent mutants, not findings: H10 (the cohort-scope `card_version` compariso
 
 **Required fix.** On resume, require `idempotency_key == own_reported:{card_id}:{version}`, `policy_version`, `node_id`, campaign and silo. Run `check_rendering` on the recorded Markdown with the outcome's class, then return it.
 
-## MINOR 2 · One code spans several guard bundles; GUARD_TESTS covers one site
+## MINOR 2 (open, deferred) · One code spans several guard bundles; GUARD_TESTS covers one site
 
 `evaluation/freeze.py:571-582,685,693-725,757-770,860,955` · `evaluation/freeze_trust.py:256,332` · `evaluation/zone_b/freeze_handoff.py:407`
 
@@ -112,7 +223,7 @@ Equivalent mutants, not findings: H10 (the cohort-scope `card_version` compariso
 
 **Required fix.** Split these into distinct codes, or let `GUARD_TESTS` map a code to every isolating test and extend the meta-test so that each raise site has one.
 
-## MINOR 3 · The trust root is chosen by the caller and is not recorded (spec-level)
+## MINOR 3 (open, deferred) · The trust root is chosen by the caller and is not recorded (spec-level)
 
 `evaluation/freeze.py:839`, `evaluation/candidate_report.py:632`, `evaluation/zone_b/freeze_handoff.py:287`
 
