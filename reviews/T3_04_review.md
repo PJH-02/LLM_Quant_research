@@ -1,151 +1,120 @@
-FAIL
+---
+task_id: T3_04
+implementer_family: openai
+reviewer_family: anthropic
+reviewer_agent: claude
+reviewer_model: claude-opus-5-5
+verdict: PASS
+blocker_count: 0
+major_count: 0
+minor_count: 1
+---
+PASS
 
-blocker_count: 2
-major_count: 4
+blocker_count: 0
+major_count: 0
 minor_count: 1
 
-## Attempt 2
+## Attempt 3
 
-Reviewed `68a95797fd46137fda9fe18faa5631bfe74616c4` (anthropic / claude-sonnet-5-5) as openai / gpt-6.3-astra. Counts above cover only this revision. Attestation withheld. Neither issuance nor verification ran.
+Reviewed `0458c4d` (openai / codex / gpt-6.2-sol) against `main` as anthropic / claude-opus-5-5. The counts above cover only this revision. The diff touches only the three owned paths and the review file: `silos/worldquant/w2_benchmark.py`, `silos/worldquant/w2_report.py`, `tests/unit/test_wq_w2_benchmark.py` and `reviews/T3_04_review.md`.
 
-| Attempt 1 | Result on the revised code |
+### How each Attempt 2 finding was closed
+
+| Attempt 2 | Result on `0458c4d` |
 | --- | --- |
-| B1 | Stale pending, error, fallback and failed snapshots raise a lifecycle error. Neither empty nor incomplete checks earned eligibility. Empty official evidence still enters another metric (B1 below). |
-| B2 | Direct scoring rejects mismatched aliases, roles and alpha IDs. An independent Tier 1 pool alias remained valid. Ledger attribution remains open (B2). |
-| M1 | Missing block and phase failed. TB1 versus TB2 failed by default. Explicit cross-block mode preserves other comparisons. Conflicting phases remain possible (M3). |
-| M2 | Closed. Both outputs rejected ROI 99 with USD 24 and 0 or 12 calls, and with no reward. USD 24 over 12 calls produced 2.0000. |
-| M3 | Closed. Zero-slot eligible and blocked outcomes raised the slot error. Cache hits and unevaluated outcomes retained their separate handling. |
-| M4 | Closed for diagnostic names. Trailing space and tab failed at both output paths. The exact name stays in the separate section. |
-| M5 | Closed. The Zone A fixture now constructs before the assertion. Disabling the runner guard failed the test. |
-| M6 | The original validation gaps closed. Negative, boolean and fractional quota and slots failed. Real Tier 2 ERROR produced UNVERIFIED and zero eligible. See M4 for other surviving guards. |
-| M7 | Invalid optional numbers, boolean ROI and negative rates failed on both paths. Removing the optional numeric guard failed the field-specific assertion. |
-| M8 | Seven families were retained for eight simulations, including two attempts for fam_a. Inconsistent breakdowns still reach the ledger (M2). |
-| Minor 1 | Closed. Nonpositive and missing rewards showed N/A. Positive reward with zero calls showed a separate unavailable-ROI reason. USD 1.50 over three calls showed 0.5000. |
+| B1 empty official checks counted as evaluated | **Closed.** `_evidence_state` (`w2_benchmark.py:289-301`) requires nonempty `required_checks`, a required ⊆ checks subset and every value in {PASS, FAIL} before a state can count. Otherwise the state is `CHECK_UNVERIFIED`, and a SUBMITTABLE state raises. The original repro `[_outcome(1,"corr"), _tamper_snapshot(_outcome(2,k), checks={})]` gave `(sims 2, eligible 0, ratio 1.0)` for k = pending, fail, corr, error and fallback. k = submittable raised `lacks complete passing official checks`. Variations gave the same 1.0 ratio: CORR_BLOCKED with a required check missing, with an extra non-required PENDING check, with an UNVERIFIED value, with empty required and checks, and SUBMITTABLE with source FALLBACK. In the ledger, the payload for the empty-pending repro held `corr_blocked_ratio=1.0`, `submittable_count=0` and `family_attempts["sus"]={simulations:1, eligible:0, corr_blocked:0, cache_hits:0}`. The report and the ledger read the same tally. |
+| B2 ledger could reassign another account's eligibility | **Closed.** `compute_arm_metrics` now returns a `_ScoredArmMetrics` bound to the scoring `W2ArmConfig` and its family counts (`:234-245, 442-445`). `record_arm_metrics` compares every config field with the bound evidence (`:489-495`) and requires `family_attempts` to equal the scored counts (`:506-508`). The repro (score as `wq_rc_main`, record as `rc_other`) raised `arm config account_alias differs from scored outcome evidence` with 0 new events. Region, cli_call_budget, time_block_id and arm_name relabels were rejected the same way with 0 events. Family counts from other outcomes were rejected. `dataclasses.replace` on scored metrics drops the binding, so both outputs reject it. Tier-2 evidence from another account is rejected for pending, error, fallback and fail outcomes, and for a cache hit that carries Tier-2 evidence. The rejection comes before classification, so it precedes any write. A `regular` role on either the result or the snapshot is rejected. Tier-1 pool account and alpha stay independent (`test_tier1_pool_account_and_alpha_are_independent_of_tier2`). |
+| M1 non-passing results read as a correlation block | **Closed.** IS_SHARPE PASS with SELF_CORRELATION PENDING, ERROR or UNVERIFIED is incomplete, so it is excluded from the numerator and denominator (ratio stays 1.0). IS_SHARPE FAIL with SELF_CORRELATION PASS under CORR_BLOCKED raises `no failing official correlation check` through both `compute_arm_metrics` and `family_attempts`. The reverse contradiction is MINOR 1 below. |
+| M2 impossible family counts | **Closed.** The exact repro (fam_a eligible moved to fam_d, fam_e corr_blocked=99) and a third variant all raise `family_attempts do not match scored outcomes` with no append. |
+| M3 one record with two phases | **Closed.** A repeated `time_block_id=`, `manual_submit_phase=` or `arm=` in the tail raises `repeated structured key`. A standalone fragment raises `complete arm record`. No file is written in either case. The `_notes` helper no longer carries a Korean label. `build_confounding_notes` derives the label from the phase (`:469`). Uppercase variants are NIT 1. |
+| M4 three type checks survived removal | **Closed.** `arm_name=[]`, notes `[None]` and family key `1`, both at tally and at record, are each tested against the field-specific `PolicyViolationError`. Removing each guard fails the matching test (see the removal pass). |
+| MINOR 1 idempotency side effects | **Closed.** `test_record_arm_metrics_stores_family_attempts` asserts `first == second`, one filtered row, and `_events(ledger) == before + 1`. |
 
-### BLOCKER 1 — Empty official checks still counted as evaluated
+### MINOR 1 — Contradictory non-blocked state silently hides an official correlation failure
 
-`silos/worldquant/w2_benchmark.py:249-267,330-335,387`. With the test helpers, score `[_outcome(1, "corr"), _tamper_snapshot(_outcome(2, "pending"), checks={})]`. Repeat with `"fail"`. Both official empty snapshots were accepted. Each diluted the blocked ratio from 1 to 0.5. Both returned **zero eligible**. This is a blocker under the dispatch's explicit any-path empty-check rule.
+`silos/worldquant/w2_benchmark.py:302-314`. Only the CORR_BLOCKED direction is checked for consistency. To reproduce, take `_tamper_snapshot(_outcome(2, "fail"), checks={"IS_SHARPE": "PASS", "SELF_CORRELATION": "FAIL"}, required_checks=["IS_SHARPE", "SELF_CORRELATION"])`. This is complete official evidence that the judge (`silos/worldquant/judge.py:462-464`) would classify as CORR_BLOCKED, but its lifecycle and status say `CHECKS_FAIL`. Scored with `_outcome(1, "submittable")`, it returned `(sims 2, eligible 1, ratio 0.0)`. The correlation failure leaves both the numerator and the denominator, so the reported CORR_BLOCKED ratio is lower than the evidence supports. No eligibility is inflated and UD-04 is not affected. Only a snapshot inconsistent with the judge's own classification reaches this path, so it is not a MAJOR.
 
-The only `all(...)` at line 262 raises on an empty blocked snapshot. The separate SUBMITTABLE branch rejects empty checks, empty requirements and missing required entries. Both public tally paths behaved this way. The gap is the fall-through for other official states. Check for empty or incomplete official evidence before counting a state as evaluated. Test both variants with a real blocked numerator, retaining consumed slots and excluding malformed evidence or rejecting it explicitly.
+Required fix: when complete official evidence contains a FAIL on a correlation-named check (same rule as the judge), require the state to be `CORR_BLOCKED`; otherwise raise `PolicyViolationError`. Add a test for `CHECKS_FAIL` and `SUBMISSION_CHECKED` carrying a correlation FAIL, through both tally APIs.
 
-### BLOCKER 2 — Ledger can reassign another account's eligibility
+### NIT 1 — Structured-key detection is case-sensitive
 
-`silos/worldquant/w2_benchmark.py:422-457`. Compute metrics and family attempts from one valid `wq_rc_main` submittable result. Pass both unchanged to `record_arm_metrics(_cfg(account_alias="rc_other"), ...)`. The persisted event for `rc_other` contained `submittable_count=1`. Separate calls also relabeled USA as EUR and appended 12 used calls against a budget of 1. Only the arm name binds the aggregates to the config.
+`silos/worldquant/w2_benchmark.py:53`. Free text `(TIME_BLOCK_ID=TB2 MANUAL_SUBMIT_PHASE=AFTER_MANUAL_SUBMIT)` after a valid BEFORE record passes and is rendered verbatim in the confounding section. The parsed record is still correct and the summary line shows BEFORE, but the bullet below it reads as a conflicting phase. Compile `_NOTE_KEY_RE` with `re.IGNORECASE`, or reject structured-looking free text.
 
-Bind the write to the validated arm and outcomes. For example, derive both aggregates from the same outcomes under the supplied config at append time. Reject a different account, block or exceeded budget before appending. Keep Tier 1 pool routing independent and test unchanged event counts on rejection.
+### NIT 2 — Scored metrics never equal a plain `W2ArmMetrics`
 
-### MAJOR 1 — Non-passing results mistaken for a correlation failure
+`silos/worldquant/w2_benchmark.py:234-237`. The dataclass `__eq__` compares classes, so `compute_arm_metrics(cfg, []) == W2ArmMetrics(<identical values>)` is `False`. That surprises consumers who compare against the spec type. Document it, or define an explicit value comparison helper.
 
-`silos/worldquant/w2_benchmark.py:261-267,333-336`. Take `_outcome(1, "corr")` and replace its official checks with IS_SHARPE PASS and SELF_CORRELATION PENDING or ERROR. Both returned a blocked ratio of 1 and one blocked family attempt. IS_SHARPE FAIL with SELF_CORRELATION PASS did too. Require an actual failed correlation check supported by the official evidence. Reject contradictory blocked states and exclude errors from the denominator. Test both tally APIs.
+### NIT 3 — The sum checks in `record_arm_metrics` are redundant
 
-### MAJOR 2 — Impossible family counts pass validation
+`silos/worldquant/w2_benchmark.py:502-505` cannot reject anything that the equality check at `:507` would accept, because the metrics are bound to the same tally. Their removal is caught only through the expected error messages. They do no harm and could be removed or kept as early diagnostics.
 
-`silos/worldquant/w2_benchmark.py:435-448`. In the breakdown from `_mixed()`, move both eligible results from fam_a to fam_d, which has one simulation, and set fam_e's blocked count to 99. The ledger accepted it because the two global sums still matched. Derive the breakdown from the same validated tally as the metrics or reconcile per-family eligible plus blocked against attempts, distinct eligible families and blocked totals. Assert no append for inconsistent counts.
+### UD-04, AGENTS §4.7 and spec conformance
 
-### MAJOR 3 — One record can specify two phases
+- No BRAIN submission path exists. The two modules import only `WQSimOutcome` from the headless runner, with no client and no `submit` call. The only matches for `submit` are the `manual_submit_phase` fields and docstrings.
+- PENDING, ERROR, UNVERIFIED, FALLBACK, cache-hit, Tier-1-error and non-`METRIC_CHECKED` Tier-1 outcomes are never eligible and never enter the correlation denominator. Each is tested with a nonzero blocked numerator (`test_cache_and_tier1_error_exclusions_with_blocked_numerator`, `test_non_official_source_never_counts_even_with_submittable_state`, `test_tier2_error_is_unverified_and_never_eligible` and `test_non_passing_tier1_excludes_stale_tier2_evidence`).
+- Tier-2 evidence must be `research_consultant` on both the result and the snapshot, bound to the arm's account. The Tier-1 pool account is unconstrained and used only for `METRIC_CHECKED`.
+- Spec §4 signatures are present (`W2ArmConfig`, `W2ArmMetrics`, `W2BenchmarkRunner.__init__`, `validate_fair_block`, `compute_arm_metrics` and `render_w2_comparison_report`). The extra keyword `allow_cross_block=False` keeps the specified call compatible.
+- Spec §5 behaviour:
+  - (1) ROI is `None` without a positive realized reward or without CLI calls, and supplied ROI is cross-checked on both outputs.
+  - (2) Per-arm `time_block_id` and manual-submit phase are mandatory in the confounding notes and bound to the scored config.
+  - (3) `validate_fair_block` rejects region, universe, delay, sim quota, account, CLI budget and time block differences. Time block is skipped only under explicit `allow_cross_block`.
+  - (4) The report carries `WQ_COMMERCIAL_ONLY_NOT_OWN_OOS`.
+- §6: `RANDOM_GRAMMAR_DIAG` is rendered in a separate section, rejected as a comparison target, and cannot be reported alone.
+- The §7 required tests are present and pass.
+- No `except` clauses, skips or xfails exist. `pytest.approx` is used only at the default tolerance on exact fractions. No figures are hard-coded. `type: ignore` appears only in deliberate negative-type tests and on one Literal narrowing at `:192`.
 
-`silos/worldquant/w2_benchmark.py:48-50,170-180` and `silos/worldquant/w2_report.py:78-82`. The sole note `arm=CONTROL_W05 time_block_id=TB1 manual_submit_phase=BEFORE_MANUAL_SUBMIT manual_submit_phase=AFTER_MANUAL_SUBMIT` rendered both phases while the summary selected BEFORE. Reject repeated structured keys in the trailing text. Test conflicting blocks and phases before file creation. The helper at `tests/unit/test_wq_w2_benchmark.py:34-37` also labels AFTER records as before in Korean. Derive that annotation from the phase or omit it.
+### Independent removal spot-check
 
-### MAJOR 4 — Three type checks survived removal
+I used a scratch script kept outside the repository. Each mutant replaced one guard in the live source, ran `pytest tests/unit/test_wq_w2_benchmark.py -x -q`, and restored the original bytes in `finally`. **70 mutants, 70 killed, 0 survivors.** The first pass skipped 18 multi-line mutants because of CRLF line endings. Those 18 were re-run with CRLF matching and all were killed.
 
-`silos/worldquant/w2_benchmark.py:125,168,437`. Removing each string-type check separately left all 171 tests green. Use an unhashable arm name such as `[]`, notes `[None]`, and a single integer family key `1`. Assert the current field-specific `PolicyViolationError` messages for arm_name, missing confounding records and nonblank family key. With the corresponding guard disabled these reach set membership, split or strip and raise unrelated built-in exceptions. Verify no output side effects.
+- **BLOCKER 1 guards (18):**
+  - `bool(required)` killed by `test_submittable_requires_complete_passing_official_checks[update4]`.
+  - The required-subset check killed by `[update0]`.
+  - The all-PASS/FAIL check killed by `test_uncountable_official_evidence_keeps_slots_only[corr-update5]`.
+  - Removing the incomplete→unverified branch, and separately the incomplete SUBMITTABLE raise, each killed by `[update0]`.
+  - The SUBMITTABLE non-PASS check killed by `[update3]`.
+  - The CORR_BLOCKED-needs-FAIL check, and separately the FAIL-value check, each killed by `test_corr_blocked_requires_a_failing_official_check`.
+  - The correlation-name check killed by `test_noncorrelation_failure_cannot_support_corr_blocked`.
+  - The OFFICIAL source check killed by `test_non_official_source_never_counts_even_with_submittable_state[UNVERIFIED]`.
+  - The cache-hit and Tier-1 error checks each killed by `test_cache_hits_error_outcomes_and_fallback_never_count_as_eligible`.
+  - The Tier-1 state check killed by `test_non_passing_tier1_excludes_stale_tier2_evidence`.
+  - The lifecycle==status check killed by `test_stale_submittable_over_non_passing_snapshot_is_rejected[pending]`.
+  - Widening the counted states killed by `test_roi_is_none_when_realized_reward_missing`.
+  - The zero-slot check killed by `test_zero_slot_evaluated_outcomes_are_rejected`.
+  - Removing `evaluated += 1` killed by `test_w2_metrics_compute_eligible_per_sim_and_corr_blocked_ratio`.
+  - Granting eligibility to a missing Tier-2 result killed by `test_roi_is_none_when_realized_reward_missing`.
+- **BLOCKER 2 guards (20):**
+  - The result and snapshot alias checks each killed by `test_result_or_snapshot_account_mismatch_is_rejected[submittable]`.
+  - The result and snapshot role checks each killed by `test_wrong_role_evidence_is_rejected[submittable]`.
+  - The alpha-id check killed by `test_result_and_snapshot_must_identify_same_alpha`.
+  - The snapshot block check killed by `test_snapshot_block_must_match_arm`.
+  - The record config binding killed by `test_record_rejects_relabeling_scored_arm[account_alias-rc_other]`.
+  - The record arm_name check killed by `test_record_rejects_mismatched_arm`.
+  - Removing the required evidence binding killed by `test_outputs_require_arm_bound_outcome_evidence`.
+  - The family==scored check killed by `test_record_rejects_family_counts_inconsistent_with_outcomes[<lambda>0]`.
+  - The family sum, field, int and key checks were each killed by `test_record_rejects_bad_family_attempts_without_side_effects`.
+  - The report block binding and the report fair-block check each killed by `test_report_rejects_mismatched_account_and_block`.
+  - The outcome block check killed by `test_metrics_reject_outcome_settings_outside_arm_block`.
+  - The sim quota and CLI budget checks each killed by `test_metrics_reject_sim_quota_and_cli_budget_overrun`.
+- **Other guards (32):** these cover fair-block diag, distinct and time block; notes str, repeated key, fragment, unknown arm, phase, duplicate, unreported and missing; arm_name isinstance; the tally family key; the ROI rule and the calls≤0 rule; ratio>1; optional finite; eligible>sims; families>eligible; per-sim; per-CLI; time-block whitespace; Zone C; reward finite; builder phase and cover; and report validate, duplicate, diag-only, evidence, reward cell and empty. Each was killed by its targeted test.
 
-### MINOR 1 — Idempotency test lost a side-effect assertion
+I did not reproduce the implementer's count of 121. This sample of 70 includes every guard tied to the two Attempt 2 blockers and found no survivor. `git status --porcelain` was empty after every run.
 
-`tests/unit/test_wq_w2_benchmark.py:788-802`. Two identical writes still have to return the same ID and one filtered W2 event. The old total event count assertion was removed. An additional event of a different type would now escape detection. Restore the total increase of exactly one across both calls alongside the payload checks.
+### Verification (actual outputs)
 
-### Independent verification
+- `uv run pytest tests/unit/test_wq_w2_benchmark.py -q`: 206 passed in 9.16s, exit 0.
+- `uv run mypy --strict silos/worldquant/w2_benchmark.py silos/worldquant/w2_report.py tests/unit/test_wq_w2_benchmark.py`: `Success: no issues found in 3 source files`, exit 0.
+- `uv run python tools/dev_gate.py --task T3_04`: all of steps 1-7 OK, `GATE PASSED`, exit 0.
+- `git diff --check main...HEAD`: exit 0, no output.
+- External repos (read-only `git status --porcelain` and `rev-parse`): `crypto_research` was clean at `59e13d6` and `GenomicWQB` was clean at `2f57dd2`.
 
-- `uv run pytest tests/unit/test_wq_w2_benchmark.py -q` — 171 passed in 41.13s, exit 0.
-- `uv run mypy --strict silos/worldquant/w2_benchmark.py silos/worldquant/w2_report.py tests/unit/test_wq_w2_benchmark.py` — no issues in 3 source files, exit 0.
-- `uv run python tools/dev_gate.py --task T3_04` — GATE PASSED, exit 0. Baseline diff check exited 0. Both external worktrees were clean at 59e13d6 and 2f57dd2.
-- Fifteen individual in-memory guard removals triggered named pytest failures. Removing lifecycle matching failed `test_stale_submittable_over_non_passing_snapshot_is_rejected[pending]` on the expected lifecycle message. Removing nonempty requirements, subset validation or passing values failed `test_submittable_requires_complete_passing_official_checks` cases update3, update0 and update1 respectively. Removing the blocked check failed `test_corr_blocked_requires_a_failing_official_check`.
-- Removing either alias comparison failed `test_result_or_snapshot_account_mismatch_is_rejected[submittable]`. Removing either role comparison failed `test_wrong_role_evidence_is_rejected[submittable]`. Each missed its expected policy error. Zone, zero-slot, slot type, quota, ROI and optional-number removals also failed their targeted tests. M4 lists the surviving removals. Source files remained untouched.
-- No submission path, skips, xfails, broad handlers or relaxed numerical tolerances appeared in the reviewed changes.
+With blocker_count 0 and major_count 0, the attestation is issued. MINOR 1 and NITs 1-3 are recommended follow-ups and do not block the merge.
+
+## Attempt 2 (historical)
+
+Reviewed `68a9579` (anthropic / claude-sonnet-5-5) as openai / gpt-6.3-astra and returned FAIL with 2 BLOCKER, 4 MAJOR and 1 MINOR. The full text is at `git show 68f4ec7:reviews/T3_04_review.md`.
 
 ## Attempt 1 (historical)
 
-FAIL
-
-blocker_count: 2
-major_count: 8
-minor_count: 1
-
-## BLOCKER 1 — Pending evidence counted as eligible
-
-`silos/worldquant/w2_benchmark.py:96-105,190-197` trusts the outer lifecycle after checking only the snapshot source. Start with `_outcome(1, "submittable")` and replace its Tier 2 snapshot with the snapshot from `_outcome(1, "pending")` using `dataclasses.replace`. Both are official for the same account and alpha. The snapshot says `CHECKS_PENDING` with `IS_SHARPE=PENDING`, yet the runner returned `submittable_count=1`. This violates UD-04.
-
-Reject inconsistent lifecycle and snapshot status. Require official, complete passing evidence for eligibility, including the required checks. Test stale outer states over pending, error, missing and fallback evidence. Preserve the exclusion of cache hits and errors from correlation evidence.
-
-## BLOCKER 2 — Eligibility transfers across accounts and roles
-
-`silos/worldquant/w2_benchmark.py:103-105,146-153,190-197` accepts `_cfg(account_alias="rc_other")` with the unchanged official `_outcome(1, "submittable")` for `wq_rc_main`. This returned one eligible alpha for the wrong account. Changing just the result role to `regular` also returned one. Comparing two config aliases never checks the evidence behind either arm.
-
-Bind the Tier 2 result and snapshot to the configured account and require both roles to be `research_consultant` before scoring eligibility or correlation. Verify the result and snapshot identify the same checked alpha. Keep Tier 1 pool routing independent. Add cross-account and wrong-role tests for eligible and blocked results.
-
-## MAJOR 1 — Confounding notes can omit both required values
-
-`silos/worldquant/w2_report.py:61-69` wrote a report for `confounding_notes=["time_block_id= 수동 제출"]`. There is no block value or before/after phase. At `silos/worldquant/w2_benchmark.py:130-143`, control TB1 and treatment TB2 also passed the same fair-block check. A single phase supplied to the builder cannot describe a submission between those runs.
-
-Require a nonblank block identifier and unambiguous manual submission phase covering every reported arm. Reject different time blocks in a same-block comparison. For sequential runs spanning blocks, keep the separate block and phase records explicit under §8.5. Test empty values, phase-free notes and mixed blocks before writing.
-
-## MAJOR 2 — Reports and ledger accept unsupported ROI
-
-`silos/worldquant/w2_report.py:38-53` printed `99.0000` for a supplied metric with USD 24 realized and zero CLI calls. It also printed that figure for 12 calls, where the computed value is 2. At `silos/worldquant/w2_benchmark.py:238-260`, `record_arm_metrics(_cfg(), _metrics(realized_reward_usd=None, roi_reported=99))` appended a Zone C event with a null reward and ROI 99.
-
-Share the runner's reward and call-count rules across both output paths. Reject inconsistent supplied ROI before writing or appending. Require unavailable ROI without a positive realized reward and positive calls. Assert that invalid inputs leave both outputs untouched.
-
-## MAJOR 3 — Zero-slot outcomes inflate eligibility
-
-`silos/worldquant/w2_benchmark.py:176-198,208` accepted two uncached submittable outcomes with slots 1 and 0 under a one-slot budget. The result was one simulation, two eligible and `eligible_per_sim=2.0`. The zero-slot outcome alone returned one eligible and zero simulations.
-
-Reject countable outcomes with no consumed simulation slot. Preserve legitimate zero-slot cache hits and non-evaluated outcomes. Test the mixed case and the single zero-slot case.
-
-## MAJOR 4 — Diagnostic arm can enter the main table
-
-`silos/worldquant/w2_report.py:78-86` rendered `[_metrics("RANDOM_GRAMMAR_DIAG ")]` as a standalone main arm. Markdown hides the trailing space. The public metrics type accepts arbitrary strings.
-
-Validate every arm name against the config's allowed names before duplicate detection and partitioning. Reject unknown and whitespace-altered names. Test that no output is created.
-
-## MAJOR 5 — Zone guard test passes before the runner is constructed
-
-`tests/unit/test_wq_w2_benchmark.py:326-330` still passed with `silos/worldquant/w2_benchmark.py:116` disabled. The Zone A ledger constructor raised `ZoneAccessDeniedError` because pytest's directory `test_runner_requires_zone_c_le0` contains `zone_c`. The expected exception hid the fixture failure.
-
-Construct a working Zone A ledger under a neutral directory outside the exception assertion. Match the runner-specific `requires a ZONE_C ledger` message and the invalid-type message separately. Confirm removal of the runner check fails the test.
-
-## MAJOR 6 — Runner validation gaps
-
-`tests/unit/test_wq_w2_benchmark.py:188-191,250-262,305-323` left all 43 tests passing when either `silos/worldquant/w2_benchmark.py:77` or `:179` was disabled independently. Zero quota exercises a separate guard. Negative quota and negative consumed slots then pass the corresponding input check. Targeted mutations also survived for blank account, universe and block, nonnumeric reward and accepting `UNVERIFIED` sources. The fixture called `unverified` actually returns `FALLBACK`.
-
-Add field-specific exception assertions for negative, boolean and fractional quota or slots, invalid string fields and a string reward. Exercise an actual Tier 2 `ERROR` producing `UNVERIFIED` alongside one blocked result and assert zero eligible and a blocked ratio of 1. Test cache and Tier 1 error exclusions with a nonzero blocked numerator too.
-
-## MAJOR 7 — Report validation gaps
-
-`tests/unit/test_wq_w2_benchmark.py:452-459` only checks three malformed metrics and matches the generic word `metrics`. Removing the entire optional numeric check at `silos/worldquant/w2_report.py:40-43` left 43 tests green. Targeted tests also passed after disabling integer type, boolean and negative rate checks independently.
-
-Parameterize all fields in lines 28-43, including `realized_reward_usd=nan`, positive reward with infinite ROI, boolean counts, fractional calls and negative rates. Match the offending field and assert no file was written.
-
-## MAJOR 8 — Family attempt counts are lost
-
-`silos/worldquant/w2_benchmark.py:186-209,242-261` retains only the number of distinct eligible families. For `_mixed()`, there are two attempts for `fam_a` and one each for `fam_b` through `fam_g`. The metrics return two distinct eligible families. The ledger payload has no per-family attempts, so repeats and unsuccessful families cannot be audited under §8.6.
-
-Record attempted simulations by family in Zone C for each arm and block while outcomes are available. Keep the specified metrics signature and eligible-family count unchanged. Test repeated families, failed attempts and zero-slot cache hits.
-
-## MINOR 1 — Reward and unavailable-ROI labels
-
-`silos/worldquant/w2_report.py:15,51-53,94` displayed rewards `0.00` and `-5.00` for the two non-receipt cases in §5.1, despite the report promising N/A. USD 24 with zero calls displayed N/A for ROI with a pre-receipt explanation even though payment was received.
-
-Use N/A for unreceived rewards in the table. Use a neutral unavailable label or distinguish a zero denominator. Assert the actual cells for each case.
-
-## Verification
-
-Reviewed anthropic / claude-sonnet-5-5 commit `b0081a38069c1a93b8e06a49a1d8f1d7c428bf55` against `main` as openai / gpt-6.3-astra. The diff contained only the two W2 modules and their test file. Baseline `git diff --check main...HEAD` exited 0.
-
-- `uv run pytest tests/unit/test_wq_w2_benchmark.py -q` — 43 passed, exit 0.
-- Strict mypy on all three files — no issues, exit 0.
-- `uv run python tools/dev_gate.py --task T3_04` — GATE PASSED, exit 0.
-- In-memory guard removals against the full suite — 32 of 36 caused failures. Benchmark lines 77, 116, 179 and report line 40 survived. Additional predicate checks used selected tests.
-- The specified signatures and evidence label are present. Equal account and CLI budgets and exclusion of the exact diagnostic name from fair comparisons agree with §8.5. The normal runner returned ROI 2 for USD 24 over 12 calls and None for missing or nonpositive reward or zero calls. A genuine Tier 2 ERROR paired with one blocked outcome yielded zero eligible and a blocked ratio of 1. No BRAIN submission call, skipped test or xfail was present in the diff.
-- Read-only status showed clean external worktrees at `crypto_research` main `59e13d6` and `GenomicWQB` main `2f57dd2`. The former was one commit ahead of its remote.
-
-Attestation withheld pending corrections and re-review.
+Reviewed `b0081a3` (anthropic / claude-sonnet-5-5) as openai / gpt-6.3-astra and returned FAIL with 2 BLOCKER, 8 MAJOR and 1 MINOR. The full text is at `git show b70697e:reviews/T3_04_review.md`.
