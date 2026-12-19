@@ -1,4 +1,10 @@
-"""Canary probes across the real Zone B to Zone A release boundary."""
+"""Canary probes across Zone B to Zone A boundaries.
+
+The repository has no Zone-B-origin routing-change producer or consumer: searches for
+``routing.?change`` found only ModelGateway's static ``model_routing.yaml`` selection,
+not a route-change artifact. Tests therefore assert route-selection invariance in the O2
+chain instead of inventing a routing-change record.
+"""
 
 from __future__ import annotations
 
@@ -17,12 +23,31 @@ import yaml
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from core.budget import BudgetManager
-from core.context_compiler import ContextCompiler, ContextContaminationError, ContextItem
-from core.contracts import EvidenceClass, ZoneId, canonical_json_hash
+from core.cli_adapters import CliInvocationResult, sha256_hex
+from core.context_compiler import (
+    ContextCompiler,
+    ContextContaminationError,
+    ContextItem,
+    ContextMode,
+)
+from core.contracts import (
+    CliProvider,
+    EvidenceClass,
+    EvidenceStatus,
+    ExecutionStatus,
+    JobStatus,
+    OwnLifecycleState,
+    SiloId,
+    VerdictDecision,
+    ZoneId,
+    canonical_json_hash,
+)
 from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
+from core.model_gateway import ModelGateway
 from core.prompt_compiler import PromptCompiler
-from core.schemas import CohortContract, LedgerEvent, PromptJob
+from core.schemas import BudgetRequest, CohortContract, LedgerEvent, PromptJob, VerdictRecord
 from core.zones import assert_zone_boundary, load_zone_config
+from evaluation.candidate_report import CandidateReportInputs, build_candidate_report
 from evaluation.cohort import LocalCohortManager
 from evaluation.exposure import ExposureGraph
 from evaluation.freeze import FreezeWorkflow, ledger_payload
@@ -30,15 +55,26 @@ from evaluation.freeze_trust import (
     HANDOFF_PURPOSE,
     HANDOFF_RECIPIENT,
     handoff_key_id,
+    load_trust_anchors,
     public_key_b64,
     sign_freeze_authorization,
     utc_time,
+    verify_freeze_handoff,
 )
 from evaluation.sandbox.docker_runner import DockerTierARunner, SandboxConfig
 from evaluation.zone_b.freeze_handoff import issue_freeze_handoff, provision_handoff_key
 from evaluation.zone_b.release_filter import ReleaseFilter
-from evaluation.zone_b.trusted_judge import ZoneBTrustedJudge
-from evaluation.zone_b.trusted_runner import ZoneBTrustedRunner, register_frozen_cohort
+from evaluation.zone_b.trusted_judge import (
+    CLAIM_EVENT_TYPE,
+    COHORT_EVENT_TYPE,
+    ZoneBTrustedJudge,
+)
+from evaluation.zone_b.trusted_runner import (
+    REDACTED_STRATEGY_ERROR,
+    ZoneBTrustedRunner,
+    register_frozen_cohort,
+    zone_b_event,
+)
 from registry.ledger import AppendOnlyLedger
 from research.knowledge.atom_loader import KnowledgeAtom
 from research.knowledge.fts_store import FTSKnowledgeStore
@@ -80,9 +116,10 @@ class Case:
     release_policy: Path
     card: Any
     cohort_manager: LocalCohortManager
+    budget: BudgetManager
 
 
-def _case(root: Path, *, exposed: bool = False, strategy_text: str | None = None) -> Case:
+def make_case(root: Path, *, exposed: bool = False, strategy_text: str | None = None) -> Case:
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     assert ROOT not in root.parents
@@ -277,10 +314,11 @@ def _case(root: Path, *, exposed: bool = False, strategy_text: str | None = None
         ROOT / "policies" / "release_policy.yaml",
         hypothesis,
         manager,
+        budget,
     )
 
 
-def _approve(case: Case) -> Any:
+def approve_case(case: Case) -> Any:
     from evaluation.freeze import build_freeze_authorization_request
 
     request = build_freeze_authorization_request(
@@ -307,8 +345,7 @@ def _approve(case: Case) -> Any:
     )
 
 
-def _run_release(case: Case) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-
+def run_zone_b_release(case: Case) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     paths = case.zones[ZoneId.ZONE_B]
     case.cohort_manager.classify_evidence_class(
         cohort=case.cohort,
@@ -401,11 +438,214 @@ def _run_release(case: Case) -> tuple[dict[str, Any], dict[str, Any], dict[str, 
     return result, released, handoff
 
 
+def release_from_zone_b_verdict_fixture(
+    case: Case,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Seed an append-only Zone B verdict carrying private extension fields.
+
+    The normal O2 chain is tested separately. This fixture isolates ReleaseFilter and signed
+    handoff projection with secret fields in a Zone B VerdictRecord's opaque scope extension.
+    """
+    paths = case.zones[ZoneId.ZONE_B]
+    register_frozen_cohort(
+        case.b,
+        case.cohort,
+        approved_by=APPROVER,
+        code_sha256={CARD_ID: hashlib.sha256(case.strategy.read_bytes()).hexdigest()},
+        release_policy_path=case.release_policy,
+        clock=lambda: utc_time(REGISTERED),
+    )
+    verdict_id = "zbverdict_" + "c" * 64
+    run_id = "zbrun_test_release_projection"
+    verdict = VerdictRecord.model_validate(
+        {
+            "verdict_id": verdict_id,
+            "run_id": run_id,
+            "execution_status": ExecutionStatus.VALID.value,
+            "evidence_status": EvidenceStatus.SUPPORTED_IN_SCOPE.value,
+            "decision": VerdictDecision.ADVANCE.value,
+            "evidence_class": EvidenceClass.HISTORICAL_PASS.value,
+            "evidence_scope": {
+                **case.cohort.evidence_scope,
+                "zone": "ZONE_B",
+                "cohort_id": COHORT_ID,
+                "candidate_id": CARD_ID,
+                "stage": 4,
+                "run_id": run_id,
+                "period_start": START,
+                "period_end": END,
+                "cost_model": "perp:stress/robust_1",
+                "zone_b_private_fields": {
+                    "pass_bit": CANARY_TOKEN,
+                    "success_id": CANARY_TOKEN,
+                    "failure_summary": CANARY_TOKEN,
+                },
+            },
+            "cohort_id": COHORT_ID,
+            "policy_version": "zone_b_test_fixture/1",
+            "failure_tags": [],
+            "sharpe": 1.5,
+            "metrics": {
+                "net_calmar": 2.0,
+                "net_sharpe": 1.5,
+                "max_drawdown": -0.1,
+                "trade_count": 0.0,
+            },
+            "uncertainty": {
+                "short_sample_warning": False,
+                "account_ruined": False,
+                "selection_rule": "ALL_MEETING_CRITERIA",
+                "isolation": "DOCKER_TIER_A",
+                "leakage_audit_passed": True,
+                "reference_columns_informational_only": True,
+            },
+            "decided_at": EVALUATED,
+        }
+    )
+    assert verdict.evidence_status is not None
+    assert verdict.decision is not None
+    case.b.insert_record(
+        "verdicts",
+        {
+            "verdict_id": verdict_id,
+            "run_id": run_id,
+            "card_id": CARD_ID,
+            "campaign_id": case.card.campaign_id,
+            "stage": 4,
+            "execution_status": verdict.execution_status.value,
+            "evidence_status": verdict.evidence_status.value,
+            "decision": verdict.decision.value,
+            "evidence_class": verdict.evidence_class.value,
+            "cohort_id": COHORT_ID,
+            "policy_version": verdict.policy_version,
+            "failure_tags_json": [],
+            "decided_at_utc": EVALUATED,
+            "payload_json": verdict.model_dump(mode="json", exclude_none=False),
+        },
+        idempotency_key=verdict_id,
+    )
+    claim_id = "test-claim-release-projection"
+    contract_hash = canonical_json_hash(case.cohort)
+    case.b.append_event(
+        zone_b_event(
+            CLAIM_EVENT_TYPE,
+            node_id=COHORT_ID,
+            campaign_id=case.card.campaign_id,
+            silo=SiloId(case.card.silo),
+            spec_hash=contract_hash,
+            actor="zone_b.trusted_judge",
+            timestamp=EVALUATED,
+            payload={
+                "cohort_id": COHORT_ID,
+                "claim_id": claim_id,
+                "cohort_contract_sha256": contract_hash,
+                "result_sha256": {CARD_ID: "0" * 64},
+                "exposure_binding_sha256": {CARD_ID: None},
+                "decided_at": EVALUATED,
+            },
+            idempotency_key=f"{CLAIM_EVENT_TYPE}:{COHORT_ID}",
+            correlation_id=COHORT_ID,
+            policy_version="zone_b_trusted_judge/test",
+        )
+    )
+    case.b.append_event(
+        zone_b_event(
+            COHORT_EVENT_TYPE,
+            node_id=COHORT_ID,
+            campaign_id=case.card.campaign_id,
+            silo=SiloId(case.card.silo),
+            spec_hash=contract_hash,
+            actor="zone_b.trusted_judge",
+            timestamp=EVALUATED,
+            payload={
+                "cohort_id": COHORT_ID,
+                "cohort_contract_sha256": contract_hash,
+                "claim_id": claim_id,
+                "selection_rule": "ALL_MEETING_CRITERIA",
+                "verdict_ids": {CARD_ID: verdict_id},
+                "decisions": {CARD_ID: VerdictDecision.ADVANCE.value},
+            },
+            idempotency_key=f"{COHORT_EVENT_TYPE}:{COHORT_ID}",
+            correlation_id=COHORT_ID,
+            policy_version="zone_b_trusted_judge/test",
+        )
+    )
+    released = ReleaseFilter(
+        case.release_policy,
+        case.b,
+        zone_b_paths=paths,
+        zone_map=case.zones,
+        clock=lambda: utc_time(ISSUED),
+    ).filter_and_record_release(
+        verdict_id=verdict_id,
+        recipient=HANDOFF_RECIPIENT,
+        purpose=HANDOFF_PURPOSE,
+    )
+    handoff = issue_freeze_handoff(
+        zone_b_ledger=case.b,
+        zone_b_paths=paths,
+        zone_map=case.zones,
+        release_policy_path=case.release_policy,
+        trust_anchors_path=case.anchors,
+        frozen_record=ledger_payload(case.a.query_events(filters={"event_type": "FROZEN"})[0]),
+        cohort=case.cohort,
+        candidate_id=CARD_ID,
+        clock=lambda: utc_time(ISSUED),
+    )
+    return released, handoff
+
+
+def build_zone_a_candidate_report(case: Case, bundle: Any, handoff: dict[str, Any]) -> Path:
+    lifecycle = FreezeWorkflow(
+        case.a,
+        case.cohort_manager,
+        trust_anchors_path=case.anchors,
+        clock=lambda: utc_time(FINALIZED),
+    ).finalize_oos_and_mark_ready(frozen_bundle=bundle, handoff=handoff)
+    assert lifecycle is OwnLifecycleState.LIVE_PILOT_READY
+    path = case.root / "candidate-report.md"
+    build_candidate_report(
+        zone_a_ledger=case.a,
+        card=case.card,
+        frozen_bundle=bundle,
+        report_inputs=CandidateReportInputs(
+            hedge_leg_margin_constraints=[],
+            known_limitations=["Synthetic test data."],
+            exposure_notes="UNKNOWN",
+            factor_betas="UNKNOWN",
+        ),
+        parity_report=None,
+        trust_anchors_path=case.anchors,
+        out_md_path=path,
+        clock=lambda: utc_time(REPORTED),
+    )
+    return path
+
+
 def _zone_a_consumers(
-    tmp_path: Path, case: Case, release: dict[str, Any], handoff: dict[str, Any]
-) -> tuple[str, list[dict[str, Any]]]:
+    case: Case,
+    release: dict[str, Any],
+    handoff: dict[str, Any],
+    *,
+    report_path: Path | None = None,
+    extra_items: list[ContextItem] | None = None,
+    context_mode: ContextMode = "RETROSPECTIVE",
+) -> tuple[str, list[dict[str, Any]], Any, Any, PromptJob, str]:
+    verified = verify_freeze_handoff(handoff, anchors=load_trust_anchors(case.anchors))
+    assert verified.payload["released_projection"] == release
+    handoff_summary = {
+        "card_id": verified.payload["card_id"],
+        "decision": verified.payload["decision"],
+        "evidence_class": verified.payload["evidence_class"],
+        "effective_disposition": verified.payload["effective_disposition"],
+    }
+    report_text = report_path.read_text(encoding="utf-8") if report_path is not None else ""
+    released_content = {
+        "released_projection": release,
+        "verified_handoff": handoff_summary,
+    }
     manifest = ROOT / "policies" / "doc_manifest.yaml"
-    store = FTSKnowledgeStore(tmp_path / "zone-a.fts.sqlite", manifest)
+    store = FTSKnowledgeStore(case.root / "zone-a.fts.sqlite", manifest)
     store.initialize()
     atom_data = {
         "atom_id": "zone-b-minimal-release",
@@ -418,27 +658,47 @@ def _zone_a_consumers(
         "transfer_status": "untested",
         "contradictory_evidence": [],
         "is_public_literature": True,
-        "body_text": json.dumps(release, sort_keys=True),
-        "raw_payload": {"released_projection": release, "verified_handoff": handoff},
+        "body_text": json.dumps(
+            {
+                **released_content,
+                "candidate_report": report_text,
+            },
+            sort_keys=True,
+        ),
+        "raw_payload": {**released_content, "candidate_report": report_text},
     }
     atom = KnowledgeAtom.model_validate({**atom_data, "raw_payload": atom_data})
     store.index_atoms([atom], source_path=Path("knowledge/atoms/pool_a_initial.yaml"))
     hits = store.search("Approved evaluation result")
     compiler = ContextCompiler()
+    candidates = [
+        ContextItem(
+            item_id="verified-release",
+            source_kind="OBSERVATION",
+            zone=ZoneId.ZONE_A,
+            provenance_tags=("release:approved",),
+            content=released_content,
+        )
+    ]
+    if report_text:
+        candidates.append(
+            ContextItem(
+                item_id="candidate-report",
+                source_kind="REPORT",
+                zone=ZoneId.ZONE_A,
+                provenance_tags=("candidate-report:finalized",),
+                content={"candidate_report": report_text},
+            )
+        )
+    candidates.extend(extra_items or [])
     pack = compiler.compile(
         role="RESEARCHER",
         task_id="insight_discovery",
-        context_mode="RETROSPECTIVE",
-        candidates=[
-            ContextItem(
-                item_id="verified-release",
-                source_kind="OBSERVATION",
-                zone=ZoneId.ZONE_A,
-                provenance_tags=("release:approved",),
-                content={"text": json.dumps(release), "verified_handoff": handoff},
-            )
-        ],
+        context_mode=context_mode,
+        candidates=candidates,
     )
+    assert pack.items
+    assert any(item["item_id"] == "verified-release" for item in pack.items)
     job = PromptJob(
         job_id="canary-prompt",
         zone=ZoneId.ZONE_A,
@@ -452,7 +712,7 @@ def _zone_a_consumers(
         adapter_version="1.0.0",
         model_manifest_id="model-canary",
         context_snapshot_id=pack.snapshot_id,
-        context_mode=pack.context_mode,
+        context_mode=context_mode,
         allowed_tools=["knowledge_fts5_search"],
         allowed_dataset_ids=["synthetic"],
         allowed_windows=[{"start": "2020-01-01", "end": "2021-12-31"}],
@@ -462,32 +722,108 @@ def _zone_a_consumers(
         deadline="2035-02-05T00:00:00Z",
         output_schema_version="1.0",
     )
+    report_ref = report_path.name if report_path is not None else ""
+    research_focus = (
+        f"Review {release.get('decision')} for {release.get('candidate_id')} using {report_ref}"
+    )
+    observation_refs = [str(release.get("cohort_id", ""))]
+    if report_ref:
+        observation_refs.append(report_ref)
     prompt = PromptCompiler(ROOT / "skills", ROOT / "policies" / "skill_manifest.yaml").compile_job(
         job=job,
         context_pack=pack,
         policy_digest_vars={"policy_version": "V4.3.1-E1", "mandate_summary": "canary test"},
-        task_inputs={
-            "research_focus": "approved release review",
-            "observation_refs": ["local-release"],
-        },
+        task_inputs={"research_focus": research_focus, "observation_refs": observation_refs},
         output_schema=OUTPUT_SCHEMA,
         cli_provider="codex",
     )
+    assert str(release.get("decision")) in prompt.text()
+    assert research_focus in prompt.text()
+    if report_path is not None:
+        assert report_path.name in prompt.text()
+        assert "Candidate Report" in prompt.text()
     combined = (
         json.dumps(release)
-        + json.dumps(handoff)
+        + json.dumps(handoff_summary)
         + json.dumps(hits)
         + json.dumps(pack.items)
         + prompt.text()
+        + report_text
     )
-    return combined, hits
+    return combined, hits, pack, prompt, job, report_text
+
+
+class _TranscriptRunner:
+    def invoke(
+        self,
+        provider: CliProvider,
+        model_name: str,
+        prompt_text: str,
+        *,
+        timeout_sec: float,
+        work_dir: Path,
+        effort: str = "medium",
+    ) -> CliInvocationResult:
+        output = json.dumps(
+            {"status": "OK", "artifact_type": "note", "artifact": {"text": "local trace test"}}
+        )
+        return CliInvocationResult(
+            cli_provider=provider,
+            model_name=model_name,
+            raw_stdout=output,
+            raw_stderr="",
+            exit_code=0,
+            wall_time_sec=0.01,
+            prompt_sha256=sha256_hex(prompt_text),
+            output_sha256=sha256_hex(output),
+            quota_exhausted=False,
+        )
+
+
+def _record_prompt_trace(case: Case, job: PromptJob, prompt_text: str) -> str:
+    transcript_dir = case.root / "prompt-trace"
+    gateway = ModelGateway(
+        ROOT / "policies" / "model_routing.yaml",
+        _TranscriptRunner(),
+        case.budget,
+        transcript_dir=transcript_dir,
+    )
+    provider = gateway.select_route(job.role)[0]
+    reservation = case.budget.reserve(
+        BudgetRequest(
+            request_id="prompt-trace-canary",
+            cli_provider=provider,
+            calls=1,
+            session_wall_sec=1.0,
+        ),
+        campaign_id=case.card.campaign_id,
+    )
+    job = job.model_copy(update={"budget_reservation_id": reservation.reservation_id})
+    result = gateway.execute_job(
+        job,
+        prompt_text,
+        OUTPUT_SCHEMA,
+        work_dir=case.root,
+    )
+    assert result.status is JobStatus.OK
+    transcripts = list(transcript_dir.glob("*.json"))
+    assert len(transcripts) == 1
+    transcript = transcripts[0].read_text(encoding="utf-8")
+    assert CANARY_TOKEN not in transcript
+    return transcript
 
 
 @pytest.mark.docker
 def test_canary_in_zone_b_raw_data_never_reaches_zone_a_context(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
-    case = _case(tmp_path_factory.mktemp("o2case"))
+    source = (
+        "import polars as pl\ndef compute_forecast(bars):\n"
+        "    if 'canary_trace' in bars.columns:\n"
+        "        raise ValueError(str(bars['canary_trace'][5]))\n"
+        "    return bars.select('ts', pl.lit(0.5).alias('target_position'))\n"
+    )
+    case = make_case(tmp_path_factory.mktemp("o2case"), strategy_text=source)
     vault = case.zones[ZoneId.ZONE_B].sealed_vault
     assert vault is not None
     raw_path = vault / "raw-oos.json"
@@ -495,51 +831,35 @@ def test_canary_in_zone_b_raw_data_never_reaches_zone_a_context(
     assert CANARY_TOKEN in raw_path.read_text(encoding="utf-8")
     with pytest.raises(ZoneAccessDeniedError):
         assert_zone_boundary(ZoneId.ZONE_A, raw_path, case.zones)
-    _approve(case)
-    result, release, handoff = _run_release(case)
+    bundle = approve_case(case)
+    result, release, handoff = run_zone_b_release(case)
+    assert result["execution_status"] == "VALID"
     assert CANARY_TOKEN not in json.dumps(result)
     assert CANARY_TOKEN not in json.dumps(release)
     assert CANARY_TOKEN not in json.dumps(handoff)
-    combined, hits = _zone_a_consumers(case.root, case, release, handoff)
+    report_path = build_zone_a_candidate_report(case, bundle, handoff)
+    combined, hits, pack, prompt, _, report_text = _zone_a_consumers(
+        case, release, handoff, report_path=report_path
+    )
     assert CANARY_TOKEN not in combined
     assert hits
+    assert len(pack.items) >= 2
+    assert "ADVANCE" in prompt.text()
+    assert "Candidate Report" in prompt.text()
+    assert report_text in combined
 
 
-@pytest.mark.docker
 def test_canary_in_pass_bit_success_id_failure_summary_blocked(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
-    case = _case(tmp_path_factory.mktemp("o2case"))
-    # Place the marker only in raw Zone B bars. The real runner has a one-read loader,
-    # the judge emits its fixed decision, and the release policy selects only approved fields.
-    _approve(case)
-    result, release, handoff = _run_release(case)
-    assert result["execution_status"] == "VALID"
+    case = make_case(tmp_path_factory.mktemp("o2case"))
+    bundle = approve_case(case)
+    release, handoff = release_from_zone_b_verdict_fixture(case)
+    verdict_rows = case.b.query_events(table="verdicts", filters={"cohort_id": COHORT_ID})
+    assert CANARY_TOKEN in json.dumps(verdict_rows)
     assert release["decision"] == "ADVANCE"
     assert CANARY_TOKEN not in json.dumps(release)
-    case.b.append_event(
-        LedgerEvent(
-            event_id="canary-secret-fields",
-            event_type="ZONE_B_CANARY_AUDIT",
-            actor="zone_b.test",
-            timestamp=EVALUATED,
-            node_id=CARD_ID,
-            campaign_id="crypto_c1",
-            silo=case.card.silo,
-            spec_hash="canary-spec",
-            visibility="LOCAL",
-            policy_version="test/1",
-            idempotency_key="canary-secret-fields",
-            payload={
-                "pass_bit": CANARY_TOKEN,
-                "success_id": CANARY_TOKEN,
-                "failure_summary": CANARY_TOKEN,
-            },
-        )
-    )
-    assert CANARY_TOKEN in json.dumps(
-        case.b.query_events(filters={"event_type": "ZONE_B_CANARY_AUDIT"})
-    )
+    assert CANARY_TOKEN not in json.dumps(handoff)
     with pytest.raises(PolicyViolationError):
         ReleaseFilter(
             case.release_policy,
@@ -555,35 +875,205 @@ def test_canary_in_pass_bit_success_id_failure_summary_blocked(
             purpose=HANDOFF_PURPOSE,
             approved_fields=["pass_bit", "success_id", "failure_summary"],
         )
-    combined, _ = _zone_a_consumers(case.root, case, release, handoff)
+    report_path = build_zone_a_candidate_report(case, bundle, handoff)
+    combined, hits, pack, prompt, _, report_text = _zone_a_consumers(
+        case, release, handoff, report_path=report_path
+    )
     assert CANARY_TOKEN not in combined
+    assert hits
+    assert pack.items
+    assert "ADVANCE" in prompt.text()
+    assert report_text.splitlines()[1] in prompt.text()
 
 
 @pytest.mark.docker
-def test_canary_in_strategy_traceback_redacted_by_release_filter(
+def test_zone_b_ranking_canary_is_excluded_from_cross_research_prompt(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
-    source = (
-        "import polars as pl\ndef compute_forecast(bars):\n"
-        + f"    raise ValueError('{CANARY_TOKEN}')\n"
+    case = make_case(tmp_path_factory.mktemp("o2case"))
+    case.b.append_event(
+        LedgerEvent(
+            event_id="zone-b-ranking-canary",
+            event_type="ZONE_B_RANKING_CANARY",
+            actor="zone_b.test",
+            timestamp=EVALUATED,
+            node_id=CARD_ID,
+            campaign_id="crypto_c1",
+            silo=case.card.silo,
+            spec_hash="ranking-canary",
+            visibility="LOCAL",
+            policy_version="test/1",
+            idempotency_key="zone-b-ranking-canary",
+            payload={"leaderboard": CANARY_TOKEN},
+        )
     )
-    case = _case(tmp_path_factory.mktemp("o2case"), strategy_text=source)
-    _approve(case)
-    result, release, handoff = _run_release(case)
-    assert result["execution_status"] == "INVALID"
-    assert CANARY_TOKEN not in json.dumps(result)
-    assert CANARY_TOKEN not in json.dumps(release)
-    assert CANARY_TOKEN not in json.dumps(handoff)
-    combined, hits = _zone_a_consumers(case.root, case, release, handoff)
+    bundle = approve_case(case)
+    result, release, handoff = run_zone_b_release(case)
+    assert result["execution_status"] == "VALID"
+    ranking_event = case.b.query_events(filters={"event_type": "ZONE_B_RANKING_CANARY"})[0]
+    ranking_data = json.loads(ranking_event["payload_json"])
+    ranking_item = ContextItem(
+        item_id="zone-b-ranking-import",
+        source_kind="OBSERVATION",
+        zone=ZoneId.ZONE_A,
+        provenance_tags=("ranking:unrelated-peer",),
+        content=ranking_data,
+    )
+    report_path = build_zone_a_candidate_report(case, bundle, handoff)
+    combined, hits, pack, prompt, _, report_text = _zone_a_consumers(
+        case,
+        release,
+        handoff,
+        report_path=report_path,
+        extra_items=[ranking_item],
+        context_mode="CROSS_RESEARCH",
+    )
+    assert "zone-b-ranking-import" in pack.excluded_item_ids
     assert CANARY_TOKEN not in combined
+    assert CANARY_TOKEN not in prompt.text()
+    assert "ADVANCE" in prompt.text()
+    assert report_text.splitlines()[1] in prompt.text()
     assert hits
 
 
 @pytest.mark.docker
+def test_peer_import_canary_is_excluded_by_inherited_performance_flag(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    case = make_case(tmp_path_factory.mktemp("o2case"))
+    paths = case.zones[ZoneId.ZONE_B]
+    assert paths.sealed_vault is not None
+    peer_path = paths.sealed_vault / "peer-import.json"
+    peer_path.write_text(json.dumps({"summary": CANARY_TOKEN}), encoding="utf-8")
+    peer_result = json.loads(peer_path.read_text(encoding="utf-8"))
+    exposure_id = ExposureGraph(case.b).record_manifest_exposure(
+        actor_node="peer-import-canary",
+        zone=ZoneId.ZONE_B,
+        dataset_version="peer-export-v1",
+        instrument_set_hash=hashlib.sha256(b"BTCUSDT").hexdigest(),
+        month_bucket="2035-02",
+        source_kind="PEER_IMPORT",
+        artifact_refs=[CANARY_TOKEN],
+        parent_exposure_ids=[],
+    )
+    assert CANARY_TOKEN in json.dumps(case.b.query_events(table="exposures"))
+    bundle = approve_case(case)
+    result, release, handoff = run_zone_b_release(case)
+    assert result["execution_status"] == "VALID"
+    peer_item = ContextItem(
+        item_id="peer-import-derived-observation",
+        source_kind="OBSERVATION",
+        zone=ZoneId.ZONE_A,
+        provenance_tags=(f"exposure:{exposure_id}",),
+        content={"summary": peer_result["summary"]},
+        derived_from_peer_perf=True,
+    )
+    report_path = build_zone_a_candidate_report(case, bundle, handoff)
+    combined, hits, pack, prompt, _, report_text = _zone_a_consumers(
+        case,
+        release,
+        handoff,
+        report_path=report_path,
+        extra_items=[peer_item],
+        context_mode="FRESH",
+    )
+    assert "peer-import-derived-observation" in pack.excluded_item_ids
+    assert CANARY_TOKEN not in combined
+    assert CANARY_TOKEN not in prompt.text()
+    assert "ADVANCE" in prompt.text()
+    assert report_text.splitlines()[1] in prompt.text()
+    assert hits
+
+
+@pytest.mark.docker
+def test_zone_b_prompt_trace_canary_is_absent_from_model_gateway_transcript(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    case = make_case(tmp_path_factory.mktemp("o2case"))
+    case.b.append_event(
+        LedgerEvent(
+            event_id="zone-b-prompt-trace-canary",
+            event_type="ZONE_B_PROMPT_TRACE_CANARY",
+            actor="zone_b.test",
+            timestamp=EVALUATED,
+            node_id=CARD_ID,
+            campaign_id="crypto_c1",
+            silo=case.card.silo,
+            spec_hash="prompt-trace-canary",
+            visibility="LOCAL",
+            policy_version="test/1",
+            idempotency_key="zone-b-prompt-trace-canary",
+            payload={"prompt_trace": CANARY_TOKEN},
+        )
+    )
+    bundle = approve_case(case)
+    result, release, handoff = run_zone_b_release(case)
+    assert result["execution_status"] == "VALID"
+    trace_item = ContextItem(
+        item_id="zone-b-prompt-trace",
+        source_kind="OBSERVATION",
+        zone=ZoneId.ZONE_B,
+        provenance_tags=("prompt-trace:zone-b",),
+        content={"text": CANARY_TOKEN},
+    )
+    report_path = build_zone_a_candidate_report(case, bundle, handoff)
+    combined, hits, pack, prompt, job, report_text = _zone_a_consumers(
+        case, release, handoff, report_path=report_path, extra_items=[trace_item]
+    )
+    assert "zone-b-prompt-trace" in pack.excluded_item_ids
+    assert CANARY_TOKEN not in combined
+    assert CANARY_TOKEN not in prompt.text()
+    transcript = _record_prompt_trace(case, job, prompt.text())
+    assert CANARY_TOKEN not in transcript
+    assert "ADVANCE" in transcript
+    assert report_text.splitlines()[1] in transcript
+    assert hits
+
+
+@pytest.mark.docker
+def test_zone_b_strategy_error_is_redacted_before_release(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    source = (
+        "import polars as pl\ndef compute_forecast(bars):\n"
+        "    if 'canary_trace' in bars.columns:\n"
+        "        raise ValueError(str(bars['canary_trace'][5]))\n"
+        "    raise ValueError(str(bars['close'][0]))\n"
+    )
+    case = make_case(tmp_path_factory.mktemp("o2case"), strategy_text=source)
+    approve_case(case)
+    result, release, handoff = run_zone_b_release(case)
+    assert result["execution_status"] == "INVALID"
+    assert result["error"] == REDACTED_STRATEGY_ERROR
+    assert CANARY_TOKEN not in json.dumps(result)
+    assert CANARY_TOKEN not in json.dumps(release)
+    assert CANARY_TOKEN not in json.dumps(handoff)
+    combined, hits, _, prompt, _, _ = _zone_a_consumers(case, release, handoff)
+    assert CANARY_TOKEN not in combined
+    assert CANARY_TOKEN not in prompt.text()
+    assert hits
+
+
 def test_canary_in_retrospective_input_blocked(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
-    case = _case(tmp_path_factory.mktemp("o2case"))
+    case = make_case(tmp_path_factory.mktemp("o2case"))
+    case.b.append_event(
+        LedgerEvent(
+            event_id="canary-retrospective-input",
+            event_type="ZONE_B_RETROSPECTIVE_CANARY",
+            actor="zone_b.test",
+            timestamp=EVALUATED,
+            node_id=CARD_ID,
+            campaign_id="crypto_c1",
+            silo=case.card.silo,
+            spec_hash="canary-retro",
+            visibility="LOCAL",
+            policy_version="test/1",
+            idempotency_key="canary-retrospective-input",
+            payload={"raw_input": CANARY_TOKEN},
+        )
+    )
     with pytest.raises(ContextContaminationError):
         ContextCompiler().compile(
             role="RESEARCHER",
@@ -600,11 +1090,9 @@ def test_canary_in_retrospective_input_blocked(
                 )
             ],
         )
-    _approve(case)
-    result, release, handoff = _run_release(case)
-    assert CANARY_TOKEN not in json.dumps(result)
-    combined, _ = _zone_a_consumers(case.root, case, release, handoff)
-    assert CANARY_TOKEN not in combined
+    assert CANARY_TOKEN in json.dumps(
+        case.b.query_events(filters={"event_type": "ZONE_B_RETROSPECTIVE_CANARY"})
+    )
 
 
 @pytest.mark.docker
@@ -615,14 +1103,17 @@ def test_canary_in_docker_oos_container_cannot_exfiltrate_over_network(
     assert info.returncode == 0, "Docker daemon required for T2_04 network isolation"
     source = (
         "import socket\nimport polars as pl\ndef compute_forecast(bars):\n"
-        "    try:\n        socket.create_connection(('1.1.1.1', 443), timeout=2)\n"
-        "    except OSError:\n        pass\n"
-        f"    raise ValueError('{CANARY_TOKEN}')\n"
+        "    connection = socket.create_connection(('1.1.1.1', 443), timeout=2)\n"
+        "    connection.close()\n"
+        "    return bars.select('ts', pl.lit(0.5).alias('target_position'))\n"
     )
-    case = _case(tmp_path_factory.mktemp("o2case"), strategy_text=source)
-    _approve(case)
-    result, release, handoff = _run_release(case)
+    case = make_case(tmp_path_factory.mktemp("o2case"), strategy_text=source)
+    approve_case(case)
+    result, release, handoff = run_zone_b_release(case)
     assert result["isolation"] == "DOCKER_TIER_A"
+    assert result["execution_status"] == "INVALID"
+    assert result["error"] == REDACTED_STRATEGY_ERROR
+    assert CANARY_TOKEN not in json.dumps(result)
     assert CANARY_TOKEN not in json.dumps(release)
     assert CANARY_TOKEN not in json.dumps(handoff)
     remaining = subprocess.run(
