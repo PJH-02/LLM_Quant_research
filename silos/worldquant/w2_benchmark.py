@@ -8,8 +8,9 @@ only reported against a realized, positive reward (06 §8.5).
 from __future__ import annotations
 
 import math
-from collections import Counter
-from dataclasses import dataclass
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Final, Literal, get_args
 
@@ -28,6 +29,9 @@ __all__ = [
     "W2ArmConfig",
     "W2ArmMetrics",
     "W2BenchmarkRunner",
+    "expected_roi",
+    "parse_confounding_notes",
+    "validate_arm_metrics",
 ]
 
 ArmName = Literal[
@@ -40,10 +44,19 @@ _DIAG_ARM: Final = "RANDOM_GRAMMAR_DIAG"
 _ARM_NAMES: Final = frozenset(get_args(ArmName))
 _PHASES: Final = frozenset(get_args(ManualSubmitPhase))
 _EVENT_TYPE: Final = "W2_ARM_METRICS"
+_TIER2_ROLE: Final = "research_consultant"  # AGENTS.md §4.7: SUBMISSION_CHECKED..SUBMITTABLE
+_NOTE_RE: Final = re.compile(
+    r"^arm=(?P<arm>[A-Z0-9_]+) time_block_id=(?P<block>\S+) "
+    r"manual_submit_phase=(?P<phase>[A-Z_]+)(?: .*)?$"
+)
 
 
 def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_real(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def _nonblank(value: object, name: str) -> None:
@@ -52,7 +65,7 @@ def _nonblank(value: object, name: str) -> None:
 
 
 def _nonneg_int(value: object, name: str) -> None:
-    if not _is_int(value) or int(value) < 0:  # type: ignore[call-overload]
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
 
 
@@ -72,11 +85,14 @@ class W2ArmConfig:
             raise ValueError(f"arm_name must be one of {sorted(_ARM_NAMES)}, got {self.arm_name!r}")
         for name in ("account_alias", "region", "universe", "time_block_id"):
             _nonblank(getattr(self, name), name)
+        if any(ch.isspace() for ch in self.time_block_id):
+            raise ValueError("time_block_id must not contain whitespace")
         _nonneg_int(self.delay, "delay")
         _nonneg_int(self.cli_call_budget, "cli_call_budget")
-        _nonneg_int(self.sim_quota_budget, "sim_quota_budget")
-        if self.sim_quota_budget == 0:
-            raise ValueError("sim_quota_budget must be positive")
+        if not _is_int(self.sim_quota_budget) or self.sim_quota_budget <= 0:
+            raise ValueError(
+                f"sim_quota_budget must be a positive integer, got {self.sim_quota_budget!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -93,16 +109,162 @@ class W2ArmMetrics:
     roi_reported: float | None  # realized USD per CLI call; None without realized reward
 
 
-def _final_result(outcome: WQSimOutcome) -> WQLifecycleState | None:
-    """Tier-2 lifecycle state of a countable outcome, else ``None`` (fail closed)."""
+def expected_roi(realized_reward_usd: float | None, cli_calls_used: int) -> float | None:
+    """The only ROI rule: realized positive reward over positive CLI calls, else ``None``."""
+    if realized_reward_usd is None or realized_reward_usd <= 0 or cli_calls_used <= 0:
+        return None
+    return realized_reward_usd / cli_calls_used
+
+
+def _bad_metrics(arm: object, what: str) -> PolicyViolationError:
+    return PolicyViolationError(f"malformed metrics for {arm!r}: {what}")
+
+
+def validate_arm_metrics(m: W2ArmMetrics) -> None:
+    """Shared fail-closed validation for every output path (report and ledger)."""
+    if not isinstance(m.arm_name, str) or m.arm_name not in _ARM_NAMES:
+        raise _bad_metrics(m.arm_name, f"arm_name must be one of {sorted(_ARM_NAMES)}")
+    for name in ("sims_executed", "submittable_count", "distinct_families", "cli_calls_used"):
+        v = getattr(m, name)
+        if not _is_int(v) or v < 0:
+            raise _bad_metrics(m.arm_name, f"{name}={v!r}")
+    for name in ("eligible_per_sim", "eligible_per_cli_call", "corr_blocked_ratio"):
+        v = getattr(m, name)
+        if not _is_real(v) or not math.isfinite(v) or v < 0:
+            raise _bad_metrics(m.arm_name, f"{name}={v!r}")
+    if m.corr_blocked_ratio > 1:
+        raise _bad_metrics(m.arm_name, f"corr_blocked_ratio={m.corr_blocked_ratio!r}")
+    for name in ("realized_reward_usd", "roi_reported"):
+        v = getattr(m, name)
+        if v is not None and (not _is_real(v) or not math.isfinite(v)):
+            raise _bad_metrics(m.arm_name, f"{name}={v!r}")
+    if m.submittable_count > m.sims_executed:
+        raise _bad_metrics(m.arm_name, "submittable_count exceeds sims_executed")
+    if m.distinct_families > m.submittable_count:
+        raise _bad_metrics(m.arm_name, "distinct_families exceeds submittable_count")
+    want_per_sim = m.submittable_count / m.sims_executed if m.sims_executed else 0.0
+    if m.eligible_per_sim != want_per_sim:
+        raise _bad_metrics(m.arm_name, f"eligible_per_sim={m.eligible_per_sim!r} != {want_per_sim}")
+    want_per_cli = m.submittable_count / m.cli_calls_used if m.cli_calls_used else 0.0
+    if m.eligible_per_cli_call != want_per_cli:
+        raise _bad_metrics(
+            m.arm_name, f"eligible_per_cli_call={m.eligible_per_cli_call!r} != {want_per_cli}"
+        )
+    want_roi = expected_roi(m.realized_reward_usd, m.cli_calls_used)
+    if m.roi_reported != want_roi:
+        raise PolicyViolationError(
+            f"roi_reported {m.roi_reported!r} for {m.arm_name} is unsupported: expected "
+            f"{want_roi!r} from realized_reward_usd={m.realized_reward_usd!r} and "
+            f"cli_calls_used={m.cli_calls_used} (06 §8.5)"
+        )
+
+
+def parse_confounding_notes(
+    notes: list[str], arm_names: list[str]
+) -> dict[str, tuple[str, ManualSubmitPhase]]:
+    """Return ``arm -> (time_block_id, phase)``; every reported arm needs exactly one record."""
+    found: dict[str, tuple[str, ManualSubmitPhase]] = {}
+    for raw in notes:
+        if not isinstance(raw, str):
+            continue
+        match = _NOTE_RE.match(" ".join(raw.split()))
+        if match is None:
+            continue  # free-form commentary is allowed but never counts as the required record
+        arm, block, phase = match["arm"], match["block"], match["phase"]
+        if arm not in _ARM_NAMES:
+            raise PolicyViolationError(f"confounding_notes name unknown arm {arm!r}")
+        if phase not in _PHASES:
+            raise PolicyViolationError(f"confounding_notes: invalid manual_submit_phase {phase!r}")
+        if arm in found:
+            raise PolicyViolationError(f"confounding_notes: duplicate record for arm {arm}")
+        found[arm] = (block, phase)  # type: ignore[assignment]
+    unknown = sorted(set(found) - set(arm_names))
+    if unknown:
+        raise PolicyViolationError(f"confounding_notes: records for unreported arms {unknown}")
+    missing = sorted(set(arm_names) - set(found))
+    if missing:
+        raise PolicyViolationError(
+            f"confounding_notes must record time_block_id and manual_submit_phase for arms {missing}"
+        )
+    return found
+
+
+@dataclass
+class _FamilyTally:
+    simulations: int = 0
+    cache_hits: int = 0
+    eligible: int = 0
+    corr_blocked: int = 0
+
+
+@dataclass
+class _Tally:
+    sims: int = 0
+    evaluated: int = 0
+    blocked: int = 0
+    families: dict[str, _FamilyTally] = field(default_factory=dict)
+
+
+def _evidence_state(arm: W2ArmConfig, outcome: WQSimOutcome) -> WQLifecycleState | None:
+    """Tier-2 state of a countable outcome, ``None`` when it is not evidence; inconsistent raises."""
     if outcome.cache_hit or "error" in outcome.tier1_metrics:
         return None
     result = outcome.tier2_result
     if result is None:
         return None
-    if result.check_snapshot.source != "OFFICIAL":
-        return None  # FALLBACK / UNVERIFIED never count as eligible or as correlation evidence
-    return result.lifecycle_state
+    if outcome.sim_slots_consumed == 0:
+        raise PolicyViolationError(
+            f"evaluated outcome {result.alpha_id!r} consumed no simulation slot"
+        )
+    snap = result.check_snapshot
+    if result.account_alias != arm.account_alias or snap.account != arm.account_alias:
+        raise PolicyViolationError(
+            f"tier-2 evidence for account {result.account_alias!r}/{snap.account!r} is outside "
+            f"arm account_alias {arm.account_alias!r}"
+        )
+    if result.account_role != _TIER2_ROLE or snap.account_role != _TIER2_ROLE:
+        raise PolicyViolationError(
+            f"tier-2 evidence requires account_role {_TIER2_ROLE!r}, got "
+            f"{result.account_role!r}/{snap.account_role!r}"
+        )
+    if result.alpha_id != snap.alpha_id:
+        raise PolicyViolationError(
+            f"tier-2 result alpha_id {result.alpha_id!r} != snapshot alpha_id {snap.alpha_id!r}"
+        )
+    if outcome.tier1_alpha_id is not None and outcome.tier1_alpha_id != result.alpha_id:
+        raise PolicyViolationError(
+            f"tier-2 alpha_id {result.alpha_id!r} != tier-1 alpha_id {outcome.tier1_alpha_id!r}"
+        )
+    if result.lifecycle_state is not snap.status:
+        raise PolicyViolationError(
+            f"tier-2 lifecycle_state {result.lifecycle_state!r} != snapshot status {snap.status!r}"
+        )
+    for name in ("region", "universe", "delay"):
+        seen = getattr(snap, name)
+        if seen is not None and seen != getattr(arm, name):
+            raise PolicyViolationError(
+                f"tier-2 snapshot {name} {seen!r} is outside the {arm.arm_name} block"
+            )
+    state = result.lifecycle_state
+    if snap.source != "OFFICIAL":
+        return None  # FALLBACK / UNVERIFIED never count as eligible or correlation evidence
+    if state is WQLifecycleState.SUBMITTABLE:
+        required = set(snap.required_checks)
+        if (
+            not required
+            or not required.issubset(snap.checks)
+            or any(res != "PASS" for res in snap.checks.values())
+        ):
+            raise PolicyViolationError(
+                f"SUBMITTABLE result {result.alpha_id!r} lacks complete passing official checks"
+            )
+    elif state is WQLifecycleState.CORR_BLOCKED and (
+        all(res == "PASS" for res in snap.checks.values())  # vacuously true if empty
+    ):
+        raise PolicyViolationError(
+            f"CORR_BLOCKED result {result.alpha_id!r} has no failing official check"
+        )
+    return state
 
 
 class W2BenchmarkRunner:
@@ -119,22 +281,25 @@ class W2BenchmarkRunner:
             )
         self._ledger = zone_c_ledger
 
-    def validate_fair_block(self, control: W2ArmConfig, treatment: W2ArmConfig) -> None:
-        """Reject comparisons whose account, region, universe, delay or budgets differ."""
+    def validate_fair_block(
+        self, control: W2ArmConfig, treatment: W2ArmConfig, *, allow_cross_block: bool = False
+    ) -> None:
+        """Reject comparisons whose account, region, universe, delay, budgets or block differ.
+
+        ``allow_cross_block`` is for sequential runs across time blocks (06 §8.5); their blocks
+        and manual-submit phases must then be recorded per arm in the confounding notes.
+        """
         if _DIAG_ARM in (control.arm_name, treatment.arm_name):
             raise PolicyViolationError(
                 f"{_DIAG_ARM} is a small diagnostic control, never a comparison target"
             )
         if control.arm_name == treatment.arm_name:
             raise PolicyViolationError("compared arms must be distinct arms")
-        for name in (
-            "account_alias",
-            "region",
-            "universe",
-            "delay",
-            "sim_quota_budget",
-            "cli_call_budget",
-        ):
+        names = ["account_alias", "region", "universe", "delay", "sim_quota_budget"]
+        names.append("cli_call_budget")
+        if not allow_cross_block:
+            names.append("time_block_id")
+        for name in names:
             left, right = getattr(control, name), getattr(treatment, name)
             if left != right:
                 raise PolicyViolationError(
@@ -152,6 +317,45 @@ class W2BenchmarkRunner:
                     f"block ({getattr(arm, name)!r})"
                 )
 
+    def _tally(self, arm: W2ArmConfig, outcomes: list[WQSimOutcome]) -> _Tally:
+        tally = _Tally()
+        for outcome in outcomes:
+            self._check_outcome_block(arm, outcome)
+            _nonneg_int(outcome.sim_slots_consumed, "sim_slots_consumed")
+            fam = tally.families.setdefault(outcome.candidate.family, _FamilyTally())
+            tally.sims += outcome.sim_slots_consumed
+            fam.simulations += outcome.sim_slots_consumed
+            if outcome.cache_hit:
+                fam.cache_hits += 1
+            state = _evidence_state(arm, outcome)
+            if state is None:
+                continue
+            tally.evaluated += 1
+            if state is WQLifecycleState.CORR_BLOCKED:
+                tally.blocked += 1
+                fam.corr_blocked += 1
+            elif state is WQLifecycleState.SUBMITTABLE:
+                fam.eligible += 1
+        if tally.sims > arm.sim_quota_budget:
+            raise PolicyViolationError(
+                f"sims_executed {tally.sims} exceeds sim_quota_budget {arm.sim_quota_budget}"
+            )
+        return tally
+
+    def family_attempts(
+        self, arm: W2ArmConfig, outcomes: list[WQSimOutcome]
+    ) -> dict[str, dict[str, int]]:
+        """Per-family attempts for the §8.6 audit: simulations, cache hits, eligible, blocked."""
+        return {
+            fam: {
+                "simulations": t.simulations,
+                "cache_hits": t.cache_hits,
+                "eligible": t.eligible,
+                "corr_blocked": t.corr_blocked,
+            }
+            for fam, t in sorted(self._tally(arm, outcomes).families.items())
+        }
+
     def compute_arm_metrics(
         self,
         arm: W2ArmConfig,
@@ -162,9 +366,7 @@ class W2BenchmarkRunner:
     ) -> W2ArmMetrics:
         _nonneg_int(cli_calls_used, "cli_calls_used")
         if realized_reward_usd is not None and (
-            isinstance(realized_reward_usd, bool)
-            or not isinstance(realized_reward_usd, (int, float))
-            or not math.isfinite(realized_reward_usd)
+            not _is_real(realized_reward_usd) or not math.isfinite(realized_reward_usd)
         ):
             raise ValueError(
                 f"realized_reward_usd must be a finite number or None, got {realized_reward_usd!r}"
@@ -173,72 +375,76 @@ class W2BenchmarkRunner:
             raise PolicyViolationError(
                 f"cli_calls_used {cli_calls_used} exceeds cli_call_budget {arm.cli_call_budget}"
             )
-        sims = 0
-        for outcome in outcomes:
-            self._check_outcome_block(arm, outcome)
-            _nonneg_int(outcome.sim_slots_consumed, "sim_slots_consumed")
-            sims += outcome.sim_slots_consumed
-        if sims > arm.sim_quota_budget:
-            raise PolicyViolationError(
-                f"sims_executed {sims} exceeds sim_quota_budget {arm.sim_quota_budget}"
-            )
-
-        evaluated = 0
-        blocked = 0
-        eligible_families: Counter[str] = Counter()
-        for outcome in outcomes:
-            state = _final_result(outcome)
-            if state is None:
-                continue
-            evaluated += 1
-            if state is WQLifecycleState.CORR_BLOCKED:
-                blocked += 1
-            elif state is WQLifecycleState.SUBMITTABLE:
-                eligible_families[outcome.candidate.family] += 1
-        eligible = sum(eligible_families.values())
-
+        tally = self._tally(arm, outcomes)
+        eligible = sum(t.eligible for t in tally.families.values())
         reward = None if realized_reward_usd is None else float(realized_reward_usd)
-        roi: float | None = None
-        if reward is not None and reward > 0 and cli_calls_used > 0:
-            roi = reward / cli_calls_used
         return W2ArmMetrics(
             arm_name=arm.arm_name,
-            sims_executed=sims,
+            sims_executed=tally.sims,
             submittable_count=eligible,
-            eligible_per_sim=eligible / sims if sims else 0.0,
-            distinct_families=len(eligible_families),
-            corr_blocked_ratio=blocked / evaluated if evaluated else 0.0,
+            eligible_per_sim=eligible / tally.sims if tally.sims else 0.0,
+            distinct_families=sum(1 for t in tally.families.values() if t.eligible),
+            corr_blocked_ratio=tally.blocked / tally.evaluated if tally.evaluated else 0.0,
             cli_calls_used=cli_calls_used,
             eligible_per_cli_call=eligible / cli_calls_used if cli_calls_used else 0.0,
             realized_reward_usd=reward,
-            roi_reported=roi,
+            roi_reported=expected_roi(reward, cli_calls_used),
         )
 
     @staticmethod
     def build_confounding_notes(
-        arms: list[W2ArmConfig], *, manual_submit_phase: ManualSubmitPhase
+        arms: list[W2ArmConfig], *, manual_submit_phases: Mapping[str, ManualSubmitPhase]
     ) -> list[str]:
-        """Mandatory confounding record: time block per arm and manual-submit before/after."""
+        """Mandatory per-arm confounding record: time block and manual-submit before/after."""
         if not arms:
             raise PolicyViolationError("arms must be non-empty to record confounding notes")
-        if manual_submit_phase not in _PHASES:
+        names = [a.arm_name for a in arms]
+        if len(set(names)) != len(names):
+            raise PolicyViolationError(f"duplicate arm in confounding notes: {sorted(names)}")
+        if set(manual_submit_phases) != set(names):
             raise PolicyViolationError(
-                f"manual_submit_phase must be one of {sorted(_PHASES)}, got {manual_submit_phase!r}"
+                f"manual_submit_phases must cover exactly the arms {sorted(names)}"
             )
-        blocks = "; ".join(f"{a.arm_name}: time_block_id={a.time_block_id}" for a in arms)
-        phase = "수동 제출 전" if manual_submit_phase == "BEFORE_MANUAL_SUBMIT" else "수동 제출 후"
-        return [
-            f"실행 시점 block - {blocks}",
-            f"{phase} ({manual_submit_phase}): 수동 제출로 계정 제출 풀이 바뀌면 이후 "
-            + "correlation 결과가 달라질 수 있다 (06 §8.5)",
-        ]
+        notes: list[str] = []
+        for a in arms:
+            phase = manual_submit_phases[a.arm_name]
+            if phase not in _PHASES:
+                raise PolicyViolationError(
+                    f"manual_submit_phase must be one of {sorted(_PHASES)}, got {phase!r}"
+                )
+            label = "수동 제출 전" if phase == "BEFORE_MANUAL_SUBMIT" else "수동 제출 후"
+            notes.append(
+                f"arm={a.arm_name} time_block_id={a.time_block_id} manual_submit_phase={phase} "
+                f"({label}: 제출 풀 변경 시 이후 correlation 결과가 달라질 수 있음, 06 §8.5)"
+            )
+        return notes
 
-    def record_arm_metrics(self, arm: W2ArmConfig, metrics: W2ArmMetrics) -> str:
+    def record_arm_metrics(
+        self,
+        arm: W2ArmConfig,
+        metrics: W2ArmMetrics,
+        *,
+        family_attempts: Mapping[str, Mapping[str, int]],
+    ) -> str:
         """Append the arm result to the Zone C ledger (local only, UD-02); idempotent."""
+        validate_arm_metrics(metrics)
         if metrics.arm_name != arm.arm_name:
             raise PolicyViolationError(
                 f"metrics arm_name {metrics.arm_name!r} != config arm_name {arm.arm_name!r}"
             )
+        fam_payload: dict[str, JsonValue] = {}
+        for fam, counts in sorted(family_attempts.items()):
+            if not isinstance(fam, str) or not fam.strip():
+                raise PolicyViolationError(f"family_attempts key must be non-blank, got {fam!r}")
+            if set(counts) != {"simulations", "cache_hits", "eligible", "corr_blocked"}:
+                raise PolicyViolationError(f"family_attempts[{fam!r}] has unexpected fields")
+            if any(not _is_int(v) or v < 0 for v in counts.values()):
+                raise PolicyViolationError(f"family_attempts[{fam!r}] must be non-negative ints")
+            fam_payload[fam] = {k: int(v) for k, v in sorted(counts.items())}
+        if sum(int(c["simulations"]) for c in family_attempts.values()) != metrics.sims_executed:
+            raise PolicyViolationError("family_attempts simulations do not sum to sims_executed")
+        if sum(int(c["eligible"]) for c in family_attempts.values()) != metrics.submittable_count:
+            raise PolicyViolationError("family_attempts eligible do not sum to submittable_count")
         payload: dict[str, JsonValue] = {
             "evidence_label": EVIDENCE_LABEL,
             "arm_name": arm.arm_name,
@@ -258,6 +464,7 @@ class W2BenchmarkRunner:
             "eligible_per_cli_call": metrics.eligible_per_cli_call,
             "realized_reward_usd": metrics.realized_reward_usd,
             "roi_reported": metrics.roi_reported,
+            "family_attempts": fam_payload,
         }
         digest = canonical_json_hash(payload)
         event = LedgerEvent(

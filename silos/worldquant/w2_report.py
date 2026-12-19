@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 from core.exceptions import PolicyViolationError
-from silos.worldquant.w2_benchmark import EVIDENCE_LABEL, W2ArmMetrics
+from silos.worldquant.w2_benchmark import (
+    EVIDENCE_LABEL,
+    W2ArmMetrics,
+    parse_confounding_notes,
+    validate_arm_metrics,
+)
 
 __all__ = ["render_w2_comparison_report"]
 
 _DIAG_ARM = "RANDOM_GRAMMAR_DIAG"
 _NA_REWARD = "N/A"
 _NA_ROI = "N/A (실수령 전 ROI 주장 금지)"
+_NA_ROI_NO_CALLS = "N/A (CLI call 0, 산출 불가)"
 _HEADER = (
     "| arm | sims | eligible | eligible/sim | distinct_families | CORR_BLOCKED 비율 | "
     "CLI calls | eligible/CLI call | 실수령 reward (USD) | ROI (USD/CLI call) |"
@@ -20,53 +25,21 @@ _HEADER = (
 _RULE = "|---|---|---|---|---|---|---|---|---|---|"
 
 
-def _bad(arm: str, what: str) -> PolicyViolationError:
-    return PolicyViolationError(f"malformed metrics for {arm}: {what}")
-
-
-def _validate(m: W2ArmMetrics) -> None:
-    for name in ("sims_executed", "submittable_count", "distinct_families", "cli_calls_used"):
-        v = getattr(m, name)
-        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
-            raise _bad(m.arm_name, f"{name}={v!r}")
-    for name in ("eligible_per_sim", "eligible_per_cli_call", "corr_blocked_ratio"):
-        v = getattr(m, name)
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
-            raise _bad(m.arm_name, f"{name}={v!r}")
-    if m.corr_blocked_ratio > 1:
-        raise _bad(m.arm_name, f"corr_blocked_ratio={m.corr_blocked_ratio!r}")
-    for name in ("realized_reward_usd", "roi_reported"):
-        v = getattr(m, name)
-        if v is not None and (
-            isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
-        ):
-            raise _bad(m.arm_name, f"{name}={v!r}")
-    reward = m.realized_reward_usd
-    if m.roi_reported is not None and (reward is None or reward <= 0):
-        raise PolicyViolationError(
-            f"roi_reported for {m.arm_name} requires a realized positive reward (06 §8.5)"
-        )
-
-
 def _row(m: W2ArmMetrics) -> str:
-    reward = _NA_REWARD if m.realized_reward_usd is None else f"{m.realized_reward_usd:.2f}"
-    roi = _NA_ROI if m.roi_reported is None else f"{m.roi_reported:.4f}"
+    reward = m.realized_reward_usd
+    received = reward is not None and reward > 0
+    reward_cell = f"{reward:.2f}" if received and reward is not None else _NA_REWARD
+    if m.roi_reported is not None:
+        roi = f"{m.roi_reported:.4f}"
+    elif received:
+        roi = _NA_ROI_NO_CALLS
+    else:
+        roi = _NA_ROI
     return (
         f"| {m.arm_name} | {m.sims_executed} | {m.submittable_count} | {m.eligible_per_sim:.4f} | "
         f"{m.distinct_families} | {m.corr_blocked_ratio:.4f} | {m.cli_calls_used} | "
-        f"{m.eligible_per_cli_call:.4f} | {reward} | {roi} |"
+        f"{m.eligible_per_cli_call:.4f} | {reward_cell} | {roi} |"
     )
-
-
-def _clean_notes(notes: list[str]) -> list[str]:
-    cleaned = [" ".join(n.split()) for n in notes if isinstance(n, str) and n.strip()]
-    joined = "\n".join(cleaned)
-    if not cleaned or "time_block_id" not in joined or "수동 제출" not in joined:
-        raise PolicyViolationError(
-            "confounding_notes must record time_block_id and the manual-submit before/after "
-            "phase (06 §8.5)"
-        )
-    return cleaned
 
 
 def render_w2_comparison_report(
@@ -75,6 +48,8 @@ def render_w2_comparison_report(
     """Render and write the comparison report; nothing is written when a guard fails."""
     if not arms:
         raise PolicyViolationError("arms must be non-empty")
+    for arm in arms:
+        validate_arm_metrics(arm)  # exact arm names first: no whitespace-altered diagnostic arm
     names = [a.arm_name for a in arms]
     if len(set(names)) != len(names):
         raise PolicyViolationError(f"duplicate arm in report: {sorted(names)}")
@@ -82,9 +57,8 @@ def render_w2_comparison_report(
     diag = [a for a in arms if a.arm_name == _DIAG_ARM]
     if not main:
         raise PolicyViolationError(f"{_DIAG_ARM} cannot be reported as a standalone comparison")
-    for arm in arms:
-        _validate(arm)
-    notes = _clean_notes(confounding_notes)
+    records = parse_confounding_notes(confounding_notes, names)
+    notes = [" ".join(n.split()) for n in confounding_notes if isinstance(n, str) and n.strip()]
 
     lines = [
         "# WQ W2 순차 증분 비교 리포트",
@@ -101,6 +75,10 @@ def render_w2_comparison_report(
         "",
         "## Confounding 기록",
         "",
+        *(
+            f"- {arm}: time_block_id={block}, manual_submit_phase={phase}"
+            for arm, (block, phase) in sorted(records.items())
+        ),
         *(f"- {n}" for n in notes),
     ]
     if diag:
