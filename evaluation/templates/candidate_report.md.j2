@@ -1,0 +1,7 @@
+{% for section in fields %}
+## {{ section }}
+
+```json
+{{ sections[section] | pretty }}
+```
+{% endfor %}
