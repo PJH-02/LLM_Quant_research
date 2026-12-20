@@ -1,138 +1,149 @@
-# T3_06 correctness review — attempt 1
+# T3_06 correctness review — Attempt 2
 
 Verdict **FAIL**
 
 - blocker_count = 2
-- major_count = 11
+- major_count = 7
 - minor_count = 0
 
-Reviewed `e039037` against `main`. The implementer is Anthropic / claude-opus-5-5. The reviewer is OpenAI / gpt-6.3-astra. No attestation issued.
+Reviewed `d1d1ac81a2b3f84784c26e37b3148754e895ccc9` against `main`. Implementer Anthropic / claude-opus-5-5. Reviewer OpenAI / gpt-6.3-astra. Attestation withheld.
+
+## Attempt 1 disposition
+
+The IDs below retain the original numbering. A partial fix means the original example passed but a variation exposed a remaining defect.
+
+| ID | Result | Evidence from the rerun |
+| --- | --- | --- |
+| B1 | Partial | The combined Stage 4, ZONE_B, unreleased and ineligible case raised `RestrictedContentError` and quarantined as `RESTRICTED_CONTENT`. All five original secret and encoded examples raised `ExportBlockedError` and quarantined as `SECRET_DETECTED`. Other fields still leak. |
+| B2 | Partial | Real Windows junctions at the researcher and challenge directories blocked writes. The original redirect raised `ExchangePathError` and left WQ empty. An alias resolving beneath WQ failed ACL validation. Quarantine can still cross namespaces. |
+| M1 | Partial | The unsigned external committer, changed identity, wrong path, invalid UTC date and duplicate hashes were rejected. Ambiguous JSON still verifies. |
+| M2 | Partial | Lone surrogate, NaN, overflow, duplicate eligibility and deep nesting now produce reasoned quarantine. A long Windows path still loses the reason or prevents the move. |
+| M3 | Closed | Reversed same-day UTC bounds, omitted schema, string eligibility, evaluated `NOT_EVALUATED` and exposed `INDEPENDENT_OOS` were rejected. The combined missing-schema and string-eligibility probe returned `SCHEMA_INVALID`. |
+| M4 | Closed | A changed eligibility flag on an imported key gave `VERSION_CONFLICT`. First-time ineligibility still leaves the file in place. |
+| M5 | Partial | Wrong database and zone were rejected. Malformed local artifact and parent arrays failed before insertion. A failed final graph check still leaves a durable row. |
+| M6 | Partial | v1 → v2 → child retained all three IDs and shared exposure with explicit peer references. Reverse import order initially produced `UNKNOWN_EXPOSURE` and later resolved in the graph. Other parent fields are dropped. |
+| M7 | Closed for explicit peer links | A declared UNKNOWN with 30 known trials stayed UNKNOWN at 60. An UNKNOWN v1 followed by numeric v2 and a child referencing v1 or v2 stayed UNKNOWN in that lineage. An unresolved v1 dependency also propagated. See M6 for the missing links. |
+| M8 | Closed | Page size 1 gave 30, 60, 90. Retrying the third gave `DUPLICATE_IGNORED` and changing its digest gave `VERSION_CONFLICT`. |
+| M9 | Partial | Bad code digest and inconsistent manifests gave `SCHEMA_INVALID`. Missing bytes gave `ArtifactVerificationError` and `ARTIFACT_MISSING`. Store registration can still cross namespaces. |
+| M10 | Partial | Changed manifests and evaluation policy now yield `comparable=false`. A different code version, period or instrument still yields true. |
+| M11 | Original three closed, new gaps | Removing WQ absoluteness, quarantine ancestor rejection or version ≥ 1 individually failed the respective regression. Other reachable removals still pass the full suite. |
 
 ## Findings
 
-Reproductions below use the synthetic `_record_data()` fixture and temporary `Env` in `tests/unit/test_collaboration.py:82,193`. Unless specified, changed inputs were wrapped with `_envelope_bytes` and placed at the matching OWN path. No actual credentials or market data were used.
+All reproductions use synthetic records and fresh temporary directories. Use `Env`, `_record_data()`, `_place`, `_link_dir`, `_commit`, `_reveal` and `_import` from `tests/unit/test_collaboration.py:104-307,553-560,816-823`. The fixture stages valid artifact bytes. Each export/import probe used the same record with a valid envelope digest unless the probe specifically tests malformed JSON.
 
-### BLOCKER B1 — Restricted content reaches the exchange
+### BLOCKER B1 — Restricted text reaches the private exchange
 
-`collaboration/export/exporter.py:31-46,64-69,108-124`, `collaboration/ingest/importer.py:159-161`
+`collaboration/export/exporter.py:64-86,121-153,262-269`, `collaboration/ingest/importer.py:278-287`, `collaboration/export/commit_reveal.py:91-119`
 
-Setting `evaluation.stage=4`, `scope="ZONE_B"`, `metrics_ref="unreleased/result.json"` and `sharing.eligible_for_peer_import=false` wrote the evaluation to Git's exchange directory. Separate nested `statistical_limitations` entries containing `access_token=<redacted>`, `api key: <redacted>`, `contact=person@example.invalid`, `data%2Fsealed%2Fresult.json` or `Ｐassword=<redacted>` each produced a file. Recursion works, but the scanner only normalizes slashes and checks a limited list of strings. The import eligibility check happens after publication.
+**Reproduce** by setting `evaluation_accounting.statistical_limitations` to a singleton list containing each of the following in separate runs. Each wrote a record, returned `IMPORTED` and added one exposure.
 
-Require an explicit shareable scope and approved release for evaluation content. Reject private or unreleased results before creating files. Normalize Unicode and encoded path representations, check credential and personal-data fields, and apply the same rules before import. Test each case with an untouched exchange or a reasoned quarantine as appropriate.
+- `ZONE_B/result.json`, `%7Aone%5Fb%2Fresult.json`, `unreleased%2Fresult.json`, `restricted/metrics.json`, `sealed/result.json`, `Zone B unreleased evaluation result`
+- `id_token=<redacted>`, `full_name=<redacted>`, `date_of_birth=<redacted>`, `live_account_id=<redacted>`
 
-### BLOCKER B2 — Namespace isolation ends at the exchange root
+Only the two evaluation references receive the broader restricted-token check. A challenge named `ZONE_B_SEALED` or `access_token_redacted` also wrote its ID into the filename and JSON and verified as `(True, 1.0)`.
 
-`collaboration/export/exporter.py:96-104,113-124`, `collaboration/schema/export_models.py:317-331`
+**Required fix** Apply the same normalized content policy to every shared text field and identifier, including challenge metadata. Cover token assignments, personal and live-account fields, encoded references and free text. Distinguish legitimate accounting labels from restricted content. Reject before publication and quarantine on import with no exposure. Test both paths and unchanged destinations.
 
-In a temporary pair of distinct registered roots, a Windows junction at `own/export/node_b` pointed to `wq/export/node_b`. Exporting the default OWN record succeeded. The resolved file was physically inside WQ. Root equality alone cannot protect the destination.
+### BLOCKER B2 — Quarantine can write rejected OWN files into WQ
 
-Validate resolved, disjoint repository roots and enforce containment of the actual destination and predecessor under the expected researcher directory. Reject redirects through junctions or symlinks on the write path, including challenge writes. Add a Windows regression that checks no file appears in either destination.
+`collaboration/ingest/importer.py:169-184,201-219,304-323`, `collaboration/schema/export_models.py:404-410,421-434`
 
-### MAJOR M1 — Challenge writes and reveals lack identity checks
+**Reproduce** by constructing `e = Env(tmp_path)`, then calling `_link_dir(e.quarantine, e.wq / "export" / "node_b")`. The new directory was a Windows junction. Place malformed JSON under OWN and call `e.import_(path)`. The result was `QUARANTINED`. Both returned paths resolved inside WQ. The importer caches a resolved quarantine path at construction and never rechecks it against the current ACL when moving bytes or writing the sidecar.
 
-`collaboration/export/commit_reveal.py:23-31,53-75,99-109`
+Separately, validating an ACL with the drive root as OWN and the fixture's WQ path on that drive succeeded. Appending another separator to a root that already ends in one defeats the prefix test. This probe performed ACL validation only.
 
-In the default unsigned solo environment, `commit_challenge_hashes("peer_ext", "challenge", [card_commit_hash(card)], exchange_root=env.own)` wrote a file. Changing the stored researcher to `node_b`, challenge to `elsewhere` and timestamp to `invalid` still yielded `(True, 1.0)` for the original card.
+**Required fix** Check disjoint roots with path-component ancestry including drive roots. Validate the actual quarantine destination against the current exchanges at use time. Reject redirected components and guard both writes against redirection. Leave the source intact on unsafe destinations. Add a post-construction Windows junction test asserting zero WQ bytes and a drive-root validation test.
 
-Apply the effective ACL and registered-root checks to challenge exchange. Validate the stored identity against the path, require a valid UTC time and a unique hash set, and bind the identity and challenge to the commitment. Keep the public call compatible.
+### MAJOR M1 — Conflicting commit identities verify
 
-### MAJOR M2 — Malformed envelopes can escape quarantine or be applied
+`collaboration/export/commit_reveal.py:135-167`
 
-`collaboration/ingest/importer.py:144-165`
+**Reproduce** by committing one card as node_a and inserting `"researcher_id":"peer_ext",` immediately before the original researcher member. Reveal returned `(True, 1.0)`. The JSON decoder silently selected the last identity before validation.
 
-A record containing a JSON-escaped lone surrogate `\ud800` raised `UnicodeEncodeError` during canonicalization. A record containing `NaN` raised `ValueError`. Both source files remained in place with no reason sidecar. Repeating the eligibility member as `false` then `true` in the otherwise valid envelope was accepted as `IMPORTED` with one exposure row.
+**Required fix** Reject duplicate members before constructing the commit model. Exercise repeated identity, namespace, timestamp, hash list and commitment members, even when the last value matches the original.
 
-Reject duplicate object members and nonfinite values during parsing. Route invalid Unicode, nesting and canonicalization failures through specific rejection reasons. Verify that quarantine preserves the bytes, produces a sidecar and appends no exposure.
+### MAJOR M2 — Long Windows paths break quarantine
 
-### MAJOR M3 — Validation admits contradictory evaluation records
+`collaboration/ingest/importer.py:304-323`
 
-`collaboration/schema/export_models.py:155-159,224,248,254,283-290`, `collaboration/ingest/importer.py:163`
+**Reproduce** with malformed bytes `b'{'` under `export/node_a` in the temporary fixture. A basename of 135 copies of `x` plus `.json` gave a 226-character source, a 250-character moved path and a 262-character reason path. The sidecar write raised an OS error after the source disappeared. With 155 copies, the 246-character source remained in place and the move raised `FileNotFoundError` (WinError 3). Shorter controls produced both files.
 
-The following separate inputs were imported successfully.
+**Required fix** Use a bounded quarantine name independent of the input basename. Keep the original path in metadata. Ensure both destination paths work on Windows before consuming the source and recover consistently from sidecar failures. Test both boundaries.
 
-- The evidence period ran from `2023-03-01T16:00:00Z` back to `2023-03-01T09:00:00Z`. Comparing dates loses the time.
-- A record omitted `schema_version` and supplied the string `"yes"` for import eligibility.
-- A completed evaluation with count 1 claimed `NOT_EVALUATED`. Another claimed `INDEPENDENT_OOS` with `window_exposed_before_evaluation=true` and merely received a warning.
+### MAJOR M5 — A rejected graph result leaves an imported exposure
 
-Require explicit wire schema and strict booleans. Compare complete UTC bounds with inclusive date-only ends. Reject inconsistent evaluation counts, classes and independence claims before writing or importing. Warnings cannot validate an already-exposed independent claim.
+`collaboration/ingest/importer.py:243-257,424-437,558-564`, `tests/unit/test_collaboration.py:1782-1801`
 
-### MAJOR M4 — Eligibility hides a rewritten version
+**Reproduce** by extending the existing `_DroppingGraph` test with a row count and a retry through the ordinary importer. After `ExposureLineageError` there was one row. The retry returned `DUPLICATE_IGNORED`. The test currently stops at the exception. The initial walk checks existing rows, then the final walk runs after insertion.
 
-`collaboration/ingest/importer.py:116-136`
+**Required fix** Validate the proposed exposure and parent union before durable insertion or commit only after successful verification in the same transaction. Preserve append-only storage. Assert zero new rows on failure and `IMPORTED` on a valid retry.
 
-Import a valid v1, then change only `eligible_for_peer_import` to false and rebuild the envelope at the same path. The result was `NOT_ELIGIBLE` with the replacement still present and one existing exposure. The conflict check was never reached.
+### MAJOR M6 — Declared parents can lose both exposure and uncertainty
 
-Check an existing key's digest under the local lock before the eligibility return. Quarantine any changed digest as `VERSION_CONFLICT`. Preserve the no-write, leave-in-place behavior for a first valid ineligible record.
+`collaboration/ingest/importer.py:439-467,477-505`, `collaboration/schema/export_models.py:240-248,292-294,393-401`
 
-### MAJOR M5 — Exposure resolution can succeed against the wrong ledger or fail after insertion
+**Reproduce** with `_run_versions()` from `tests/unit/test_collaboration.py:1803`. Give evaluated v1 an UNKNOWN trial count and import v1 then unevaluated v2. On the child put `OWN_DEV:node_a:v:v2` in both `provenance.parents` and `evaluation_accounting.parent_ids`, leaving `peer_records_referenced=[]`. The child inherited only itself, reported only `OVERLAPPING_MARKET_SAMPLE` and returned 60 known trials with `has_unknown_peers=false`. With the same key in the explicit peer list it inherited all three IDs, shared evaluation and UNKNOWN with a known subtotal of 60.
 
-`collaboration/ingest/importer.py:76-79,97-102,137-138,333-352`
+**Required fix** Resolve recognized parent keys from both fields into the same namespace-checked union, or require matching explicit references and reject inconsistent records. Preserve uncertainty for unresolved parentage. Test each field alone, both together and out-of-order arrivals.
 
-Passing the ledger from one Zone A fixture and the graph from another yielded `IMPORTED` with empty `inherited_exposure_ids` and `exposure_warnings`. In a separate test, one local exposure with `payload_json.artifact_refs=123` caused `PolicyViolationError` during graph traversal. The row count had already increased from one to two.
+### MAJOR M9 — One namespace's artifact can validate the other
 
-Require the graph to use the same local database and zone. Resolve and validate the proposed lineage against a consistent snapshot before committing, or make graph verification and insertion atomic. Reject a successful result missing the new exposure ID. Test that graph failures leave the ledger unchanged.
+`collaboration/schema/export_models.py:435-442,469-471`, `collaboration/export/exporter.py:198-231`
 
-### MAJOR M6 — Superseding a record drops its exposure lineage
+**Reproduce** by staging only the default OWN artifact. Configure `wq_artifact_dir` to the same directory as `own_artifact_dir`. Change the record namespace and classification to WQ and call `export_research_record` directly, avoiding the fixture's automatic staging. The normal WQ artifact path did not exist. The WQ export succeeded using the OWN bytes.
 
-`collaboration/ingest/importer.py:283-303,345-361`
+**Required fix** Validate disjoint namespace stores and separation from exchange trees, lexically and after resolution. Reject store aliases, junctions and nested roots in ACL validation and verify both import and export fail closed.
 
-Import evaluated run `v` v1, then an unevaluated v2 superseding v1. The v2 result inherited only its own ID and had no warnings. An unevaluated child referencing v2 inherited the child and v2 IDs, with only `OVERLAPPING_MARKET_SAMPLE`. The v1 exposure and `SHARED_EVALUATION_EXPOSURE` disappeared from this lineage.
+### MAJOR M10 — Comparison ignores code and sample differences
 
-Include the superseded exposure in the parent union. Keep unresolved predecessors conservative for out-of-order imports. Propagate applicable inherited warnings to peer results and test a descendant through both import orders.
+`collaboration/ingest/importer.py:54-60,457-476,518-548`
 
-### MAJOR M7 — Known local counts override explicit network uncertainty
+**Reproduce** with two distinct runs for the same hypothesis and manifest. In separate trials change only the second code hash to another valid digest, change BTCUSDT to ETHUSDT, or narrow the periods used, IS window and evidence period to 2023. All returned `comparable=true`. The instrument change even removed the overlap warning. Only two manifest fields and two policy versions are compared.
 
-`collaboration/ingest/importer.py:242-276,286-295,311-322,353-364`
+**Required fix** Persist and compare the available code version, markets, instruments and actual evaluation periods/windows as required by 07 §§3–4. Normalize equivalent forms. Report mismatches, treat missing evidence conservatively and preserve exposure accounting.
 
-A record declaring `UNKNOWN_NETWORK_TRIAL_COUNT` with 30 known trials returned `network_trial_count=30` and `has_unknown_peers=false`. The next 30-trial run reported 60 without the warning. A child explicitly referencing an UNKNOWN v1 after a numeric v2 likewise returned 60 while its graph still reported unknown network trials.
+### MAJOR M11 — Reachable check removals still pass all 274 tests
 
-Keep the known sum separate from network completeness. Store and propagate declared and referenced uncertainty, including unresolved dependencies of a referenced older version. Return `UNKNOWN` and the flag and warning consistently until the uncertainty is resolved.
+`tests/unit/test_collaboration.py:476-509,597-634,1252-1298,1302-1351,1429-1457,1614-1676,1919-1960,2160-2176`
 
-### MAJOR M8 — A fixed query limit silently truncates accounting and duplicate detection
+**Reproduce** in separate scratch copies with one change at a time. Run the targeted tests with `-x`, then run the full unmodified collaboration test module for every survivor. I counted **155 isolated changes** covering the content, path and challenge checks plus selected schema, ledger and artifact checks. **136** produced a failing test (exit 1). **19** returned **274 passed** (exit 0). I excluded setup errors, malformed edits and duplicate trials. This is an independent sample with finer-grained removals. The original 228-entry list was unavailable for one-to-one comparison.
 
-`collaboration/ingest/importer.py:37,124-137,209-210`
+Each row lists independent changes. Numbers in parentheses count surviving removals.
 
-The importer reads one page of 100,000 exposures for all checks. In a scratch copy changing only that limit to one, three distinct 30-trial imports returned 30, 60 and 60. Retrying the third raised `AppendOnlyViolationError`. The expected total was 90 and the retry should have been ignored.
+| Source | Removed or relaxed check | Distinguishing regression to add |
+| --- | --- | --- |
+| `collaboration/export/exporter.py:81,85` (4) | Delete one needle from the compact marker tuples | Test `auth_token`, `session_token`, `api_token` and `email` each followed by `=<redacted>`. Assert the expected marker in isolation and rejection in both directions. |
+| `collaboration/export/exporter.py:105,107,116` (3) | Drop initial NFKC, post-decode NFKC or format-character removal separately | `x％252541` gained a spurious encoding warning. `%EF%BC%B0assword` lost its password marker. `to\u200bken=<redacted>` with an actual zero-width space lost its assignment marker. |
+| `collaboration/export/exporter.py:167,215` (2) | Drop `is_symlink()` or omit the final artifact component from link checks | Exercise a real symlink and a linked final artifact separately. This host denied native symlink creation with WinError 1314. Real junctions were available and tested. Junction tests alone did not detect the symlink removal. |
+| `collaboration/export/commit_reveal.py:42-43,144,182` (4) | Widen schema version or namespace to str, remove ordering while retaining uniqueness, or drop the dict test | I verified the changed readers accepted version `1.0`, a recomputed invalid namespace in WQ and a reversed unique list with the original commitment, each as `(True, 1.0)`. A nonempty string in the reveal list returned `(False, 0.0)` instead of raising. |
+| `collaboration/schema/export_models.py:194,326` (2) | Permit a dot segment or widen sharing classification to str | Test `bundle/./metrics.json` and validate an unknown classification directly with `ExportSharing`. The outer record's separate consistency check still catches a classification mismatch. |
 
-Look up the exact exposure ID separately. Page through all relevant records or aggregate over the complete local ledger for overlap, versions and totals. Add a boundary test covering both an exact retry and a changed digest beyond the first page.
+**Required fix** Add independent negative and normalization-control cases for the reachable differences. Exercise a symlink-capable environment for the native symlink case. Re-run each removal and show the intended test fails.
 
-### MAJOR M9 — Record integrity does not establish artifact validity
+The other four survivors are equivalent at the current exchange interfaces, with the following limits.
 
-`collaboration/schema/export_models.py:179-187,239-243,277-308`, `collaboration/export/exporter.py:108-124`, `collaboration/ingest/importer.py:156-176`
-
-A record with `provenance.code_hash="invalid"`, provenance manifest `other` differing from accounting, and a missing artifact claiming one byte was exported and then imported. The envelope only validates the supplied metadata. Canonical 07 §3 requires verification of actual references, sizes, hashes and permissions.
-
-Validate the code digest and manifest consistency, then verify referenced objects against trusted local file or manifest evidence and permissions before accepting them. Fail closed when evidence is unavailable and distinguish mismatch reasons in tests.
-
-### MAJOR M10 — Incompatible results lack the required comparison flag
-
-`collaboration/ingest/importer.py:311-332,354-365`
-
-Import two runs for the same hypothesis, changing both manifest fields to `another` and the evaluation policy to `v2` on the second. Both were imported, and neither result supplied `comparable`. The stored peer metadata also omits the evaluation policy version needed to check it later.
-
-Preserve the comparison inputs. Mark differing data or versions `comparable=false` per 07 §3 and handle absent comparison evidence conservatively. Keep exposure accounting independent of comparability.
-
-### MAJOR M11 — Three isolated validation removals survived the suite
-
-`tests/unit/test_collaboration.py:282-284,315-365,717-721`, `collaboration/schema/export_models.py:257,318`, `collaboration/ingest/importer.py:72`
-
-Each experiment ran the full collaboration test module in a temporary copy with one guard removed. These three each returned **105 passed, exit 0**.
-
-| Removed guard | Missing regression input |
+| Source | Judgment |
 | --- | --- |
-| WQ side of the absolute-path check | Absolute OWN directory and relative WQ directory |
-| Rejection of quarantine as an ancestor of an exchange | Use the parent of both exchange directories as quarantine |
-| Version lower bound `ge=1` | Version 0 with `supersedes="OWN_DEV:node_b:run_001:v-1"` so the separate predecessor check cannot mask the removal |
+| `collaboration/schema/export_models.py:158` | Only the explicit membership test for dot and double dot is redundant. The path pattern already requires an alphanumeric first character and both also end in a dot. Removing the entire condition or just the trailing-dot check failed the suite. |
+| `collaboration/schema/export_models.py:208` | Removing `allow_inf_nan=False` makes no difference for the current field types. No floating-point field accepts such values and envelope parsing independently rejects them. |
+| `collaboration/export/commit_reveal.py:35,36` | Removing each `strict=True` separately was equivalent for JSON and checked writer arguments. The tested lax string types additionally accepted Python bytes, which JSON cannot produce. Removing the digest pattern itself failed the suite. |
 
-Add named negative cases for each. Confirm each removal fails its intended case. The other two isolated removals produced **1 failed, 104 passed, exit 1** each. Removing the importer ACL check failed `test_solo_pilot_allows_node_a_node_b_but_blocks_unapproved_external_peer`. Removing the zone check failed `test_import_requires_ledger_zone_of_active_namespace`. These were five spot checks of the reported 85, not a rerun of all 85.
+## Specification judgments and verification
 
-## Scope and verification
+- 07 §3 supports sharing unsuccessful records. Import eligibility is a separate flag. Publishing a valid ineligible record is defensible only when the content is shareable and passes all checks. B1 prevents acceptance.
+- Reusing development scope names for WQ is acceptable as a stage filter. A WQ record imported through the Zone C fixture with the WQ namespace and classification. This did not establish account, check or reward permissions. 07 §§3 and 6 keep those separate.
+- Refusing artifacts with the default commented-out stores is correct. A code digest can be checked for format here because the wire contract supplies no trusted source object to recompute it from. That establishes no source authenticity. Actual artifact bytes still require verification, and differing code versions must inform comparison.
+- UD-02 accounting uses the local ledger and local file lock. Peer results returned `independence_restored_by_warnings=false`. Keeping historical UNKNOWN in descendant lineage while separately summing the latest known trial totals is conservative. A later unrelated run can use the resolved current network. M6 identifies where lineage is lost.
+- The matcher computes tags, canonical spec identity and in-memory SQLite FTS5 terms and returns advisory labels. I found no central evaluation service, skipped tests, relaxed numerical tolerance, fabricated production results or swallowed exceptions in the reviewed changes. The duplicate-member behavior in M1 needs explicit rejection.
+- Review criteria used the task and phase, `evaluation/exposure.py`, root 04 §3 and root 07 §§2–4 and 6. No production or owned test file was changed.
 
-- `git diff --name-only main...HEAD` at `e039037` listed the 11 owned files. Baseline `git status --porcelain` was empty and `git diff --check main...HEAD` exited 0 with no diagnostics.
-- `uv run pytest tests/unit/test_collaboration.py -q` reported 105 passed in 29.03s, exit 0.
-- `uv run mypy --strict collaboration tests/unit/test_collaboration.py` reported no issues in 11 source files, exit 0.
-- `uv run python tools/dev_gate.py --task T3_06` reported `GATE PASSED`, exit 0.
-- Read-only Git status showed clean working trees for `crypto_research` at `59e13d6` (main ahead of origin by one) and `GenomicWQB` at `2f57dd2`.
-- The specified signatures and 18 accounting fields are present. Evaluation uses a local ledger and local file lock. The five warning codes and explicit false independence flag are present. The matcher uses in-memory FTS5 and returns advisory labels without writing evaluation state. I found no centralized reservation service, silent exception suppression or skipped tests in the reviewed changes.
-- The envelope digest, namespace-qualified peer keys and optional matcher threshold of 0.5 are compatible extensions. The eligibility result is appropriate for a first valid ineligible record subject to M4. Publication still requires the separate controls in B1.
-- A path filter accidentally returned archived sections alongside the requested current 04 and 07 sections. I excluded those copies from the review criteria. No implementation file was edited.
+| Command or check | Observed result |
+| --- | --- |
+| `uv run pytest tests/unit/test_collaboration.py -q` | 274 passed in 13.94s, exit 0 |
+| `uv run mypy --strict collaboration tests/unit/test_collaboration.py` | Success, no issues found in 11 source files, exit 0 |
+| `uv run python tools/dev_gate.py --task T3_06` | `GATE PASSED`, exit 0 |
+| `git diff --name-only main...HEAD` at the reviewed SHA | The 11 owned paths and the previous review |
+| `git diff --check main...HEAD` | No diagnostics, exit 0. Initial `git status --porcelain` was empty. |
+| Read-only external Git status | Clean `crypto_research` at `59e13d6` (main ahead by one) and clean `GenomicWQB` at `2f57dd2` |
+| Attestation and `--verify` | Not run because blockers and majors remain. |
