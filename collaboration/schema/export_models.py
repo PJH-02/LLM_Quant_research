@@ -2,14 +2,31 @@
 
 from __future__ import annotations
 
+import html
+import json
+import math
 import os
 import re
+import stat
+import sys
+import unicodedata
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, time
-from pathlib import Path
-from typing import Annotated, Any, Final, Literal, Self
+from itertools import combinations
+from pathlib import Path, PurePath
+from typing import Annotated, Any, Final, Literal, Self, TypeVar
+from urllib.parse import unquote
 
 import yaml
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    model_validator,
+)
 
 from core.contracts import EvidenceClass, EvidenceStatus, ExecutionStatus, VerdictDecision
 from core.exceptions import PolicyViolationError, SchemaValidationError
@@ -40,12 +57,17 @@ __all__ = [
     "NamespaceMismatchError",
     "PeerAcl",
     "PeerNotAllowedError",
+    "PersonalDataError",
+    "QuarantinePathError",
     "ResearchExport",
     "RestrictedContentError",
+    "SecretDetectedError",
     "load_peer_acl",
+    "loads_strict",
     "path_key",
     "period_bound",
     "record_key_for",
+    "scan_content",
 ]
 
 Namespace = Literal["OWN_DEV", "WQ_COMMERCIAL"]
@@ -103,6 +125,62 @@ _RECORD_KEY: Final = re.compile(
 _DATE: Final = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z)?$"
 )
+_IS_WINDOWS: Final = sys.platform == "win32"
+_lstat = os.lstat
+_MAX_PATH_CHARS: Final = 259
+_MAX_DECODE_ROUNDS: Final = 4
+_MAX_JSON_DEPTH: Final = 64
+
+_COMPACT_NEEDLES: Final = {
+    "RESTRICTED": ("zoneb", "sealed", "unseal", "unreleased", "vault", "prospective", "restricted"),
+    "SECRET": (
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "credential",
+        "fernet",
+        "cookie",
+        "apikey",
+        "privatekey",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "authtoken",
+        "sessiontoken",
+        "apitoken",
+        "bearertoken",
+    ),
+    "PERSONAL": (
+        "email",
+        "contact",
+        "phone",
+        "fullname",
+        "firstname",
+        "lastname",
+        "dateofbirth",
+        "birthdate",
+        "nationalid",
+        "passport",
+        "socialsecurity",
+        "homeaddress",
+        "liveaccount",
+        "brokeraccount",
+        "accountnumber",
+        "accountholder",
+    ),
+}
+_LOWERED_PATTERNS: Final = (
+    (
+        "SECRET:assignment",
+        re.compile(r"(^|[^a-z0-9])[a-z0-9_.-]*(token|key|secret|pass|pwd|auth|session)\s*[:=]"),
+    ),
+    ("SECRET:bearer", re.compile(r"bearer\s+[a-z0-9._~+/=-]{8,}")),
+    ("SECRET:aws_access_key", re.compile(r"\bakia[0-9a-z]{16}\b")),
+    ("SECRET:api_token", re.compile(r"\bsk-[a-z0-9_-]{20,}")),
+    ("PERSONAL:email_address", re.compile(r"[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+")),
+    ("PERSONAL:national_id_number", re.compile(r"\b[0-9]{6}-[1-4][0-9]{6}\b")),
+)
 
 
 class CollaborationPolicyError(PolicyViolationError):
@@ -117,8 +195,20 @@ class RestrictedContentError(ExportBlockedError):
     """Evaluation content outside a shareable scope, stage or reference (04 §4)."""
 
 
+class SecretDetectedError(ExportBlockedError):
+    """The exchange record contains a secret marker."""
+
+
+class PersonalDataError(ExportBlockedError):
+    """The exchange record contains a personal data marker."""
+
+
 class ExchangePathError(ExportBlockedError):
     """A write path leaves its registered exchange, or passes a symlink or junction."""
+
+
+class QuarantinePathError(CollaborationPolicyError):
+    """The quarantine destination cannot safely receive an exclusive copy."""
 
 
 class NamespaceMismatchError(CollaborationPolicyError):
@@ -154,6 +244,125 @@ class ArtifactVerificationError(CollaborationPolicyError):
         self.detail = detail
 
 
+_CONTENT_REJECTIONS: Final = (
+    ("RESTRICTED", "RESTRICTED_CONTENT", RestrictedContentError),
+    ("SECRET", "SECRET_DETECTED", SecretDetectedError),
+    ("PERSONAL", "PERSONAL_DATA_DETECTED", PersonalDataError),
+)
+
+
+def _strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _strings(key)
+            yield from _strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _strings(item)
+
+
+def scan_content(value: Any) -> list[str]:
+    """Return every distinct normalized marker in the wire keys and string values."""
+    found: set[str] = set()
+    for text in _strings(value):
+        current = unicodedata.normalize("NFKC", text)
+        for _ in range(_MAX_DECODE_ROUNDS):
+            decoded = html.unescape(unquote(current))
+            if decoded == current:
+                break
+            current = decoded
+        else:
+            found.add("RESTRICTED:encoding_obfuscation")
+        visible = "".join(ch for ch in current if unicodedata.category(ch) != "Cf")
+        lowered = unicodedata.normalize("NFKC", visible).replace("\\", "/").casefold()
+        compact = re.sub(r"[\W_]+", "", lowered)
+        for category, needles in _COMPACT_NEEDLES.items():
+            found.update(f"{category}:{needle}" for needle in needles if needle in compact)
+        found.update(marker for marker, pattern in _LOWERED_PATTERNS if pattern.search(lowered))
+    return sorted(found)
+
+
+def content_rejection(markers: list[str]) -> tuple[str, type[ExportBlockedError]] | None:
+    categories = {marker.partition(":")[0] for marker in markers}
+    for category, reason, error in _CONTENT_REJECTIONS:
+        if category in categories:
+            return reason, error
+    return None
+
+
+class StrictJSONError(ValueError):
+    """Invalid exchange JSON with a stable quarantine reason."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    members: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in members:
+            raise StrictJSONError("DUPLICATE_KEY", f"object member {key!r} appears more than once")
+        members[key] = value
+    return members
+
+
+def _reject_constant(text: str) -> float:
+    raise StrictJSONError("NONFINITE_NUMBER", f"{text} is not a finite number")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        _reject_constant(text)
+    return value
+
+
+def _check_json_tree(value: Any) -> None:
+    pending = [(value, 0)]
+    while pending:
+        item, depth = pending.pop()
+        texts: Iterable[str]
+        if isinstance(item, (dict, list)) and depth >= _MAX_JSON_DEPTH:
+            raise StrictJSONError("NESTING_TOO_DEEP", f"nesting exceeds {_MAX_JSON_DEPTH} levels")
+        if isinstance(item, dict):
+            pending.extend((child, depth + 1) for child in item.values())
+            texts = item.keys()
+        elif isinstance(item, list):
+            pending.extend((child, depth + 1) for child in item)
+            texts = ()
+        elif isinstance(item, str):
+            texts = (item,)
+        else:
+            texts = ()
+        for text in texts:
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise StrictJSONError("INVALID_UNICODE", f"invalid Unicode: {exc}") from exc
+
+
+def loads_strict(data: bytes) -> Any:
+    try:
+        result = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_unique_members,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
+    except StrictJSONError:
+        raise
+    except RecursionError as exc:
+        raise StrictJSONError("NESTING_TOO_DEEP", "nesting exceeds the parser limit") from exc
+    except ValueError as exc:
+        raise StrictJSONError("INVALID_JSON", str(exc)) from exc
+    _check_json_tree(result)
+    return result
+
+
 def _path_id(value: str) -> str:
     if value in {".", ".."} or value.endswith("."):
         raise ValueError(f"{value!r} is not a safe path identifier")
@@ -165,6 +374,59 @@ _NonBlank = Annotated[str, Field(strict=True, pattern=r"\S")]
 _Sha256 = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{64}$")]
 _NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
 _StrictBool = Annotated[bool, Field(strict=True)]
+_Label = Annotated[str, Field(strict=True, pattern=r"^[a-z0-9][a-z0-9_]{0,63}$")]
+_Code = Annotated[str, Field(strict=True, pattern=r"^[A-Z][A-Z0-9_]{0,63}$")]
+_Market = Annotated[str, Field(strict=True, pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")]
+_Instrument = Annotated[
+    str,
+    Field(strict=True, pattern=r"^[A-Z0-9][A-Z0-9_.-]{0,31}$"),
+    AfterValidator(_path_id),
+]
+_BundleRef = Annotated[
+    str,
+    Field(
+        strict=True,
+        pattern=r"^[a-z0-9][a-z0-9_-]{0,63}(/[a-z0-9][a-z0-9_-]{0,63}){0,3}\.(json|jsonl|csv|parquet)$",
+    ),
+]
+
+
+def _record_key(value: str) -> str:
+    if _RECORD_KEY.fullmatch(value) is None:
+        raise ValueError(f"peer record reference {value!r} is not a record key")
+    return value
+
+
+def is_record_key(value: str) -> bool:
+    return _RECORD_KEY.fullmatch(value) is not None
+
+
+_RecordKey = Annotated[str, Field(strict=True), AfterValidator(_record_key)]
+_ParentRef = _RecordKey | _PathId
+StatisticalLimitation = Literal[
+    "SINGLE_HISTORICAL_WINDOW",
+    "SHORT_SAMPLE",
+    "SINGLE_MARKET",
+    "SINGLE_INSTRUMENT",
+    "LOW_LIQUIDITY_PERIOD",
+    "OVERLAPPING_PEER_SAMPLE",
+    "MULTIPLE_TESTING_UNADJUSTED",
+    "REGIME_DEPENDENT",
+    "COST_MODEL_UNCERTAIN",
+    "SURVIVORSHIP_UNCHECKED",
+    "NETWORK_TRIALS_UNKNOWN",
+]
+_Item = TypeVar("_Item")
+
+
+def _unique_list[Item](values: list[Item]) -> list[Item]:
+    keys = [item.model_dump_json() if isinstance(item, BaseModel) else item for item in values]
+    if len(keys) != len(set(keys)):
+        raise ValueError("list contains duplicate items")
+    return values
+
+
+_UniqueList = Annotated[list[_Item], AfterValidator(_unique_list)]
 
 
 def _date(value: str) -> str:
@@ -185,27 +447,13 @@ def period_bound(value: str, *, end: bool) -> datetime:
     return datetime.combine(point.date(), time.max if end else time.min, UTC)
 
 
-def _relative_ref(value: str) -> str:
-    """A metrics/trials reference is a relative POSIX path inside the export bundle."""
-    if "\\" in value:
-        raise ValueError(f"{value!r} must use '/' separators")
-    if ":" in value:
-        raise ValueError(f"{value!r} must not name a drive or scheme")
-    if any(segment in {"", ".", ".."} for segment in value.split("/")):
-        raise ValueError(f"{value!r} must be a relative path without empty, '.' or '..' parts")
-    return value
-
-
-_RelativeRef = Annotated[str, Field(strict=True), AfterValidator(_relative_ref)]
-
-
 def record_key_for(namespace: str, researcher_id: str, run_id: str, version: int) -> str:
     """Import idempotency key: namespace + researcher + run + version (07 §3)."""
     return f"{namespace}:{researcher_id}:{run_id}:v{version}"
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False, strict=True)
 
 
 class EvidencePeriod(_Strict):
@@ -221,42 +469,48 @@ class EvidencePeriod(_Strict):
 
 
 class EvidenceScope(_Strict):
-    markets: list[_NonBlank] = Field(min_length=1)
-    instruments: list[_NonBlank] = Field(min_length=1)
+    markets: _UniqueList[_Market] = Field(min_length=1)
+    instruments: _UniqueList[_Instrument] = Field(min_length=1)
     period: EvidencePeriod
 
 
 class ExportHypothesis(_Strict):
-    id: _NonBlank
-    family: _NonBlank
-    mechanism: _NonBlank
-    inputs: list[_NonBlank]
-    expected_direction: _NonBlank
-    horizon: _NonBlank
-    falsification: _NonBlank
+    id: _PathId
+    family: _Label
+    mechanism: _Label
+    inputs: _UniqueList[_Label]
+    expected_direction: _Label
+    horizon: _Label
+    falsification: _Label
     spec_hash: _Sha256 | None = None
 
 
 class ExportProvenance(_Strict):
-    parents: list[_NonBlank]
+    parents: _UniqueList[_ParentRef]
     code_hash: _Sha256
-    data_manifest_id: _NonBlank
-    policy_version: _NonBlank
-    model_manifest_id: _NonBlank
-    skill_version: _NonBlank
-    context_snapshot_id: _NonBlank
-    exposure_ids: list[_NonBlank]
+    data_manifest_id: _PathId
+    policy_version: _PathId
+    model_manifest_id: _PathId
+    skill_version: _PathId
+    context_snapshot_id: _PathId
+    exposure_ids: _UniqueList[_PathId]
 
 
 class ExportEvaluation(_Strict):
-    scope: _NonBlank
+    scope: _Code
     stage: _NonNegativeInt
-    execution_status: ExecutionStatus
-    evidence_status: EvidenceStatus | None
-    decision: VerdictDecision | None
-    failure_tags: list[_NonBlank]
-    metrics_ref: _RelativeRef | None = None
-    trials_ref: _RelativeRef | None = None
+    execution_status: Annotated[
+        ExecutionStatus, BeforeValidator(lambda value: ExecutionStatus(value))
+    ]
+    evidence_status: (
+        Annotated[EvidenceStatus, BeforeValidator(lambda value: EvidenceStatus(value))] | None
+    )
+    decision: (
+        Annotated[VerdictDecision, BeforeValidator(lambda value: VerdictDecision(value))] | None
+    )
+    failure_tags: _UniqueList[_Code]
+    metrics_ref: _BundleRef | None = None
+    trials_ref: _BundleRef | None = None
 
     @model_validator(mode="after")
     def inconclusive_reject_needs_tag(self) -> Self:
@@ -275,9 +529,9 @@ class ExportEvaluation(_Strict):
 
 
 class EvaluationAccounting(_Strict):
-    hypothesis_root_id: _NonBlank
-    strategy_lineage: list[_NonBlank]
-    dataset_manifest_id: _NonBlank
+    hypothesis_root_id: _PathId
+    strategy_lineage: _UniqueList[_PathId]
+    dataset_manifest_id: _PathId
     periods_used: EvidencePeriod
     windows: dict[Literal["development", "is", "oos", "evaluation"], EvidencePeriod] = Field(
         min_length=1
@@ -285,16 +539,16 @@ class EvaluationAccounting(_Strict):
     window_exposed_before_evaluation: _StrictBool | Literal["UNKNOWN"]
     search_trials_total: _NonNegativeInt | Literal["UNKNOWN"]
     evaluation_count: _NonNegativeInt
-    evaluation_policy_version: _NonBlank
-    cohort_id: Annotated[str, Field(strict=True)] | None
+    evaluation_policy_version: _PathId
+    cohort_id: _PathId | None
     evidence_scope: EvidenceScope
-    evidence_class: EvidenceClass
-    parent_ids: list[_NonBlank]
-    peer_records_referenced: list[_NonBlank]
-    peer_evaluation_info_used: list[_NonBlank]
+    evidence_class: Annotated[EvidenceClass, BeforeValidator(lambda value: EvidenceClass(value))]
+    parent_ids: _UniqueList[_ParentRef]
+    peer_records_referenced: _UniqueList[_RecordKey]
+    peer_evaluation_info_used: _UniqueList[_RecordKey]
     selection_bias_adjustment: Literal["DSR", "PBO", "multiple_testing", "NONE_WITH_LIMITATION"]
-    statistical_limitations: list[_NonBlank]
-    evidence_warnings: list[EvidenceWarning]
+    statistical_limitations: _UniqueList[StatisticalLimitation]
+    evidence_warnings: _UniqueList[EvidenceWarning]
 
     @model_validator(mode="after")
     def independence_claim(self) -> Self:
@@ -316,7 +570,7 @@ class EvaluationAccounting(_Strict):
 
 
 class ExportArtifact(_Strict):
-    kind: _NonBlank
+    kind: _Label
     object_id: _PathId
     sha256: _Sha256
     bytes: _NonNegativeInt
@@ -334,14 +588,14 @@ class ResearchExport(_Strict):
     researcher_id: _PathId
     run_id: _PathId
     version: Annotated[int, Field(strict=True, ge=1)] = 1
-    supersedes: Annotated[str, Field(strict=True)] | None = None
+    supersedes: _RecordKey | None = None
     namespace: Namespace
-    campaign_id: _NonBlank
+    campaign_id: _PathId
     hypothesis: ExportHypothesis
     provenance: ExportProvenance
     evaluation: ExportEvaluation | None
     evaluation_accounting: EvaluationAccounting
-    artifacts: list[ExportArtifact]
+    artifacts: _UniqueList[ExportArtifact]
     sharing: ExportSharing
 
     @property
@@ -390,11 +644,14 @@ class ResearchExport(_Strict):
             )
             if self.supersedes != previous:
                 raise ValueError(f"version {self.version} must supersede {previous!r}")
-        for reference in accounting.peer_records_referenced:
-            match = _RECORD_KEY.fullmatch(reference)
-            if match is None:
-                raise ValueError(f"peer record reference {reference!r} is not a record key")
-            if match.group(1) != self.namespace:
+        references = (
+            *self.provenance.parents,
+            *accounting.parent_ids,
+            *accounting.peer_records_referenced,
+            *accounting.peer_evaluation_info_used,
+        )
+        for reference in references:
+            if (match := _RECORD_KEY.fullmatch(reference)) and match.group(1) != self.namespace:
                 raise ValueError(
                     f"peer record reference {reference!r} crosses out of namespace {self.namespace}"
                 )
@@ -406,8 +663,85 @@ def path_key(path: Path) -> str:
     return os.path.normcase(os.path.normpath(str(path)))
 
 
-def _nested(first: str, second: str) -> bool:
-    return first == second or first.startswith(second + os.sep) or second.startswith(first + os.sep)
+def _parts(path: Path) -> tuple[str, ...]:
+    return PurePath(path_key(path)).parts
+
+
+def _contains(root: tuple[str, ...], path: tuple[str, ...]) -> bool:
+    return path[: len(root)] == root
+
+
+def roots_disjoint(roots: Iterable[Path]) -> None:
+    configured = tuple(roots)
+    if any(not path.is_absolute() or not path.anchor for path in configured):
+        raise ValueError(
+            "exchange repository, artifact store and quarantine paths must be absolute"
+        )
+    for resolved in (False, True):
+        try:
+            parts = [
+                _parts(path.resolve(strict=False) if resolved else path) for path in configured
+            ]
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"cannot resolve collaboration roots: {exc}") from exc
+        for first, second in combinations(parts, 2):
+            if _contains(first, second) or _contains(second, first):
+                qualifier = " once resolved" if resolved else ""
+                raise ValueError(
+                    "exchange repositories, artifact stores and quarantine must be separate "
+                    f"directories{qualifier}: {PurePath(*first)} and {PurePath(*second)}"
+                )
+
+
+def redirect_kind(path: Path) -> str | None:
+    try:
+        info = _lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink"
+    if _IS_WINDOWS and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return "reparse_point"
+    return None
+
+
+def assert_no_redirect(root: Path, target: Path) -> None:
+    current = root
+    for part in ("", *target.relative_to(root).parts):
+        current = current / part
+        if (kind := redirect_kind(current)) is not None:
+            raise ExchangePathError(f"{current} is a symlink or junction ({kind})")
+
+
+def check_path_length(path: Path) -> None:
+    if len(str(path)) > _MAX_PATH_CHARS:
+        raise ExchangePathError(f"{path} exceeds the {_MAX_PATH_CHARS}-character path limit")
+
+
+def check_root_path(root: Path, target: Path) -> None:
+    """Verify lexical and resolved containment without discarding redirect components."""
+    lexical_root = root.absolute()
+    lexical_target = target.absolute()
+    if not _contains(_parts(lexical_root), _parts(lexical_target)):
+        raise ExchangePathError(f"{target} is not inside the registered root {root}")
+    if not lexical_target.is_relative_to(lexical_root):
+        raise ExchangePathError(f"{target} is not inside the registered root {root}")
+    try:
+        assert_no_redirect(lexical_root, lexical_target)
+        if not _contains(_parts(root.resolve(strict=False)), _parts(target.resolve(strict=False))):
+            raise ExchangePathError(f"{target} resolves outside the registered root {root}")
+    except (OSError, RuntimeError) as exc:
+        raise ExchangePathError(f"cannot check path {target}: {exc}") from exc
+
+
+def check_root_set_at_use(acl: PeerAcl, quarantine: Path | None = None) -> None:
+    roots = acl.repos.roots()
+    if quarantine is not None:
+        roots += (quarantine,)
+    try:
+        roots_disjoint(roots)
+    except ValueError as exc:
+        raise ExchangePathError(str(exc)) from exc
 
 
 class ExchangeRepos(_Strict):
@@ -418,27 +752,21 @@ class ExchangeRepos(_Strict):
     own_artifact_dir: _NonBlank | None = None
     wq_artifact_dir: _NonBlank | None = None
 
+    def roots(self) -> tuple[Path, ...]:
+        return tuple(
+            Path(raw)
+            for raw in (
+                self.own_exchange_dir,
+                self.wq_exchange_dir,
+                self.own_artifact_dir,
+                self.wq_artifact_dir,
+            )
+            if raw is not None
+        )
+
     @model_validator(mode="after")
     def separate_repos(self) -> Self:
-        own, wq = Path(self.own_exchange_dir), Path(self.wq_exchange_dir)
-        if not own.is_absolute():
-            raise ValueError("exchange repository paths must be absolute (own_exchange_dir)")
-        if not wq.is_absolute():
-            raise ValueError("exchange repository paths must be absolute (wq_exchange_dir)")
-        if _nested(path_key(own), path_key(wq)):
-            raise ValueError("OWN and WQ exchange repositories must be separate directories")
-        # Junctions and symlinks: the resolved repositories must be disjoint as well.
-        if _nested(path_key(own.resolve(strict=False)), path_key(wq.resolve(strict=False))):
-            raise ValueError(
-                "OWN and WQ exchange repositories must be separate directories once resolved"
-            )
-        stores = (
-            ("own_artifact_dir", self.own_artifact_dir),
-            ("wq_artifact_dir", self.wq_artifact_dir),
-        )
-        for label, raw in stores:
-            if raw is not None and not Path(raw).is_absolute():
-                raise ValueError(f"artifact store paths must be absolute ({label})")
+        roots_disjoint(self.roots())
         return self
 
 
@@ -448,8 +776,8 @@ class PeerAcl(_Strict):
     schema_version: Literal["1.0"]
     mode: Literal["SOLO_INDEPENDENT_SESSIONS", "MULTI_RESEARCHER"]
     external_peers_charter_signed: _StrictBool
-    allowed_solo_nodes: list[_PathId] = Field(min_length=1)
-    external_peers: list[_PathId]
+    allowed_solo_nodes: _UniqueList[_PathId] = Field(min_length=1)
+    external_peers: _UniqueList[_PathId]
     repos: ExchangeRepos
 
     def is_allowed(self, researcher_id: str) -> bool:
@@ -464,15 +792,15 @@ class PeerAcl(_Strict):
 
     def exchange_dir(self, namespace: Namespace) -> Path:
         raw = self.repos.own_exchange_dir if namespace == "OWN_DEV" else self.repos.wq_exchange_dir
-        return Path(raw).resolve(strict=False)
+        return Path(raw)
 
     def artifact_dir(self, namespace: Namespace) -> Path | None:
         raw = self.repos.own_artifact_dir if namespace == "OWN_DEV" else self.repos.wq_artifact_dir
-        return None if raw is None else Path(raw).resolve(strict=False)
+        return None if raw is None else Path(raw)
 
     def namespace_of(self, exchange_root: Path) -> Namespace | None:
         """Return the namespace whose registered repository is exactly ``exchange_root``."""
-        key = path_key(exchange_root.resolve(strict=False))
+        key = path_key(exchange_root)
         for namespace in NAMESPACES:
             if path_key(self.exchange_dir(namespace)) == key:
                 return namespace

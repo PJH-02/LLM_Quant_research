@@ -9,15 +9,27 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from collaboration.export.exporter import prepare_exchange_dir
+from collaboration.export.exporter import (
+    check_exchange_target,
+    prepare_exchange_dir,
+    reject_export_content,
+)
 from collaboration.schema.export_models import (
+    NAMESPACES,
     CommitRevealError,
+    ExchangePathError,
     ExportBlockedError,
     Namespace,
     PeerNotAllowedError,
+    StrictJSONError,
+    _PathId,
+    check_root_path,
+    content_rejection,
     load_peer_acl,
+    loads_strict,
+    scan_content,
 )
 from core.contracts import canonical_json_hash
 
@@ -29,7 +41,7 @@ __all__ = [
 ]
 
 DEFAULT_ACL_PATH: Final = Path(__file__).resolve().parents[2] / "policies" / "peer_acl.yaml"
-_PATH_ID: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+_PATH_ID_ADAPTER: Final = TypeAdapter(_PathId)
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
 _STAMP_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 _StrictStr = Annotated[str, Field(strict=True)]
@@ -37,21 +49,22 @@ _Hash = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{64}$")]
 
 
 class _CommitRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     schema_version: Literal["1.1"]
     namespace: Namespace
-    researcher_id: _StrictStr
-    challenge_id: _StrictStr
+    researcher_id: _PathId
+    challenge_id: _PathId
     card_hashes: list[_Hash] = Field(min_length=1)
     committed_at_utc: _StrictStr
     commitment: _Hash
 
 
 def _path_id(value: str, label: str) -> str:
-    if not isinstance(value, str) or not _PATH_ID.fullmatch(value) or value.endswith("."):
-        raise ValueError(f"{label} {value!r} is not a safe path identifier")
-    return value
+    try:
+        return _PATH_ID_ADAPTER.validate_python(value)
+    except ValidationError as exc:
+        raise ValueError(f"{label} is not a safe path identifier") from exc
 
 
 def _commitment(
@@ -90,6 +103,7 @@ def commit_challenge_hashes(
     """
     _path_id(researcher_id, "researcher_id")
     _path_id(challenge_id, "challenge_id")
+    reject_export_content({"researcher_id": researcher_id, "challenge_id": challenge_id})
     if not card_hashes:
         raise ValueError("a commitment needs at least one card hash")
     for value in card_hashes:
@@ -114,9 +128,12 @@ def commit_challenge_hashes(
         committed_at_utc=stamp,
         commitment=_commitment(namespace, researcher_id, challenge_id, ordered, stamp),
     )
-    directory = prepare_exchange_dir(acl, namespace, ("export", researcher_id, "challenges"))
-    target = directory / f"{challenge_id}.commit.json"
+    root = acl.exchange_dir(namespace)
+    target = root / "export" / researcher_id / "challenges" / f"{challenge_id}.commit.json"
     text = json.dumps(record.model_dump(mode="json"), sort_keys=True, indent=2) + "\n"
+    check_exchange_target(acl_path, root, namespace, researcher_id, target)
+    prepare_exchange_dir(root, target)
+    check_exchange_target(acl_path, root, namespace, researcher_id, target)
     try:
         handle = target.open("x", encoding="utf-8", newline="\n")
     except FileExistsError as exc:
@@ -133,9 +150,31 @@ def commit_challenge_hashes(
 
 
 def _load_commit(commit_file: Path, acl_path: Path) -> _CommitRecord:
+    acl = load_peer_acl(acl_path)
+    source = commit_file.absolute()
+    namespace = next(
+        (
+            candidate
+            for candidate in NAMESPACES
+            if source.is_relative_to(acl.exchange_dir(candidate))
+        ),
+        None,
+    )
+    if namespace is None:
+        raise CommitRevealError(f"{commit_file} is not inside a registered exchange")
+    exchange = acl.exchange_dir(namespace)
     try:
-        stored = _CommitRecord.model_validate(json.loads(commit_file.read_text(encoding="utf-8")))
-    except (ValueError, ValidationError) as exc:
+        check_root_path(exchange, source)
+        raw = loads_strict(source.read_bytes())
+    except (ExchangePathError, StrictJSONError) as exc:
+        raise CommitRevealError(f"invalid commit file {commit_file}: {exc}") from exc
+    markers = scan_content(raw)
+    if rejection := content_rejection(markers):
+        reason, _ = rejection
+        raise CommitRevealError(f"{reason}: {', '.join(markers)}")
+    try:
+        stored = _CommitRecord.model_validate(raw)
+    except ValidationError as exc:
         raise CommitRevealError(f"invalid commit file {commit_file}: {exc}") from exc
     try:
         datetime.strptime(stored.committed_at_utc, _STAMP_FORMAT)
@@ -152,13 +191,10 @@ def _load_commit(commit_file: Path, acl_path: Path) -> _CommitRecord:
     )
     if expected != stored.commitment:
         raise CommitRevealError(f"{commit_file}: commitment does not match its contents")
-    acl = load_peer_acl(acl_path)
-    exchange = acl.exchange_dir(stored.namespace)
-    resolved = commit_file.resolve(strict=True)
-    if not resolved.is_relative_to(exchange):
+    if stored.namespace != namespace:
         raise CommitRevealError(f"{commit_file} is not inside the {stored.namespace} exchange")
     identity = ("export", stored.researcher_id, "challenges", f"{stored.challenge_id}.commit.json")
-    if resolved.relative_to(exchange).parts != identity:
+    if source.relative_to(exchange).parts != identity:
         raise CommitRevealError(
             f"{commit_file}: stored identity does not match its path {'/'.join(identity)}"
         )

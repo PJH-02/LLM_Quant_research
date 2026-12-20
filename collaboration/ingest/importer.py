@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
+import os
 import shutil
+import sqlite3
+import tempfile
+import unicodedata
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -15,23 +19,34 @@ from pydantic import ValidationError
 from collaboration.export.exporter import (
     ENVELOPE_VERSION,
     find_restricted_content,
-    find_sensitive_markers,
     verify_artifacts,
 )
 from collaboration.schema.export_models import (
     EVIDENCE_WARNING_CODES,
-    NAMESPACES,
     ArtifactVerificationError,
-    CollaborationPolicyError,
+    EvidencePeriod,
+    ExchangePathError,
     ExposureLineageError,
     LedgerMismatchError,
     Namespace,
     PeerAcl,
+    QuarantinePathError,
     ResearchExport,
+    StrictJSONError,
+    check_path_length,
+    check_root_path,
+    check_root_set_at_use,
+    content_rejection,
+    is_record_key,
     load_peer_acl,
+    loads_strict,
     path_key,
+    period_bound,
+    roots_disjoint,
+    scan_content,
 )
 from core.contracts import ZoneId, canonical_json_hash
+from core.exceptions import SchemaValidationError
 from core.file_lock import exclusive_file_lock
 from evaluation.exposure import ExposureGraph, evidence_scopes_overlap
 from registry.ledger import AppendOnlyLedger
@@ -50,22 +65,22 @@ _SHARED: Final = "SHARED_EVALUATION_EXPOSURE"
 # Rows are read in pages of this size inside one read transaction (a consistent snapshot).
 _PAGE_SIZE: Final = 1000
 _MAX_FILE_BYTES: Final = 8 * 1024 * 1024
-_MAX_DEPTH: Final = 64
-# 07 §3: peers whose data or versions differ are not comparable.
-_COMPARISON_FIELDS: Final = (
-    "dataset_manifest_id",
+COMPARISON_FIELDS: Final = (
+    "code_version",
+    "markets",
+    "instruments",
+    "periods_used",
+    "evidence_period",
+    "windows",
     "data_manifest_id",
-    "evaluation_policy_version",
+    "dataset_manifest_id",
     "policy_version",
+    "evaluation_policy_version",
 )
 
 
 def _utc_now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _inside(path: Path, root: Path) -> bool:
-    return path == root or path.is_relative_to(root)
 
 
 class _Rejected(Exception):
@@ -77,66 +92,55 @@ class _Rejected(Exception):
         self.detail = detail
 
 
-def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    members: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in members:
-            raise _Rejected("DUPLICATE_KEY", f"object member {key!r} appears more than once")
-        members[key] = value
-    return members
+def _write_exclusive(path: Path, text: str) -> None:
+    with path.open("x", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
 
 
-def _reject_constant(name: str) -> float:
-    raise _Rejected("NONFINITE_NUMBER", f"{name} is not a finite number")
+def _copy_exclusive(source: Path, target: Path) -> None:
+    with source.open("rb") as original, target.open("xb") as copy:
+        shutil.copyfileobj(original, copy)
+        copy.flush()
+        os.fsync(copy.fileno())
 
 
-def _finite_float(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):
-        raise _Rejected("NONFINITE_NUMBER", f"{text} is not a finite number")
-    return value
+def _sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def _check_tree(value: Any) -> None:
-    """Reject nesting deeper than ``_MAX_DEPTH`` and strings that are not valid Unicode."""
-    pending: list[tuple[Any, int]] = [(value, 1)]
-    while pending:
-        item, depth = pending.pop()
-        if depth > _MAX_DEPTH:
-            raise _Rejected("NESTING_TOO_DEEP", f"nesting exceeds {_MAX_DEPTH} levels")
-        texts: list[str] = []
-        if isinstance(item, str):
-            texts.append(item)
-        elif isinstance(item, dict):
-            texts.extend(item)
-            pending.extend((child, depth + 1) for child in item.values())
-        elif isinstance(item, list):
-            pending.extend((child, depth + 1) for child in item)
-        for text in texts:
-            try:
-                text.encode("utf-8")
-            except UnicodeEncodeError as exc:
-                raise _Rejected("INVALID_UNICODE", f"string is not valid Unicode: {exc}") from exc
+def _comparison_period(period: EvidencePeriod) -> list[str]:
+    return [
+        period_bound(value, end=end).isoformat().replace("+00:00", "Z")
+        for value, end in ((period.start, False), (period.end, True))
+    ]
 
 
-def _parse_envelope(raw: bytes) -> Any:
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise _Rejected("INVALID_JSON", f"not UTF-8: {exc}") from exc
-    try:
-        envelope = json.loads(
-            text,
-            object_pairs_hook=_unique_members,
-            parse_constant=_reject_constant,
-            parse_float=_finite_float,
-        )
-    except RecursionError as exc:
-        raise _Rejected("NESTING_TOO_DEEP", "nesting exceeds the parser limit") from exc
-    except ValueError as exc:
-        raise _Rejected("INVALID_JSON", str(exc)) from exc
-    _check_tree(envelope)
-    return envelope
+def _comparison_basis(record: ResearchExport) -> dict[str, Any]:
+    provenance = record.provenance
+    accounting = record.evaluation_accounting
+    scope = accounting.evidence_scope
+    return {
+        "code_version": provenance.code_hash,
+        "markets": sorted(
+            {unicodedata.normalize("NFKC", term).casefold() for term in scope.markets}
+        ),
+        "instruments": sorted(
+            {unicodedata.normalize("NFKC", term).upper() for term in scope.instruments}
+        ),
+        "periods_used": _comparison_period(accounting.periods_used),
+        "evidence_period": _comparison_period(scope.period),
+        "windows": {
+            name: _comparison_period(period) for name, period in accounting.windows.items()
+        },
+        "data_manifest_id": provenance.data_manifest_id,
+        "dataset_manifest_id": accounting.dataset_manifest_id,
+        "policy_version": unicodedata.normalize("NFKC", provenance.policy_version).casefold(),
+        "evaluation_policy_version": unicodedata.normalize(
+            "NFKC",
+            accounting.evaluation_policy_version,
+        ).casefold(),
+    }
 
 
 class PeerImporter:
@@ -167,21 +171,14 @@ class PeerImporter:
                 f"ledger zone {ledger.zone.value}"
             )
         acl = load_peer_acl(acl_path)
-        quarantine = quarantine_dir.resolve(strict=False)
-        for namespace in NAMESPACES:
-            exchange = acl.exchange_dir(namespace)
-            if _inside(quarantine, exchange):
-                raise CollaborationPolicyError(
-                    f"quarantine_dir {quarantine} must lie outside the {namespace} exchange"
-                )
-            if _inside(exchange, quarantine):
-                raise CollaborationPolicyError(
-                    f"quarantine_dir {quarantine} must not contain the {namespace} exchange"
-                )
+        try:
+            roots_disjoint((*acl.repos.roots(), quarantine_dir))
+        except ValueError as exc:
+            raise SchemaValidationError(f"invalid quarantine configuration: {exc}") from exc
         self._acl_path = acl_path
         self._ledger = ledger
         self._graph = exposure_graph
-        self._quarantine_dir = quarantine
+        self._quarantine_dir = quarantine_dir
 
     def import_peer_file(
         self, peer_json_path: Path, *, active_namespace: Literal["OWN_DEV", "WQ_COMMERCIAL"]
@@ -199,6 +196,7 @@ class PeerImporter:
         4. UD-02 warnings are computed and attached; they never restore independence.
         """
         acl = load_peer_acl(self._acl_path)
+        check_path_length(peer_json_path)
         required_zone = _NAMESPACE_ZONES[active_namespace]
         if self._ledger.zone is not required_zone:
             raise LedgerMismatchError(
@@ -206,55 +204,106 @@ class PeerImporter:
                 f"got {self._ledger.zone.value}"
             )
         exchange = acl.exchange_dir(active_namespace)
-        resolved = peer_json_path.resolve(strict=False)
-        if not resolved.is_relative_to(exchange):
-            raise CollaborationPolicyError(
-                f"{peer_json_path} is not inside the {active_namespace} exchange {exchange}"
-            )
-        if not resolved.is_file():
+        source = peer_json_path.absolute()
+        check_root_path(exchange, source)
+        if not source.is_file():
             raise FileNotFoundError(f"peer export {peer_json_path} is not a file")
         try:
-            record, digest = self._validate(resolved, exchange, active_namespace, acl)
+            record, digest = self._validate(source, exchange, active_namespace, acl)
         except _Rejected as rejected:
-            return False, self._quarantine(peer_json_path, resolved, rejected)
+            return False, self._quarantine(source, rejected)
+
         exposure_id = f"peer_import:{record.record_key}"
         with exclusive_file_lock(self._ledger.db_path.with_suffix(".peer_import.lock")):
-            stored = self._ledger.query_events(
-                table="exposures", filters={"exposure_id": exposure_id}, limit=1
-            )
-            if stored:
-                payload = json.loads(stored[0]["payload_json"])
-                if payload["peer_import"]["record_sha256"] != digest:
-                    conflict = _Rejected(
-                        "VERSION_CONFLICT",
-                        f"{record.record_key} was already imported with different content",
+            with self._ledger._reader() as snapshot:
+                rows = self._exposure_rows(snapshot)
+                row_ids = {row["exposure_id"] for row in rows}
+                stored = next((row for row in rows if row["exposure_id"] == exposure_id), None)
+                if stored is not None:
+                    payload = json.loads(stored["payload_json"])
+                    if payload["peer_import"]["record_sha256"] != digest:
+                        conflict = _Rejected(
+                            "VERSION_CONFLICT",
+                            f"{record.record_key} was already imported with different content",
+                        )
+                        return False, self._quarantine(source, conflict)
+                    walk = self._verified_walk(self._graph, record, exposure_id, payload, row_ids)
+                    return True, self._result(
+                        "DUPLICATE_IGNORED",
+                        record,
+                        payload,
+                        exposure_id,
+                        rows,
+                        walk,
                     )
-                    return False, self._quarantine(peer_json_path, resolved, conflict)
-                rows = self._exposure_rows()
-                return True, self._result("DUPLICATE_IGNORED", record, payload, exposure_id, rows)
-            if not record.sharing.eligible_for_peer_import:
-                return False, {
-                    "status": "NOT_ELIGIBLE",
-                    "record_key": record.record_key,
-                    "source_path": str(peer_json_path),
-                    "evidence_warnings": [],
-                    "independence_restored_by_warnings": False,
-                }
-            rows = self._exposure_rows()
-            payload, evidence_scope = self._build_exposure(record, digest, rows)
-            self._ledger.insert_record(
-                "exposures",
-                {
-                    "exposure_id": exposure_id,
-                    "evidence_scope_json": evidence_scope,
-                    "actor": record.researcher_id,
-                    "source": evidence_scope["source_kind"],
-                    "exposed_at_utc": _utc_now(),
-                    "payload_json": payload,
-                },
-                idempotency_key=record.record_key,
+                if not record.sharing.eligible_for_peer_import:
+                    return False, {
+                        "status": "NOT_ELIGIBLE",
+                        "record_key": record.record_key,
+                        "source_path": str(peer_json_path),
+                        "evidence_warnings": [],
+                        "independence_restored_by_warnings": False,
+                    }
+                with tempfile.TemporaryDirectory(
+                    dir=self._ledger.db_path.parent,
+                    prefix="peer_import_verify_",
+                ) as temp:
+                    shadow_ledger, shadow_graph = self._shadow(snapshot, Path(temp))
+                    payload, evidence_scope = self._build_exposure(
+                        record, digest, rows, shadow_graph
+                    )
+                    proposed = {
+                        "exposure_id": exposure_id,
+                        "evidence_scope_json": evidence_scope,
+                        "actor": record.researcher_id,
+                        "source": evidence_scope["source_kind"],
+                        "exposed_at_utc": _utc_now(),
+                        "payload_json": payload,
+                    }
+                    shadow_ledger.insert_record(
+                        "exposures", proposed, idempotency_key=record.record_key
+                    )
+                    walk = self._verified_walk(shadow_graph, record, exposure_id, payload, row_ids)
+                    result = self._result("IMPORTED", record, payload, exposure_id, rows, walk)
+            self._ledger.insert_record("exposures", proposed, idempotency_key=record.record_key)
+            return True, result
+
+    def _shadow(
+        self,
+        source: sqlite3.Connection,
+        directory: Path,
+    ) -> tuple[AppendOnlyLedger, ExposureGraph]:
+        target = directory / "snapshot.sqlite"
+        try:
+            with closing(sqlite3.connect(target)) as destination:
+                source.backup(destination)
+            ledger = AppendOnlyLedger(target, self._ledger.zone)
+            ledger.initialize()
+            return ledger, type(self._graph)(ledger)
+        except Exception as exc:
+            raise LedgerMismatchError(
+                f"could not construct the shadow ledger and graph: {exc}"
+            ) from exc
+
+    @staticmethod
+    def _verified_walk(
+        graph: ExposureGraph,
+        record: ResearchExport,
+        exposure_id: str,
+        payload: dict[str, Any],
+        row_ids: set[str],
+    ) -> tuple[list[str], list[str]]:
+        inherited, warnings = graph.propagate_system_exposure(
+            record.record_key,
+            used_artifact_refs=[],
+            parent_card_ids=[],
+        )
+        required = {exposure_id} | row_ids.intersection(payload["parent_exposure_ids"])
+        if missing := required.difference(inherited):
+            raise ExposureLineageError(
+                f"the local exposure graph did not resolve {sorted(missing)} for {record.record_key}"
             )
-            return True, self._result("IMPORTED", record, payload, exposure_id, rows)
+        return inherited, warnings
 
     # ------------------------------------------------------------------ validation
     def _validate(
@@ -263,7 +312,10 @@ class PeerImporter:
         size = path.stat().st_size
         if size > _MAX_FILE_BYTES:
             raise _Rejected("FILE_TOO_LARGE", f"{size} bytes exceeds {_MAX_FILE_BYTES}")
-        envelope = _parse_envelope(path.read_bytes())
+        try:
+            envelope = loads_strict(path.read_bytes())
+        except StrictJSONError as exc:
+            raise _Rejected(exc.reason, exc.detail) from exc
         if (
             not isinstance(envelope, dict)
             or set(envelope) != _ENVELOPE_KEYS
@@ -275,9 +327,10 @@ class PeerImporter:
         digest = canonical_json_hash(envelope["record"])
         if digest != envelope["record_sha256"]:
             raise _Rejected("HASH_MISMATCH", f"record hashes to {digest}")
-        markers = find_sensitive_markers(envelope["record"])
-        if markers:
-            raise _Rejected("SECRET_DETECTED", ", ".join(markers))
+        markers = scan_content(envelope["record"])
+        if rejection := content_rejection(markers):
+            reason, _ = rejection
+            raise _Rejected(reason, ", ".join(markers))
         try:
             record = ResearchExport.model_validate(envelope["record"])
         except ValidationError as exc:
@@ -296,36 +349,74 @@ class PeerImporter:
         if not acl.is_allowed(record.researcher_id):
             raise _Rejected("ACL_REJECTED", f"researcher {record.researcher_id!r} is not permitted")
         try:
-            verify_artifacts(record, acl)
+            verify_artifacts(record, self._acl_path, quarantine=self._quarantine_dir)
         except ArtifactVerificationError as exc:
             raise _Rejected(exc.reason, exc.detail) from exc
+        except ExchangePathError as exc:
+            raise _Rejected("ARTIFACT_PATH_INVALID", str(exc)) from exc
         return record, digest
 
-    def _quarantine(self, original: Path, resolved: Path, rejected: _Rejected) -> dict[str, Any]:
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-        with resolved.open("rb") as handle:
-            content_hash = hashlib.file_digest(handle, "sha256").hexdigest()
-        target_dir = self._quarantine_dir
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / f"{stamp}_{content_hash[:16]}_{resolved.name}"
-        reason_path = target.with_name(target.name + ".reason.json")
-        if target.exists() or reason_path.exists():
-            raise FileExistsError(f"quarantine entry {target} already exists")
-        shutil.move(resolved, target)
+    def _check_quarantine_path(self, path: Path) -> None:
+        acl = load_peer_acl(self._acl_path)
+        try:
+            check_root_set_at_use(acl, self._quarantine_dir)
+            check_path_length(path)
+            check_root_path(self._quarantine_dir, path)
+        except ExchangePathError as exc:
+            raise QuarantinePathError(str(exc)) from exc
+
+    def _quarantine(self, source: Path, rejected: _Rejected) -> dict[str, Any]:
+        now = datetime.now(UTC)
+        stamp = now.strftime("%Y%m%dT%H%M%S%fZ")
+        self._check_quarantine_path(self._quarantine_dir)
+        template = self._quarantine_dir / f"{stamp}_{'0' * 30}"
+        for suffix in (".quarantine", ".reason.json"):
+            try:
+                check_path_length(template.with_suffix(suffix))
+            except ExchangePathError as exc:
+                raise QuarantinePathError(str(exc)) from exc
+        content_hash = _sha256(source)
+        stem = self._quarantine_dir / f"{stamp}_{content_hash[:30]}"
+        target = stem.with_suffix(".quarantine")
+        reason_path = stem.with_suffix(".reason.json")
+        for path in (target, reason_path):
+            self._check_quarantine_path(path)
+            if path.exists():
+                raise QuarantinePathError(f"quarantine entry {path} already exists")
         sidecar = {
             "reason": rejected.reason,
             "detail": rejected.detail,
-            "source_path": str(original),
+            "source_path": str(source),
+            "source_name": source.name,
             "sha256": content_hash,
-            "quarantined_at_utc": _utc_now(),
+            "quarantined_at_utc": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            "data_file": target.name,
         }
-        with reason_path.open("x", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n")
+        self._quarantine_dir.mkdir(parents=True, exist_ok=True)
+        self._check_quarantine_path(reason_path)
+        try:
+            _write_exclusive(reason_path, json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n")
+        except FileExistsError as exc:
+            raise QuarantinePathError(f"quarantine entry {reason_path} already exists") from exc
+        except BaseException:
+            reason_path.unlink(missing_ok=True)
+            raise
+        self._check_quarantine_path(target)
+        try:
+            _copy_exclusive(source, target)
+            if _sha256(target) != content_hash:
+                raise QuarantinePathError(f"quarantine copy {target} did not verify")
+        except FileExistsError as exc:
+            raise QuarantinePathError(f"quarantine entry {target} already exists") from exc
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        source.unlink()
         return {
             "status": "QUARANTINED",
             "reason": rejected.reason,
             "detail": rejected.detail,
-            "source_path": str(original),
+            "source_path": str(source),
             "quarantine_path": str(target),
             "reason_path": str(reason_path),
             "evidence_warnings": [],
@@ -333,18 +424,18 @@ class PeerImporter:
         }
 
     # ------------------------------------------------------------------ UD-02 accounting
-    def _exposure_rows(self) -> list[dict[str, Any]]:
+    @staticmethod
+    def _exposure_rows(connection: sqlite3.Connection) -> list[dict[str, Any]]:
         """Every exposure row, paged by ``seq_id`` inside one read transaction."""
         sql = (
             "SELECT seq_id, exposure_id, evidence_scope_json, payload_json FROM exposures "
             "WHERE seq_id > ? ORDER BY seq_id LIMIT ?"
         )
         rows: list[dict[str, Any]] = []
-        with self._ledger._reader() as connection:
-            page = connection.execute(sql, (0, _PAGE_SIZE)).fetchall()
-            while page:
-                rows.extend(dict(row) for row in page)
-                page = connection.execute(sql, (page[-1]["seq_id"], _PAGE_SIZE)).fetchall()
+        page = connection.execute(sql, (0, _PAGE_SIZE)).fetchall()
+        while page:
+            rows.extend(dict(row) for row in page)
+            page = connection.execute(sql, (page[-1]["seq_id"], _PAGE_SIZE)).fetchall()
         return rows
 
     @staticmethod
@@ -414,42 +505,54 @@ class PeerImporter:
             visited.add(entry["record_key"])
             if entry.get("network_unknown_declared") is not False:
                 unknown = True
-            for reference in entry["peer_records_referenced"]:
+            # Rows from before the union stored only explicit references and supersedes.
+            if "parent_record_keys" in entry:
+                references = entry["parent_record_keys"]
+            else:
+                references = list(entry.get("peer_records_referenced", []))
+                if supersedes := entry.get("supersedes"):
+                    references.append(supersedes)
+            for reference in references:
                 if reference in by_key:
                     pending.append(by_key[reference])
                 else:
                     unknown = True
         return total, unknown
 
-    def _inherited_warnings(self, record_key: str, parents: list[str]) -> set[str]:
-        """UD-02 warnings of the resolved parents, read before anything is written.
-
-        The first walk also validates the whole local graph, so a malformed exposure stops
-        the import before the ledger changes.
-        """
-        self._graph.propagate_system_exposure(record_key, used_artifact_refs=[], parent_card_ids=[])
+    @staticmethod
+    def _inherited_warnings(graph: ExposureGraph, parents: list[str]) -> set[str]:
+        """UD-02 warnings of the parents resolved in the shadow snapshot."""
         found: set[str] = set()
         for parent in parents:
-            _, warnings = self._graph.propagate_system_exposure(
+            _, warnings = graph.propagate_system_exposure(
                 parent, used_artifact_refs=[], parent_card_ids=[]
             )
             found.update(warnings)
         return found.intersection(EVIDENCE_WARNING_CODES)
 
     def _build_exposure(
-        self, record: ResearchExport, digest: str, rows: list[dict[str, Any]]
+        self,
+        record: ResearchExport,
+        digest: str,
+        rows: list[dict[str, Any]],
+        graph: ExposureGraph,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         accounting = record.evaluation_accounting
         scope = self._scope(record)
-        # A superseded version stays in the lineage; unresolved parents are UNKNOWN in the graph.
-        parent_keys = set(accounting.peer_records_referenced)
+        declared_parents = set(record.provenance.parents) | set(accounting.parent_ids)
+        parent_keys = (
+            {ref for ref in declared_parents if is_record_key(ref)}
+            | set(accounting.peer_records_referenced)
+            | set(accounting.peer_evaluation_info_used)
+        )
         if record.supersedes is not None:
             parent_keys.add(record.supersedes)
+        peer_local = (declared_parents - parent_keys) | set(record.provenance.exposure_ids)
         parents = sorted(
             {f"peer_import:{key}" for key in parent_keys}
-            | {f"peer:{record.researcher_id}:{ref}" for ref in record.provenance.exposure_ids}
+            | {f"peer:{record.researcher_id}:{ref}" for ref in peer_local}
         )
-        inherited = self._inherited_warnings(record.record_key, parents)
+        inherited = self._inherited_warnings(graph, parents)
         declared_unknown = (
             accounting.search_trials_total == "UNKNOWN"
             or _UNKNOWN_TRIALS in accounting.evidence_warnings
@@ -464,15 +567,12 @@ class PeerImporter:
             "record_sha256": digest,
             "search_trials_total": accounting.search_trials_total,
             "network_unknown_declared": declared_unknown,
-            "peer_records_referenced": list(accounting.peer_records_referenced),
+            "parent_record_keys": sorted(parent_keys),
             "hypothesis_root_id": accounting.hypothesis_root_id,
             "hypothesis_id": record.hypothesis.id,
             "spec_hash": record.hypothesis.spec_hash,
             "campaign_id": record.campaign_id,
-            "dataset_manifest_id": accounting.dataset_manifest_id,
-            "data_manifest_id": record.provenance.data_manifest_id,
-            "evaluation_policy_version": accounting.evaluation_policy_version,
-            "policy_version": record.provenance.policy_version,
+            "comparison_basis": _comparison_basis(record),
         }
         shared = (
             record.evaluation is not None
@@ -521,31 +621,43 @@ class PeerImporter:
     ) -> dict[str, Any]:
         """07 §3 comparable flag against the latest peer runs of the same hypothesis."""
         mine = payload["peer_import"]
+        basis = _comparison_basis(record)
         latest: dict[tuple[str, str], dict[str, Any]] = {}
         for entry in PeerImporter._peer_entries(record.namespace, rows):
             run = (entry["researcher_id"], entry["run_id"])
             if run == (record.researcher_id, record.run_id):
                 continue
-            same_hypothesis = (
+            if run not in latest or entry["version"] > latest[run]["version"]:
+                latest[run] = entry
+        counterparts = [
+            entry
+            for entry in latest.values()
+            if (
                 entry.get("hypothesis_root_id") == mine["hypothesis_root_id"]
                 or entry.get("hypothesis_id") == mine["hypothesis_id"]
                 or (mine["spec_hash"] is not None and entry.get("spec_hash") == mine["spec_hash"])
             )
-            if not same_hypothesis:
-                continue
-            if run not in latest or entry["version"] > latest[run]["version"]:
-                latest[run] = entry
+        ]
         mismatches: dict[str, list[str]] = {}
-        for entry in latest.values():
-            differing = [field for field in _COMPARISON_FIELDS if entry.get(field) != mine[field]]
+        for entry in counterparts:
+            other_basis = entry.get("comparison_basis")
+            differing = []
+            for field in COMPARISON_FIELDS:
+                if not isinstance(other_basis, dict) or field not in other_basis:
+                    differing.append(f"MISSING:{field}")
+                elif other_basis[field] != basis[field]:
+                    differing.append(field)
             if differing:
                 mismatches[entry["record_key"]] = differing
         # No counterpart is no evidence of comparability: stay conservative.
-        return {
-            "comparable": bool(latest) and not mismatches,
-            "counterparts": sorted(entry["record_key"] for entry in latest.values()),
+        comparison = {
+            "comparable": bool(counterparts) and not mismatches,
+            "counterparts": sorted(entry["record_key"] for entry in counterparts),
             "mismatches": mismatches,
         }
+        if not counterparts:
+            comparison["reason"] = "NO_COUNTERPART"
+        return comparison
 
     def _result(
         self,
@@ -554,14 +666,9 @@ class PeerImporter:
         payload: dict[str, Any],
         exposure_id: str,
         rows: list[dict[str, Any]],
+        walk: tuple[list[str], list[str]],
     ) -> dict[str, Any]:
-        inherited, exposure_warnings = self._graph.propagate_system_exposure(
-            record.record_key, used_artifact_refs=[], parent_card_ids=[]
-        )
-        if exposure_id not in inherited:
-            raise ExposureLineageError(
-                f"the local exposure graph did not resolve {exposure_id} for {record.record_key}"
-            )
+        inherited, exposure_warnings = walk
         warnings = set(payload["evidence_warnings"]) | set(exposure_warnings)
         ordered = [code for code in EVIDENCE_WARNING_CODES if code in warnings]
         unknown = _UNKNOWN_TRIALS in warnings
