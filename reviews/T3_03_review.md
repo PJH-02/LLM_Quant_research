@@ -1,4 +1,80 @@
-# T3_03 cross-family correctness review, Attempt 3
+---
+task_id: T3_03
+implementer_family: openai
+reviewer_family: anthropic
+reviewer_agent: claude
+reviewer_model: claude-opus-5-5
+verdict: PASS
+blocker_count: 0
+major_count: 0
+minor_count: 0
+nit_count: 0
+---
+# T3_03 cross-family correctness review
+
+PASS
+
+- blocker_count: 0
+- major_count: 0
+- minor_count: 0
+- nit_count: 0
+
+These counts cover the test-fix pass `edf7dc1` (on top of Attempt 3 `bc3a7f4`). Implementer openai / codex gpt-6.2-sol. Reviewer anthropic / claude-opus-5-5. The Attempt 3 review below is kept as history. Its counts are superseded.
+
+## Test-fix pass (`edf7dc1`)
+
+### Scope of the change
+- `git diff 6623937 edf7dc1` touches only `tests/pipeline/test_synthetic_replay.py` (+32/−1). `evaluation/`, `dgp.py`, the mandate and the attack fixtures are unchanged, so every item marked Closed below stays closed.
+- New params in `test_ledger_check_rejects_each_single_record_change`:
+
+| Param id | Source ledger (tmp copy) | The one forged record | Asserted code | Emitter it pins |
+|---|---|---|---|---|
+| `L33-discovery-only` | smoke positive | `cycle_plans.$.discovery := false` (single row; `false_discovery` stays false; DGP is positive, so the recomputed `false_discovery` is also false) | `[L26]` | `full_pipeline_replay.py:2337`, the only `[L26]` emitter. Only the `discovery` clause can fire. |
+| `duplicate-rejected-lifecycle` | smoke null, run 1 | one inserted copy of the first `REJECTED` event (new `event_id`, `seq_id`, `idempotency_key`), same payload | `[L14]` | `:2404-2405`. The other `[L14]` emitter (`:2400`) needs an invalid verdict, which this ledger does not have. |
+| `freeze-pending-on-rejected-card` | smoke null, run 1 | the same insert with `event_type = FREEZE_PENDING`. The copied payload cites the rejected card's real terminal `verdict_id` and `cycle_id`. | `[L14]` | `:2404-2405`. This is forgery (B) from MAJOR-2. |
+| `holdout-missing-card` | smoke positive | `json_remove($.card)` on the single `HOLDOUT_EVALUATED` event | `[L22]` | `:2418-2423`, the key-set clause. The later `[L22]` emitters are only reachable after that check passes. |
+| `ghost-freeze` | smoke positive | `REPLAY_FREEZE.$.card := 'card_ghost:v1'` | `[L01]` | `:2148-2149`, the only `[L01]` emitter |
+
+- **Soundness:**
+  - Every param works on `_copy_ledger(source, tmp_path / …)` with its triggers dropped on the copy only. The copy must verify `[]` before the forgery.
+  - Each change goes through `_single_sql` / `_duplicate`, which assert `rowcount == 1`.
+  - `_ledger_snapshot(source) == baseline` proves the fixture ledger is unchanged.
+  - The assertion form (`any(problem.startswith(f"[{code}] "))`) is unchanged. No tolerance was loosened, and no existing param was removed or edited.
+  - `grep` for `pytest.mark.skip|xfail|pytest.skip|pytest.xfail|importorskip` over both test files finds nothing (exit 1).
+- **Naming:** the report's "L33" is the spec §10.3 row id. The code the test asserts is `[L26]`, which this review cited at `:2337`. The two agree: under mutation M1 below, exactly this param turns red.
+
+### Single-check removals, re-run by this review
+Method: a scratch pytest plugin (`-p`, outside the repo) exec'd the module source with one string replacement into `evaluation.synthetic.full_pipeline_replay` before collection. It asserted that the old text occurs exactly once. No repository file was edited.
+
+| # | Mutation | Run | Result | Failure message |
+|---|---|---|---|---|
+| M1 (MAJOR-1) | `plan.get("discovery") is not discovered` → `False` | full `tests/pipeline/test_synthetic_replay.py` | exit 1, `1 failed, 315 passed in 519.51s`: `[L33-discovery-only]` | `AssertionError: []` (the forgery verifies clean when mutated) |
+| M2 (MAJOR-2) | `[state for state, _ in lifecycle] != [expected]` → `expected not in [state for state, _ in lifecycle]` | full module | exit 1, `2 failed, 314 passed in 458.21s`: `[duplicate-rejected-lifecycle]`, `[freeze-pending-on-rejected-card]` | `AssertionError: []` for both |
+| M3 (MINOR-1) | key-set clause removed (`if status not in (`) | `-k "test_ledger_check_rejects_each_single_record_change and not L34"` | exit 1, `1 failed, 63 passed, 252 deselected`: `[holdout-missing-card]` | `['[L25] … exactly one hold-out result, and only it']` |
+| M4 (MINOR-2) | `(runs.keys() \| frozen)` → `runs.keys()` | same selection | exit 1, `1 failed, 63 passed, 252 deselected`: `[ghost-freeze]` | `['[X35] …', '[L20] …', …, '[L25] …']`, with no `[L01]` |
+
+- The first attempt at these four runs failed: the Docker Desktop engine pipe disappeared (`SandboxBuildError … dockerDesktopLinuxEngine`, `9 failed, 183 passed, 124 errors` in about 75 s). I restarted Docker Desktop (server 29.7.2) and re-ran all four. The results above come from that re-run.
+- After each full-module run, `docker ps -a --filter name=quant-os` listed no containers.
+
+### Disposition of Attempt 3 findings
+| Finding | Status | Evidence |
+|---|---|---|
+| MAJOR-1 plan `discovery` clause | **Closed** | M1 is killed by `L33-discovery-only`. Under the mutation the forged ledger verifies to `[]`. The worker report's §10.5 rows record it (row 1). |
+| MAJOR-2 one lifecycle event per card | **Closed** | M2 is killed by both new params, including forgery (B). Same-state duplicate and FREEZE_PENDING-on-REJECTED are each covered. Report rows 2–3. |
+| MINOR-1 hold-out key-set clause | **Closed** | M3 is killed by `holdout-missing-card` (§10.5 rule 3: distinct input and test). |
+| MINOR-2 frozen-card half of `[L01]` | **Closed** | M4 is killed by `ghost-freeze`. |
+| NIT-1 isolated runtime | **Closed** | This review: gate 436 s, unmutated replay ledgers. Full module under M1 and M2: 519.5 s and 458.2 s. The worker reports a gate of 580.33 s and `322 passed in 633.89s`. All are within the earlier figures. |
+
+### Verification (this review, on `edf7dc1`)
+- **Gate:** `uv run python tools/dev_gate.py --task T3_03` exited 0 with `GATE PASSED` in 436 s. Steps 1–7 were all `[ OK ]`: validate_dag, owned_paths, ruff check, ruff format, mypy, forbidden path/import audit, external repos clean, acceptance/invariant tests. It was run once. Afterwards `docker ps -a --filter name=quant-os` showed only the header.
+- **mypy:** `uv run mypy --strict` on `dgp.py`, `full_pipeline_replay.py`, `test_synthetic_replay.py` and `test_attack_capabilities.py` gave `Success: no issues found in 4 source files`.
+- **Diff:** `git diff --name-only main...HEAD` exited 0 and listed the 7 owned paths (`evaluation/synthetic/{__init__,dgp,full_pipeline_replay}.py`, `policies/mandates/synthetic_replay_t3_03.yaml`, `tests/attack_fixtures/{__init__,test_attack_capabilities}.py`, `tests/pipeline/test_synthetic_replay.py`) plus `reviews/T3_03_review.md`. `git diff --check main...HEAD` exited 0.
+- **External repos:** `crypto_research` is at `59e13d6` and `GenomicWQB` at `2f57dd2`, both with empty `git status --porcelain`. Read-only.
+- **Worktree:** `git status --porcelain` was empty after every mutation run and after the gate, before this review file was edited.
+
+---
+
+# Attempt 3 review (`6623937`), superseded counts
 
 verdict: FAIL
 - blocker_count: 0
