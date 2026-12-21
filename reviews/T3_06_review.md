@@ -1,19 +1,168 @@
 ---
 task_id: T3_06
-commit_sha: b60aa9745a6d4b32d0c45903c8119e3da580e044
+commit_sha: fb08750ab1b4a415e8874056ef9813815566c4e5
 implementer_family: openai
 reviewer_family: anthropic
 reviewer_agent: claude
 reviewer_model: claude-opus-5-5
-verdict: FAIL
+verdict: PASS
 blocker_count: 0
-major_count: 2
+major_count: 0
 minor_count: 3
 ---
 
-# T3_06 cross-family review — Attempt 3
+# T3_06 cross-family review — Fix pass (`fb08750`)
 
-Verdict **FAIL**
+Verdict **PASS**
+
+- blocker_count = 0
+- major_count = 0
+- minor_count = 3 (A3-m1, A3-m2, A3-m3: deferred by the user's scope, recorded as hardening notes)
+- nit_count = 4 (A3-n1, A3-n2, A4-n1, A4-n2)
+
+## Fix pass (`fb08750`)
+
+Reviewed `fb08750ab1b4a415e8874056ef9813815566c4e5` against `main`. Implementer: OpenAI / gpt-6.2-sol. Reviewer: Anthropic / claude-opus-5-5. The fix changes `collaboration/ingest/importer.py` (+3), `collaboration/schema/export_models.py` (+43/−3) and `tests/unit/test_collaboration.py` (+189).
+
+Scope: whether A3-M1 and A3-M2 are closed, and whether the fix adds a regression or new defect in the changed code. Items closed or conformant at Attempt 3 stay closed. The fix only adds rejections to `roots_disjoint` and one exception mapping in `PeerImporter.__init__`.
+
+This was a read-only audit:
+- Probes ran in fresh directories under the reviewer's scratch area, with real `_winapi.CreateJunction` junctions and real `subst` drives. Each `subst` drive was removed after its case.
+- Each removal ran in its own scratch copy of `collaboration/`, `policies/`, `tests/` and `pyproject.toml`, put ahead of the worktree with `PYTHONPATH`. `collaboration.__file__` was checked to resolve to the copy.
+- No owned file was edited. `git status --porcelain` was empty before the review edit.
+
+### Disposition
+
+| ID | Result | Evidence |
+| --- | --- | --- |
+| A3-M1 | **Closed** | See "A3-M1 reruns" and "Identity check probes". |
+| A3-M2 | **Closed** | See "A3-M2 removals". |
+| A3-m1, A3-m2 | MINOR (deferred) | Unchanged by the fix. |
+| A3-m3 | MINOR (deferred) | The implementer's §10.8 table now has rows for the two A3-M2 checks (rows 7–9). The `importer.py` quarantine re-checks, the legacy branch and the inherited-warning union still have no row. |
+| A3-n1, A3-n2 | NIT | Unchanged. |
+| B1, M1, M2, M5, M6, M10 | Stay closed | The fix does not touch them. The full module passes, 502 tests. |
+| B2, M9 | **Closed** | They were Partial only because of A3-M1 and A3-M2. The earlier junction and drive-root cases were rerun (see "Regressions"). |
+
+### What changed
+
+- `export_models.py:698` accepts only roots whose `Path.anchor` is a plain `X:\`. Any other anchor raises `InvalidRootPathError`, a `ValueError` subclass.
+- `importer.py:177` maps that error to `QuarantinePathError` for the quarantine argument.
+- `export_models.py:678-693` (`_root_identities`) walks the normalized root and every ancestor. For each one that exists, it records `os.stat` `(st_dev, st_ino)` with the path components that remain below it.
+  - `FileNotFoundError` skips that ancestor.
+  - Any other `OSError` raises `ValueError`, which fails closed.
+- `export_models.py:718-729` compares every pair of roots under each identity they share, using `_contains` in both directions.
+- `roots_disjoint` runs at ACL load (`ExchangeRepos.separate_repos`), in `PeerImporter.__init__`, and at use through `check_root_set_at_use` (`exporter.py:74,112`, `importer.py:365`). So the identity check applies at load and at use.
+
+### A3-M1 reruns (all fail closed)
+
+Every case in this table:
+- left the source bytes intact;
+- left every root byte-identical (exchanges, stores and quarantine, compared as file maps);
+- recorded 0 exposure rows.
+
+The spellings tested were `\\?\C:\…`, `//?/C:/…`, `\\localhost\C$\…`, `\\?\UNC\localhost\C$\…` and `\\.\C:\…`.
+
+| Reproduction | Result |
+| --- | --- |
+| 1. Quarantine aliased to `wq/export/node_b`, with OWN bytes `{"note": "password=hunter2", "zone_b": "sealed"}` staged | All five: `QuarantinePathError: … must be absolute with a plain drive-letter anchor` at construction. Nothing is moved. |
+| 2. Nested exchanges: OWN spelled with the prefix, WQ = `own/wq` | All five: `SchemaValidationError: invalid peer ACL …` from `load_peer_acl`, from a WQ export to `own/wq`, and from an OWN import. |
+| 3. M9 store alias: `wq_artifact_dir` = the OWN store with the prefix, OWN artifact staged | All five: `SchemaValidationError` from the WQ export and from the OWN import. |
+
+### Identity check probes
+
+| Probe | Result |
+| --- | --- |
+| `subst X: <exchange>`, then `wq_exchange_dir` = `X:\own`, `X:\own\new\deeper` (missing), or `X:\` (contains OWN); and quarantine = `X:\wq\export\node_b` | All four fail closed: `SchemaValidationError` on load, export and import, root maps unchanged, 0 rows. `Path.resolve()` on this host already maps a `subst` drive back to `C:\…`, so the resolved pass reports these before the identity pass runs. |
+| `subst X: <sibling dir>`, then `wq_exchange_dir = X:\wq` (control) | Loads and exports. No false positive. |
+| Ancestor junction `alias → exchange`, root `alias\wq\inner`, with `Path.resolve` blinded for that root so both lexical passes miss it (existing root, and a root under a missing `not_yet` ancestor) | Both: `SchemaValidationError` (`… by filesystem identity`) at load and on import. Source intact. |
+| Disjoint roots whose ancestors do not exist yet (stores under `s1\x\own` and `s2\y\wq`, quarantine under `nowhere\a\b`) | Load and construction succeed. No false positive. |
+| Dangling ancestor junction `dang → wq\future`, with `future` removed, so `os.stat` raises `FileNotFoundError` and the identity pass skips it; quarantine = `dang\quarantine` | Constructor raises `SchemaValidationError` (`… separate directories once resolved`). `realpath` follows the dangling junction, so the resolved pass covers the one ancestor the identity pass skips. |
+| `os.stat` raises `PermissionError`, `OSError(EIO)`, `NotADirectoryError` or `TimeoutError` on a shared ancestor, at load | All four: `SchemaValidationError` from `load_peer_acl`, from import, and from importer construction. Root bytes unchanged. |
+| `os.stat` raises `PermissionError` on an ancestor at use, after a clean construction | Import and export both raise `SchemaValidationError`. Source intact, root maps unchanged, 0 rows. |
+| Long paths | Quarantine roots of 240, 259, 260 and 300 characters construct; the identity pass does not misfire. A 339-character quarantine reached through a junction into WQ is rejected (`… separate directories once resolved`). |
+
+### A3-M2 removals (full 502-test module, no `-x`)
+
+| Removal | Result | Named killers |
+| --- | --- | --- |
+| `export_models.py:747`: `("", *target.relative_to(root).parts)` → `target.relative_to(root).parts` | **7 failed, 495 passed in 731.38s, exit 1** | `test_root_component_redirect_blocks_writes[junction\|symlink seam\|reparse seam-exchange\|quarantine]` (6 cases) |
+| `exporter.py:112`: `check_root_set_at_use(acl, quarantine)` → `pass` | **3 failed, 499 passed in 727.66s, exit 1** | `test_import_rechecks_quarantine_ancestor_identity_at_use`, `test_artifact_import_rechecks_quarantine_overlap_before_recording` |
+
+Both runs also failed `test_quarantine_file_names_are_bounded[155]`, and that failure is not a kill:
+- It comes from the long `--basetemp` under the reviewer's scratch area.
+- The unmodified worktree fails it the same way with a `--basetemp` of that length: `FileNotFoundError` in the test's own `path.write_bytes`, `1 failed, 1 passed`, exit 1.
+- It passes under the default basetemp: `2 passed`, exit 0.
+- It is excluded from the killer counts above. See A4-n2.
+
+### Spot-check of implementer §10.8 rows (`-x`, scratch copies)
+
+| Row | Removal | First failing test | Exit |
+| --- | --- | --- | --- |
+| 1 | Plain-anchor regex at `export_models.py:698` → the old `not path.is_absolute() or not path.anchor` | `test_acl_refuses_non_plain_roots[\\?\-exchange]`: the invalid root reached `Path.resolve` | 1 |
+| 2 | `importer.py:177-178` `InvalidRootPathError` → `QuarantinePathError` mapping removed | `test_importer_refuses_non_plain_quarantine[\\?\]` | 1 |
+| 3 | `except FileNotFoundError: continue` removed (`:686-688`) | `test_peer_acl_policy_file_defaults_to_solo_pilot` | 1 |
+| 4 | `except OSError` → `continue` (`:689-690`) | `test_acl_fails_closed_when_ancestor_identity_is_inaccessible` | 1 |
+| 5 | Identity containment `left ⊂ right` dropped (`:722`) | `test_acl_checks_ancestor_identity_in_both_directions[True-wq]` | 1 |
+| 6 | Identity containment `right ⊂ left` dropped (`:722`) | `test_acl_checks_ancestor_identity_in_both_directions[True-own]` | 1 |
+| (extra) | Whole identity pass removed (`identified = []`, `:718`) | `test_acl_checks_ancestor_identity_in_both_directions[True-own]` | 1 |
+
+Rows 1–6 match the implementer's table. That is six of its nine rows; rows 7–9 are the A3-M2 removals above.
+
+### Regressions
+
+| Area | Result |
+| --- | --- |
+| Drive-root ACLs | `C:/`, `C:\`, `C:\.`, `C:`, `C:relative\x`, `/rooted/no/drive` and `\rooted` as a store root: all `SchemaValidationError` at load. |
+| B2 | A quarantine junctioned to `wq/export/node_b` after construction gives `QuarantinePathError` (`… separate directories once resolved`). Source bytes are intact and the roots are unchanged. |
+| M9 | A WQ store junctioned to the OWN store gives `SchemaValidationError` at load. |
+| UD-02 accounting | The diff does not touch the ledger, shadow-graph, warning or `_network_trials` code. The M5/M6/M10 tests pass in the full module. |
+| AGENTS.md §4 | No `pytest.skip`, `skipif` or `xfail` in the test module. The fix's only `except` clauses are `FileNotFoundError: continue`, which is justified by the dangling-junction probe above, and `OSError` re-raised as `ValueError`. The mapping to `QuarantinePathError` re-raises. Nothing fails open and there is no fallback value. |
+
+### New observations (non-blocking)
+
+#### NIT A4-n1 — Trailing-dot and trailing-space spellings of absent roots load, but fail closed before any file write
+
+This is not introduced by the fix. The new identity pass can only add rejections.
+
+Win32 drops trailing dots and spaces from path components. Two cases:
+- Exchanges: `own_exchange_dir = …\fresh\ex` and `wq_exchange_dir = …\fresh\ex.\wq` (or `ex \wq`, `ex. .\wq`).
+- Quarantine: `…\nx.\export\node_b` against an absent WQ exchange `…\nx`.
+
+While neither directory exists, these load and construct, because the lexical, resolved and identity passes all see disjoint paths.
+
+At use, both fail closed before any file is written:
+- Trailing dot: the export or import re-check after `mkdir` raises `SchemaValidationError` or `QuarantinePathError`. This leaves empty directories `ex\wq\export\node_b` or `nx\export\node_b` under the other root. The source is intact and there are 0 rows.
+- Trailing space: `mkdir` raises a raw `FileNotFoundError`.
+
+So no bytes cross namespaces.
+
+Hardening: reject root components that end in `.` or a space at ACL load and in the importer, and map the raw `FileNotFoundError`.
+
+#### NIT A4-n2 — `test_quarantine_file_names_are_bounded[155]` depends on the length of the pytest basetemp
+
+This test predates the fix (Attempt 3). With a long basetemp, its own `path.write_bytes` fails with `FileNotFoundError` on this host. It passes under the default basetemp and in the gate.
+
+Hardening: derive the basename length from `len(str(tmp_path))`, or assert that the path is under 260 characters before the write.
+
+### Verification (fix pass)
+
+| Command or check | Observed result |
+| --- | --- |
+| `uv run pytest tests/unit/test_collaboration.py -q -p no:cacheprovider` | `502 passed in 160.55s (0:02:40)`, exit 0 |
+| `uv run mypy --strict collaboration tests/unit/test_collaboration.py` | `Success: no issues found in 11 source files`, exit 0 |
+| `uv run python tools/dev_gate.py --task T3_06` | checks 1–7 `[ OK ]`, `GATE PASSED`, exit 0 |
+| `git diff --name-only main...HEAD` | the 11 owned paths plus `reviews/T3_06_review.md` |
+| `git diff --check main...HEAD` | no output, exit 0 |
+| Skips | `git grep` for `pytest.skip`, `pytest.xfail`, `skipif` and `mark.skip` in the test module: no matches |
+| Read-only external status | `crypto_research` clean at `59e13d6` (`main...origin/main [ahead 1]`); `GenomicWQB` clean at `2f57dd2` (`main...origin/main`) |
+| Worktree | `git status --porcelain` empty before the review edit; scratch copies and `subst` drives were outside the worktree and removed |
+| Attestation | Run after this review: `blocker_count == 0` and `major_count == 0` |
+
+---
+
+# Attempt 3 review (`b60aa97`) — superseded by the fix pass above
+
+Attempt 3 verdict **FAIL** (historical)
 
 - blocker_count = 0
 - major_count = 2
@@ -24,7 +173,7 @@ Reviewed `b60aa9745a6d4b32d0c45903c8119e3da580e044` (parent merge `8125b60`) aga
 
 Most of Attempt 3 is solid. B1 is closed across 405 content probes. The post-construction quarantine junction, drive-root ACLs, nested/equal/trailing-separator roots, M1, M5, M6 and M10 all hold under variation. Two gaps remain. Both are in the B2/M9 path-safety surface, and both let the original harm come back.
 
-## Attempt 2 disposition
+### Attempt 2 disposition
 
 | ID | Result | Evidence (Attempt 3 rerun and variations) |
 | --- | --- | --- |
@@ -38,7 +187,7 @@ Most of Attempt 3 is solid. B1 is closed across 405 content probes. The post-con
 | M10 | **Closed** | Single-field changes give `comparable=false` with exactly that field in `mismatches`: code hash, `ETHUSDT`, an extra market, an added `oos` window key, and `periods_used.end` at `T12:00:00Z`. `V4.3.1-E1`, a date-only end vs `T23:59:59.999999Z`, and a date-only start vs `T00:00:00Z` are comparable. Warnings and row counts equal the control, except that a different instrument legitimately drops `OVERLAPPING_MARKET_SAMPLE` (§10.7). The first import reports `NO_COUNTERPART`. Missing basis gives `MISSING:<field>` (test 3075). |
 | M11 | **Partial** (see A3-M2, A3-m1, A3-m2, A3-m3) | 68 independent removals were run (table below). 58 were killed by a named test. 10 survived the full 476-test module. Of those, 5 are equivalent under the §10.2d single-operator threat model, 2 are fail-open survivors (A3-M2), and 3 are fail-loud or boundary-only (A3-m1, A3-m2). The implementer's 233-row table reports none of the 10 as survivors, and 8 of them have no row at all. |
 
-## §10 conformance
+### §10 conformance
 
 | § | Result | Note |
 | --- | --- | --- |
@@ -56,9 +205,9 @@ Most of Attempt 3 is solid. B1 is closed across 405 content probes. The post-con
 | 10.9 | Conformant | Local ledger only, local lock, temporary shadow. No BRAIN path and no LLM matcher. |
 | 10.10 | Conformant | Every listed test exists, except the native symlink test, which ruling 1 waived. |
 
-## Findings
+### Findings
 
-### MAJOR A3-M1 — Device-namespace and loopback-share root spellings defeat disjointness, so the B2 and M9 harms return
+#### MAJOR A3-M1 — Device-namespace and loopback-share root spellings defeat disjointness, so the B2 and M9 harms return
 
 `collaboration/schema/export_models.py:674-693` (`roots_disjoint`), `:676` (anchor test), `:737-744`. Reached from `ExchangeRepos.separate_repos` (`:767-770`), `PeerImporter.__init__` (`collaboration/ingest/importer.py:173-177`) and the use-time checks (`importer.py:359-366`, `exporter.py:73-74,111-112`).
 
@@ -78,7 +227,7 @@ The same ACL probe accepted `//?/C:/…` and `\\localhost\C$\…` while rejectin
 
 Apply this at load and at use. Add tests for a `\\?\` OWN/WQ exchange, a `\\?\` store and a `\\?\`/`\\localhost\X$` quarantine. Each must fail export and import closed with the source intact and every root byte-identical. The spec owner should also note that the §10.2b algorithm alone cannot meet §10.6's alias requirement.
 
-### MAJOR A3-M2 — Two reachable fail-open checks survive single removal; neither is in the §10.8 table
+#### MAJOR A3-M2 — Two reachable fail-open checks survive single removal; neither is in the §10.8 table
 
 1. **Root component of `assert_no_redirect`.** `collaboration/schema/export_models.py:710`, mandated by §10.2c ("on `root` and on every component"). In a scratch copy, change `for part in ("", *target.relative_to(root).parts):` to `for part in target.relative_to(root).parts:` and run the full module: **476 passed in 560.16s, exit 0**. Effect, shown on the mutant with real junctions:
    - With the quarantine root junctioned to an unrelated `root/elsewhere`, importing malformed OWN bytes returns `QUARANTINED` and writes both files through the junction.
@@ -94,7 +243,7 @@ Apply this at load and at use. Add tests for a `\\?\` OWN/WQ exchange, a `\\?\` 
 
 Add both checks to the §10.8 table with the full-module exit-1 command.
 
-### MINOR A3-m1 — Upper-bound relaxations of two §10 constants survive
+#### MINOR A3-m1 — Upper-bound relaxations of two §10 constants survive
 
 - `collaboration/schema/export_models.py:131`: changing `_MAX_DECODE_ROUNDS` from 4 to 5 gives **476 passed in 471.69s, exit 0**. The §10.8 row 5 controls pin only the lower bound: `x％252541` settles in round 4, and the obfuscation control needs 8 rounds to settle.
 - `collaboration/schema/export_models.py:329`: changing `depth >= _MAX_JSON_DEPTH` to `>` gives **476 passed in 353.27s, exit 0**. The only depth controls are 70 and 200 000 levels.
@@ -103,13 +252,13 @@ Neither relaxation lets content through. Every wire field rejects `%`/`&` and de
 
 **Required fix** Add exact-boundary controls: a string that settles in round 5 must flag `encoding_obfuscation`, and 65 nested containers must give `NESTING_TOO_DEEP` while 64 do not.
 
-### MINOR A3-m2 — Legacy-row branch in `_network_trials` is untested
+#### MINOR A3-m2 — Legacy-row branch in `_network_trials` is untested
 
 `collaboration/ingest/importer.py:509-514`. Forcing the new-row path (`if True:`) passes the full module (**476 passed in 536.45s, exit 0**). That mutant raises `KeyError` on any `peer_import` row without `parent_record_keys`, such as a row written by the unmerged Attempt 1/2 format or appended directly through the ledger API. The failure is loud, so this is MINOR. The opposite removal, always taking the legacy path, is killed by the M6 tests.
 
 **Required fix** Add a test that appends a pre-union `peer_import` row (explicit references and `supersedes` only) and asserts the network count and UNKNOWN propagation through it.
 
-### MINOR A3-m3 — §10.8 table omits reachable checks
+#### MINOR A3-m3 — §10.8 table omits reachable checks
 
 The duty requires one row per guard. These checks have no row: `importer.py:371,375,383,396,404` (the four `_check_quarantine_path` call sites and the template length pre-check), `export_models.py:710` (root component), `exporter.py:112` (use-time root set), `importer.py:509` (legacy branch), and the `importer.py:586` inherited-warning union.
 
@@ -117,15 +266,15 @@ I removed the re-checks at `:371`, `:396` and `:404` and the template pre-check 
 
 **Required fix** List these rows in the report as equivalents with their rationale, alongside the A3-M2 and A3-m1/m2 killers.
 
-### NIT A3-n1 — Shadow-walk exceptions are not mapped
+#### NIT A3-n1 — Shadow-walk exceptions are not mapped
 
 `collaboration/ingest/importer.py:266,296`. §10.4.3 says a raising step results in `ExposureLineageError` or `PolicyViolationError`. A graph whose walk raises `RuntimeError` propagates `RuntimeError`. It still fails closed with 0 rows and cleanup done.
 
-### NIT A3-n2 — Raw token formats outside the closed needle list
+#### NIT A3-n2 — Raw token formats outside the closed needle list
 
 `ghp_16C7e42F…`, `xoxb-1234-5678-abcdefgh` and a dotted JWT all match `_PathId` and scan to `[]` (`export_models.py:134-183`). §10.1b fixes the list, so this is a contract observation, not an implementation defect.
 
-## Single-check removal sample (reviewer, independent of the implementer's driver)
+### Single-check removal sample (reviewer, independent of the implementer's driver)
 
 Each change was made alone in a fresh scratch copy (`collaboration/`, `policies/`, `tests/`, `pyproject.toml`), with the worktree venv and `PYTHONPATH` set to the copy. I confirmed that `collaboration.__file__` resolves to the copy. The command was `python -m pytest tests/unit/test_collaboration.py -x -q -p no:cacheprovider [-k <targeted>]`. Survivors of the targeted run were rerun on the full module.
 
@@ -197,7 +346,7 @@ Each change was made alone in a fresh scratch copy (`collaboration/`, `policies/
 | M6 | legacy-row branch forced (`:509`) | none: 476 passed, exit 0 (A3-m2) |
 | M6 | inherited-warning union (`:586`) | none: 476 passed; equivalent (A3-m3) |
 
-## Verification
+### Verification
 
 | Command or check | Observed result |
 | --- | --- |
