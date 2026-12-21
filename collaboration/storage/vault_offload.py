@@ -62,7 +62,7 @@ def offload_old_vault_partitions(
         for dirname in dirs:
             entry = current_path / dirname
             if entry.is_symlink() or entry.is_junction() or stat.S_ISLNK(entry.lstat().st_mode):
-                continue
+                raise ValueError(f"vault contains a reparse directory: {entry}")
             safe_dirs.append(dirname)
         dirs[:] = safe_dirs
         for filename in files:
@@ -70,10 +70,10 @@ def offload_old_vault_partitions(
             if path.suffix.lower() != ".parquet":
                 continue
             if path.is_symlink() or path.is_junction() or not stat.S_ISREG(path.lstat().st_mode):
-                continue
+                raise ValueError(f"vault contains a reparse file: {path}")
             resolved = path.resolve(strict=True)
             if not resolved.is_relative_to(root):
-                continue
+                raise ValueError(f"vault candidate resolves outside vault root: {path}")
             if datetime.fromtimestamp(path.stat().st_mtime, UTC) <= cutoff:
                 candidates.append(path)
     for path in sorted(candidates):
