@@ -1,0 +1,8 @@
+schema_version: "1.0"
+mode: "rclone_cli_copy"
+local_ssd_cache_max_gb: 30.0
+zone_remotes:
+  ZONE_A: { config_path: "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf", remote_root: "zone_a_gdrive:QuantResearch/own_development" }
+  ZONE_B: { config_path: "C:/QuantResearchOS/zones/zone_b/rclone_zone_b.conf", remote_root: "zone_b_vault_gdrive:QuantResearch_ZoneB_Vault" }
+  ZONE_C: { config_path: "C:/QuantResearchOS/zones/zone_c/rclone_zone_c.conf", remote_root: "zone_c_gdrive:QuantResearch/wq_commercial" }
+backoff: { max_retries: 4, base_delay_sec: 2.0 }
