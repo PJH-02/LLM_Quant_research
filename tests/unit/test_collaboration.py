@@ -2687,6 +2687,195 @@ def test_import_revalidates_quarantine_after_constructor(env: Env) -> None:
     assert env.exposures() == []
 
 
+@pytest.mark.parametrize("location", ["exchange", "store"])
+@pytest.mark.parametrize("prefix", ["\\\\?\\", "\\\\.\\", "//?/", "//./", "unc"])
+def test_acl_refuses_non_plain_roots(
+    env: Env, monkeypatch: pytest.MonkeyPatch, location: str, prefix: str
+) -> None:
+    source, raw = env.place(_record_data())
+    wq_exchange = env.wq
+    if location == "exchange":
+        wq_exchange = env.own / "nested_wq"
+        overrides = {
+            "own_exchange_dir": _non_plain_path(env.own, prefix),
+            "wq_exchange_dir": str(wq_exchange),
+        }
+    else:
+        overrides = {
+            "wq_artifact_dir": _non_plain_path(env.stores["OWN_DEV"], prefix),
+        }
+    forbidden = Path(overrides["own_exchange_dir" if location == "exchange" else "wq_artifact_dir"])
+    _assert_no_alias_resolution(monkeypatch, forbidden)
+    _edit_acl(env.acl, lambda acl: acl["repos"].update(overrides))
+    _assert_invalid_root_config(env, source, raw, wq_exchange, "plain drive-letter")
+
+
+def _non_plain_path(path: Path, prefix: str) -> str:
+    if prefix == "unc":
+        return "\\\\localhost\\" + path.drive[0] + "$\\" + str(path.relative_to(path.anchor))
+    return prefix + (path.as_posix() if prefix.startswith("//") else str(path))
+
+
+def _assert_no_alias_resolution(monkeypatch: pytest.MonkeyPatch, forbidden: Path) -> None:
+    resolve = Path.resolve
+
+    def resolve_path(path: Path, strict: bool = False) -> Path:
+        assert path != forbidden, "invalid root reached filesystem resolution"
+        return resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_path)
+
+
+def _assert_invalid_root_config(
+    env: Env, source: Path, raw: bytes, wq_exchange: Path, message: str
+) -> None:
+    before = _root_bytes(env)
+    with pytest.raises(SchemaValidationError, match=message):
+        export_research_record(
+            _record(namespace="WQ_COMMERCIAL"), exchange_root=wq_exchange, acl_path=env.acl
+        )
+    with pytest.raises(SchemaValidationError, match=message):
+        env.import_(source)
+    with pytest.raises(SchemaValidationError, match=message):
+        PeerImporter(env.acl, env.ledger, env.graph, env.quarantine)
+    assert source.read_bytes() == raw
+    assert _root_bytes(env) == before
+    assert env.exposures() == []
+
+
+@pytest.mark.parametrize("prefix", ["\\\\?\\", "unc", "relative"])
+def test_importer_refuses_non_plain_quarantine(
+    env: Env, monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    raw = b"invalid JSON\n"
+    source = _place(env.own, "node_b", "run_001_v1.json", raw)
+    redirect = env.wq / "export" / "node_b"
+    redirect.mkdir(parents=True)
+    alias = "relative/quarantine" if prefix == "relative" else _non_plain_path(redirect, prefix)
+    _assert_no_alias_resolution(monkeypatch, Path(alias))
+    before = _root_bytes(env)
+    with pytest.raises(wire.QuarantinePathError, match="plain drive-letter"):
+        PeerImporter(env.acl, env.ledger, env.graph, Path(alias))
+    assert source.read_bytes() == raw
+    assert _root_bytes(env) == before
+    assert env.exposures() == []
+
+    # Export only sees configured ACL roots. The very same spelling is invalid there too.
+    _edit_acl(env.acl, lambda acl: acl["repos"].update(wq_artifact_dir=alias))
+    _assert_invalid_root_config(env, source, raw, env.wq, "plain drive-letter")
+
+
+def _leave_alias_unresolved(monkeypatch: pytest.MonkeyPatch, unresolved: Path) -> None:
+    resolve = Path.resolve
+
+    def resolve_path(path: Path, strict: bool = False) -> Path:
+        # Model a local alias whose spelling survives path resolution. I/O uses the real junction.
+        return path if path == unresolved else resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_path)
+
+
+@pytest.mark.parametrize("aliased_root", ["own", "wq"])
+@pytest.mark.parametrize("exists", [True, False])
+def test_acl_checks_ancestor_identity_in_both_directions(
+    env: Env, monkeypatch: pytest.MonkeyPatch, aliased_root: str, exists: bool
+) -> None:
+    source, raw = env.place(_record_data())
+    outer = env.wq if aliased_root == "own" else env.own
+    alias = env.root / "alias"
+    _link_dir(alias, outer.parent)
+    inner = alias / outer.name / "inner"
+    if exists:
+        inner.mkdir()
+    _leave_alias_unresolved(monkeypatch, inner)
+    assert not inner.is_relative_to(outer)
+    assert not inner.resolve().is_relative_to(outer.resolve())
+    _edit_acl(
+        env.acl, lambda acl: acl["repos"].update({f"{aliased_root}_exchange_dir": str(inner)})
+    )
+    _assert_invalid_root_config(
+        env, source, raw, inner if aliased_root == "wq" else env.wq, "filesystem identity"
+    )
+
+
+def test_acl_fails_closed_when_ancestor_identity_is_inaccessible(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, raw = env.place(_record_data())
+    stat_path = os.stat
+    blocked = env.wq.parent
+
+    def inaccessible(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if path == blocked:
+            raise PermissionError(f"cannot stat {blocked}")
+        return stat_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", inaccessible)
+    _assert_invalid_root_config(env, source, raw, env.wq, "cannot check filesystem identity")
+
+
+def test_import_rechecks_quarantine_ancestor_identity_at_use(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, raw = env.place(_record_data())
+    alias = env.root / "alias"
+    quarantine = alias / env.wq.name / "export" / "node_b"
+    importer = PeerImporter(env.acl, env.ledger, env.graph, quarantine)
+    _link_dir(alias, env.wq.parent)
+    _leave_alias_unresolved(monkeypatch, quarantine)
+    before = _root_bytes(env)
+    with pytest.raises(wire.QuarantinePathError, match="filesystem identity"):
+        importer.import_peer_file(source, active_namespace="OWN_DEV")
+    assert source.read_bytes() == raw
+    assert _root_bytes(env) == before
+    assert env.exposures() == []
+
+
+@pytest.mark.parametrize("root_kind", ["exchange", "quarantine"])
+@pytest.mark.parametrize("redirect_kind", ["junction", "symlink seam", "reparse seam"])
+def test_root_component_redirect_blocks_writes(
+    env: Env, monkeypatch: pytest.MonkeyPatch, root_kind: str, redirect_kind: str
+) -> None:
+    raw = b"invalid JSON\n"
+    if root_kind == "exchange":
+        source = _place(env.wq, "node_b", "run_001_v1.json", raw)
+        root = env.own
+        root.rmdir()
+    else:
+        source = _place(env.own, "node_b", "run_001_v1.json", raw)
+        root = env.quarantine
+    if redirect_kind == "junction":
+        redirect = env.root / "unrelated"
+        _link_dir(root, redirect)
+    else:
+        redirect = root
+        _simulate_link(monkeypatch, root, reparse=redirect_kind == "reparse seam")
+    before = _root_bytes(env)
+    if root_kind == "exchange":
+        with pytest.raises(ExchangePathError, match="symlink or junction"):
+            export_research_record(
+                _record().model_copy(update={"artifacts": []}), exchange_root=root, acl_path=env.acl
+            )
+    else:
+        with pytest.raises(wire.QuarantinePathError, match="symlink or junction"):
+            env.import_(source)
+    assert source.read_bytes() == raw
+    assert _files(redirect) == []
+    assert _root_bytes(env) == before
+    assert env.exposures() == []
+
+
+def test_artifact_import_rechecks_quarantine_overlap_before_recording(env: Env) -> None:
+    source, raw = env.place(_record_data())
+    _link_dir(env.quarantine, env.wq / "export" / "node_b")
+    before = _root_bytes(env)
+    with pytest.raises(wire.QuarantinePathError, match="separate directories once resolved"):
+        env.import_(source)
+    assert source.read_bytes() == raw
+    assert _root_bytes(env) == before
+    assert env.exposures() == []
+
+
 @pytest.mark.parametrize("overlap", ["drive", "trailing", "nested", "equal", "alias"])
 def test_invalid_root_config_blocks_export_and_import_at_acl_load(
     env: Env,

@@ -27,6 +27,7 @@ from collaboration.schema.export_models import (
     EvidencePeriod,
     ExchangePathError,
     ExposureLineageError,
+    InvalidRootPathError,
     LedgerMismatchError,
     Namespace,
     PeerAcl,
@@ -173,6 +174,8 @@ class PeerImporter:
         acl = load_peer_acl(acl_path)
         try:
             roots_disjoint((*acl.repos.roots(), quarantine_dir))
+        except InvalidRootPathError as exc:
+            raise QuarantinePathError(str(exc)) from exc
         except ValueError as exc:
             raise SchemaValidationError(f"invalid quarantine configuration: {exc}") from exc
         self._acl_path = acl_path

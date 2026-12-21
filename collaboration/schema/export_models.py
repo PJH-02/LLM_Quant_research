@@ -211,6 +211,10 @@ class QuarantinePathError(CollaborationPolicyError):
     """The quarantine destination cannot safely receive an exclusive copy."""
 
 
+class InvalidRootPathError(ValueError):
+    """A configured root does not have a plain drive-letter anchor."""
+
+
 class NamespaceMismatchError(CollaborationPolicyError):
     """An OWN_DEV record met the WQ_COMMERCIAL exchange, or the reverse."""
 
@@ -671,11 +675,30 @@ def _contains(root: tuple[str, ...], path: tuple[str, ...]) -> bool:
     return path[: len(root)] == root
 
 
+def _root_identities(path: Path) -> dict[tuple[int, int], list[tuple[str, ...]]]:
+    """Map each existing ancestor's identity to the remaining components of the root."""
+    normalized = Path(os.path.normpath(path))
+    parts = _parts(normalized)
+    identities: dict[tuple[int, int], list[tuple[str, ...]]] = {}
+    for ancestor in (normalized, *normalized.parents):
+        try:
+            info = os.stat(ancestor)
+        except FileNotFoundError:
+            # Configured roots need not exist yet. An existing ancestor can still alias.
+            continue
+        except OSError as exc:
+            raise ValueError(f"cannot check filesystem identity of {ancestor}: {exc}") from exc
+        suffix = parts[len(ancestor.parts) :]
+        identities.setdefault((info.st_dev, info.st_ino), []).append(suffix)
+    return identities
+
+
 def roots_disjoint(roots: Iterable[Path]) -> None:
     configured = tuple(roots)
-    if any(not path.is_absolute() or not path.anchor for path in configured):
-        raise ValueError(
-            "exchange repository, artifact store and quarantine paths must be absolute"
+    if any(re.fullmatch(r"[A-Za-z]:\\", path.anchor) is None for path in configured):
+        raise InvalidRootPathError(
+            "exchange repository, artifact store and quarantine paths must be absolute "
+            "with a plain drive-letter anchor"
         )
     for resolved in (False, True):
         try:
@@ -691,6 +714,20 @@ def roots_disjoint(roots: Iterable[Path]) -> None:
                     "exchange repositories, artifact stores and quarantine must be separate "
                     f"directories{qualifier}: {PurePath(*first)} and {PurePath(*second)}"
                 )
+
+    identified = [(path, _root_identities(path)) for path in configured]
+    for (first_path, first_ids), (second_path, second_ids) in combinations(identified, 2):
+        # Sharing a parent is fine when the paths diverge below it.
+        if any(
+            _contains(left, right) or _contains(right, left)
+            for identity in first_ids.keys() & second_ids.keys()
+            for left in first_ids[identity]
+            for right in second_ids[identity]
+        ):
+            raise ValueError(
+                "exchange repositories, artifact stores and quarantine must be separate "
+                f"directories by filesystem identity: {first_path} and {second_path}"
+            )
 
 
 def redirect_kind(path: Path) -> str | None:
