@@ -1757,6 +1757,9 @@ _EARLY_VERDICT = "(SELECT verdict_id FROM verdicts WHERE " + _EARLY + ")"
 _LIFECYCLE = (
     _event_where("FREEZE_PENDING") + " AND json_extract(payload_json, '$.card') = " + _WINNER
 )
+_FIRST_REJECTION = (
+    "seq_id = (SELECT MIN(seq_id) FROM events WHERE " + _event_where("REJECTED") + ")"
+)
 _OTHER_FIRST = (
     "(SELECT json_extract(payload_json, '$.card') FROM events WHERE event_type = 'FREEZE_PENDING' "
     "AND json_extract(payload_json, '$.card') LIKE '%:v1' AND json_extract(payload_json, '$.card') "
@@ -1962,6 +1965,9 @@ _LEDGER_CHANGES = [
     pytest.param("L28", _set_json("events", _HOLD_EVENT, "$.window.start_ms", "0"), id="L36"),
     pytest.param("L29", _set_json("events", _START_EVENT, "$.holdout_t_min", "1.0"), id="L37"),
     # Isolate checks that report the same rule code.
+    pytest.param(
+        "L01", _set_json("events", _FREEZE_EVENT, "$.card", "'card_ghost:v1'"), id="ghost-freeze"
+    ),
     pytest.param("L03", f"UPDATE cards SET parents_json = '[]' WHERE {_CARD}", id="parents-copy"),
     pytest.param(
         "L03",
@@ -1992,6 +1998,8 @@ _LEDGER_CHANGES = [
     pytest.param(
         "L13", _set_json("events", _LIFECYCLE, "$.cycle_id", "'wrong'"), id="lifecycle-cycle"
     ),
+    pytest.param("L14", "", id="duplicate-rejected-lifecycle"),
+    pytest.param("L14", "", id="freeze-pending-on-rejected-card"),
     pytest.param(
         "L14",
         f"""
@@ -2013,6 +2021,7 @@ _LEDGER_CHANGES = [
     pytest.param(
         "L22", _drop_json("events", _HOLD_EVENT, "$.failure"), id="invalid-missing-failure"
     ),
+    pytest.param("L22", _drop_json("events", _HOLD_EVENT, "$.card"), id="holdout-missing-card"),
     pytest.param(
         "L22", _set_json("events", _HOLD_EVENT, "$.net_t", "'wrong'"), id="non-numeric-net-t"
     ),
@@ -2020,6 +2029,11 @@ _LEDGER_CHANGES = [
         "L24",
         _set_json("events", _HOLD_EVENT, "$.leakage_audit", "'PASSED'"),
         id="invalid-passed-audit",
+    ),
+    pytest.param(
+        "L26",
+        _set_json("cycle_plans", "1", "$.discovery", "json('false')"),
+        id="L33-discovery-only",
     ),
     pytest.param(
         "X23", _set_json("events", _START_EVENT, "$.dgp_mode", "'wrong'"), id="invalid-dgp-mode"
@@ -2070,7 +2084,13 @@ def test_ledger_check_rejects_each_single_record_change(
     sql: str,
 ) -> None:
     param = request.node.callspec.id
-    source = smoke_null.path() if param == "L08" else smoke_positive.path()
+    lifecycle_additions = {
+        "duplicate-rejected-lifecycle": "REJECTED",
+        "freeze-pending-on-rejected-card": "FREEZE_PENDING",
+    }
+    source = smoke_positive.path()
+    if param == "L08" or param in lifecycle_additions:
+        source = smoke_null.path()
     if param == "L34":
         repeated: _Replay = request.getfixturevalue("repeated_null")
         assert repeated.events("HOLDOUT_EVALUATED", 6)
@@ -2105,6 +2125,17 @@ def test_ledger_check_rejects_each_single_record_change(
                 event_id="second_holdout",
                 seq_id=seq,
                 idempotency_key="second_holdout",
+            )
+        elif param in lifecycle_additions:
+            seq = conn.execute("SELECT MAX(seq_id) + 1 FROM events").fetchone()[0]
+            _duplicate(
+                conn,
+                "events",
+                _FIRST_REJECTION,
+                event_id="extra_lifecycle",
+                seq_id=seq,
+                idempotency_key="extra_lifecycle",
+                event_type=lifecycle_additions[param],
             )
         else:
             _single_sql(conn, sql)
