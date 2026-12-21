@@ -8,15 +8,18 @@ one invalid input at a time and check that nothing was written.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
+import runpy
 import sqlite3
 import subprocess
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import numpy as np
@@ -27,6 +30,7 @@ import yaml
 import evaluation.synthetic.full_pipeline_replay as replay
 from core.contracts import (
     EvidenceStatus,
+    ExecutionStatus,
     OwnLifecycleState,
     VerdictDecision,
     ZoneId,
@@ -34,8 +38,9 @@ from core.contracts import (
 from core.exceptions import PolicyViolationError
 from core.schemas import HypothesisCard, VerdictRecord
 from evaluation.own_judge import OwnStage0To3Judge
-from evaluation.sandbox.docker_runner import CONTAINER_PREFIX
+from evaluation.sandbox.docker_runner import CONTAINER_PREFIX, DockerTierARunner
 from evaluation.statistics.cost_models import CostFeasibilityResult
+from evaluation.statistics.mvs import run_mvs_bundle
 from evaluation.synthetic import dgp
 from evaluation.synthetic.dgp import (
     BAR_MS,
@@ -184,6 +189,16 @@ def _factsheet() -> dict[str, Any]:
     return loaded
 
 
+def _local_fixture_orders(
+    work: Path, source: str, params: dict[str, Any], bars: pl.DataFrame
+) -> pl.DataFrame:
+    strategy = work / "fixture_strategy.py"
+    strategy.write_text(source, encoding="utf-8")
+    namespace = runpy.run_path(str(strategy))
+    orders: pl.DataFrame = namespace["propose_orders"](bars, params)
+    return orders
+
+
 # --------------------------------------------------------------------------------------
 # spec §7 required tests
 # --------------------------------------------------------------------------------------
@@ -297,14 +312,39 @@ def test_replay_ledger_payloads_carry_no_real_asset_names_or_dates(
     assert scanned > 200
 
 
-@pytest.mark.docker
 def test_null_winner_passes_same_spec_placebo_while_replay_flags_selection_bias(
-    smoke_null: _Replay, smoke_positive: _Replay
+    tmp_path: Path,
+    policy: Any,
 ) -> None:
-    [diagnostic] = smoke_null.events("REPLAY_SELECTION_DIAGNOSTIC", 1)
+    # Searched the production grid over seeds derived from 42 using fixture orders,
+    # the real assessment and the shared judge. Momentum 16/8 advanced at index 5.
+    panel = replay._panel("null", replay._run_seed(42, 5))
+    market = replay._market(panel)
+    writer = _writer(tmp_path / "replay.sqlite", policy)
+    card = _card(writer, market, "card_f01", "MOMENTUM", 16, 8)
+    is_bars = panel.select(replay._BAR_COLUMNS).filter(
+        (pl.col("ts") // BAR_MS >= replay._DISCOVERY_END)
+        & (pl.col("ts") // BAR_MS < replay._IS_END)
+    )
+    signals = _local_fixture_orders(
+        tmp_path, replay._STRATEGY_SOURCE, replay._params([card]), is_bars
+    )
+    assert replay._signal_problems(signals, is_bars, [replay._key(card)]) == {}
+    [item] = replay._assess(
+        writer,
+        OwnStage0To3Judge(),
+        [replay._Registered(card, "locked", "lock")],
+        replay._Execution(signals, {}, 0),
+        market,
+        _factsheet(),
+        3,
+    )
+    assert item.eligible and replay._winner([item]) is item
+    forward = market.forward(replay._DISCOVERY_END, replay._IS_END - 1)
+    diagnostic = replay._f01_diagnostic([item], forward, _factsheet(), 3)
     assert diagnostic["status"] == "APPLICABLE" and diagnostic["diagnostic_only"] is True
     # The diagnostic winner is the IS leader tuned in-sample on the noise panel.
-    assert diagnostic["tuned_from"] in smoke_null.triaged(1)
+    assert diagnostic["tuned_from"] == item.key
     fixed = diagnostic["fixed_strategy_placebo"]
     assert fixed["status"] == "APPLICABLE" and fixed["draws"] == 50
     assert fixed["real_sharpe"] > fixed["placebo_p95"] and fixed["passed"] is True
@@ -314,9 +354,35 @@ def test_null_winner_passes_same_spec_placebo_while_replay_flags_selection_bias(
     assert selection["passed"] is False
     assert diagnostic["selection_bias_flagged"] is True
     assert diagnostic["promotion"].startswith("NONE")
+    for table in ("cards", "runs", "events"):
+        assert writer.ledger.query_events(table=table) == []
+
+
+def test_f01_refuses_an_eligible_card_without_positions(
+    tmp_path: Path, policy: Any, positive_market: replay._Market
+) -> None:
+    writer = _writer(tmp_path / "replay.sqlite", policy)
+    card = _card(writer, positive_market, "card_missing_weights", "MOMENTUM", 4, 1)
+    item = _assessed(writer, positive_market, card, "locked")
+    assert item.eligible
+    forward = positive_market.forward(replay._DISCOVERY_END, replay._IS_END - 1)
+    result = replay._f01_diagnostic([replace(item, weights=None)], forward, _factsheet(), 3)
+    assert result == {"status": "NOT_APPLICABLE", "reason": "no eligible candidate"}
+    assert writer.ledger.query_events(table="events") == []
+
+
+@pytest.mark.docker
+def test_rejected_seed_42_null_cards_are_excluded_from_f01_and_freeze(
+    smoke_null: _Replay,
+    smoke_positive: _Replay,
+    tmp_path: Path,
+    policy: Any,
+) -> None:
     # Separate from eligibility: the tuned positions are never registered or frozen, and on
     # the noise panel no registered card survives the shared Stage 3 judge.
     for run in (1, 2):
+        [diagnostic] = smoke_null.events("REPLAY_SELECTION_DIAGNOSTIC", run)
+        assert diagnostic["status"] == "NOT_APPLICABLE"
         cards = smoke_null.rows("cards", run)
         assert all(card["version"] == 1 for card in cards)
         assert smoke_null.events("REPLAY_FREEZE", run) == []
@@ -329,6 +395,28 @@ def test_null_winner_passes_same_spec_placebo_while_replay_flags_selection_bias(
                 assert "ECONOMIC_THRESHOLD_NOT_MET" in _json(verdict["failure_tags_json"])
         kinds = {row["event_type"] for row in smoke_null.rows("events", run)}
         assert not kinds & {"FREEZE_PENDING", "LIVE_PILOT_READY", "REPORTED", "OOS_EVALUATED"}
+
+    # Exercise the exclusion itself on the same seed-42 cards without rerunning Docker.
+    [started] = smoke_null.events("REPLAY_RUN_STARTED", 1)
+    seed = started["run_seed"]
+    market = replay._market(replay._panel("null", seed))
+    writer = _writer(tmp_path / "f01.sqlite", policy)
+    assessments = [
+        _assessed(
+            writer,
+            market,
+            HypothesisCard.model_validate(_json(row["payload_json"])["card"]),
+            row["spec_hash"],
+        )
+        for row in smoke_null.rows("cards", 1)
+    ]
+    assert all(item.valid and not item.eligible for item in assessments)
+    forward = market.forward(replay._DISCOVERY_END, replay._IS_END - 1)
+    assert (
+        replay._f01_diagnostic(assessments, forward, _factsheet(), seed)["status"]
+        == "NOT_APPLICABLE"
+    )
+    assert writer.ledger.query_events(table="events") == []
 
     # Control: with a planted mechanism the eligible winner is the planted family, it was
     # refined from an eligible parent and it is confirmed on the hold-out.
@@ -512,6 +600,13 @@ def test_only_a_stage_3_advance_is_refined_selected_or_frozen(
     # A refined version is only offered for an eligible first version.
     child = replace(eligible, card=eligible.card.model_copy(update={"version": 2}))
     assert replay._refinement_parent([child]) is None
+    assert not replace(eligible, verdicts=[eligible.verdicts[-1]]).eligible
+    assert not replace(eligible, verdicts=eligible.verdicts[:3]).eligible
+    assert not replace(eligible, verdicts=eligible.verdicts[::-1]).eligible
+    invalid_advance = eligible.verdicts[0].model_copy(
+        update={"execution_status": ExecutionStatus.INVALID}
+    )
+    assert not replace(eligible, verdicts=[invalid_advance, *eligible.verdicts[1:]]).eligible
 
 
 @dataclass(frozen=True)
@@ -553,11 +648,19 @@ def test_judge_verdicts_follow_the_shared_rules(
 # --------------------------------------------------------------------------------------
 
 
+@pytest.fixture(scope="module")
+def repeated_null(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[_Replay]:
+    yield _run(tmp_path_factory.mktemp("repeated_null"), n_runs=20, dgp_mode="null")
+    assert _docker_leftovers() == []
+
+
 @pytest.mark.docker
 def test_twenty_runs_are_a_repeated_experiment_with_measured_fdr(
-    tmp_path_factory: pytest.TempPathFactory,
+    repeated_null: _Replay,
 ) -> None:
-    result = _run(tmp_path_factory.mktemp("repeated_null"), n_runs=20, dgp_mode="null")
+    result = repeated_null
     report = result.report
     assert report.classification == "REPEATED_FALSE_DISCOVERY_EXPERIMENT"
     assert report.ledger_complete is True and report.leakage_detected_count == 0
@@ -602,10 +705,6 @@ def test_failed_runs_never_produce_a_false_discovery_estimate(
     assert _docker_leftovers() == []
 
 
-def _outcome(*, evaluable: bool, false_discovery: bool = False) -> replay._RunOutcome:
-    return replay._RunOutcome(0, evaluable, false_discovery, false_discovery)
-
-
 def test_report_notices_follow_the_evaluable_run_count() -> None:
     assert repeated_notice(evaluable=20, runs=21, mode="positive").endswith(
         "over 20 evaluable runs of 21 on the synthetic positive DGP only; DGP "
@@ -631,6 +730,414 @@ def test_report_notices_follow_the_evaluable_run_count() -> None:
             True,
             repeated_notice(evaluable=19, runs=20, mode="null"),
         )
+
+
+def _late_invalid(monkeypatch: pytest.MonkeyPatch) -> None:
+    def corrupt_stage_two(**kwargs: Any) -> dict[str, Any]:
+        result = run_mvs_bundle(**kwargs)
+        if kwargs["stage"] == 2:
+            result["stage"] = 1
+        return result
+
+    monkeypatch.setattr(replay, "run_mvs_bundle", corrupt_stage_two)
+
+
+def _outcome(*, evaluable: bool, false_discovery: bool = False) -> replay.RunOutcome:
+    failures = (
+        ()
+        if evaluable
+        else (replay.FailureRecord("card_fault:v1", 0, "verdict_x", ("IMPL_DEFECT",)),)
+    )
+    return replay.RunOutcome(
+        "EVALUABLE" if evaluable else "OPERATIONAL_FAILURE",
+        failures,
+        false_discovery,
+        false_discovery,
+        0,
+        (),
+    )
+
+
+def test_run_validity_late_stage2_invalid_gives_19_of_20_and_withholds(
+    tmp_path: Path, policy: Any, positive_market: replay._Market, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = _writer(tmp_path / "replay.sqlite", policy)
+    card = _card(writer, positive_market, "card_late", "MOMENTUM", 4, 1)
+    control = _assessed(writer, positive_market, card, "locked")
+    assert [_stage(v).stage for v in control.verdicts] == [0, 1, 2, 3]
+    assert control.verdicts[-1].decision is VerdictDecision.ADVANCE
+    _late_invalid(monkeypatch)
+    item = _assessed(writer, positive_market, card, "locked")
+    assert [_stage(v).stage for v in item.verdicts] == [0, 1, 2]
+    assert [v.execution_status for v in item.verdicts] == [
+        ExecutionStatus.VALID,
+        ExecutionStatus.VALID,
+        ExecutionStatus.INVALID,
+    ]
+    terminal = item.verdicts[-1]
+    assert "MVS_MALFORMED" in terminal.failure_tags
+    status, failures = replay.classify_run({item.key: item.verdicts}, None)
+    assert status == "OPERATIONAL_FAILURE"
+    assert failures == (
+        replay.FailureRecord(item.key, 2, terminal.verdict_id, tuple(terminal.failure_tags)),
+    )
+    assert not item.valid and not item.eligible
+    result = replay.aggregate_replay(
+        [replay.RunOutcome(status, failures, False, False, 0, ())]
+        + [_outcome(evaluable=True)] * 19,
+        dgp_mode="positive",
+    )
+    assert result.estimated_fdr is None
+    assert result.caveat_notice == (
+        CAVEAT_NOTICE + ". REPEATED_FALSE_DISCOVERY_EXPERIMENT: only 19 of 20 runs "
+        "were evaluable and at least 20 are required; estimated_fdr is withheld."
+    )
+    assert writer.ledger.query_events(table="events") == []
+
+
+def test_run_validity_mixed_20_evaluable_plus_1_failure_is_exactly_one_twentieth() -> None:
+    results = [
+        *[_outcome(evaluable=True)] * 19,
+        _outcome(evaluable=True, false_discovery=True),
+        replace(
+            _outcome(evaluable=False, false_discovery=True), leakage_detected=2, problems=("bad",)
+        ),
+    ]
+    report = replay.aggregate_replay(results, dgp_mode="null")
+    assert report.estimated_fdr == 0.05
+    assert "over 20 evaluable runs of 21 on the synthetic null DGP only" in report.caveat_notice
+    assert report.leakage_detected_count == 2 and report.ledger_complete is False
+
+
+def test_run_validity_pre_stage3_failure_is_never_refined_or_selected(
+    tmp_path: Path, policy: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = _writer(tmp_path / "replay.sqlite", policy)
+    seed = replay._run_seed(42, 0)
+    panel = replay._panel("positive", seed)
+    generate = replay._MockResearchCli.hypothesis_cards
+    judge = OwnStage0To3Judge.evaluate
+    assess = replay._assess
+    assessed: list[replay._Assessed] = []
+
+    def candidates(cli: replay._MockResearchCli, *args: Any) -> list[HypothesisCard]:
+        return [
+            c
+            for c in generate(cli, *args)
+            if replay._spec(c) in (replay._Spec("MOMENTUM", 4, 1), replay._Spec("MOMENTUM", 16, 1))
+        ]
+
+    def evaluate(self: OwnStage0To3Judge, **kwargs: Any) -> VerdictRecord:
+        spec = replay._spec(kwargs["card"])
+        if kwargs["stage"] == 1 and spec.lookback == 16:
+            kwargs["mvs_result"]["evidence"] = {"sufficient": False}
+        return judge(self, **kwargs)
+
+    def signals(
+        _runner: object,
+        work: Path,
+        source: str,
+        params: dict[str, Any],
+        bars: pl.DataFrame,
+    ) -> pl.DataFrame:
+        return _local_fixture_orders(work, source, params, bars)
+
+    def capture_assessment(*args: Any) -> list[replay._Assessed]:
+        records = assess(*args)
+        assessed.extend(records)
+        return records
+
+    _late_invalid(monkeypatch)
+    monkeypatch.setattr(replay._MockResearchCli, "hypothesis_cards", candidates)
+    monkeypatch.setattr(OwnStage0To3Judge, "evaluate", evaluate)
+    monkeypatch.setattr(replay, "_sandbox_signals", signals)
+    monkeypatch.setattr(replay, "_assess", capture_assessment)
+    work = tmp_path / "work"
+    work.mkdir()
+    result = replay._run_once(
+        writer,
+        policy,
+        DockerTierARunner(),
+        work,
+        panel,
+        dgp_mode="positive",
+        run_seed=seed,
+        classification="PIPELINE_SMOKE_TEST",
+        factsheet=_factsheet(),
+    )
+    by_lookback = {replay._spec(item.card).lookback: item for item in assessed}
+    assert {k: [_stage(v).stage for v in item.verdicts] for k, item in by_lookback.items()} == {
+        4: [0, 1, 2],
+        16: [0, 1],
+    }
+    assert by_lookback[4].verdicts[-1].failure_tags == ["MVS_MALFORMED"]
+    assert by_lookback[16].verdicts[-1].decision is VerdictDecision.REJECT
+    assert replay._refinement_parent(assessed) is None
+    assert replay._winner(assessed) is None
+    assert result.run_status == "OPERATIONAL_FAILURE" and not result.problems
+    events = writer.ledger.query_events(table="events", limit=1000)
+    [diagnostic] = [
+        _json(e["payload_json"]) for e in events if e["event_type"] == "REPLAY_SELECTION_DIAGNOSTIC"
+    ]
+    assert diagnostic["status"] == "NOT_APPLICABLE" and "tuned_from" not in diagnostic
+    assert not any(e["event_type"] in {"REPLAY_FREEZE", "HOLDOUT_EVALUATED"} for e in events)
+    assert not any(
+        _json(e["payload_json"]).get("skill") == "refine_card"
+        for e in events
+        if e["event_type"] == "MOCK_CLI_INVOCATION"
+    )
+    [trial] = writer.ledger.query_events(table="trials", filters={"trial_id": by_lookback[4].key})
+    assert trial["N_unique"] == trial["N_hypothesis"] == 0
+
+
+@pytest.mark.parametrize(("version", "stage"), [(1, 0), (1, 1), (1, 2), (1, 3), (2, 3)])
+def test_run_validity_every_stage_position_is_checked(
+    tmp_path: Path, policy: Any, positive_market: replay._Market, version: int, stage: int
+) -> None:
+    writer = _writer(tmp_path / "replay.sqlite", policy)
+    card = _card(writer, positive_market, "card_positions", "MOMENTUM", 4, 1)
+    parent = _assessed(writer, positive_market, card, "locked")
+    item = parent
+    if version > 1:
+        child = _card(
+            writer,
+            positive_market,
+            card.card_id,
+            "MOMENTUM",
+            8,
+            1,
+            version=version,
+            parents=[parent.key],
+        )
+        item = _assessed(writer, positive_market, child, "child_lock")
+    verdicts, key = item.verdicts, item.key
+    assert item.eligible
+    invalid = verdicts[stage].model_copy(
+        update={
+            "execution_status": ExecutionStatus.INVALID,
+            "decision": None,
+            "evidence_status": None,
+            "failure_tags": ["MVS_MALFORMED"],
+            "verdict_id": f"failed_{key}_{stage}",
+        }
+    )
+    sequences = {key: [*verdicts[:stage], invalid]}
+    if version > 1:
+        sequences[parent.key] = parent.verdicts
+    outcome = replay.classify_run(sequences, None)
+    assert outcome == (
+        "OPERATIONAL_FAILURE",
+        (replay.FailureRecord(key, stage, invalid.verdict_id, ("MVS_MALFORMED",)),),
+    )
+    assert writer.ledger.query_events(table="events") == []
+
+
+def test_assess_execution_failure_is_terminal(
+    tmp_path: Path, policy: Any, positive_market: replay._Market
+) -> None:
+    writer = _writer(tmp_path / "replay.sqlite", policy)
+    card = _card(writer, positive_market, "card_failed", "MOMENTUM", 4, 1)
+    [item] = replay._assess(
+        writer,
+        OwnStage0To3Judge(),
+        [replay._Registered(card, "locked", "lock")],
+        replay._Execution(pl.DataFrame(), {"card_failed:v1": ("sandbox error", "IMPL_DEFECT")}, 0),
+        positive_market,
+        _factsheet(),
+        3,
+    )
+    [verdict] = item.verdicts
+    assert verdict.execution_status is ExecutionStatus.INVALID
+    assert (
+        verdict.failure_tags == ["IMPL_DEFECT"]
+        and verdict.uncertainty["failure"] == "sandbox error"
+    )
+    assert not item.eligible and item.performance is None and item.weights is None
+    assert writer.ledger.query_events(table="events") == []
+
+
+def test_run_validity_holdout_invalid_is_a_failure(
+    tmp_path: Path, policy: Any, positive_market: replay._Market
+) -> None:
+    writer = _writer(tmp_path / "replay.sqlite", policy)
+    card = _card(writer, positive_market, "card_hold", "MOMENTUM", 4, 1)
+    item = _assessed(writer, positive_market, card, "locked")
+    assert item.eligible
+    status, failures = replay.classify_run(
+        {item.key: item.verdicts},
+        {"card": item.key, "status": "INVALID", "failure_tag": "LEAKAGE"},
+    )
+    assert status == "OPERATIONAL_FAILURE"
+    assert failures == (replay.FailureRecord(item.key, "HOLDOUT", None, ("LEAKAGE",)),)
+    assert writer.ledger.query_events(table="events") == []
+
+
+@pytest.mark.parametrize(("n", "evaluable"), [(20, 0), (20, 19), (20, 20), (2, 1), (2, 2)])
+def test_run_validity_aggregation_boundaries(n: int, evaluable: int) -> None:
+    failed = n - evaluable
+    report = replay.aggregate_replay(
+        [_outcome(evaluable=True)] * evaluable + [_outcome(evaluable=False)] * failed,
+        dgp_mode="null",
+    )
+    assert report.n_runs == n and report.ledger_complete
+    if n == 2:
+        assert report.classification == "PIPELINE_SMOKE_TEST"
+        assert report.estimated_fdr is None
+        assert report.caveat_notice.endswith(f"Runs with an operational failure: {failed} of {n}.")
+    elif evaluable < 20:
+        assert report.estimated_fdr is None
+        assert report.caveat_notice.endswith(
+            f"only {evaluable} of {n} runs were evaluable and at least 20 are required; "
+            "estimated_fdr is withheld."
+        )
+    else:
+        assert isinstance(report.estimated_fdr, float) and report.estimated_fdr == 0.0
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"run_status": "OPERATIONAL_FAILURE"}, "run_status must agree with operational failures"),
+        ({"failures": (("card_x:v1", 0, "verdict_x", ("IMPL_DEFECT",)),)}, "run_status must agree"),
+        ({"false_discovery": True}, "false_discovery requires a discovery"),
+        ({"leakage_detected": -1}, "leakage_detected must be a non-negative int"),
+        ({"leakage_detected": True}, "leakage_detected must be a non-negative int"),
+    ],
+)
+def test_run_outcome_refuses_invalid_values(changes: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        replace(_outcome(evaluable=True), **changes)
+
+
+@pytest.mark.parametrize(
+    ("stage", "verdict_id", "message"),
+    [
+        (True, "verdict_x", "failure stage must be"),
+        (4, "verdict_x", "failure stage must be"),
+        (1, None, "only a hold-out failure has no verdict_id"),
+        ("HOLDOUT", "verdict_x", "only a hold-out failure has no verdict_id"),
+    ],
+)
+def test_failure_record_refuses_invalid_values(stage: Any, verdict_id: Any, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        replay.FailureRecord("card_x:v1", stage, verdict_id, ("IMPL_DEFECT",))
+
+
+@pytest.mark.parametrize(
+    ("net_t", "audit", "expected"),
+    [
+        (math.nextafter(2.0, 0), "PASSED", "HOLDOUT_NOT_CONFIRMED"),
+        (2.0, "PASSED", "HOLDOUT_CONFIRMED"),
+        (math.nextafter(2.0, 3), "PASSED", "HOLDOUT_CONFIRMED"),
+        (1.62123823188007, "PASSED", "HOLDOUT_NOT_CONFIRMED"),
+        (None, "PASSED", "HOLDOUT_NOT_CONFIRMED"),
+        (math.nan, "PASSED", "HOLDOUT_NOT_CONFIRMED"),
+        (math.inf, "PASSED", "HOLDOUT_NOT_CONFIRMED"),
+        (10.0, "FAILED", "INVALID"),
+    ],
+)
+def test_holdout_rule_boundary(
+    net_t: float | None, audit: Literal["PASSED", "FAILED"], expected: str
+) -> None:
+    assert replay.HOLDOUT_T_MIN == 2.0
+    assert replay.decide_holdout(net_t, leakage_audit=audit) == expected
+
+
+def test_holdout_rule_threshold_removal_is_detected() -> None:
+    """H1 and ledger case L30 both reject removal of the lower score bound."""
+    assert replay.decide_holdout(1.99, leakage_audit="PASSED") == "HOLDOUT_NOT_CONFIRMED"
+
+
+def test_holdout_audit_failure_never_scores(
+    tmp_path: Path, policy: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = _writer(tmp_path / "replay.sqlite", policy)
+    seed = replay._run_seed(42, 0)
+    panel = replay._panel("positive", seed)
+    market = replay._market(panel)
+    card = _card(writer, market, "card_holdout_failure", "MOMENTUM", 4, 1)
+    winner = _assessed(writer, market, card, "locked")
+    assert winner.eligible
+    failure = replay._Execution(
+        pl.DataFrame(), {winner.key: ("audit reported leakage", "LOOKAHEAD_LEAKAGE")}, 1
+    )
+    monkeypatch.setattr(replay, "_execute", lambda *_args: failure)
+
+    def cannot_score(*_args: Any) -> None:
+        pytest.fail("a failed hold-out audit reached scoring")
+
+    monkeypatch.setattr(replay, "_positions", cannot_score)
+    result = replay._holdout(
+        writer, DockerTierARunner(), tmp_path, "", panel, market, winner, _factsheet(), seed
+    )
+    assert result.status == "INVALID" and result.leakage == 1
+    assert result.payload["failure_tag"] == "LOOKAHEAD_LEAKAGE"
+    assert "net_t" not in result.payload
+    [event] = writer.ledger.query_events(table="events")
+    assert event["event_type"] == "HOLDOUT_EVALUATED"
+    assert _json(event["payload_json"]) == result.payload
+
+
+@pytest.mark.docker
+def test_holdout_rule_recomputed_independently_on_every_ledger(
+    smoke_null: _Replay,
+    smoke_positive: _Replay,
+    repeated_null: _Replay,
+) -> None:
+    sub_threshold = []
+    for result in (smoke_null, smoke_positive, repeated_null):
+        for run in range(1, result.report.n_runs + 1):
+            [started] = result.events("REPLAY_RUN_STARTED", run)
+            assert started["holdout_t_min"] == 2.0
+            cards = {
+                f"{row['card_id']}:v{row['version']}": _json(row["payload_json"])["card"]
+                for row in result.rows("cards", run)
+            }
+            discovered = false_discovery = False
+            for holdout in result.events("HOLDOUT_EVALUATED", run):
+                net_t = holdout.get("net_t")
+                if holdout.get("leakage_audit") != "PASSED" or "failure_tag" in holdout:
+                    expected = "INVALID"
+                elif net_t is not None and math.isfinite(net_t) and net_t >= 2.0:
+                    expected = "HOLDOUT_CONFIRMED"
+                else:
+                    expected = "HOLDOUT_NOT_CONFIRMED"
+                    if net_t is not None and net_t < 2.0:
+                        sub_threshold.append((result.root.name, run))
+                assert holdout["status"] == expected
+                discovered |= expected == "HOLDOUT_CONFIRMED"
+                family = cards[holdout["card"]]["map_cell"]["mechanism_family"]
+                truth = POSITIVE_FIXTURE_TRUTH["weak_linear_alpha"]["mechanism_family"]
+                false_discovery |= expected == "HOLDOUT_CONFIRMED" and (
+                    started["dgp_mode"] == "null" or family != truth
+                )
+            plan = result.plan(run)
+            assert plan["discovery"] is discovered
+            assert plan["false_discovery"] is false_discovery
+    assert (repeated_null.root.name, 6) in sub_threshold
+
+
+@pytest.mark.parametrize(
+    ("mode", "family"),
+    [
+        ("null", "MOMENTUM"),
+        ("null", "REVERSAL"),
+        ("positive", "MOMENTUM"),
+        ("positive", "REVERSAL"),
+    ],
+)
+def test_holdout_rule_false_discovery_follows_dgp_truth(
+    tmp_path: Path, policy: Any, positive_market: replay._Market, mode: str, family: str
+) -> None:
+    writer = _writer(tmp_path / "replay.sqlite", policy)
+    card = _card(writer, positive_market, "card_scored", family, 4, 1)
+    spec_family = card.model_dump(mode="json")["map_cell"]["mechanism_family"]
+    truth = POSITIVE_FIXTURE_TRUTH["weak_linear_alpha"]["mechanism_family"]
+    assert replay._false_discovery(True, mode, spec_family) is (
+        mode == "null" or spec_family != truth
+    )
+    assert replay._false_discovery(False, mode, spec_family) is False
+    assert writer.ledger.query_events(table="events") == []
 
 
 # --------------------------------------------------------------------------------------
@@ -813,7 +1320,9 @@ def test_invalid_holdout_is_recorded_counted_and_never_a_discovery(
     assert reason in holdout["failure"] and "net_t" not in holdout
     plan = result.plan()
     assert plan["discovery"] is False and plan["run_status"] == "OPERATIONAL_FAILURE"
-    assert plan["operational_failures"] == [{"card": freeze["card"], "failure_tags": [tag]}]
+    assert plan["operational_failures"] == [
+        {"card": freeze["card"], "stage": "HOLDOUT", "verdict_id": None, "failure_tags": [tag]},
+    ]
     assert plan["leakage_detected"] == leakage
     # The IS evaluation itself was clean: the defect shows only on the hold-out history.
     assert {v["execution_status"] for v in result.rows("verdicts")} == {"VALID"}
@@ -823,345 +1332,786 @@ def test_invalid_holdout_is_recorded_counted_and_never_a_discovery(
 # --------------------------------------------------------------------------------------
 # ledger completeness: every record reconciled in both directions (MAJOR 4)
 # --------------------------------------------------------------------------------------
-
-_NULL_TAMPERS: list[tuple[str, str]] = [
-    ("DELETE FROM cycle_plans", "cycle_plans: exactly one COMPLETED plan"),
-    (
+_NULL_TAMPERS: list[Any] = [
+    pytest.param("DELETE FROM cycle_plans", "X01", id="cycle_plans: exactly one COMPLETED plan"),
+    pytest.param(
         "DELETE FROM events WHERE event_type = 'REPLAY_RUN_STARTED'",
-        "exactly one REPLAY_RUN_STARTED",
+        "X02",
+        id="exactly one REPLAY_RUN_STARTED",
     ),
-    (
+    pytest.param(
         "DELETE FROM events WHERE event_type = 'REPLAY_SELECTION_DIAGNOSTIC'",
-        "exactly one REPLAY_SELECTION_DIAGNOSTIC",
+        "X02",
+        id="exactly one REPLAY_SELECTION_DIAGNOSTIC",
     ),
-    ("DELETE FROM events WHERE event_type = 'TRIAGE_BATCH'", "exactly one TRIAGE_BATCH"),
-    (
+    pytest.param(
+        "DELETE FROM events WHERE event_type = 'TRIAGE_BATCH'", "X02", id="exactly one TRIAGE_BATCH"
+    ),
+    pytest.param(
         "DELETE FROM observations WHERE observation_id LIKE '%FP01_NEXT_BAR_RETURN'",
-        "fixed panel",
+        "X06",
+        id="fixed panel",
     ),
-    (
+    pytest.param(
         (
             "DELETE FROM exposures WHERE rowid = "
             "(SELECT min(rowid) FROM exposures WHERE source = 'FIXED_MONITORING')"
         ),
-        "has no FIXED_MONITORING exposure",
+        "X03",
+        id="has no FIXED_MONITORING exposure",
     ),
-    (
+    pytest.param(
         "DELETE FROM eda_queries WHERE rowid = (SELECT min(rowid) FROM eda_queries)",
-        "needs exactly one query",
+        "X09",
+        id="needs exactly one query",
     ),
-    (
+    pytest.param(
         "DELETE FROM eda_requests WHERE rowid = (SELECT min(rowid) FROM eda_requests)",
-        "names no request",
+        "X10",
+        id="names no request",
     ),
-    (
+    pytest.param(
         (
             "DELETE FROM exposures WHERE rowid = "
             "(SELECT min(rowid) FROM exposures WHERE source = 'EXPLORATORY_EDA')"
         ),
-        "has no EXPLORATORY_EDA exposure",
+        "X03",
+        id="has no EXPLORATORY_EDA exposure",
     ),
-    (
+    pytest.param(
         "DELETE FROM trials WHERE rowid = (SELECT min(rowid) FROM trials WHERE card_id IS NULL)",
-        "has no trial",
+        "X11",
+        id="has no trial",
     ),
-    (
+    pytest.param(
         (
             "DELETE FROM events WHERE event_id = (SELECT min(event_id) FROM events WHERE "
             "event_type = 'MOCK_CLI_INVOCATION' AND json_extract(payload_json, '$.skill') = "
             "'eda_plan')"
         ),
-        "eda_plan calls differ",
+        "X12",
+        id="eda_plan calls differ",
     ),
-    (
+    pytest.param(
         (
             "DELETE FROM events WHERE event_type = 'MOCK_CLI_INVOCATION' AND "
             "json_extract(payload_json, '$.skill') = 'hypothesis_card'"
         ),
-        "hypothesis_card must be invoked exactly once",
+        "X14",
+        id="hypothesis_card must be invoked exactly once",
     ),
-    (
+    pytest.param(
         (
             "DELETE FROM events WHERE event_type = 'MOCK_CLI_INVOCATION' AND "
             "json_extract(payload_json, '$.skill') = 'implement_and_debug'"
         ),
-        "implement_and_debug must be invoked exactly once",
+        "X14",
+        id="implement_and_debug must be invoked exactly once",
     ),
-    (
+    pytest.param(
         "DELETE FROM cards WHERE rowid = (SELECT min(rowid) FROM cards)",
-        "was not registered",
+        "X16",
+        id="was not registered",
     ),
-    (
+    pytest.param(
         (
             "DELETE FROM events WHERE event_id = "
             "(SELECT min(event_id) FROM events WHERE event_type = 'SPEC_LOCKED')"
         ),
-        "no matching SPEC_LOCKED event",
+        "L02",
+        id="no matching SPEC_LOCKED event",
     ),
-    (
+    pytest.param(
         (
             "DELETE FROM exposures WHERE rowid = "
             "(SELECT min(rowid) FROM exposures WHERE source = 'IS_EXECUTION')"
         ),
-        "has no IS_EXECUTION exposure",
+        "X03",
+        id="has no IS_EXECUTION exposure",
     ),
-    (
+    pytest.param(
         "DELETE FROM runs WHERE rowid = (SELECT min(rowid) FROM runs WHERE stage = 0)",
-        "names no run",
+        "X25",
+        id="names no run",
     ),
-    (
+    pytest.param(
         "DELETE FROM verdicts WHERE rowid = (SELECT min(rowid) FROM verdicts WHERE stage = 1)",
-        "has no verdict",
+        "L08",
+        id="has no verdict",
     ),
-    (
+    pytest.param(
         "DELETE FROM trials WHERE rowid = (SELECT min(rowid) FROM trials WHERE run_id IS NOT NULL)",
-        "has no trial linked to its terminal run",
+        "L16",
+        id="has no trial linked to its terminal run",
     ),
-    (
+    pytest.param(
         (
             "DELETE FROM trials WHERE rowid = "
             "(SELECT min(rowid) FROM trials WHERE card_id IS NOT NULL AND run_id IS NULL)"
         ),
-        "needs a trial without a run",
+        "X28",
+        id="needs a trial without a run",
     ),
-    (
+    pytest.param(
         (
             "DELETE FROM events WHERE event_id = (SELECT min(event_id) FROM events WHERE "
             "event_type = 'REJECTED')"
         ),
-        "lifecycle event",
+        "L14",
+        id="lifecycle event",
     ),
-    (
+    pytest.param(
         "DELETE FROM events WHERE event_type = 'REPLAY_NO_FREEZE'",
-        "exactly one REPLAY_FREEZE or REPLAY_NO_FREEZE",
+        "X32",
+        id="exactly one REPLAY_FREEZE or REPLAY_NO_FREEZE",
     ),
-    (
+    pytest.param(
         (
             "UPDATE runs SET spec_hash = 'forged' WHERE rowid = "
             "(SELECT min(rowid) FROM runs WHERE stage = 1)"
         ),
-        "does not use the locked spec",
+        "X27",
+        id="does not use the locked spec",
     ),
-    (
+    pytest.param(
         (
             "UPDATE cycle_plans SET payload_json = "
             "json_set(payload_json, '$.run_status', 'OPERATIONAL_FAILURE')"
         ),
-        "run_status and operational failures differ",
+        "L27",
+        id="run_status and operational failures differ",
     ),
-    (
+    pytest.param(
         "UPDATE cycle_plans SET payload_json = json_set(payload_json, '$.registered', 99)",
-        "registered differs",
+        "X19",
+        id="registered differs",
     ),
     # Forged records, checked from the other direction (each rewrites one row).
-    (
+    pytest.param(
         (
             "UPDATE exposures SET payload_json = json_set(payload_json, '$.key', 'card_ghost:v1') "
             "WHERE rowid = (SELECT min(rowid) FROM exposures WHERE source = 'IS_EXECUTION')"
         ),
-        "IS_EXECUTION exposure card_ghost:v1 names no card",
+        "X04",
+        id="IS_EXECUTION exposure card_ghost:v1 names no card",
     ),
-    (
+    pytest.param(
         (
             "UPDATE exposures SET payload_json = json_set(payload_json, '$.key', "
             "(SELECT json_extract(payload_json, '$.key') FROM exposures WHERE source = "
             "'IS_EXECUTION' ORDER BY rowid DESC LIMIT 1)) WHERE rowid = "
             "(SELECT min(rowid) FROM exposures WHERE source = 'IS_EXECUTION')"
         ),
-        "has more than one IS_EXECUTION exposure",
+        "X05",
+        id="has more than one IS_EXECUTION exposure",
     ),
-    (
+    pytest.param(
         (
             "UPDATE observations SET observation_id = observation_id || '_EXTRA' "
             "WHERE observation_id LIKE '%FP03_COMMON_FACTOR'"
         ),
-        "is not a fixed panel",
+        "X07",
+        id="is not a fixed panel",
     ),
-    (
+    pytest.param(
         "UPDATE cycle_plans SET payload_json = json_set(payload_json, '$.eda_queries', 99)",
-        "eda_queries differs",
+        "X13",
+        id="eda_queries differs",
     ),
-    (
+    pytest.param(
         "UPDATE cycle_plans SET payload_json = json_set(payload_json, '$.candidates', 99)",
-        "candidates differs",
+        "X18",
+        id="candidates differs",
     ),
-    (
+    pytest.param(
         (
             "UPDATE events SET payload_json = json_set(payload_json, '$.decisions[' || "
             "(SELECT key FROM json_each(events.payload_json, '$.decisions') WHERE "
             "json_extract(value, '$.next_lifecycle_state') = 'TRIAGED' LIMIT 1) || "
             "'].next_lifecycle_state', 'DEFERRED') WHERE event_type = 'TRIAGE_BATCH'"
         ),
-        "was registered without passing triage",
+        "X17",
+        id="was registered without passing triage",
     ),
-    (
+    pytest.param(
         (
             "UPDATE events SET event_type = 'SPEC_LOCKED', payload_json = (SELECT payload_json "
             "FROM events WHERE event_type = 'SPEC_LOCKED' ORDER BY event_id LIMIT 1) "
             "WHERE event_id = (SELECT min(event_id) FROM events WHERE event_type = "
             "'MOCK_CLI_INVOCATION' AND json_extract(payload_json, '$.skill') = 'eda_plan')"
         ),
-        "has more than one SPEC_LOCKED event",
+        "L02",
+        id="has more than one SPEC_LOCKED event",
     ),
-    (
+    pytest.param(
         (
             "UPDATE events SET payload_json = json_set(payload_json, '$.card_id', 'card_ghost') "
             "WHERE event_id = (SELECT min(event_id) FROM events WHERE event_type = 'SPEC_LOCKED')"
         ),
-        "SPEC_LOCKED card_ghost:v1 names no card",
+        "X24",
+        id="SPEC_LOCKED card_ghost:v1 names no card",
     ),
-    (
+    pytest.param(
         (
             "UPDATE runs SET card_id = 'card_ghost' WHERE rowid = "
             "(SELECT min(rowid) FROM runs WHERE stage = 1)"
         ),
-        "run of card_ghost:v1 names no card",
+        "L01",
+        id="run of card_ghost:v1 names no card",
     ),
-    (
+    pytest.param(
         "DELETE FROM runs WHERE rowid = (SELECT min(rowid) FROM runs WHERE stage = 1)",
-        "needs runs in stage order from Stage 0",
+        "L05",
+        id="needs runs in stage order from Stage 0",
     ),
-    (
+    pytest.param(
         (
             "UPDATE events SET payload_json = json_set(payload_json, '$.card', 'card_ghost:v1') "
             "WHERE event_id = (SELECT min(event_id) FROM events WHERE event_type = 'REJECTED')"
         ),
-        "lifecycle event of card_ghost:v1 names no card",
+        "X26",
+        id="lifecycle event of card_ghost:v1 names no card",
     ),
-    (
+    pytest.param(
         (
             "UPDATE trials SET trial_id = 'card_ghost:v1' WHERE rowid = "
             "(SELECT min(rowid) FROM trials WHERE run_id IS NOT NULL)"
         ),
-        "trial card_ghost:v1 names no batch card or card version",
+        "L15",
+        id="trial card_ghost:v1 names no batch card or card version",
     ),
-    (
+    pytest.param(
         (
             "UPDATE trials SET run_id = 'run_ghost' WHERE rowid = "
             "(SELECT min(rowid) FROM trials WHERE run_id IS NOT NULL)"
         ),
-        "names a missing run",
+        "X29",
+        id="names a missing run",
     ),
-    (
+    pytest.param(
         (
             "UPDATE events SET payload_json = json_set(payload_json, '$.eligible', "
             "json('[\"card_ghost:v1\"]')) WHERE event_type = 'REPLAY_NO_FREEZE'"
         ),
-        "eligible set differs from Stage 3",
+        "X33",
+        id="eligible set differs from Stage 3",
     ),
 ]
 
 
 @pytest.mark.docker
-@pytest.mark.parametrize(("sql", "message"), _NULL_TAMPERS)
+@pytest.mark.parametrize(("sql", "code"), _NULL_TAMPERS)
 def test_ledger_check_reports_each_missing_or_forged_record(
-    smoke_null: _Replay, tmp_path: Path, sql: str, message: str
+    smoke_null: _Replay, tmp_path: Path, sql: str, code: str
 ) -> None:
     assert verify_replay_ledger(smoke_null.ledger(1), _CAMPAIGN) == []
-    ledger = _tamper(smoke_null.path(1), tmp_path / "copy.sqlite", sql)
+    source = smoke_null.path(1)
+    baseline = _ledger_snapshot(source)
+    ledger = _tamper(source, tmp_path / "copy.sqlite", sql)
     problems = verify_replay_ledger(ledger, _CAMPAIGN)
-    assert any(message in problem for problem in problems), problems
+    assert any(problem.startswith(f"[{code}] ") for problem in problems), problems
+    assert _ledger_snapshot(source) == baseline
 
 
-_POSITIVE_TAMPERS: list[tuple[str, str]] = [
-    ("DELETE FROM cards WHERE version = 2", "neither registered nor capped"),
-    (
+_POSITIVE_TAMPERS: list[Any] = [
+    pytest.param("DELETE FROM cards WHERE version = 2", "X30", id="neither registered nor capped"),
+    pytest.param(
         (
             "DELETE FROM events WHERE event_type = 'MOCK_CLI_INVOCATION' AND "
             "json_extract(payload_json, '$.skill') = 'refine_card'"
         ),
-        "has no refine_card invocation",
+        "X31",
+        id="has no refine_card invocation",
     ),
-    (
+    pytest.param(
         (
             "DELETE FROM events WHERE event_type = 'FREEZE_PENDING' AND "
             "json_extract(payload_json, '$.card') LIKE '%:v2'"
         ),
-        "lifecycle event",
+        "L14",
+        id="lifecycle event",
     ),
-    (
+    pytest.param(
         (
             "UPDATE events SET event_type = 'REJECTED' WHERE event_type = 'FREEZE_PENDING' AND "
             "json_extract(payload_json, '$.card') = (SELECT json_extract(payload_json, "
             "'$.output.card.parents[0]') FROM events WHERE event_type = 'MOCK_CLI_INVOCATION' AND "
             "json_extract(payload_json, '$.skill') = 'refine_card')"
         ),
-        "UD-01",
+        "L19",
+        id="UD-01",
     ),
-    (
+    pytest.param(
         "DELETE FROM events WHERE event_type = 'REPLAY_FREEZE'",
-        "exactly one REPLAY_FREEZE or REPLAY_NO_FREEZE",
+        "X32",
+        id="exactly one REPLAY_FREEZE or REPLAY_NO_FREEZE",
     ),
-    (
+    pytest.param(
         (
             "UPDATE events SET payload_json = json_set(payload_json, '$.card', "
             "(SELECT json_extract(payload_json, '$.card') FROM events WHERE event_type = "
             "'FREEZE_PENDING' AND json_extract(payload_json, '$.card') LIKE '%:v1' "
             "ORDER BY event_id LIMIT 1)) WHERE event_type = 'REPLAY_FREEZE'"
         ),
-        "is not the selection-rule winner",
+        "L20",
+        id="is not the selection-rule winner",
     ),
-    ("DELETE FROM events WHERE event_type = 'HOLDOUT_EVALUATED'", "exactly one hold-out result"),
-    (
+    pytest.param(
+        "DELETE FROM events WHERE event_type = 'HOLDOUT_EVALUATED'",
+        "L25",
+        id="exactly one hold-out result",
+    ),
+    pytest.param(
         "DELETE FROM exposures WHERE source = 'HOLDOUT_EVALUATION'",
-        "has no HOLDOUT_EVALUATION exposure",
+        "X03",
+        id="has no HOLDOUT_EVALUATION exposure",
     ),
-    (
+    pytest.param(
         "UPDATE cycle_plans SET payload_json = json_set(payload_json, '$.refinements', 0)",
-        "refinements differs",
+        "X20",
+        id="refinements differs",
     ),
-    ("DELETE FROM eda_requests", "the bounded EDA sub-loop left no request"),
-    (
+    pytest.param("DELETE FROM eda_requests", "X08", id="the bounded EDA sub-loop left no request"),
+    pytest.param(
         (
             "UPDATE events SET payload_json = (SELECT payload_json FROM events WHERE event_type = "
             "'MOCK_CLI_INVOCATION' AND json_extract(payload_json, '$.skill') = 'refine_card') "
             "WHERE event_id = (SELECT min(event_id) FROM events WHERE event_type = "
             "'MOCK_CLI_INVOCATION' AND json_extract(payload_json, '$.skill') = 'eda_plan')"
         ),
-        "refine_card returned the same card version twice",
+        "L19",
+        id="refine_card returned the same card version twice",
     ),
-    (
+    pytest.param(
         (
             "UPDATE events SET payload_json = json_set(payload_json, '$.eligible', json('[]')) "
             "WHERE event_type = 'REPLAY_FREEZE'"
         ),
-        "eligible set differs from Stage 3",
+        "X33",
+        id="eligible set differs from Stage 3",
     ),
-    (
+    pytest.param(
         "UPDATE events SET event_type = 'REPLAY_NO_FREEZE' WHERE event_type = 'REPLAY_FREEZE'",
-        "REPLAY_NO_FREEZE recorded although a card is eligible",
+        "X34",
+        id="REPLAY_NO_FREEZE recorded although a card is eligible",
     ),
-    (
+    pytest.param(
         (
             "UPDATE events SET event_type = 'REJECTED' WHERE event_type = 'FREEZE_PENDING' AND "
             "json_extract(payload_json, '$.card') = (SELECT json_extract(payload_json, '$.card') "
             "FROM events WHERE event_type = 'REPLAY_FREEZE')"
         ),
-        "did not end Stage 3 ADVANCE",
+        "X35",
+        id="did not end Stage 3 ADVANCE",
     ),
 ]
 
 
 @pytest.mark.docker
-@pytest.mark.parametrize(("sql", "message"), _POSITIVE_TAMPERS)
+@pytest.mark.parametrize(("sql", "code"), _POSITIVE_TAMPERS)
 def test_ledger_check_reconciles_refinement_freeze_and_holdout(
-    smoke_positive: _Replay, tmp_path: Path, sql: str, message: str
+    smoke_positive: _Replay, tmp_path: Path, sql: str, code: str
 ) -> None:
     assert verify_replay_ledger(smoke_positive.ledger(), _CAMPAIGN) == []
-    ledger = _tamper(smoke_positive.path(), tmp_path / "copy.sqlite", sql)
+    source = smoke_positive.path()
+    baseline = _ledger_snapshot(source)
+    ledger = _tamper(source, tmp_path / "copy.sqlite", sql)
     problems = verify_replay_ledger(ledger, _CAMPAIGN)
-    assert any(message in problem for problem in problems), problems
+    assert any(problem.startswith(f"[{code}] ") for problem in problems), problems
+    assert _ledger_snapshot(source) == baseline
 
 
 @pytest.mark.docker
 def test_ledger_check_requires_a_registered_card(smoke_null: _Replay, tmp_path: Path) -> None:
     registered = len(smoke_null.rows("cards"))
     assert registered >= 1
-    ledger = _tamper(
-        smoke_null.path(1), tmp_path / "copy.sqlite", "DELETE FROM cards", rows=registered
-    )
+    source = smoke_null.path(1)
+    baseline = _ledger_snapshot(source)
+    ledger = _tamper(source, tmp_path / "copy.sqlite", "DELETE FROM cards", rows=registered)
     problems = verify_replay_ledger(ledger, _CAMPAIGN)
-    assert "cards: no card was registered" in problems, problems
+    assert any(problem.startswith("[X15] ") for problem in problems), problems
+    assert _ledger_snapshot(source) == baseline
+
+
+def _event_where(kind: str) -> str:
+    return f"event_type = '{kind}'"
+
+
+def _payload_update(table: str, where: str, expression: str) -> str:
+    return f"UPDATE {table} SET payload_json = {expression} WHERE {where}"
+
+
+_HOLD_EVENT = _event_where("HOLDOUT_EVALUATED")
+_FREEZE_EVENT = _event_where("REPLAY_FREEZE")
+_START_EVENT = _event_where("REPLAY_RUN_STARTED")
+_REFINE = (
+    "event_type = 'MOCK_CLI_INVOCATION' AND json_extract(payload_json, '$.skill') = 'refine_card'"
+)
+_WINNER = "(SELECT json_extract(payload_json, '$.card') FROM events WHERE " + _FREEZE_EVENT + ")"
+_CARD = "card_id || ':v' || version = " + _WINNER
+_VERSION = "card_id || ':v' || card_version = " + _WINNER
+_TERMINAL = _VERSION + " AND stage = 3"
+_EARLY = _VERSION + " AND stage = 1"
+_EARLY_RUN = "(SELECT run_id FROM runs WHERE " + _EARLY + ")"
+_EARLY_VERDICT = "(SELECT verdict_id FROM verdicts WHERE " + _EARLY + ")"
+_LIFECYCLE = (
+    _event_where("FREEZE_PENDING") + " AND json_extract(payload_json, '$.card') = " + _WINNER
+)
+_OTHER_FIRST = (
+    "(SELECT json_extract(payload_json, '$.card') FROM events WHERE event_type = 'FREEZE_PENDING' "
+    "AND json_extract(payload_json, '$.card') LIKE '%:v1' AND json_extract(payload_json, '$.card') "
+    "!= (SELECT json_extract(payload_json, '$.inputs.parent') FROM events WHERE "
+    + _REFINE
+    + ") ORDER BY seq_id LIMIT 1)"
+)
+
+
+def _set_json(table: str, where: str, path: str, value: str) -> str:
+    return _payload_update(table, where, f"json_set(payload_json, '{path}', {value})")
+
+
+def _drop_json(table: str, where: str, path: str) -> str:
+    return _payload_update(table, where, f"json_remove(payload_json, '{path}')")
+
+
+def _single_sql(conn: sqlite3.Connection, sql: str, args: tuple[Any, ...] = ()) -> None:
+    assert conn.execute(sql, args).rowcount == 1, sql
+
+
+def _duplicate(conn: sqlite3.Connection, table: str, where: str, **updates: Any) -> None:
+    [record] = conn.execute(f"SELECT * FROM {table} WHERE {where}").fetchall()
+    row = dict(record)
+    row.pop("seq_id")
+    row.update(updates)
+    columns = ", ".join(row)
+    placeholders = ", ".join("?" for _ in row)
+    _single_sql(
+        conn, f"INSERT INTO {table} ({columns}) VALUES ({placeholders})", tuple(row.values())
+    )
+
+
+def _prepare_stage_one_rejection(conn: sqlite3.Connection) -> str:
+    # Start from an already rejected smoke card, with the rejection moved to Stage 1.
+    [card] = conn.execute("SELECT card_id FROM cards ORDER BY seq_id LIMIT 1").fetchall()
+    [stage_one] = conn.execute(
+        "SELECT run_id, verdict_id FROM verdicts WHERE card_id = ? AND stage = 1", (card[0],)
+    ).fetchall()
+    tags = '["INSUFFICIENT_EVIDENCE"]'
+    _single_sql(
+        conn,
+        """
+        UPDATE verdicts SET decision = 'REJECT', evidence_status = 'INCONCLUSIVE',
+            failure_tags_json = ?, payload_json = json_set(payload_json, '$.decision', 'REJECT',
+            '$.evidence_status', 'INCONCLUSIVE', '$.failure_tags', json(?)) WHERE verdict_id = ?
+    """,
+        (tags, tags, stage_one["verdict_id"]),
+    )
+    for table in ("runs", "verdicts"):
+        assert (
+            conn.execute(
+                f"DELETE FROM {table} WHERE card_id = ? AND stage > 1", (card[0],)
+            ).rowcount
+            == 2
+        )
+    _single_sql(
+        conn, "UPDATE trials SET run_id = ? WHERE card_id = ?", (stage_one["run_id"], card[0])
+    )
+    _single_sql(
+        conn,
+        """
+        UPDATE events SET payload_json = json_set(payload_json, '$.verdict_id', ?)
+        WHERE event_type = 'REJECTED' AND json_extract(payload_json, '$.card') = ?
+    """,
+        (stage_one["verdict_id"], f"{card[0]}:v1"),
+    )
+    run_id: str = stage_one["run_id"]
+    return run_id
+
+
+def _make_confirmed_null(conn: sqlite3.Connection) -> None:
+    assert (
+        conn.execute(
+            f"SELECT json_extract(payload_json, '$.dgp_mode') FROM events WHERE {_START_EVENT}"
+        ).fetchone()[0]
+        == "null"
+    )
+    _single_sql(
+        conn,
+        _payload_update(
+            "events",
+            _HOLD_EVENT,
+            "json_set(payload_json, '$.status', 'HOLDOUT_CONFIRMED', '$.net_t', 2.0)",
+        ),
+    )
+    _single_sql(
+        conn,
+        _payload_update(
+            "cycle_plans",
+            "1",
+            "json_set(payload_json, '$.discovery', json('true'), '$.false_discovery', json('true'))",
+        ),
+    )
+
+
+def _make_invalid_holdout(conn: sqlite3.Connection) -> None:
+    _single_sql(
+        conn,
+        _payload_update(
+            "events",
+            _HOLD_EVENT,
+            "json_set(json_remove(payload_json, '$.net_t', '$.leakage_audit', '$.gross_t'), "
+            "'$.status', 'INVALID', '$.failure', 'Injected audit failure', '$.failure_tag', 'IMPL_DEFECT')",
+        ),
+    )
+    _single_sql(
+        conn,
+        _payload_update(
+            "cycle_plans",
+            "1",
+            "json_set(payload_json, '$.run_status', 'OPERATIONAL_FAILURE', '$.discovery', json('false'),"
+            " '$.false_discovery', json('false'), '$.operational_failures',"
+            f" json_array(json_object('card', {_WINNER}, 'stage', 'HOLDOUT', 'verdict_id', NULL,"
+            " 'failure_tags', json_array('IMPL_DEFECT'))))",
+        ),
+    )
+
+
+_LEDGER_CHANGES = [
+    pytest.param("L01", f"DELETE FROM cards WHERE {_CARD}", id="L01"),
+    pytest.param("L02", f"UPDATE cards SET spec_hash = 'wrong' WHERE {_CARD}", id="L02"),
+    pytest.param(
+        "L03",
+        _set_json("cards", _CARD, "$.card.parents", """json('["card_ghost:v1"]')"""),
+        id="L03",
+    ),
+    pytest.param("L03", _set_json("cards", _CARD, "$.card.parents", "json('[]')"), id="L04"),
+    pytest.param("L04", f"UPDATE cards SET root_id = 'wrong' WHERE {_CARD}", id="L05"),
+    pytest.param("L05", f"DELETE FROM runs WHERE {_EARLY}", id="L06"),
+    pytest.param("L06", f"UPDATE runs SET root_id = 'wrong' WHERE {_EARLY}", id="L07"),
+    pytest.param("L07", "", id="L08"),
+    pytest.param("L08", f"DELETE FROM verdicts WHERE {_EARLY}", id="L09"),
+    pytest.param("L09", f"UPDATE verdicts SET decision = 'REJECT' WHERE {_TERMINAL}", id="L10"),
+    pytest.param("L09", _set_json("verdicts", _TERMINAL, "$.decision", "'REJECT'"), id="L11"),
+    pytest.param(
+        "L10",
+        _set_json("verdicts", _TERMINAL, "$.evidence_scope.card_id", "'card_ghost'"),
+        id="L12",
+    ),
+    pytest.param(
+        "L10", _set_json("verdicts", _TERMINAL, "$.evidence_scope.card_version", "99"), id="L13"
+    ),
+    pytest.param(
+        "L10",
+        _set_json(
+            "verdicts",
+            "stage = 3 AND card_id || ':v' || card_version = " + _OTHER_FIRST,
+            "$.evidence_scope.card_version",
+            "json('true')",
+        ),
+        id="boolean-card-version",
+    ),
+    pytest.param(
+        "L10", _set_json("verdicts", _TERMINAL, "$.evidence_scope.root_id", "'wrong'"), id="L14"
+    ),
+    pytest.param(
+        "L11", f"UPDATE verdicts SET execution_status = 'INVALID' WHERE {_TERMINAL}", id="L15"
+    ),
+    pytest.param("L12", _set_json("verdicts", _TERMINAL, "$.verdict_id", "'ghost'"), id="L16"),
+    pytest.param("L08", "", id="L17"),
+    pytest.param("L13", _set_json("events", _LIFECYCLE, "$.verdict_id", "'ghost'"), id="L18"),
+    pytest.param("L13", _set_json("events", _LIFECYCLE, "$.verdict_id", _EARLY_VERDICT), id="L19"),
+    pytest.param("L14", f"DELETE FROM events WHERE {_LIFECYCLE}", id="L20"),
+    pytest.param(
+        "L15", f"UPDATE trials SET card_id = 'card_ghost' WHERE trial_id = {_WINNER}", id="L21"
+    ),
+    pytest.param(
+        "L16", f"UPDATE trials SET run_id = {_EARLY_RUN} WHERE trial_id = {_WINNER}", id="L22"
+    ),
+    pytest.param("L17", f"UPDATE trials SET N_unique = 0 WHERE trial_id = {_WINNER}", id="L23"),
+    pytest.param(
+        "L18", _set_json("events", _REFINE, "$.output.card.parents", "json('[]')"), id="L24"
+    ),
+    pytest.param("L19", _set_json("events", _REFINE, "$.inputs.parent", _OTHER_FIRST), id="L25"),
+    pytest.param("L20", _set_json("events", _FREEZE_EVENT, "$.card", _OTHER_FIRST), id="L26"),
+    pytest.param("L21", _set_json("events", _FREEZE_EVENT, "$.is_net_t", "999.0"), id="L27"),
+    pytest.param("L22", _drop_json("events", _HOLD_EVENT, "$.status"), id="L28a"),
+    pytest.param("L22", _drop_json("events", _HOLD_EVENT, "$.net_t"), id="L28b"),
+    pytest.param("L22", _drop_json("events", _HOLD_EVENT, "$.leakage_audit"), id="L28c"),
+    pytest.param(
+        "L23", _set_json("events", _HOLD_EVENT, "$.status", "'HOLDOUT_NOT_CONFIRMED'"), id="L29"
+    ),
+    pytest.param("L23", _set_json("events", _HOLD_EVENT, "$.net_t", "1.99"), id="L30"),
+    pytest.param("L24", _set_json("events", _HOLD_EVENT, "$.leakage_audit", "'FAILED'"), id="L31"),
+    pytest.param("L25", "", id="L32"),
+    pytest.param(
+        "L26",
+        _payload_update(
+            "cycle_plans",
+            "1",
+            "json_set(payload_json, '$.discovery', json('false'), '$.false_discovery', json('true'))",
+        ),
+        id="L33",
+    ),
+    pytest.param(
+        "L26", _set_json("cycle_plans", "1", "$.false_discovery", "json('false')"), id="L34"
+    ),
+    pytest.param("L27", _drop_json("cycle_plans", "1", "$.operational_failures[0]"), id="L35a"),
+    pytest.param(
+        "L27", _set_json("cycle_plans", "1", "$.operational_failures[0].stage", "0"), id="L35b"
+    ),
+    pytest.param("L28", _set_json("events", _HOLD_EVENT, "$.window.start_ms", "0"), id="L36"),
+    pytest.param("L29", _set_json("events", _START_EVENT, "$.holdout_t_min", "1.0"), id="L37"),
+    # Isolate checks that report the same rule code.
+    pytest.param("L03", f"UPDATE cards SET parents_json = '[]' WHERE {_CARD}", id="parents-copy"),
+    pytest.param(
+        "L03",
+        f"""
+        UPDATE cards SET parents_json = '["card_ghost:v1"]',
+        payload_json = json_set(payload_json, '$.card.parents', json('["card_ghost:v1"]'))
+        WHERE {_CARD}
+    """,
+        id="parents-missing",
+    ),
+    pytest.param(
+        "L03",
+        f"""
+        UPDATE cards SET parents_json = '["card_ghost:v1"]',
+        payload_json = json_set(payload_json, '$.card.parents', json('["card_ghost:v1"]'))
+        WHERE card_id || ':v' || version = {_OTHER_FIRST}
+    """,
+        id="parents-first-version",
+    ),
+    pytest.param(
+        "L04", _set_json("events", _REFINE, "$.output.card.root_id", "'wrong'"), id="refine-root"
+    ),
+    pytest.param("L09", f"UPDATE verdicts SET stage = 2 WHERE {_TERMINAL}", id="verdict-stage"),
+    pytest.param(
+        "L10", f"UPDATE verdicts SET card_id = 'card_ghost' WHERE {_TERMINAL}", id="verdict-card"
+    ),
+    pytest.param("L12", _set_json("verdicts", _TERMINAL, "$.run_id", "'wrong'"), id="verdict-run"),
+    pytest.param(
+        "L13", _set_json("events", _LIFECYCLE, "$.cycle_id", "'wrong'"), id="lifecycle-cycle"
+    ),
+    pytest.param(
+        "L14",
+        f"""
+        UPDATE verdicts SET decision = 'DEFER', payload_json = json_set(payload_json, '$.decision', 'DEFER')
+        WHERE {_TERMINAL}
+    """,
+        id="unmapped-lifecycle",
+    ),
+    pytest.param(
+        "L21",
+        _set_json(
+            "verdicts",
+            "card_id || ':v' || card_version = " + _OTHER_FIRST + " AND stage = 3",
+            "$.uncertainty.is_net_t",
+            "'wrong'",
+        ),
+        id="wrong-net-t-type",
+    ),
+    pytest.param(
+        "L22", _drop_json("events", _HOLD_EVENT, "$.failure"), id="invalid-missing-failure"
+    ),
+    pytest.param(
+        "L22", _set_json("events", _HOLD_EVENT, "$.net_t", "'wrong'"), id="non-numeric-net-t"
+    ),
+    pytest.param(
+        "L24",
+        _set_json("events", _HOLD_EVENT, "$.leakage_audit", "'PASSED'"),
+        id="invalid-passed-audit",
+    ),
+    pytest.param(
+        "X23", _set_json("events", _START_EVENT, "$.dgp_mode", "'wrong'"), id="invalid-dgp-mode"
+    ),
+    pytest.param(
+        "X26", _set_json("events", _LIFECYCLE, "$.card", "'card_ghost:v1'"), id="orphan-lifecycle"
+    ),
+    pytest.param(
+        "X36", _set_json("events", _FREEZE_EVENT, "$.selection_rule", "'wrong'"), id="freeze-rule"
+    ),
+    pytest.param(
+        "X37",
+        f"UPDATE verdicts SET failure_tags_json = '[\"WRONG\"]' WHERE {_TERMINAL}",
+        id="verdict-tags",
+    ),
+    pytest.param(
+        "X38",
+        _set_json("verdicts", _TERMINAL, "$.evidence_status", "'wrong'"),
+        id="invalid-verdict",
+    ),
+    pytest.param(
+        "X39", _set_json("cycle_plans", "1", "$.leakage_detected", "1"), id="leakage-count"
+    ),
+]
+
+
+def _ledger_snapshot(path: Path) -> tuple[dict[str, int], str]:
+    with closing(sqlite3.connect(path)) as conn:
+        tables = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        counts = {
+            table: conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+            for (table,) in tables
+        }
+        digest = hashlib.sha256()
+        for statement in conn.iterdump():
+            digest.update(statement.encode("utf-8"))
+        return counts, digest.hexdigest()
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize(("code", "sql"), _LEDGER_CHANGES)
+def test_ledger_check_rejects_each_single_record_change(
+    smoke_positive: _Replay,
+    smoke_null: _Replay,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+    code: str,
+    sql: str,
+) -> None:
+    param = request.node.callspec.id
+    source = smoke_null.path() if param == "L08" else smoke_positive.path()
+    if param == "L34":
+        repeated: _Replay = request.getfixturevalue("repeated_null")
+        assert repeated.events("HOLDOUT_EVALUATED", 6)
+        source = repeated.path(6)
+    baseline = _ledger_snapshot(source)
+    target = _copy_ledger(source, tmp_path / "ledger.sqlite")
+    ledger = _open(target)
+    assert verify_replay_ledger(ledger, _CAMPAIGN) == []
+    with closing(sqlite3.connect(target)) as conn:
+        conn.row_factory = sqlite3.Row
+        for (trigger,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'"):
+            conn.execute(f'DROP TRIGGER "{trigger}"')
+        reject_run = None
+        if param == "L08":
+            reject_run = _prepare_stage_one_rejection(conn)
+        if param == "L34":
+            _make_confirmed_null(conn)
+        if param in ("L35a", "L35b", "invalid-missing-failure", "invalid-passed-audit"):
+            _make_invalid_holdout(conn)
+        conn.commit()
+        assert verify_replay_ledger(ledger, _CAMPAIGN) == []
+        if reject_run is not None:
+            _duplicate(conn, "runs", f"run_id = '{reject_run}'", run_id="after_reject", stage=3)
+        elif param == "L17":
+            _duplicate(conn, "verdicts", _TERMINAL, verdict_id="duplicate_verdict")
+        elif param == "L32":
+            seq = conn.execute("SELECT MAX(seq_id) + 1 FROM events").fetchone()[0]
+            _duplicate(
+                conn,
+                "events",
+                _HOLD_EVENT,
+                event_id="second_holdout",
+                seq_id=seq,
+                idempotency_key="second_holdout",
+            )
+        else:
+            _single_sql(conn, sql)
+        conn.commit()
+    problems = verify_replay_ledger(ledger, _CAMPAIGN)
+    assert any(problem.startswith(f"[{code}] ") for problem in problems), problems
+    assert _ledger_snapshot(source) == baseline
 
 
 # --------------------------------------------------------------------------------------
@@ -1182,6 +2132,15 @@ def test_three_to_nineteen_runs_are_neither_smoke_nor_experiment(
 ) -> None:
     with pytest.raises(ReplayConfigurationError, match="false-discovery experiment"):
         run_full_pipeline_replay(n_runs=n_runs, tmp_root=tmp_path)
+    with pytest.raises(ValueError, match="runs are neither a smoke test nor repeated"):
+        ReplayReport(
+            n_runs,
+            "REPEATED_FALSE_DISCOVERY_EXPERIMENT",
+            None,
+            0,
+            True,
+            repeated_notice(evaluable=n_runs, runs=n_runs, mode="null"),
+        )
     _assert_no_side_effects(tmp_path)
 
 
@@ -1299,6 +2258,19 @@ def test_replay_refuses_a_mandate_out_of_step_with_its_bars(
     monkeypatch.setattr(replay, "MANDATE_PATH", _mandate_copy(tmp_path, **changes))
     with pytest.raises(ReplayConfigurationError, match=message):
         replay._load_policy()
+
+
+def test_replay_refuses_holdout_access_in_zone_a(
+    tmp_path: Path, policy: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The loader also validates the serialized policy. Inject a corrupted
+    # in-memory result to exercise the replay's independent preflight check.
+    invalid_oos = policy.oos.model_copy(update={"allowed_in_zone_a": True})
+    changed = policy.model_copy(update={"oos": invalid_oos})
+    monkeypatch.setattr(replay, "load_mandate_policy", lambda _path: changed)
+    with pytest.raises(ReplayConfigurationError, match="hold-out must start after every window"):
+        run_full_pipeline_replay(n_runs=1, tmp_root=tmp_path)
+    _assert_no_side_effects(tmp_path)
 
 
 # --------------------------------------------------------------------------------------
@@ -1482,6 +2454,68 @@ def test_valid_signals_have_no_problem() -> None:
     assert replay._signal_problems(_signals(), _bars(), ["c:v1"]) == {}
 
 
+def test_fixture_strategy_clock_mismatch_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dgp, "BAR_MS", dgp.BAR_MS + 1)
+    with pytest.raises(RuntimeError, match="fixture strategy clock is out of step"):
+        runpy.run_path(str(_REPO_ROOT / "evaluation" / "synthetic" / "full_pipeline_replay.py"))
+
+
+@pytest.mark.parametrize("stage", [None, True, -1, 4])
+def test_verdict_outside_stage_zero_to_three_is_refused(
+    tmp_path: Path, policy: Any, positive_market: replay._Market, stage: Any
+) -> None:
+    writer = _writer(tmp_path / "replay.sqlite", policy)
+    card = _card(writer, positive_market, "card_scope", "MOMENTUM", 4, 1)
+    [verdict] = replay._invalid(writer, card, "failed to execute", "IMPL_DEFECT")
+    bad = verdict.model_copy(update={"evidence_scope": {"stage": stage}})
+    with pytest.raises(ValueError, match="has no Stage 0-3 scope"):
+        replay._verdict_stage(bad)
+    assert writer.ledger.query_events(table="events") == []
+
+
+@pytest.mark.parametrize("values", [[0.25], [0.0, 0.0], [math.inf, 0.0]])
+def test_undefined_t_stat_is_not_evidence(
+    values: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if len(values) < 2:
+
+        def unexpected_std(*_args: Any, **_kwargs: Any) -> None:
+            pytest.fail("a singleton sample reached the sample standard deviation")
+
+        monkeypatch.setattr(np, "std", unexpected_std)
+    with np.errstate(invalid="ignore"):
+        assert replay._t_stat(np.array(values)) is None
+
+
+def test_non_finite_scores_are_absent_from_evidence() -> None:
+    assert replay._finite(None) is None
+    assert replay._finite(math.nan) is None
+    assert replay._finite(math.inf) is None
+    assert replay._finite(-1.0) == -1.0
+
+
+@pytest.mark.parametrize(("state", "has_signals"), [("ERROR", True), ("OK", False)])
+def test_failed_sandbox_result_discards_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, has_signals: bool
+) -> None:
+    runner = DockerTierARunner()
+
+    def result(**kwargs: Any) -> SimpleNamespace:
+        path = kwargs["output_dir"] / "signals.parquet"
+        if has_signals:
+            _signals().write_parquet(path)
+        return SimpleNamespace(
+            status=state,
+            signals_path=path if has_signals else None,
+            stderr_snippet="missing signals",
+        )
+
+    monkeypatch.setattr(runner, "run_strategy", result)
+    with pytest.raises(replay._SandboxFailure, match=f"Tier A {state}: missing signals"):
+        replay._sandbox_signals(runner, tmp_path, "", {}, _bars())
+    _assert_no_side_effects(tmp_path)
+
+
 _NULL_ONE = {
     column: pl.when(pl.int_range(pl.len()) == 2).then(None).otherwise(pl.col(column)).alias(column)
     for column in replay._CLOCK
@@ -1572,6 +2606,21 @@ def test_leakage_interpretation() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "candidates",
+    [None, [], {"a:v1": "invalid", "b:v1": {"passed": "yes"}}],
+)
+def test_leakage_interpretation_rejects_bad_candidate_audits(candidates: Any) -> None:
+    keys = ["a:v1", "b:v1"]
+    result = replay._leakage_failures(
+        {"batch": _audit_result(False), "candidates": candidates}, keys
+    )
+    assert result == (
+        0,
+        dict.fromkeys(keys, ("leakage audit returned no result for the candidate", "IMPL_DEFECT")),
+    )
+
+
 def test_costs_follow_the_pessimistic_stage3_profile() -> None:
     factsheet = _factsheet()
     profile = factsheet["cost_models"][factsheet["stage_3_primary"]]
@@ -1644,6 +2693,54 @@ def test_cost_model_stub_that_reconciles_is_accepted(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(replay, "compute_pessimistic_cost_and_c_star", fake)
     perf = replay._performance(_COST_WEIGHTS, _COST_FORWARD, _factsheet())
     np.testing.assert_allclose(perf.gross - perf.net, np.array([1.0, 1.0, 0.5]) * 0.004)
+
+
+def test_discovery_missing_cost_does_not_create_a_card(
+    tmp_path: Path, policy: Any, positive_market: replay._Market, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = _writer(tmp_path / "replay.sqlite", policy)
+    original = replay._performance
+
+    def missing(*args: Any) -> replay._Performance:
+        measured = original(*args)
+        return replace(measured, cost=replace(measured.cost, pessimistic_cost_ratio=None))
+
+    monkeypatch.setattr(replay, "_performance", missing)
+    with pytest.raises(RuntimeError, match="discovery cost could not be measured"):
+        _card(writer, positive_market, "card_bad_cost", "MOMENTUM", 4, 1)
+    assert writer.ledger.query_events(table="cards") == []
+
+
+def test_oversize_mock_batch_never_reaches_triage(
+    tmp_path: Path, policy: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = _writer(tmp_path / "replay.sqlite", policy)
+    seed = replay._run_seed(42, 0)
+    generate = replay._MockResearchCli.hypothesis_cards
+
+    def oversized(cli: replay._MockResearchCli, *args: Any) -> list[HypothesisCard]:
+        cards = generate(cli, *args)
+        return [*cards, cards[0]]
+
+    monkeypatch.setattr(replay._MockResearchCli, "hypothesis_cards", oversized)
+    with pytest.raises(RuntimeError, match="mock CLI exceeded the mandate batch size"):
+        replay._run_once(
+            writer,
+            policy,
+            DockerTierARunner(),
+            tmp_path,
+            replay._panel("positive", seed),
+            dgp_mode="positive",
+            run_seed=seed,
+            classification="PIPELINE_SMOKE_TEST",
+            factsheet=_factsheet(),
+        )
+    for table in ("cards", "runs", "verdicts", "cycle_plans"):
+        assert writer.ledger.query_events(table=table) == []
+    events = writer.ledger.query_events(table="events", limit=1000)
+    assert not any(
+        e["event_type"] in {"TRIAGE_BATCH", "REPLAY_FREEZE", "HOLDOUT_EVALUATED"} for e in events
+    )
 
 
 def test_selection_scores_rank_an_undefined_t_last(

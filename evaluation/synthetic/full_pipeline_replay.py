@@ -20,9 +20,9 @@ Each run gets its own Zone A append-only ledger under ``tmp_root``.
 
 Eligibility (UD-01): only a Card whose Stage 3 verdict is ``ADVANCE`` may be refined,
 selected, frozen or evaluated on the hold-out. A Card that ends ``INVALID``, ``INCONCLUSIVE +
-REJECT`` or ``REFUTED_IN_SCOPE`` is terminal. The F01 diagnostic deliberately tunes the
-in-sample leader on noise. It is recorded separately, never registered, never eligible and
-never frozen.
+REJECT`` or ``REFUTED_IN_SCOPE`` is terminal. F01 only accepts eligible cards and deliberately
+tunes the in-sample leader on noise. The resulting diagnostic positions are recorded
+separately and never registered or frozen.
 
 T06 interpretation: one or two runs are a ``PIPELINE_SMOKE_TEST`` that checks the procedure
 (no leakage, selection rule applied, complete records). They never produce a false
@@ -40,8 +40,9 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -91,12 +92,18 @@ from research.observation.cross_eda import compare_relationship, scan_response
 
 __all__ = [
     "CAVEAT_NOTICE",
+    "HOLDOUT_T_MIN",
     "LEDGER_FILENAME",
     "MANDATE_PATH",
     "REPEATED_MIN_RUNS",
     "SMOKE_MAX_RUNS",
+    "FailureRecord",
     "ReplayConfigurationError",
     "ReplayReport",
+    "RunOutcome",
+    "aggregate_replay",
+    "classify_run",
+    "decide_holdout",
     "ledger_path",
     "repeated_notice",
     "run_full_pipeline_replay",
@@ -128,7 +135,7 @@ _DISCOVERY_END: Final = 400  # bars [0, 400): observation, EDA and Card evidence
 _IS_END: Final = 1_400  # bars [400, 1400): Stage 0-3 and refinement
 _EDA_HORIZONS: Final = (1, 8, 16)
 _EDA_T_MIN: Final = 2.0
-_HOLDOUT_T_MIN: Final = 2.0
+HOLDOUT_T_MIN: Final = 2.0
 _PLACEBO_DRAWS: Final = 50
 _SYNTHETIC_TICK_BP: Final = 1.0  # assumed tick size of every SYNTH instrument, in bp
 _PERIODS_PER_YEAR: Final = 365
@@ -726,6 +733,7 @@ class _MockResearchCli:
                 "provider": "MOCK_CLI",
                 "input_sha256": canonical_json_hash(inputs),
                 "output_sha256": canonical_json_hash(artifact),
+                **({"inputs": inputs} if skill == "refine_card" else {}),
                 "output": artifact if skill == "refine_card" else None,
             },
         )
@@ -1243,7 +1251,7 @@ class _Assessed:
 
     @property
     def valid(self) -> bool:
-        return self.verdicts[0].execution_status is ExecutionStatus.VALID
+        return all(v.execution_status is ExecutionStatus.VALID for v in self.verdicts)
 
     @property
     def lifecycle(self) -> OwnLifecycleState:
@@ -1253,7 +1261,7 @@ class _Assessed:
     @property
     def eligible(self) -> bool:
         """UD-01: only a Stage 3 ADVANCE may be refined, selected or frozen."""
-        return self.lifecycle is OwnLifecycleState.IS_EVALUATED
+        return _eligible(self.verdicts)
 
     @property
     def net_t(self) -> float | None:
@@ -1265,6 +1273,15 @@ def _verdict_stage(verdict: VerdictRecord) -> int:
     if type(stage) is not int or stage not in (0, 1, 2, 3):
         raise ValueError(f"verdict {verdict.verdict_id!r} has no Stage 0-3 scope")
     return stage
+
+
+def _eligible(verdicts: Sequence[VerdictRecord]) -> bool:
+    return len(verdicts) == 4 and all(
+        v.execution_status is ExecutionStatus.VALID
+        and v.decision is VerdictDecision.ADVANCE
+        and (v.evidence_scope or {}).get("stage") == stage
+        for stage, v in enumerate(verdicts)
+    )
 
 
 def _run_id(card: HypothesisCard, stage: int) -> str:
@@ -1566,13 +1583,14 @@ def _f01_diagnostic(
 
     The tuned positions are never registered, never eligible and never frozen.
     """
-    executed = [item for item in assessed if item.valid and item.weights is not None]
+    executed = [
+        (item, item.weights) for item in assessed if item.eligible and item.weights is not None
+    ]
     if not executed:
-        return {"status": "NOT_APPLICABLE", "reason": "no candidate was executed validly"}
-    leader = min(executed, key=_selection_key)
-    assert leader.weights is not None
-    signs = np.where(np.sum(leader.weights * forward, axis=0) >= 0, 1.0, -1.0)
-    tuned = leader.weights * signs
+        return {"status": "NOT_APPLICABLE", "reason": "no eligible candidate"}
+    leader, leader_weights = min(executed, key=lambda pair: _selection_key(pair[0]))
+    signs = np.where(np.sum(leader_weights * forward, axis=0) >= 0, 1.0, -1.0)
+    tuned = leader_weights * signs
     tuned_t = _performance(tuned, forward, factsheet).net_t
     placebo = run_same_spec_placebo(
         tuned,
@@ -1584,9 +1602,7 @@ def _f01_diagnostic(
         seed=seed,
     )
     rng = np.random.default_rng(np.random.SeedSequence([seed, 1]))
-    null_draws = _selection_null(
-        [item.weights for item in executed if item.weights is not None], forward, factsheet, rng
-    )
+    null_draws = _selection_null([weights for _, weights in executed], forward, factsheet, rng)
     selection_p95 = float(np.quantile(null_draws, 0.95))
     fixed_passed = (
         placebo.real_sharpe is not None
@@ -1619,9 +1635,23 @@ def _f01_diagnostic(
     }
 
 
+_HoldoutStatus = Literal["HOLDOUT_CONFIRMED", "HOLDOUT_NOT_CONFIRMED", "INVALID"]
+
+
+def decide_holdout(
+    net_t: float | None, *, leakage_audit: Literal["PASSED", "FAILED"]
+) -> _HoldoutStatus:
+    """Apply the pre-registered rule to an independently audited hold-out statistic."""
+    if leakage_audit == "FAILED":
+        return "INVALID"
+    if net_t is not None and math.isfinite(net_t) and net_t >= HOLDOUT_T_MIN:
+        return "HOLDOUT_CONFIRMED"
+    return "HOLDOUT_NOT_CONFIRMED"
+
+
 @dataclass
 class _Holdout:
-    status: Literal["HOLDOUT_CONFIRMED", "HOLDOUT_NOT_CONFIRMED", "INVALID"]
+    status: _HoldoutStatus
     leakage: int
     payload: dict[str, Any]
 
@@ -1652,16 +1682,14 @@ def _holdout(
     execution = _execute(runner, work, source, [card], history, seed)
     if key in execution.failures:
         reason, tag = execution.failures[key]
-        payload.update(status="INVALID", failure=reason, failure_tag=tag)
+        status = decide_holdout(None, leakage_audit="FAILED")
+        payload.update(status=status, failure=reason, failure_tag=tag)
         writer.event("HOLDOUT_EVALUATED", key, payload)
-        return _Holdout("INVALID", execution.leakage, payload)
+        return _Holdout(status, execution.leakage, payload)
     weights = _positions(execution.signals, key, market.symbols, _IS_END, _N_BARS - 1)
     perf = _performance(weights, market.forward(_IS_END, _N_BARS - 1), factsheet)
     net_t = perf.net_t
-    confirmed = net_t is not None and net_t >= _HOLDOUT_T_MIN
-    status: Literal["HOLDOUT_CONFIRMED", "HOLDOUT_NOT_CONFIRMED"] = (
-        "HOLDOUT_CONFIRMED" if confirmed else "HOLDOUT_NOT_CONFIRMED"
-    )
+    status = decide_holdout(net_t, leakage_audit="PASSED")
     payload.update(
         status=status,
         net_t=_finite(net_t),
@@ -1677,13 +1705,103 @@ def _holdout(
 # --------------------------------------------------------------------------------------
 
 
-@dataclass
-class _RunOutcome:
-    leakage_detected: int
-    evaluable: bool
+_RunStatus = Literal["EVALUABLE", "OPERATIONAL_FAILURE"]
+
+
+@dataclass(frozen=True)
+class FailureRecord:
+    card: str
+    stage: int | Literal["HOLDOUT"]
+    verdict_id: str | None
+    failure_tags: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if self.stage != "HOLDOUT" and (type(self.stage) is not int or self.stage not in range(4)):
+            raise ValueError("failure stage must be 0..3 or HOLDOUT")
+        if (self.stage == "HOLDOUT") != (self.verdict_id is None):
+            raise ValueError("only a hold-out failure has no verdict_id")
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    run_status: _RunStatus
+    failures: tuple[FailureRecord, ...]
     discovery: bool
     false_discovery: bool
-    problems: list[str] = field(default_factory=list)
+    leakage_detected: int
+    problems: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if self.run_status != ("OPERATIONAL_FAILURE" if self.failures else "EVALUABLE"):
+            raise ValueError("run_status must agree with operational failures")
+        if self.false_discovery and not self.discovery:
+            raise ValueError("false_discovery requires a discovery")
+        if type(self.leakage_detected) is not int or self.leakage_detected < 0:
+            raise ValueError("leakage_detected must be a non-negative int")
+
+
+def classify_run(
+    verdict_sequences: Mapping[str, Sequence[VerdictRecord]],
+    holdout_payload: Mapping[str, Any] | None,
+) -> tuple[_RunStatus, tuple[FailureRecord, ...]]:
+    """Classify the run using every invalid verdict and any invalid hold-out."""
+    failures = [
+        FailureRecord(
+            card, _verdict_stage(verdict), verdict.verdict_id, tuple(verdict.failure_tags)
+        )
+        for card, verdicts in verdict_sequences.items()
+        for verdict in verdicts
+        if verdict.execution_status is ExecutionStatus.INVALID
+    ]
+    if holdout_payload is not None and holdout_payload.get("status") == "INVALID":
+        failures.append(
+            FailureRecord(
+                holdout_payload["card"], "HOLDOUT", None, (holdout_payload["failure_tag"],)
+            )
+        )
+    failures.sort(key=lambda f: (f.card, 4 if f.stage == "HOLDOUT" else f.stage))
+    return ("OPERATIONAL_FAILURE" if failures else "EVALUABLE"), tuple(failures)
+
+
+def _failure_payload(failures: Sequence[FailureRecord]) -> list[dict[str, Any]]:
+    return [
+        {
+            "card": f.card,
+            "stage": f.stage,
+            "verdict_id": f.verdict_id,
+            "failure_tags": list(f.failure_tags),
+        }
+        for f in failures
+    ]
+
+
+def _false_discovery(discovery: bool, mode: str, family: str) -> bool:
+    truth = POSITIVE_FIXTURE_TRUTH["weak_linear_alpha"]["mechanism_family"]
+    return discovery and (mode == "null" or family != truth)
+
+
+def aggregate_replay(
+    outcomes: Sequence[RunOutcome], *, dgp_mode: Literal["null", "positive"]
+) -> ReplayReport:
+    """Summarize the replay, estimating FDR only over enough evaluable runs."""
+    n_runs = len(outcomes)
+    classification = _classification(n_runs)
+    evaluable = [outcome for outcome in outcomes if outcome.run_status == "EVALUABLE"]
+    estimate: float | None = None
+    if classification == "PIPELINE_SMOKE_TEST":
+        notice = smoke_notice(failed=n_runs - len(evaluable), runs=n_runs)
+    else:
+        if len(evaluable) >= REPEATED_MIN_RUNS:
+            estimate = sum(outcome.false_discovery for outcome in evaluable) / len(evaluable)
+        notice = repeated_notice(evaluable=len(evaluable), runs=n_runs, mode=dgp_mode)
+    return ReplayReport(
+        n_runs,
+        classification,
+        estimate,
+        sum(outcome.leakage_detected for outcome in outcomes),
+        all(not outcome.problems for outcome in outcomes),
+        notice,
+    )
 
 
 def _run_once(
@@ -1697,7 +1815,7 @@ def _run_once(
     run_seed: int,
     classification: str,
     factsheet: dict[str, Any],
-) -> _RunOutcome:
+) -> RunOutcome:
     market = _market(panel)
     bars = panel.select(_BAR_COLUMNS).sort("symbol", "ts")
     index = pl.col("ts") // BAR_MS
@@ -1718,7 +1836,7 @@ def _run_once(
                 "holdout": _window(_IS_END, _N_BARS),
             },
             "selection_rule": _SELECTION_RULE,
-            "holdout_t_min": _HOLDOUT_T_MIN,
+            "holdout_t_min": HOLDOUT_T_MIN,
         },
     )
     cli = _MockResearchCli(writer)
@@ -1789,14 +1907,10 @@ def _run_once(
         {"classification": classification, **diagnostic},
     )
 
-    failures = [
-        {"card": item.key, "failure_tags": list(item.verdicts[0].failure_tags)}
-        for item in assessed
-        if not item.valid
-    ]
     eligible = sorted(item.key for item in assessed if item.eligible)
     winner = _winner(assessed)
     discovered = false_discovery = False
+    holdout_payload = None
     if winner is None:
         writer.event("REPLAY_NO_FREEZE", writer.cycle_id, {"eligible": eligible})
     else:
@@ -1812,11 +1926,13 @@ def _run_once(
         )
         held = _holdout(writer, runner, work, source, bars, market, winner, factsheet, run_seed)
         leakage += held.leakage
-        if held.status == "INVALID":
-            failures.append({"card": winner.key, "failure_tags": [held.payload["failure_tag"]]})
+        holdout_payload = held.payload
         discovered = held.status == "HOLDOUT_CONFIRMED"
-        truth = POSITIVE_FIXTURE_TRUTH["weak_linear_alpha"]["mechanism_family"]
-        false_discovery = discovered and (dgp_mode == "null" or _spec(winner.card).family != truth)
+        false_discovery = _false_discovery(discovered, dgp_mode, _spec(winner.card).family)
+
+    run_status, failures = classify_run(
+        {item.key: item.verdicts for item in assessed}, holdout_payload
+    )
 
     writer.ledger.insert_record(
         "cycle_plans",
@@ -1828,8 +1944,8 @@ def _run_once(
             "status": "COMPLETED",
             "payload_json": {
                 "classification": classification,
-                "run_status": "OPERATIONAL_FAILURE" if failures else "EVALUABLE",
-                "operational_failures": failures,
+                "run_status": run_status,
+                "operational_failures": _failure_payload(failures),
                 "eda_status": eda_status,
                 "eda_queries": len(queries),
                 "candidates": len(cards),
@@ -1843,7 +1959,7 @@ def _run_once(
         idempotency_key=writer.cycle_id,
     )
     problems = verify_replay_ledger(writer.ledger, writer.campaign_id)
-    return _RunOutcome(leakage, not failures, discovered, false_discovery, problems)
+    return RunOutcome(run_status, failures, discovered, false_discovery, leakage, tuple(problems))
 
 
 # --------------------------------------------------------------------------------------
@@ -1878,14 +1994,14 @@ def verify_replay_ledger(ledger: AppendOnlyLedger, campaign_id: str) -> list[str
     plans = rows("cycle_plans")
     cycle_id = ""
     if len(plans) != 1 or plans[0]["status"] != "COMPLETED":
-        problems.append("cycle_plans: exactly one COMPLETED plan is required")
+        problems.append("[X01] cycle_plans: exactly one COMPLETED plan is required")
         plan: dict[str, Any] = {}
     else:
         plan = _json(plans[0]["payload_json"])
         cycle_id = str(plans[0]["cycle_id"])
     for kind in ("REPLAY_RUN_STARTED", "REPLAY_SELECTION_DIAGNOSTIC", "TRIAGE_BATCH"):
         if len(events.get(kind, [])) != 1:
-            problems.append(f"events: exactly one {kind} is required")
+            problems.append(f"[X02] events: exactly one {kind} is required")
 
     exposures: dict[str, list[str]] = {}
     for exposure in ledger.query_events(table="exposures", limit=_QUERY_LIMIT):
@@ -1896,11 +2012,11 @@ def verify_replay_ledger(ledger: AppendOnlyLedger, campaign_id: str) -> list[str
     def exposed(source: str, keys: set[str], what: str) -> None:
         recorded = exposures.get(source, [])
         for key in sorted(keys - set(recorded)):
-            problems.append(f"exposures: {what} {key} has no {source} exposure")
+            problems.append(f"[X03] exposures: {what} {key} has no {source} exposure")
         for key in sorted(set(recorded) - keys):
-            problems.append(f"exposures: {source} exposure {key} names no {what}")
+            problems.append(f"[X04] exposures: {source} exposure {key} names no {what}")
         for key in sorted({k for k in recorded if recorded.count(k) > 1}):
-            problems.append(f"exposures: {what} {key} has more than one {source} exposure")
+            problems.append(f"[X05] exposures: {what} {key} has more than one {source} exposure")
 
     # Fixed monitoring panels.
     observations = rows("observations")
@@ -1908,9 +2024,9 @@ def verify_replay_ledger(ledger: AppendOnlyLedger, campaign_id: str) -> list[str
     if plan:
         expected = {f"{cycle_id}:{panel}" for panel in _PANELS}
         for missing in sorted(expected - observed):
-            problems.append(f"observations: fixed panel {missing} is missing")
+            problems.append(f"[X06] observations: fixed panel {missing} is missing")
         for extra in sorted(observed - expected):
-            problems.append(f"observations: {extra} is not a fixed panel")
+            problems.append(f"[X07] observations: {extra} is not a fixed panel")
     exposed("FIXED_MONITORING", observed, "observation")
 
     # Bounded EDA.
@@ -1924,28 +2040,28 @@ def verify_replay_ledger(ledger: AppendOnlyLedger, campaign_id: str) -> list[str
         for q in ledger.query_events(table="eda_queries", limit=_QUERY_LIMIT)
     }
     if not requests:
-        problems.append("eda_requests: the bounded EDA sub-loop left no request")
+        problems.append("[X08] eda_requests: the bounded EDA sub-loop left no request")
     for request in sorted(requests):
         if list(queries.values()).count(request) != 1:
-            problems.append(f"eda_queries: request {request} needs exactly one query")
+            problems.append(f"[X09] eda_queries: request {request} needs exactly one query")
     for query, request in sorted(queries.items()):
         if request not in requests:
-            problems.append(f"eda_queries: query {query} names no request")
+            problems.append(f"[X10] eda_queries: query {query} names no request")
     exposed("EXPLORATORY_EDA", set(queries), "EDA query")
     trials = {str(row["trial_id"]): row for row in rows("trials")}
     for query in sorted(queries):
         if query not in trials:
-            problems.append(f"trials: EDA query {query} has no trial")
+            problems.append(f"[X11] trials: EDA query {query} has no trial")
     for skill in ("eda_plan", "eda_interpret"):
         if len(invocations.get(skill, [])) != len(requests):
-            problems.append(f"events: mock CLI skill {skill} calls differ from EDA requests")
+            problems.append(f"[X12] events: mock CLI skill {skill} calls differ from EDA requests")
     if plan and plan.get("eda_queries") != len(requests):
-        problems.append("cycle_plans: eda_queries differs from the recorded EDA requests")
+        problems.append("[X13] cycle_plans: eda_queries differs from the recorded EDA requests")
 
     # Card generation, triage and registration.
     for skill in ("hypothesis_card", "implement_and_debug"):
         if len(invocations.get(skill, [])) != 1:
-            problems.append(f"events: mock CLI skill {skill} must be invoked exactly once")
+            problems.append(f"[X14] events: mock CLI skill {skill} must be invoked exactly once")
     batch = events.get("TRIAGE_BATCH", [{}])[0].get("decisions", [])
     batch_keys = {f"{d['card_id']}:v{d['card_version']}" for d in batch}
     triaged = {
@@ -1958,143 +2074,377 @@ def verify_replay_ledger(ledger: AppendOnlyLedger, campaign_id: str) -> list[str
     first = {key for key, row in cards.items() if int(row["version"]) == 1}
     refined = {key for key, row in cards.items() if int(row["version"]) > 1}
     if not cards:
-        problems.append("cards: no card was registered")
+        problems.append("[X15] cards: no card was registered")
     for key in sorted((triaged - limited) - first):
-        problems.append(f"cards: triaged card {key} was not registered")
+        problems.append(f"[X16] cards: triaged card {key} was not registered")
     for key in sorted(first - triaged):
-        problems.append(f"cards: card {key} was registered without passing triage")
+        problems.append(f"[X17] cards: card {key} was registered without passing triage")
     if plan and plan.get("candidates") != len(batch):
-        problems.append("cycle_plans: candidates differs from the triage batch")
+        problems.append("[X18] cycle_plans: candidates differs from the triage batch")
     if plan and plan.get("registered") != len(cards):
-        problems.append("cycle_plans: registered differs from the card versions")
+        problems.append("[X19] cycle_plans: registered differs from the card versions")
     if plan and plan.get("refinements") != len(refined):
-        problems.append("cycle_plans: refinements differs from the refined card versions")
+        problems.append("[X20] cycle_plans: refinements differs from the refined card versions")
 
-    # Refinement: one call per refined or capped version, only from an eligible parent.
-    lifecycle: dict[str, list[str]] = {}
-    for state in OwnLifecycleState:
-        for event in events.get(state.value, []):
-            lifecycle.setdefault(str(event["card"]), []).append(state.value)
-    calls = [_json(c["output"])["card"] for c in invocations.get("refine_card", [])]
-    called = {f"{c['card_id']}:v{c['version']}" for c in calls}
-    if len(calls) != len(called):
-        problems.append("events: refine_card returned the same card version twice")
-    for key in sorted(called - refined - limited):
-        problems.append(f"cards: refine_card output {key} was neither registered nor capped")
-    for key in sorted((refined | (limited - batch_keys)) - called):
-        problems.append(f"events: refined card {key} has no refine_card invocation")
-    for call in calls:
-        for parent in call["parents"]:
-            if lifecycle.get(parent) != [OwnLifecycleState.FREEZE_PENDING.value]:
-                problems.append(
-                    f"UD-01: card {call['card_id']}:v{call['version']} refines {parent}, "
-                    "which did not end Stage 3 ADVANCE"
-                )
+    started = (events.get("REPLAY_RUN_STARTED") or [{}])[0]
+    if started.get("holdout_t_min") != HOLDOUT_T_MIN:
+        problems.append("[L29] REPLAY_RUN_STARTED must pre-register the 2.0 hold-out threshold")
+    if started.get("selection_rule") != _SELECTION_RULE or started.get("dgp_mode") not in (
+        "null",
+        "positive",
+    ):
+        problems.append("[X23] REPLAY_RUN_STARTED has an invalid selection rule or DGP mode")
 
-    # Locks, exposures, runs, verdicts, lifecycle and trials of every card version.
-    locks: dict[str, str] = {}
+    locks: dict[str, list[str]] = {}
     for lock in events.get("SPEC_LOCKED", []):
         lock_key = f"{lock['card_id']}:v{lock['version']}"
-        if lock_key in locks:
-            problems.append(f"events: card {lock_key} has more than one SPEC_LOCKED event")
-        locks[lock_key] = str(lock["spec_hash"])
-    for key, row in sorted(cards.items()):
-        if locks.get(key) != row["spec_hash"]:
-            problems.append(f"events: card {key} has no matching SPEC_LOCKED event")
+        locks.setdefault(lock_key, []).append(lock["spec_hash"])
+    parent_links: dict[str, list[str]] = {}
+    for key, card in sorted(cards.items()):
+        locked = locks.get(key, [])
+        if len(locked) > 1:
+            problems.append(f"[L02] events: card {key} has more than one SPEC_LOCKED event")
+        elif locked != [card["spec_hash"]]:
+            problems.append(f"[L02] events: card {key} has no matching SPEC_LOCKED event")
+        parents = _json(card["payload_json"])["card"].get("parents")
+        if parents != _json(card["parents_json"]):
+            problems.append(f"[L03] cards: {key} has inconsistent stored parents")
+        if card["version"] == 1:
+            if parents != []:
+                problems.append(f"[L03] cards: first version {key} must have no parents")
+        elif not isinstance(parents, list) or len(parents) != 1 or parents[0] not in cards:
+            problems.append(f"[L03] cards: {key} must name one existing parent")
+        else:
+            parent = cards[parents[0]]
+            if (card["card_id"], card["root_id"], card["version"]) != (
+                parent["card_id"],
+                parent["root_id"],
+                parent["version"] + 1,
+            ):
+                problems.append(f"[L04] cards: {key} does not follow its parent's lineage")
+        if isinstance(parents, list):
+            parent_links[key] = parents
     for key in sorted(set(locks) - set(cards)):
-        problems.append(f"events: SPEC_LOCKED {key} names no card")
+        problems.append(f"[X24] events: SPEC_LOCKED {key} names no card")
     exposed("IS_EXECUTION", set(cards), "card")
 
+    lifecycle: dict[str, list[tuple[OwnLifecycleState, dict[str, Any]]]] = {}
+    for state in OwnLifecycleState:
+        for event in events.get(state.value, []):
+            lifecycle.setdefault(str(event["card"]), []).append((state, event))
+
     runs: dict[str, list[dict[str, Any]]] = {}
-    run_ids: dict[str, dict[str, Any]] = {}
+    run_ids: set[str] = set()
     for run in rows("runs"):
         run_key = f"{run['card_id']}:v{run['card_version']}"
         runs.setdefault(run_key, []).append(run)
-        run_ids[str(run["run_id"])] = run
+        run_ids.add(run["run_id"])
     verdicts: dict[str, list[dict[str, Any]]] = {}
     for verdict in rows("verdicts"):
-        verdicts.setdefault(str(verdict["run_id"]), []).append(verdict)
-    for key in sorted(set(runs) - set(cards)):
-        problems.append(f"runs: run of {key} names no card")
-    for run_id in sorted(set(verdicts) - set(run_ids)):
-        problems.append(f"verdicts: verdict of {run_id} names no run")
-    for key in sorted(set(lifecycle) - set(cards)):
-        problems.append(f"events: lifecycle event of {key} names no card")
-    finals: dict[str, dict[str, Any]] = {}
-    for key, row in sorted(cards.items()):
-        own = sorted(runs.get(key, []), key=lambda r: int(r["stage"]))
-        if not own or [int(r["stage"]) for r in own] != list(range(len(own))):
-            problems.append(f"runs: card {key} needs runs in stage order from Stage 0")
-            continue
-        for run in own:
-            matched = verdicts.get(str(run["run_id"]), [])
-            if len(matched) != 1 or int(matched[0]["stage"]) != int(run["stage"]):
-                problems.append(f"verdicts: run {run['run_id']} has no verdict")
-            if run["spec_hash"] != row["spec_hash"]:
-                problems.append(f"runs: run {run['run_id']} does not use the locked spec")
-        terminal = verdicts.get(str(own[-1]["run_id"]), [])
-        if len(terminal) == 1:
-            finals[key] = terminal[0]
-            record = VerdictRecord.model_validate(_json(terminal[0]["payload_json"]))
-            state = lifecycle_after_verdict(record, stage=int(own[-1]["stage"]))
-            if state is OwnLifecycleState.IS_EVALUATED:
-                state = OwnLifecycleState.FREEZE_PENDING
-            if lifecycle.get(key) != [state.value]:
-                problems.append(f"events: card {key} needs one {state.value} lifecycle event")
+        verdicts.setdefault(verdict["run_id"], []).append(verdict)
+
+    freezes = events.get("REPLAY_FREEZE", [])
+    frozen = {str(f.get("card")) for f in freezes}
+    for key in sorted((runs.keys() | frozen) - cards.keys()):
+        problems.append(f"[L01] runs: run of {key} names no card (including freeze references)")
+    for run_id in sorted(verdicts.keys() - run_ids):
+        problems.append(f"[X25] verdicts: verdict of {run_id} names no run")
+    for key in sorted(lifecycle.keys() - cards.keys()):
+        problems.append(f"[X26] events: lifecycle event of {key} names no card")
+
+    sequences: dict[str, list[VerdictRecord]] = {}
+    for key, card in sorted(cards.items()):
+        own = sorted(runs.get(key, []), key=lambda r: r["stage"])
+        stages = [run["stage"] for run in own]
+        if not stages or stages != list(range(len(stages))) or len(stages) > 4:
+            problems.append(f"[L05] runs: card {key} needs runs in stage order from Stage 0")
+        records: list[VerdictRecord] = []
+        for index, run in enumerate(own):
+            run_id = run["run_id"]
+            if run["root_id"] != card["root_id"]:
+                problems.append(f"[L06] runs: run {run_id} has the wrong root")
+            if run["spec_hash"] != card["spec_hash"]:
+                problems.append(f"[X27] runs: run {run_id} does not use the locked spec")
+            matched = verdicts.get(run_id, [])
+            if len(matched) != 1:
+                problems.append(f"[L08] verdicts: run {run_id} has no verdict or has more than one")
+                continue
+            record = _reconcile_verdict(run, matched[0], problems)
+            if record is None:
+                continue
+            records.append(record)
+            # Check that a verdict has exactly the successor dictated by its stage and decision.
+            continues = run["stage"] < 3 and record.decision is VerdictDecision.ADVANCE
+            if continues != (index < len(own) - 1) or (
+                index < len(own) - 1 and record.execution_status is not ExecutionStatus.VALID
+            ):
+                problems.append(f"[L07] runs: {run_id} violates stop at first non-ADVANCE")
+            if index == len(own) - 1:
+                _reconcile_lifecycle(
+                    key, lifecycle.get(key, []), record, run["stage"], cycle_id, problems
+                )
+        sequences[key] = records
+
         trial = trials.get(key)
-        if trial is None or trial["run_id"] != own[-1]["run_id"]:
-            problems.append(f"trials: card {key} has no trial linked to its terminal run")
-    for key in sorted(batch_keys - set(cards)):
+        if trial is None or trial["run_id"] != (own[-1]["run_id"] if own else None):
+            problems.append(f"[L16] trials: card {key} has no trial linked to its terminal run")
+        if trial is not None:
+            if (trial["card_id"], trial["card_version"], trial["root_id"]) != (
+                card["card_id"],
+                card["version"],
+                card["root_id"],
+            ):
+                problems.append(f"[L15] trials: trial {key} does not match the card identity")
+            if own and len(records) == len(own):
+                valid = int(all(v.execution_status is ExecutionStatus.VALID for v in records))
+                if (trial["N_unique"], trial["N_hypothesis"]) != (valid, valid):
+                    problems.append(f"[L17] trials: trial {key} has invalid counts")
+
+    for key in sorted(batch_keys - cards.keys()):
         trial = trials.get(key)
         if trial is None or trial["run_id"] is not None:
-            problems.append(f"trials: unexecuted batch card {key} needs a trial without a run")
+            problems.append(
+                f"[X28] trials: unexecuted batch card {key} needs a trial without a run"
+            )
     for trial_id, trial in sorted(trials.items()):
         if trial_id in queries:
             continue
         if trial_id not in batch_keys and trial_id not in cards:
-            problems.append(f"trials: trial {trial_id} names no batch card or card version")
-        if trial["run_id"] is not None and str(trial["run_id"]) not in run_ids:
-            problems.append(f"trials: trial {trial_id} names a missing run")
+            problems.append(f"[L15] trials: trial {trial_id} names no batch card or card version")
+        if trial["run_id"] is not None and trial["run_id"] not in run_ids:
+            problems.append(f"[X29] trials: trial {trial_id} names a missing run")
 
-    # Selection, freeze and hold-out.
-    eligible = {key for key, states in lifecycle.items() if states == ["FREEZE_PENDING"]}
-    freezes = events.get("REPLAY_FREEZE", [])
+    eligible = {
+        key
+        for key, records in sequences.items()
+        if _eligible(records)
+        and [state for state, _ in lifecycle.get(key, [])] == [OwnLifecycleState.FREEZE_PENDING]
+    }
+
+    def selection_key(key: str) -> tuple[float, str, int]:
+        return (
+            -_score(_ledger_net_t(sequences[key][-1])),
+            cards[key]["card_id"],
+            cards[key]["version"],
+        )
+
+    best_parent = min(first & eligible, key=selection_key, default=None)
+    calls = invocations.get("refine_card", [])
+    called: set[str] = set()
+    if len(calls) > 1:
+        problems.append(
+            "[L19] events: refine_card returned the same card version twice or ran more than once"
+        )
+    for call in calls:
+        output = _json(call["output"])["card"]
+        child_key = f"{output['card_id']}:v{output['version']}"
+        called.add(child_key)
+        inputs = call.get("inputs", {})
+        parent_key = inputs.get("parent")
+        if child_key not in refined and child_key not in limited:
+            problems.append(
+                f"[X30] cards: refine_card output {child_key} was neither registered nor capped"
+            )
+        if output.get("parents") != [parent_key] or (
+            child_key in cards and parent_links.get(child_key) != [parent_key]
+        ):
+            problems.append(f"[L18] events: {child_key} must name the input parent exactly once")
+        if parent_key is None or parent_key != best_parent:
+            problems.append(
+                f"[L19] UD-01: {parent_key!r} is not the exact eligible refinement parent"
+            )
+        if parent_key in cards:
+            parent = cards[parent_key]
+            if (output["card_id"], output.get("root_id"), output["version"]) != (
+                parent["card_id"],
+                parent["root_id"],
+                parent["version"] + 1,
+            ):
+                problems.append(f"[L04] events: refine_card output {child_key} has invalid lineage")
+    for key in sorted((refined | (limited - batch_keys)) - called):
+        problems.append(f"[X31] events: refined card {key} has no refine_card invocation")
+
     no_freeze = events.get("REPLAY_NO_FREEZE", [])
     if len(freezes) + len(no_freeze) != 1:
-        problems.append("events: exactly one REPLAY_FREEZE or REPLAY_NO_FREEZE is required")
+        problems.append("[X32] events: exactly one REPLAY_FREEZE or REPLAY_NO_FREEZE is required")
     for decision in [*freezes, *no_freeze]:
-        if set(decision["eligible"]) != eligible:
-            problems.append("events: the freeze decision's eligible set differs from Stage 3")
+        if set(decision.get("eligible", [])) != eligible:
+            problems.append("[X33] events: the freeze decision's eligible set differs from Stage 3")
     if no_freeze and eligible:
-        problems.append("events: REPLAY_NO_FREEZE recorded although a card is eligible")
-    holdouts = events.get("HOLDOUT_EVALUATED", [])
-    frozen = {str(f["card"]) for f in freezes}
-    for key in sorted(frozen):
+        problems.append("[X34] events: REPLAY_NO_FREEZE recorded although a card is eligible")
+    winner = min(eligible, key=selection_key, default=None)
+    for freeze in freezes:
+        key = freeze.get("card")
         if key not in eligible:
-            problems.append(f"events: frozen card {key} did not end Stage 3 ADVANCE")
-        net_ts = {
-            k: _json(finals[k]["payload_json"])["uncertainty"].get("is_net_t")
-            for k in eligible
-            if k in finals
-        }
-        best = max(net_ts.values(), key=_score, default=None)
-        if net_ts.get(key) != best:
-            problems.append(f"events: frozen card {key} is not the selection-rule winner")
-    exposed("HOLDOUT_EVALUATION", frozen, "frozen card")
-    if {str(h["card"]) for h in holdouts} != frozen or len(holdouts) != len(frozen):
-        problems.append("events: every frozen card needs exactly one hold-out result, and only it")
+            problems.append(f"[X35] events: frozen card {key} did not end Stage 3 ADVANCE")
+        if key is None or key != winner:
+            problems.append(f"[L20] events: frozen card {key} is not the selection-rule winner")
+        if key in eligible and (
+            "is_net_t" not in freeze
+            or freeze["is_net_t"] != sequences[key][-1].uncertainty.get("is_net_t")
+        ):
+            problems.append(f"[L21] events: frozen card {key} has a different IS net t-statistic")
+        if freeze.get("selection_rule") != started.get("selection_rule"):
+            problems.append("[X36] events: freeze selection rule differs from REPLAY_RUN_STARTED")
 
-    # Run status reconciles with the recorded failures.
-    invalid = sorted(
-        key for key, verdict in finals.items() if verdict["execution_status"] == "INVALID"
-    )
-    invalid += sorted(str(h["card"]) for h in holdouts if h.get("status") == "INVALID")
-    if plan:
-        recorded = sorted(str(f["card"]) for f in plan.get("operational_failures", []))
-        status = "OPERATIONAL_FAILURE" if invalid else "EVALUABLE"
-        if recorded != sorted(invalid) or plan.get("run_status") != status:
-            problems.append("cycle_plans: run_status and operational failures differ from records")
+    holdouts = events.get("HOLDOUT_EVALUATED", [])
+    exposed("HOLDOUT_EVALUATION", frozen, "frozen card")
+    if Counter(str(h.get("card")) for h in holdouts) != Counter(frozen):
+        problems.append(
+            "[L25] events: every frozen card needs exactly one hold-out result, and only it"
+        )
+    discoveries: list[str] = []
+    invalid_holdouts: list[dict[str, Any]] = []
+    for payload in holdouts:
+        if payload.get("window") != started.get("windows", {}).get("holdout"):
+            problems.append("[L28] events: hold-out window differs from REPLAY_RUN_STARTED")
+        status = _reconcile_holdout(payload, problems)
+        if status == "HOLDOUT_CONFIRMED":
+            discoveries.append(str(payload.get("card")))
+        if status == "INVALID":
+            invalid_holdouts.append(payload)
+
+    if plans and plan:
+        stage_status, stage_failures = classify_run(sequences, None)
+        failures = _failure_payload(stage_failures)
+        for payload in invalid_holdouts:
+            _, holdout_failures = classify_run({}, payload)
+            failures.extend(_failure_payload(holdout_failures))
+        failures.sort(key=lambda f: (f["card"], 4 if f["stage"] == "HOLDOUT" else f["stage"]))
+        run_status = "OPERATIONAL_FAILURE" if invalid_holdouts else stage_status
+        if (
+            json.dumps(plan.get("operational_failures"), sort_keys=True)
+            != json.dumps(failures, sort_keys=True)
+            or plan.get("run_status") != run_status
+        ):
+            problems.append(
+                "[L27] cycle_plans: run_status and operational failures differ from records"
+            )
+        leakage = sum("LOOKAHEAD_LEAKAGE" in f["failure_tags"] for f in failures)
+        if plan.get("leakage_detected") != leakage:
+            problems.append("[X39] cycle_plans: leakage_detected differs from recorded failures")
+        discovered = bool(discoveries)
+        false_discovery = any(
+            _false_discovery(
+                True,
+                started.get("dgp_mode", ""),
+                _json(cards[key]["payload_json"])["card"]["map_cell"]["mechanism_family"],
+            )
+            for key in discoveries
+            if key in cards
+        )
+        if (
+            plan.get("discovery") is not discovered
+            or plan.get("false_discovery") is not false_discovery
+        ):
+            problems.append(
+                "[L26] cycle_plans: discovery flags disagree with audited hold-out and DGP truth"
+            )
     return problems
+
+
+def _ledger_net_t(record: VerdictRecord) -> float | None:
+    value = record.uncertainty.get("is_net_t")
+    return value if type(value) is float and math.isfinite(value) else None
+
+
+def _reconcile_verdict(
+    run: Mapping[str, Any],
+    row: Mapping[str, Any],
+    problems: list[str],
+) -> VerdictRecord | None:
+    run_id = run["run_id"]
+    payload = _json(row["payload_json"])
+    scope = payload.get("evidence_scope") or {}
+    if (
+        row["stage"] != run["stage"]
+        or "decision" not in payload
+        or row["decision"] != payload["decision"]
+    ):
+        problems.append(f"[L09] verdicts: stage or decision differs for {run_id}")
+    fields = ("card_id", "card_version", "root_id", "campaign_id", "stage")
+    if any(
+        type(scope.get(field)) is not type(run[field]) or scope.get(field) != run[field]
+        for field in fields
+    ) or any(row[field] != run[field] for field in fields[:-1]):
+        problems.append(f"[L10] verdicts: card, campaign or stage scope differs for {run_id}")
+    if not row["execution_status"] == payload.get("execution_status") == run["execution_status"]:
+        problems.append(f"[L11] verdicts: execution_status differs for {run_id}")
+    if payload.get("verdict_id") != row["verdict_id"] or payload.get("run_id") != run_id:
+        problems.append(f"[L12] verdicts: verdict_id or run_id differs for {run_id}")
+    if payload.get("failure_tags") != _json(row["failure_tags_json"]):
+        problems.append(f"[X37] verdicts: failure tags differ for {run_id}")
+    try:
+        record = VerdictRecord.model_validate(payload)
+    except ValueError:
+        problems.append(f"[X38] verdicts: {run_id} payload is not a VerdictRecord")
+        return None
+    if "is_net_t" in record.uncertainty and (
+        record.uncertainty["is_net_t"] is not None and _ledger_net_t(record) is None
+    ):
+        problems.append(f"[L21] verdicts: {run_id} has an invalid IS net t-statistic")
+    return record
+
+
+def _reconcile_lifecycle(
+    key: str,
+    lifecycle: Sequence[tuple[OwnLifecycleState, dict[str, Any]]],
+    verdict: VerdictRecord,
+    stage: int,
+    cycle_id: str,
+    problems: list[str],
+) -> None:
+    try:
+        expected = lifecycle_after_verdict(verdict, stage=stage)
+    except ValueError:
+        problems.append(f"[L14] events: card {key} has no valid terminal lifecycle")
+        return
+    if expected is OwnLifecycleState.IS_EVALUATED:
+        expected = OwnLifecycleState.FREEZE_PENDING
+    if [state for state, _ in lifecycle] != [expected]:
+        problems.append(f"[L14] events: card {key} needs one {expected.value} lifecycle event")
+    for _, event in lifecycle:
+        if event.get("verdict_id") != verdict.verdict_id or event.get("cycle_id") != cycle_id:
+            problems.append(
+                f"[L13] events: card {key} lifecycle has the wrong terminal verdict or cycle"
+            )
+
+
+def _reconcile_holdout(
+    payload: Mapping[str, Any],
+    problems: list[str],
+) -> _HoldoutStatus | None:
+    status = payload.get("status")
+    if not {"card", "window", "status"} <= payload.keys() or status not in (
+        "HOLDOUT_CONFIRMED",
+        "HOLDOUT_NOT_CONFIRMED",
+        "INVALID",
+    ):
+        problems.append("[L22] events: hold-out requires card, window and a recognized status")
+        return None
+    if status == "INVALID":
+        if not all(
+            isinstance(payload.get(k), str) and payload[k] for k in ("failure", "failure_tag")
+        ):
+            problems.append("[L22] events: invalid hold-out requires failure and failure_tag")
+            return None
+        if payload.get("leakage_audit") == "PASSED":
+            problems.append("[L24] events: invalid hold-out cannot carry a passed audit")
+        return decide_holdout(None, leakage_audit="FAILED")
+    if not {"net_t", "leakage_audit"} <= payload.keys():
+        problems.append("[L22] events: hold-out requires net_t and leakage_audit")
+        return None
+    net_t = payload["net_t"]
+    if net_t is not None and (not isinstance(net_t, float) or not math.isfinite(net_t)):
+        problems.append("[L22] events: hold-out net_t must be a finite float or null")
+        return None
+    if payload["leakage_audit"] != "PASSED":
+        problems.append("[L24] events: a scored hold-out requires a passed leakage audit")
+        return None
+    expected = decide_holdout(net_t, leakage_audit="PASSED")
+    if status != expected:
+        problems.append("[L23] events: hold-out status disagrees with the pre-registered threshold")
+    return expected
 
 
 # --------------------------------------------------------------------------------------
@@ -2149,7 +2499,7 @@ def run_full_pipeline_replay(
     runner.build_image_if_needed(_SANDBOX_DIR)
     work = root / "work"
     work.mkdir()
-    outcomes: list[_RunOutcome] = []
+    outcomes: list[RunOutcome] = []
     for run_index in range(1, n_runs + 1):
         run_seed = _run_seed(seed, run_index - 1)
         path = ledger_path(root, run_index)
@@ -2171,20 +2521,4 @@ def run_full_pipeline_replay(
             )
         )
 
-    evaluable = [o for o in outcomes if o.evaluable]
-    estimated_fdr: float | None = None
-    if classification == "PIPELINE_SMOKE_TEST":
-        notice = smoke_notice(failed=n_runs - len(evaluable), runs=n_runs)
-    else:
-        if len(evaluable) >= REPEATED_MIN_RUNS:
-            # Benjamini-Hochberg convention per run: V / max(R, 1), averaged over runs.
-            estimated_fdr = float(np.mean([float(o.false_discovery) for o in evaluable]))
-        notice = repeated_notice(evaluable=len(evaluable), runs=n_runs, mode=dgp_mode)
-    return ReplayReport(
-        n_runs=n_runs,
-        classification=classification,
-        estimated_fdr=estimated_fdr,
-        leakage_detected_count=sum(o.leakage_detected for o in outcomes),
-        ledger_complete=all(not o.problems for o in outcomes),
-        caveat_notice=notice,
-    )
+    return aggregate_replay(outcomes, dgp_mode=dgp_mode)

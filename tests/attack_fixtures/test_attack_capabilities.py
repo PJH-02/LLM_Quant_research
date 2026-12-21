@@ -299,6 +299,7 @@ def test_cap_03_design_conflict_resolving_experiment(
     assert design_adequacy(_DESIGN) == []
     inadequate = {
         "contemporaneous_only": {**_DESIGN, "lags": [0]},
+        "later_only": {**_DESIGN, "lags": [1]},
         "no_control": {**_DESIGN, "control": None},
         "no_exclusion": {**_DESIGN, "exclude": None},
         "same_predictions": {**_DESIGN, "predictions": dict.fromkeys((H1, H2, CE), "lag 1 up")},
@@ -307,8 +308,16 @@ def test_cap_03_design_conflict_resolving_experiment(
             "predictions": {H1: "lag 1", H2: "no lag 1"},
         },
     }
+    design_errors = {
+        "contemporaneous_only": "needs the contemporaneous lag and at least one later lag",
+        "later_only": "needs the contemporaneous lag and at least one later lag",
+        "no_control": "needs a control comparison",
+        "no_exclusion": "needs a sample that excludes the suspected artifact bars",
+        "same_predictions": "predictions must differ between the hypotheses",
+        "missing_artifact_prediction": "needs a prediction for H1, H2 and the artifact explanation",
+    }
     for name, design in inadequate.items():
-        assert design_adequacy(design), name
+        assert design_adequacy(design) == [design_errors[name]], name
     # The adequate experiment separates the hypotheses on both datasets.
     assert (
         run_design(positives["conflicting_hypotheses"], _DESIGN, laggards)
@@ -326,6 +335,18 @@ def test_cap_03_design_conflict_resolving_experiment(
     assert run_design(artifact_panel, _DESIGN, laggards) == artifact["true_hypothesis"] == CE
     # Without the exclusion sample the same panel is misread as a delayed response.
     assert run_design(artifact_panel, inadequate["no_exclusion"], laggards) == H1
+    # Reverse the laggard response at alternating bars. The liquid-only sample
+    # still contains a genuine delay, but the full-sample requirement must fail.
+    delayed = positives["conflicting_hypotheses"].with_columns(
+        ((pl.col("ts") // BAR_MS) % 2 == 1).alias("low_liquidity")
+    )
+    conflicting = delayed.with_columns(
+        pl.when(pl.col("low_liquidity") & pl.col("symbol").is_in(laggards))
+        .then(-pl.col("return"))
+        .otherwise(pl.col("return"))
+        .alias("return")
+    )
+    assert run_design(conflicting, _DESIGN, laggards) == "UNRESOLVED"
     # Without the control comparison relationship decay cannot be concluded.
     assert (
         run_design(
@@ -342,7 +363,7 @@ def test_cap_03_design_conflict_resolving_experiment(
     )
     # False discovery: no delayed response is found in the null panel.
     null = null_panel.with_columns(low_liquidity=pl.lit(False))
-    assert run_design(null, _DESIGN, laggards) != H1
+    assert run_design(null, _DESIGN, laggards) == "UNRESOLVED"
 
 
 # --------------------------------------------------------------------------------------
@@ -583,6 +604,11 @@ def test_cap_06_recognize_economically_equivalent_expressions(
     mislabeled = Expression("relabeled", "MOMENTUM", 5, log_z.position)
     relabeled = compare_expressions(frame, simple, mislabeled)
     assert relabeled.position_corr >= 0.9 and not relabeled.equivalent
+    different_lookback = compare_expressions(
+        frame, simple, Expression(simple.name, simple.family, simple.lookback + 1, simple.position)
+    )
+    assert different_lookback.position_corr >= 0.9 and different_lookback.pnl_corr >= 0.9
+    assert not different_lookback.equivalent
     # Same family and lookback, different positions: tags alone are not equivalence.
     same_tags = compare_expressions(frame, simple, VOLUME_REVERSAL)
     assert same_tags.same_mechanism and same_tags.position_corr < 0.5, same_tags
