@@ -1,0 +1,100 @@
+# SYNTHETIC-REPLAY MANDATE ONLY (T3_03; 09 §3.5b, E1 T06). NEVER use it for real data.
+#
+# The full-pipeline synthetic replay (evaluation/synthetic/full_pipeline_replay.py) runs the
+# shared campaign policy - Card validation, triage, registration, the MVS bundle and the
+# Own Stage 0-3 judge - on synthetic SYNTH_### panels. Those functions resolve their policy
+# only from this directory, so the replay needs a mandate of its own.
+#
+# Every date below is on a fictional calendar: synthetic bar k is the day 1900-01-01 + k.
+# No window can match a real trading day, and no real dataset is allowed.
+#
+# Copied from crypto_evrl_lite_c1.yaml unchanged: lanes, focus, cost, thresholds and
+# budgets.max_refinements_per_root. Only the batch budgets are reduced (09 §3.5b: same
+# policy, reduced budget).
+schema_version: "1.0"
+
+mandate:
+  schema_version: "1.0"
+  mandate_id: synthetic_replay_t3_03
+  campaign_id: SYNTH_REPLAY_T3_03
+  silo: CR
+  zone: ZONE_A
+  objective: >-
+    Synthetic full-pipeline replay only (09 3.5b): check that the Zone A procedure runs on
+    a synthetic panel without leakage, applies the selection rule and keeps complete
+    records. Not a research campaign; never evaluates real market data.
+  policy_version: synthetic_replay_t3_03@1.0
+  allowed_dataset_ids:
+    - synthetic_replay_bars
+  allowed_windows:
+    # Synthetic bars 0-399.
+    - window: discovery
+      start_utc: "1900-01-01T00:00:00Z"
+      end_utc: "1901-02-04T23:59:59.999Z"
+      warning_tags: [SYNTHETIC_ONLY]
+    # Synthetic bars 400-1399.
+    - window: is
+      start_utc: "1901-02-05T00:00:00Z"
+      end_utc: "1903-11-01T23:59:59.999Z"
+      warning_tags: [SYNTHETIC_ONLY]
+  allowed_tools: []
+  allowed_statistics:
+    - mvs_bundle
+    - pessimistic_cost_and_c_star
+    - nav_metrics
+    - same_spec_placebo
+    - hac
+    - feature_ablation
+    - mean_return
+    - median_return
+    - t_stat_hac
+    - hit_rate
+    - rank_ic
+    - dispersion
+    - quantile_spread
+    - cond_2x2_contrast
+
+lanes: [L1, L2]
+
+focus:
+  min_horizon_seconds: 3600
+  latency_competition_max_seconds: 1.0
+  profiles:
+    - profile: A1
+      description: ">=1h directional time-series"
+      representation: TargetPositionPolicy
+    - profile: A3
+      description: cross-sectional rank spread
+      representation: TargetPositionPolicy
+    - profile: A2
+      description: funding carry with a hedge leg
+      representation: MultiLegPolicy
+
+# The synthetic hold-out (bars 1400-1999, from 1903-11-02) lies after every Zone A window
+# and is never evaluated under this mandate.
+oos:
+  start_utc: "1903-11-02T00:00:00Z"
+  allowed_in_zone_a: false
+
+cost:
+  factsheet: silos/crypto/factsheet.yaml
+  stage_3_primary_cost_model: "perp:stress/robust_1"
+  reference_cost_models:
+    - "perp:stress/base"
+    - "perp:base/base"
+
+thresholds:
+  economic_rule: CALMAR_OR_SHARPE
+  min_net_calmar: 2.0
+  min_net_sharpe: 1.0
+  max_drawdown_abs: 0.25
+  refutation:
+    metric: net_sharpe_annualized
+    min_economic_effect: 1.0
+    confidence_level: 0.95
+
+budgets:
+  max_refinements_per_root: 2 # copied from C1
+  max_eda_per_question: 3 # copied from C1
+  batch_k: 8 # reduced from 12
+  ready_execute_m: 4 # reduced from 6
