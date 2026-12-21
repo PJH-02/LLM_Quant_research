@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -15,21 +18,27 @@ from collaboration.storage.rclone_client import (
 )
 from collaboration.storage.ssd_cache import LocalSSDCache
 from collaboration.storage.vault_offload import offload_old_vault_partitions
+from core.contracts import SiloId, ZoneId
+from registry.ledger import AppendOnlyLedger
 
 
-def _config(path: Path) -> Path:
+def _config(path: Path, *, retries: int = 2) -> Path:
+    zones = {}
+    for zone, leaf, remote in (
+        ("ZONE_A", "zone_a", "zone_a_gdrive:root"),
+        ("ZONE_B", "zone_b", "zone_b_vault_gdrive:root"),
+        ("ZONE_C", "zone_c", "zone_c_gdrive:root"),
+    ):
+        zones[zone] = {
+            "config_path": f"C:/QuantResearchOS/zones/{leaf}/rclone_{leaf}.conf",
+            "remote_root": remote,
+        }
     path.write_text(
         yaml.safe_dump(
             {
-                "schema_version": "1.0",
                 "mode": "rclone_cli_copy",
-                "local_ssd_cache_max_gb": 1,
-                "zone_remotes": {
-                    "ZONE_A": {"config_path": "a.conf", "remote_root": "zone_a_gdrive:root"},
-                    "ZONE_B": {"config_path": "b.conf", "remote_root": "zone_b_vault_gdrive:root"},
-                    "ZONE_C": {"config_path": "c.conf", "remote_root": "zone_c_gdrive:root"},
-                },
-                "backoff": {"max_retries": 2, "base_delay_sec": 0},
+                "zone_remotes": zones,
+                "backoff": {"max_retries": retries, "base_delay_sec": 2.0},
             }
         ),
         encoding="utf-8",
@@ -37,108 +46,532 @@ def _config(path: Path) -> Path:
     return path
 
 
-def test_zone_separation_enforces_distinct_rclone_configs(tmp_path: Path) -> None:
+def _ok(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    if args[1] == "sha256sum":
+        return subprocess.CompletedProcess(
+            args, 0, stdout=f"{hashlib.sha256(b'data').hexdigest()}  part.bin\n", stderr=""
+        )
+    if args[1] == "size":
+        return subprocess.CompletedProcess(args, 0, stdout='{"bytes": 4}', stderr="")
+    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+
+def test_zone_separation_checks_config_and_remote_paths(tmp_path: Path) -> None:
     cfg = _config(tmp_path / "drive.yaml")
     calls: list[list[str]] = []
 
     def runner(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(args)
-        if args[1] == "sha256sum":
-            return subprocess.CompletedProcess(
-                args, 0, stdout=f"{hashlib.sha256(b'data').hexdigest()}  part.bin\n", stderr=""
-            )
-        if args[1] == "size":
-            return subprocess.CompletedProcess(args, 0, stdout='{"bytes": 4}', stderr="")
-        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        return _ok(args, **kwargs)
 
-    for zone, config in (("ZONE_A", "a.conf"), ("ZONE_B", "b.conf"), ("ZONE_C", "c.conf")):
-        client = RcloneDriveClient(zone, cfg, cmd_runner=runner)  # type: ignore[arg-type]
+    for zone in ("ZONE_A", "ZONE_B", "ZONE_C"):
+        client = RcloneDriveClient(zone, cfg, cmd_runner=runner)
         source = tmp_path / f"{zone}.bin"
         source.write_bytes(b"data")
         client.upload_immutable_snapshot(
             source, "part.bin", expected_sha256=hashlib.sha256(b"data").hexdigest()
         )
-        assert f"--config={config}" in calls[-1]
-    bad_cfg = tmp_path / "bad.yaml"
-    bad_cfg.write_text(
-        cfg.read_text(encoding="utf-8").replace("zone_a_gdrive:root", "zone_b_vault_gdrive:root"),
-        encoding="utf-8",
+        expected = zone.lower()
+        assert any(
+            f"/zones/{expected}/rclone_{expected}.conf" in arg.lower() for arg in calls[-3][2:]
+        )
+        assert "--immutable" in calls[-3]
+    raw = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    raw["zone_remotes"]["ZONE_A"]["config_path"] = (
+        "C:/QuantResearchOS/zones/zone_b/rclone_zone_b.conf"
     )
-    with pytest.raises(ZoneAccessDeniedError):
-        RcloneDriveClient("ZONE_A", bad_cfg)
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ZoneAccessDeniedError, match="config"):
+        RcloneDriveClient("ZONE_A", bad)
+    raw["zone_remotes"]["ZONE_A"]["config_path"] = (
+        "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf"
+    )
+    raw["zone_remotes"]["ZONE_B"]["config_path"] = (
+        "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf"
+    )
+    bad.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ZoneAccessDeniedError, match="distinct"):
+        RcloneDriveClient("ZONE_A", bad)
+    raw["zone_remotes"]["ZONE_A"]["config_path"] = (
+        "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf"
+    )
+    raw["zone_remotes"]["ZONE_B"]["config_path"] = (
+        "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf"
+    )
+    bad.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ZoneAccessDeniedError, match="distinct"):
+        RcloneDriveClient("ZONE_A", bad)
+    raw["zone_remotes"]["ZONE_B"]["config_path"] = (
+        "C:/QuantResearchOS/zones/zone_b/rclone_zone_b.conf"
+    )
+    raw["mode"] = "fuse"
+    bad.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="rclone_cli_copy"):
+        RcloneDriveClient("ZONE_A", bad)
+    raw["mode"] = "rclone_cli_copy"
+    del raw["zone_remotes"]["ZONE_A"]
+    bad.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing storage configuration"):
+        RcloneDriveClient("ZONE_A", bad)
+    with pytest.raises(ValueError, match="Unsupported zone"):
+        RcloneDriveClient("ZONE_D", bad)  # type: ignore[arg-type]
 
 
-def test_429_rate_limit_retries_with_backoff_and_verifies_sha256(
+def test_429_backoff_and_upload_verification_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("collaboration.storage.rclone_client.time.sleep", lambda _: None)
     cfg = _config(tmp_path / "drive.yaml")
     data = b"payload"
     sha = hashlib.sha256(data).hexdigest()
-    calls: list[list[str]] = []
+    source = tmp_path / "src"
+    source.write_bytes(data)
+    delays: list[float] = []
+    monkeypatch.setattr("collaboration.storage.rclone_client.time.sleep", delays.append)
+    calls = 0
 
     def runner(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append(args)
-        if args[1] == "copyto" and len([x for x in calls if x[1] == "copyto"]) == 1:
-            return subprocess.CompletedProcess(args, 1, stdout="", stderr="429 rate limit")
+        nonlocal calls
+        if args[1] == "copyto":
+            calls += 1
+            if calls == 1:
+                return subprocess.CompletedProcess(
+                    args, 1, stdout="", stderr="Error 429: rate limit"
+                )
         if args[1] == "sha256sum":
-            return subprocess.CompletedProcess(args, 0, stdout=f"{sha}  part.bin\n", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout=f"{sha}  x\n", stderr="")
         if args[1] == "size":
             return subprocess.CompletedProcess(args, 0, stdout='{"bytes": 7}', stderr="")
+        return _ok(args, **kwargs)
+
+    client = RcloneDriveClient("ZONE_A", cfg, cmd_runner=runner)
+    assert (
+        client.upload_immutable_snapshot(source, "part.bin", expected_sha256=sha)["complete"]
+        is True
+    )
+    assert delays == [2.0]
+    assert calls == 2
+    with pytest.raises(ValueError, match="mount"):
+        client._run("mount")
+    for rel in ("../escape", "", "x.sqlite", "x.sqlite3", "x.db-wal", "x.sqlite-journal"):
+        with pytest.raises(ValueError):
+            client._remote(rel)
+    with pytest.raises(DriveIntegrityError, match="Local snapshot"):
+        client.upload_immutable_snapshot(source, "part.bin", expected_sha256="0" * 64)
+    parsed = RcloneDriveClient(
+        "ZONE_A",
+        cfg,
+        cmd_runner=lambda args, **kwargs: subprocess.CompletedProcess(args, 0, "not json", ""),
+    )
+    with pytest.raises(DriveIntegrityError, match="byte size"):
+        parsed.upload_immutable_snapshot(source, "part.bin", expected_sha256=sha)
+    wrong_size = RcloneDriveClient(
+        "ZONE_A",
+        cfg,
+        cmd_runner=lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 0, f"{sha} x" if args[1] == "sha256sum" else '{"bytes": 6}', ""
+        ),
+    )
+    with pytest.raises(DriveIntegrityError, match="byte size"):
+        wrong_size.upload_immutable_snapshot(source, "part.bin", expected_sha256=sha)
+    exhausted_delays: list[float] = []
+    exhausted = RcloneDriveClient(
+        "ZONE_A",
+        cfg,
+        cmd_runner=lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 1, "", "rateLimitExceeded"
+        ),
+    )
+
+    def record_delay(delay: float) -> None:
+        exhausted_delays.append(delay)
+
+    monkeypatch.setattr(exhausted, "_sleep", record_delay)
+    with pytest.raises(RuntimeError, match="rateLimitExceeded"):
+        exhausted._retry("copyto", "a", "b")
+    assert exhausted_delays == [2.0, 4.0]
+
+    def mismatch(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[1] == "sha256sum":
+            return subprocess.CompletedProcess(args, 0, stdout=f"{'0' * 64} x\n", stderr="")
+        return _ok(args, **kwargs)
+
+    with pytest.raises(DriveIntegrityError, match="SHA-256 or byte size"):
+        RcloneDriveClient("ZONE_A", cfg, cmd_runner=mismatch).upload_immutable_snapshot(
+            source, "x", expected_sha256=sha
+        )
+
+
+def test_default_runner_preserves_child_environment_and_missing_rclone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _config(tmp_path / "drive.yaml")
+    client = RcloneDriveClient("ZONE_A", cfg)
+    monkeypatch.setattr("collaboration.storage.rclone_client.shutil.which", lambda _: None)
+    with pytest.raises(FileNotFoundError, match="winget install Rclone.Rclone"):
+        client._run("version")
+    captured: dict[str, str] = {}
+    monkeypatch.setattr("collaboration.storage.rclone_client.shutil.which", lambda _: "fake-rclone")
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        env = kwargs["env"]
+        captured.update({key: env[key] for key in ("SYSTEMROOT", "PATH", "TEMP") if key in env})
+        assert env["PYTHONUTF8"] == "1" and kwargs["encoding"] == "utf-8" and kwargs["timeout"] > 0
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
-    source = tmp_path / "source.bin"
-    source.write_bytes(data)
-    client = RcloneDriveClient("ZONE_A", cfg, cmd_runner=runner)
-    result = client.upload_immutable_snapshot(source, "part.bin", expected_sha256=sha)
-    assert result["sha256"] == sha
-    assert len([x for x in calls if x[1] == "copyto"]) == 2
+    monkeypatch.setattr("collaboration.storage.rclone_client.subprocess.run", fake_run)
+    client._run("version")
+    for key in ("SYSTEMROOT", "PATH", "TEMP"):
+        if key in os.environ:
+            assert captured[key] == os.environ[key]
 
-    def bad_runner(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if args[1] == "sha256sum":
-            return subprocess.CompletedProcess(args, 0, stdout=f"{'0' * 64}  part.bin\n", stderr="")
-        return runner(args, **kwargs)
 
-    bad = RcloneDriveClient("ZONE_A", cfg, cmd_runner=bad_runner)
-    with pytest.raises(DriveIntegrityError):
-        bad.upload_immutable_snapshot(source, "bad.bin", expected_sha256=sha)
+def test_download_uses_verified_atomic_destination_and_sqlite_guards(tmp_path: Path) -> None:
+    cfg = _config(tmp_path / "drive.yaml")
+    target = tmp_path / "dest"
+    target.write_bytes(b"keep")
+
+    def partial(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[1] == "copyto":
+            Path(args[3]).write_bytes(b"bad")
+            return subprocess.CompletedProcess(args, 1, "", "connection reset")
+        return _ok(args, **kwargs)
+
+    with pytest.raises(RuntimeError, match="connection reset"):
+        RcloneDriveClient("ZONE_A", cfg, cmd_runner=partial).selective_download(
+            "ok.parquet", target, expected_sha256="0" * 64
+        )
+    assert target.read_bytes() == b"keep"
+    assert not list(tmp_path.glob("dest.tmp.*"))
+    for local, remote in (("x.sqlite", "x.bin"), ("x.bin", "x.db-wal")):
+        f = tmp_path / local
+        f.write_bytes(b"x")
+        with pytest.raises(ValueError, match="SQLite"):
+            RcloneDriveClient("ZONE_A", cfg, cmd_runner=_ok).upload_immutable_snapshot(
+                f, remote, expected_sha256=hashlib.sha256(b"x").hexdigest()
+            )
 
 
 def test_ssd_cache_evicts_lru_and_drops_corrupted_entry(tmp_path: Path) -> None:
-    cache = LocalSSDCache(tmp_path / "cache", max_bytes=4)
-    one, two = tmp_path / "one", tmp_path / "two"
-    one.write_bytes(b"1111")
-    two.write_bytes(b"2222")
-    h1, h2 = hashlib.sha256(b"1111").hexdigest(), hashlib.sha256(b"2222").hexdigest()
-    p1 = cache.put(one, expected_sha256=h1)
-    cache.put(two, expected_sha256=h2)
-    assert cache.get_verified(h1) is None
-    p2 = cache.get_verified(h2)
-    assert p2 is not None
-    p2.write_bytes(b"xxxx")
-    assert cache.get_verified(h2) is None
-    assert not p1.exists()
+    cache = LocalSSDCache(tmp_path / "cache", max_bytes=8)
+    foreign = cache.cache_root / "README"
+    foreign.write_bytes(b"outside-cache-index")
+    files = [tmp_path / name for name in ("one", "two", "three")]
+    for path, content in zip(files, (b"1111", b"2222", b"3333"), strict=True):
+        path.write_bytes(content)
+    hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in files]
+    first = cache.put(files[0], expected_sha256=hashes[0])
+    second = cache.put(files[1], expected_sha256=hashes[1])
+    assert cache.get_verified(hashes[0]) == first
+    cache.put(files[2], expected_sha256=hashes[2])
+    assert first.exists() and not second.exists()
+    assert foreign.exists()
+    first.write_bytes(b"xxxx")
+    assert cache.get_verified(hashes[0]) is None and not first.exists()
+    with pytest.raises(ValueError, match="hexadecimal"):
+        cache.get_verified("bad")
+    too_small = LocalSSDCache(tmp_path / "small", max_bytes=3)
+    with pytest.raises(ValueError, match="capacity"):
+        too_small.put(files[2], expected_sha256=hashes[2])
 
 
-def test_vault_offload_never_deletes_local_file_if_remote_verify_fails(tmp_path: Path) -> None:
+def _old(path: Path) -> None:
+    os.utime(path, (1, 1))
+
+
+def test_offload_success_writes_ledger_then_removes_only_allowlisted_snapshots(
+    tmp_path: Path,
+) -> None:
     vault = tmp_path / "vault"
     vault.mkdir()
-    part = vault / "old.parquet"
-    part.write_bytes(b"old")
-    import os
+    part = vault / "p.parquet"
+    part.write_bytes(b"partition")
+    _old(part)
+    for name in (
+        "prospective_manifest.jsonl",
+        "offload_manifest.jsonl",
+        "p.parquet.tmp.123",
+        "note.txt",
+        "x.sqlite",
+    ):
+        p = vault / name
+        p.write_bytes(b"keep")
+        _old(p)
 
-    os.utime(part, (1, 1))
+    class Client:
+        zone = ZoneId.ZONE_B
 
-    class FakeClient:
-        def upload_immutable_snapshot(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-            raise DriveIntegrityError("mismatch")
+        def upload_immutable_snapshot(
+            self, local_file: Path, remote_rel_path: str, *, expected_sha256: str
+        ) -> dict[str, Any]:
+            return {
+                "sha256": expected_sha256,
+                "bytes": local_file.stat().st_size,
+                "remote_path": "zone_b_vault_gdrive:" + remote_rel_path,
+                "complete": True,
+            }
 
-    with pytest.raises(DriveIntegrityError):
-        offload_old_vault_partitions(vault, FakeClient())
+    ledger = AppendOnlyLedger(tmp_path / "ledger.sqlite3", ZoneId.ZONE_B)
+    ledger.initialize()
+    result = offload_old_vault_partitions(
+        vault,
+        Client(),
+        ledger=ledger,
+        timestamp="2026-12-21T00:00:00Z",
+        actor="test-actor",
+        node_id="node-a",
+        campaign_id="campaign-1",
+        silo=SiloId.CR,
+        policy_version="1",
+        visibility="LOCAL",
+    )
+    assert result == [str(part)] and not part.exists()
+    events = ledger.query_events(filters={"event_type": "VAULT_PARTITION_OFFLOADED"})
+    assert len(events) == 1
+    row = events[0]
+    assert row["spec_hash"] == hashlib.sha256(b"partition").hexdigest()
+    payload = json.loads(row["payload_json"])
+    assert payload["path"] == "p.parquet" and payload["bytes"] == len(b"partition")
+    assert payload["remote_path"].endswith("p.parquet")
+    assert all(
+        (vault / name).exists()
+        for name in (
+            "prospective_manifest.jsonl",
+            "offload_manifest.jsonl",
+            "p.parquet.tmp.123",
+            "note.txt",
+            "x.sqlite",
+        )
+    )
+    assert len((vault / "offload_manifest.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_offload_rejects_bad_receipt_age_and_ledger_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    part = vault / "p.parquet"
+    part.write_bytes(b"p")
+    _old(part)
+
+    class Client:
+        zone = ZoneId.ZONE_B
+
+        def __init__(self, bad: bool = False) -> None:
+            self.bad = bad
+
+        def upload_immutable_snapshot(
+            self, local_file: Path, remote_rel_path: str, *, expected_sha256: str
+        ) -> dict[str, Any]:
+            return {
+                "sha256": "0" * 64 if self.bad else expected_sha256,
+                "bytes": local_file.stat().st_size,
+                "complete": True,
+                "remote_path": remote_rel_path,
+            }
+
+    real_ledger = AppendOnlyLedger(tmp_path / "broken.sqlite3", ZoneId.ZONE_B)
+    real_ledger.initialize()
+
+    def fail_append(self: AppendOnlyLedger, event: Any) -> str:
+        raise RuntimeError("ledger down")
+
+    monkeypatch.setattr(AppendOnlyLedger, "append_event", fail_append)
+    with pytest.raises(RuntimeError, match="receipt"):
+        offload_old_vault_partitions(vault, Client(True))
     assert part.exists()
+    fresh = vault / "fresh.parquet"
+    fresh.write_bytes(b"fresh")
+    with pytest.raises(RuntimeError, match="ledger down"):
+        offload_old_vault_partitions(
+            vault,
+            Client(),
+            ledger=real_ledger,
+            timestamp="2026-12-21T00:00:00Z",
+            actor="a",
+            node_id="n",
+            campaign_id="c",
+            silo=SiloId.CR,
+            policy_version="1",
+            visibility="LOCAL",
+        )
+    assert part.exists()
+    with pytest.raises(ValueError, match="min_age_days"):
+        offload_old_vault_partitions(vault, Client(), min_age_days=-1)
+    assert fresh.exists()
+
+
+def test_offload_ledger_idempotency_distinct_files_and_zone_guard(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    first = vault / "a.parquet"
+    first.write_bytes(b"a")
+    _old(first)
+    second = vault / "b.parquet"
+    second.write_bytes(b"b")
+    _old(second)
+
+    class Client:
+        zone = ZoneId.ZONE_B
+
+        def upload_immutable_snapshot(
+            self, local_file: Path, remote_rel_path: str, *, expected_sha256: str
+        ) -> dict[str, Any]:
+            return {
+                "sha256": expected_sha256,
+                "bytes": local_file.stat().st_size,
+                "complete": True,
+                "remote_path": remote_rel_path,
+            }
+
+    ledger = AppendOnlyLedger(tmp_path / "ledger.sqlite3", ZoneId.ZONE_B)
+    ledger.initialize()
+    kwargs = {
+        "ledger": ledger,
+        "timestamp": "2026-12-21T00:00:00Z",
+        "actor": "a",
+        "node_id": "n",
+        "campaign_id": "c",
+        "silo": SiloId.CR,
+        "policy_version": "1",
+        "visibility": "LOCAL",
+    }
+    offload_old_vault_partitions(vault, Client(), **kwargs)  # type: ignore[arg-type]
+    assert len(ledger.query_events(filters={"event_type": "VAULT_PARTITION_OFFLOADED"})) == 2
+    first.write_bytes(b"a")
+    _old(first)
+    offload_old_vault_partitions(vault, Client(), **kwargs)  # type: ignore[arg-type]
+    assert len(ledger.query_events(filters={"event_type": "VAULT_PARTITION_OFFLOADED"})) == 2
+    zone_a_ledger = AppendOnlyLedger(tmp_path / "ledger_a.sqlite3", ZoneId.ZONE_A)
+    zone_a_ledger.initialize()
+    with pytest.raises(ValueError, match="Zone B"):
+        offload_old_vault_partitions(
+            vault,
+            Client(),
+            ledger=zone_a_ledger,
+            timestamp="2026-12-21T00:00:00Z",
+            actor="a",
+            node_id="n",
+            campaign_id="c",
+            silo=SiloId.CR,
+            policy_version="1",
+            visibility="LOCAL",
+        )
+
+
+def test_cache_and_rclone_rejection_guards_are_explicit(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="non-negative integer"):
+        LocalSSDCache(tmp_path / "invalid", max_bytes=-1)
+    cfg = _config(tmp_path / "drive.yaml")
+    source = tmp_path / "source"
+    source.write_bytes(b"good")
+    digest = hashlib.sha256(b"good").hexdigest()
+    with pytest.raises(ValueError, match="Source"):
+        LocalSSDCache(tmp_path / "cache", max_bytes=10).put(source, expected_sha256="0" * 64)
+
+    class Failed:
+        def __call__(self, args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 1, "", "ordinary missing file")
+
+    with pytest.raises(RuntimeError, match="ordinary missing file"):
+        RcloneDriveClient("ZONE_A", cfg, cmd_runner=Failed())._retry("copyto", "a", "b")
+    with pytest.raises(RuntimeError, match="ordinary missing file"):
+        RcloneDriveClient("ZONE_A", cfg, cmd_runner=Failed())._retry("copyto", "a", "b")
+    cache = LocalSSDCache(tmp_path / "corrupt", max_bytes=8)
+    entry = cache.put(source, expected_sha256=digest)
+    entry.write_bytes(b"xxxx")
+    assert cache.put(source, expected_sha256=digest).read_bytes() == b"good"
+
+
+def test_offload_age_cutoff_and_download_hash_rejection(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    fresh = vault / "fresh.parquet"
+    fresh.write_bytes(b"fresh")
+
+    class Client:
+        zone = ZoneId.ZONE_B
+
+        def __init__(self) -> None:
+            self.uploads: list[str] = []
+
+        def upload_immutable_snapshot(
+            self, local_file: Path, remote_rel_path: str, *, expected_sha256: str
+        ) -> dict[str, Any]:
+            self.uploads.append(remote_rel_path)
+            return {"sha256": expected_sha256, "bytes": local_file.stat().st_size, "complete": True}
+
+    client = Client()
+    assert offload_old_vault_partitions(vault, client) == []
+    old = vault / "old.parquet"
+    old.write_bytes(b"old")
+    _old(old)
+    assert offload_old_vault_partitions(vault, client) == [str(old)]
+    assert client.uploads == ["old.parquet"] and fresh.exists()
+    cfg = _config(tmp_path / "drive.yaml")
+
+    def corrupt(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[1] == "copyto":
+            Path(args[3]).write_bytes(b"bad")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    dest = tmp_path / "dest"
+    with pytest.raises(DriveIntegrityError, match="Downloaded snapshot SHA-256"):
+        RcloneDriveClient("ZONE_A", cfg, cmd_runner=corrupt).selective_download(
+            "remote", dest, expected_sha256=hashlib.sha256(b"good").hexdigest()
+        )
+    assert not dest.exists() and not list(tmp_path.glob("dest.tmp.*"))
+
+
+def test_offload_does_not_follow_ntfs_junction(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    outside = tmp_path / "outside"
+    vault.mkdir()
+    outside.mkdir()
+    secret = outside / "secret.parquet"
+    secret.write_bytes(b"secret")
+    _old(secret)
+    junction = vault / "junction"
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+    class Client:
+        zone = ZoneId.ZONE_B
+
+        def __init__(self) -> None:
+            self.uploads: list[str] = []
+
+        def upload_immutable_snapshot(
+            self, local_file: Path, remote_rel_path: str, *, expected_sha256: str
+        ) -> dict[str, Any]:
+            self.uploads.append(remote_rel_path)
+            return {"sha256": expected_sha256, "bytes": local_file.stat().st_size, "complete": True}
+
+    client = Client()
+    assert offload_old_vault_partitions(vault, client) == []
+    assert not client.uploads and secret.exists()
 
 
 def test_setup_rclone_zones_ps1_valid_powershell_syntax() -> None:
-    script = Path("scripts/setup_rclone_zones.ps1").read_text(encoding="utf-8")
-    assert "rclone" in script.lower()
-    assert "mount" not in script.lower()
+    script = str(Path("scripts/setup_rclone_zones.ps1").resolve())
+    powershell = shutil.which("powershell.exe")
+    if powershell is None:
+        pytest.fail("powershell.exe is required for PowerShell parser verification")
+    command = "$e=$null; [System.Management.Automation.Language.Parser]::ParseFile($env:T3_SCRIPT,[ref]$null,[ref]$e) | Out-Null; if($e.Count){$e | ForEach-Object { Write-Error $_ }; exit 1}"
+    env = {**os.environ, "T3_SCRIPT": script, "PYTHONUTF8": "1"}
+    result = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr

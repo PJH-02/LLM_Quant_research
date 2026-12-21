@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param()
 
+# This script prepares zone directories and prints setup commands; it does not run rclone OAuth.
+
 $ErrorActionPreference = 'Stop'
 $rclone = Get-Command rclone -ErrorAction SilentlyContinue
 if ($null -eq $rclone) {

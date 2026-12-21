@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -54,8 +56,23 @@ class LocalSSDCache:
                 os.utime(target, None)
                 return target
             target.unlink()
-        shutil.copyfile(source_file, target)
-        entries = [p for p in self.cache_root.iterdir() if p.is_file()]
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f"{target.name}.tmp.{os.getpid()}.", dir=self.cache_root
+        )
+        os.close(fd)
+        temporary = Path(temporary_name)
+        try:
+            shutil.copyfile(source_file, temporary)
+            if self._hash(temporary) != expected_sha256.lower():
+                raise ValueError("Copied cache entry failed SHA-256 verification")
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        entries = [
+            p
+            for p in self.cache_root.iterdir()
+            if p.is_file() and re.fullmatch(r"[0-9a-f]{64}", p.name)
+        ]
         total = sum(p.stat().st_size for p in entries)
         for old in sorted((p for p in entries if p != target), key=lambda p: p.stat().st_atime):
             if total <= self.max_bytes:

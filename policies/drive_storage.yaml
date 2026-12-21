@@ -6,3 +6,4 @@ zone_remotes:
   ZONE_B: { config_path: "C:/QuantResearchOS/zones/zone_b/rclone_zone_b.conf", remote_root: "zone_b_vault_gdrive:QuantResearch_ZoneB_Vault" }
   ZONE_C: { config_path: "C:/QuantResearchOS/zones/zone_c/rclone_zone_c.conf", remote_root: "zone_c_gdrive:QuantResearch/wq_commercial" }
 backoff: { max_retries: 4, base_delay_sec: 2.0 }
+timeout_sec: 60.0

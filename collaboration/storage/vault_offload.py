@@ -5,9 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
+
+from core.contracts import SiloId, ZoneId
+from core.schemas import LedgerEvent
+from registry.ledger import AppendOnlyLedger
 
 
 class SnapshotClient(Protocol):
@@ -21,20 +26,58 @@ def offload_old_vault_partitions(
     rclone_zone_b: SnapshotClient,
     *,
     min_age_days: int = 14,
-    ledger: Any | None = None,
+    ledger: AppendOnlyLedger | None = None,
+    timestamp: str | None = None,
+    actor: str | None = None,
+    node_id: str | None = None,
+    campaign_id: str | None = None,
+    silo: SiloId | None = None,
+    policy_version: str | None = None,
+    visibility: str | None = None,
 ) -> list[str]:
     if isinstance(min_age_days, bool) or min_age_days < 0:
         raise ValueError("min_age_days must be a non-negative integer")
-    root = Path(vault_root)
+    requested_root = Path(vault_root).absolute()
+    if requested_root.is_symlink() or requested_root.is_junction() or not requested_root.is_dir():
+        raise ValueError("vault_root must be a regular, non-reparse directory")
+    root = requested_root.resolve(strict=True)
+    if ledger is not None:
+        client_zone = getattr(rclone_zone_b, "zone", ZoneId.ZONE_B)
+        if ledger.zone != ZoneId.ZONE_B or client_zone != ZoneId.ZONE_B:
+            raise ValueError("vault offload ledger and client must both use Zone B")
+        if any(
+            value is None
+            for value in (timestamp, actor, node_id, campaign_id, silo, policy_version, visibility)
+        ):
+            raise ValueError(
+                "ledger offload requires timestamp, actor, node_id, campaign_id, silo, policy_version and visibility"
+            )
     cutoff = datetime.now(UTC) - timedelta(days=min_age_days)
     manifest = root / "offload_manifest.jsonl"
     offloaded: list[str] = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path == manifest or path.name.endswith(".tmp"):
-            continue
-        if datetime.fromtimestamp(path.stat().st_mtime, UTC) > cutoff:
-            continue
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    candidates: list[Path] = []
+    for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        current_path = Path(current)
+        safe_dirs: list[str] = []
+        for dirname in dirs:
+            entry = current_path / dirname
+            if entry.is_symlink() or entry.is_junction() or stat.S_ISLNK(entry.lstat().st_mode):
+                continue
+            safe_dirs.append(dirname)
+        dirs[:] = safe_dirs
+        for filename in files:
+            path = current_path / filename
+            if path.suffix.lower() != ".parquet":
+                continue
+            if path.is_symlink() or path.is_junction() or not stat.S_ISREG(path.lstat().st_mode):
+                continue
+            resolved = path.resolve(strict=True)
+            if not resolved.is_relative_to(root):
+                continue
+            if datetime.fromtimestamp(path.stat().st_mtime, UTC) <= cutoff:
+                candidates.append(path)
+    for path in sorted(candidates):
+        digest = _hash(path)
         receipt = rclone_zone_b.upload_immutable_snapshot(
             path, path.relative_to(root).as_posix(), expected_sha256=digest
         )
@@ -44,21 +87,50 @@ def offload_old_vault_partitions(
             or receipt.get("complete") is not True
         ):
             raise RuntimeError("Remote verification receipt is incomplete")
-        entry = {
+        manifest_record = {
             "path": path.relative_to(root).as_posix(),
             "sha256": digest,
             "bytes": path.stat().st_size,
             "offloaded_at_utc": datetime.now(UTC).isoformat(),
+            "remote_path": receipt.get("remote_path"),
+            "remote_verification": dict(receipt),
         }
+        if ledger is not None:
+            relative_path = path.relative_to(root).as_posix()
+            identity = f"VAULT_PARTITION_OFFLOADED|{campaign_id}|{silo}|{digest}|{relative_path}"
+            event = LedgerEvent(
+                event_id=f"vault-offload-{hashlib.sha256(identity.encode('utf-8')).hexdigest()}",
+                event_type="VAULT_PARTITION_OFFLOADED",
+                timestamp=timestamp or "",
+                actor=actor or "",
+                node_id=node_id or "",
+                campaign_id=campaign_id or "",
+                silo=silo or SiloId.CR,
+                spec_hash=digest,
+                policy_version=policy_version or "",
+                visibility=visibility or "",
+                idempotency_key=identity,
+                payload={
+                    "path": relative_path,
+                    "bytes": path.stat().st_size,
+                    "sha256": digest,
+                    "remote_path": receipt.get("remote_path"),
+                    "remote_verification": dict(receipt),
+                },
+            )
+            ledger.append_event(event)
         with manifest.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, sort_keys=True, allow_nan=False) + "\n")
+            fh.write(json.dumps(manifest_record, sort_keys=True, allow_nan=False) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
-        if ledger is not None:
-            append = getattr(ledger, "append", None)
-            if append is None:
-                raise TypeError("ledger must provide append(record)")
-            append(entry)
         path.unlink()
         offloaded.append(str(path))
     return offloaded
+
+
+def _hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
