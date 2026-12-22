@@ -17,8 +17,10 @@ from typing import Any, Final, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from core.clock import utc_now_iso
 from core.contracts import ZoneId, canonical_json_hash
 from core.exceptions import AppendOnlyViolationError, PolicyViolationError, SchemaValidationError
+from core.paths import REPO_ROOT
 from core.schemas import HypothesisCard, LedgerEvent, ResearchMandate
 from registry.ledger import AppendOnlyLedger
 from research.hypothesis.card_validator import validate_hypothesis_card
@@ -35,7 +37,7 @@ __all__ = [
     "resolve_mandate_policy",
 ]
 
-DEFAULT_MANDATE_DIR: Final = Path(__file__).resolve().parents[2] / "policies" / "mandates"
+DEFAULT_MANDATE_DIR: Final = REPO_ROOT / "policies" / "mandates"
 SPEC_LOCKED_EVENT: Final = "SPEC_LOCKED"
 _ACTOR: Final = "research.hypothesis.registration"
 _NODE_ID: Final = "local_researcher"
@@ -230,16 +232,12 @@ def compute_eval_contract_hash(policy: MandatePolicy) -> str:
 
 
 # ----------------------------------------------------------------------------- registration
-def _utc_now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
 def _append_lock_event(ledger: AppendOnlyLedger, lock: dict[str, Any]) -> None:
     ledger.append_event(
         LedgerEvent(
             event_id=lock["lock_id"],
             event_type=SPEC_LOCKED_EVENT,
-            timestamp=_utc_now(),
+            timestamp=utc_now_iso(),
             actor=_ACTOR,
             node_id=_NODE_ID,
             campaign_id=lock["campaign_id"],

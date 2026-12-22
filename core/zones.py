@@ -20,6 +20,7 @@ import yaml
 
 from core.contracts import ZoneId
 from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
+from core.paths import REPO_ROOT as _REPO_ROOT
 
 __all__ = [
     "FORBIDDEN_ORDER_KEYS",
@@ -49,7 +50,6 @@ FORBIDDEN_ORDER_KEYS: frozenset[str] = frozenset(
 )
 
 _PATH_FIELDS = ("cache_dir", "secrets_dir", "sealed_vault", "vault_dir", "sessions_dir")
-_REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_CONFIG = _REPO_ROOT / "policies" / "zones.yaml"
 _OVERRIDE_DIRS = {
     ZoneId.ZONE_A: "zone_a",

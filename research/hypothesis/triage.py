@@ -24,9 +24,9 @@ import random
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
 from typing import Any, Final, Literal
 
+from core.clock import utc_now_iso
 from core.contracts import OwnLifecycleState, TriageClass, canonical_json_hash
 from core.exceptions import PolicyViolationError
 from core.schemas import HypothesisCard, LedgerEvent, ResearchMandate
@@ -720,7 +720,7 @@ class DeterministicTriageEngine:
             LedgerEvent(
                 event_id=event_id,
                 event_type=TRIAGE_BATCH_EVENT,
-                timestamp=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                timestamp=utc_now_iso(),
                 actor=_ACTOR,
                 node_id=_NODE_ID,
                 campaign_id=mandate.campaign_id,

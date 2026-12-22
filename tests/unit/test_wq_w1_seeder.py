@@ -46,8 +46,8 @@ def gateway() -> MagicMock:
     model._transcript_dir = SKILL_DIR / "zone_c" / "transcripts"
     model._default_timeout = 137.0
     model.select_route.return_value = (CliProvider.CODEX, "test-model", "low")
-    model._budget = MagicMock()
-    model._budget.reserve.return_value.reservation_id = "w1-test-reservation"
+    model.budget = MagicMock()
+    model.budget.reserve.return_value.reservation_id = "w1-test-reservation"
     return model
 
 
@@ -400,7 +400,7 @@ def test_w1_seeder_validates_and_expands_template_slots(gateway: MagicMock) -> N
     job, prompt, schema = gateway.execute_job.call_args.args
     assert job.zone is ZoneId.ZONE_C and job.task_id == "WQ_TEMPLATE"
     assert job.budget_reservation_id == "w1-test-reservation"
-    assert gateway._budget.reserve.call_args.args[0].session_wall_sec == 137.0
+    assert gateway.budget.reserve.call_args.args[0].session_wall_sec == 137.0
     assert "A-001" in prompt and "old_family" in prompt
     response = json.dumps({"status": "OK", "artifact": {"templates": [draft()]}})
     parsed, error = ModelGateway._parse(job, response, schema, "test-sha")

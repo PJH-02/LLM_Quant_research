@@ -527,6 +527,19 @@ class BudgetManager:
             self._settle_row(conn, row, actual, status, _now())
         self._deliver_events()
 
+    def cancel_if_open(self, reservation_id: str) -> bool:
+        """Cancel an open reservation and return whether it was cancelled."""
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM reservation_ledger WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if row is None or row["status"] != "RESERVED":
+                return False
+            self._settle_row(conn, row, BudgetDelta(), "CANCELLED", _now())
+        self._deliver_events()
+        return True
+
     def _settle_row(
         self,
         conn: sqlite3.Connection,

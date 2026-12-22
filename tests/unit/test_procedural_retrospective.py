@@ -151,6 +151,14 @@ class StubBudget:
             raise ValueError(f"reservation {reservation_id!r} is unknown or already settled")
         self.settled.append((reservation_id, status))
 
+    def cancel_if_open(self, reservation_id: str) -> bool:
+        if reservation_id not in self.reserved or any(
+            reservation_id == done for done, _ in self.settled
+        ):
+            return False
+        self.settle(reservation_id, BudgetDelta(), "CANCELLED")
+        return True
+
 
 class FakeRunner:
     def __init__(self, stdout: str) -> None:

@@ -170,8 +170,10 @@ _META_FILE: Final = "run_meta.json"
 _STAGE_DIR: Final = "stage"
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
 _TIMESTAMP_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
-_REPO_ROOT: Final = Path(__file__).resolve().parents[2]
-_DEFAULT_FACTSHEET: Final = _REPO_ROOT / "silos" / "crypto" / "factsheet.yaml"
+from core.paths import REPO_ROOT as _REPO_ROOT
+from core.paths import SRC_ROOT
+
+_DEFAULT_FACTSHEET: Final = SRC_ROOT / "silos" / "crypto" / "factsheet.yaml"
 DEFAULT_RELEASE_POLICY: Final = _REPO_ROOT / "policies" / "release_policy.yaml"
 _SIGNAL_ERRORS: Final[tuple[type[BaseException], ...]] = (
     OSError,

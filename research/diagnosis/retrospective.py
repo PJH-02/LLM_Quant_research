@@ -20,12 +20,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Final
 
+from core.clock import utc_iso
 from core.context_compiler import ContextCompiler, ContextItem
 from core.contracts import JobStatus, ZoneId, canonical_json_hash
 from core.exceptions import QuantOSException, ZoneAccessDeniedError
 from core.model_gateway import ModelGateway
 from core.prompt_compiler import PromptCompiler, normalized_sha256
-from core.schemas import BudgetDelta, BudgetRequest, PromptJob
+from core.schemas import BudgetRequest, PromptJob
 from registry.ledger import AppendOnlyLedger
 from research.diagnosis.procedural_handoff import derive_impl_defect_lessons
 from research.diagnosis.skill_lifecycle import (
@@ -551,7 +552,7 @@ class ProceduralRetrospectiveEngine:
         )
         provider, model, _ = self._gateway.select_route(_ROLE)
         # The gateway's budget manager is the only quota authority; reserve through it.
-        budget = self._gateway._budget
+        budget = self._gateway.budget
         job_id = f"{SKILL_ID}_{inputs['inputs_sha256'][:16]}_{datetime.now(UTC):%H%M%S%f}"
         reservation = budget.reserve(
             BudgetRequest(
@@ -605,9 +606,7 @@ class ProceduralRetrospectiveEngine:
                 budget_reservation_id=reservation.reservation_id,
                 max_tool_calls=0,
                 max_output_tokens=_MAX_OUTPUT_TOKENS,
-                deadline=(datetime.now(UTC) + timedelta(seconds=_JOB_TIMEOUT_SEC)).strftime(
-                    "%Y-%m-%dT%H:%M:%S.%fZ"
-                ),
+                deadline=utc_iso(datetime.now(UTC) + timedelta(seconds=_JOB_TIMEOUT_SEC)),
                 output_schema_version="1.0",
             )
             compiled = self._prompts.compile_job(
@@ -630,14 +629,7 @@ class ProceduralRetrospectiveEngine:
                 )
         finally:
             # The gateway settles its own lease; cancel only a reservation it never touched.
-            try:
-                budget.settle(reservation.reservation_id, BudgetDelta(), "CANCELLED")
-            except ValueError as exc:
-                if (
-                    str(exc)
-                    != f"reservation {reservation.reservation_id!r} is unknown or already settled"
-                ):
-                    raise
+            budget.cancel_if_open(reservation.reservation_id)
         if result.status is not JobStatus.OK or not isinstance(result.artifact, dict):
             raise RetrospectiveGenerationError(
                 f"{SKILL_ID} returned {result.status.value}: {result.limitations}"

@@ -35,6 +35,7 @@ __all__ = [
     "WQLifecycleState",
     "ZoneId",
     "assert_market_clock",
+    "canonical_json",
     "canonical_json_hash",
 ]
 
@@ -180,6 +181,13 @@ class LedgerProtocol(Protocol):
     ) -> list[dict[str, Any]]: ...
 
 
+def canonical_json(value: Any) -> str:
+    """Return sorted, compact JSON that preserves Unicode and rejects NaN and Infinity."""
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+
+
 def canonical_json_hash(payload: BaseModel | dict[str, Any]) -> str:
     """Hash the sorted, compact UTF-8 JSON representation of a payload."""
     data = (
@@ -187,10 +195,7 @@ def canonical_json_hash(payload: BaseModel | dict[str, Any]) -> str:
         if isinstance(payload, BaseModel)
         else payload
     )
-    encoded = json.dumps(
-        data, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-    )
-    return sha256(encoded.encode("utf-8")).hexdigest()
+    return sha256(canonical_json(data).encode("utf-8")).hexdigest()
 
 
 def assert_market_clock(

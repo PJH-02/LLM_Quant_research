@@ -53,6 +53,25 @@ def test_settle_releases_unused_reservation(manager: BudgetManager) -> None:
     assert manager.reserve(BudgetRequest(request_id="second", eda_cells=70)).eda_cells == 70
 
 
+def test_cancel_if_open_only_closes_open_reservations(tmp_path: Path) -> None:
+    path = tmp_path / "budget.sqlite"
+    manager = BudgetManager(path, DEFAULTS)
+    open_id = manager.reserve(BudgetRequest(request_id="open", eda_cells=10)).reservation_id
+    settled_id = manager.reserve(BudgetRequest(request_id="settled", eda_cells=10)).reservation_id
+    manager.settle(settled_id, BudgetDelta(eda_cells=5))
+
+    assert manager.cancel_if_open(open_id) is True
+    assert manager.cancel_if_open(open_id) is False
+    assert manager.cancel_if_open(settled_id) is False
+    assert manager.cancel_if_open("unknown") is False
+    with closing(connect(path)) as conn:
+        assert conn.execute(
+            "SELECT status, eda_cells FROM budget_reservations "
+            "WHERE reservation_id = ? ORDER BY seq_id",
+            (open_id,),
+        ).fetchall() == [("RESERVED", 10), ("CANCELLED", 0)]
+
+
 def test_throttle_80_warns_and_95_blocks_specific_resource(manager: BudgetManager) -> None:
     manager.reserve(BudgetRequest(request_id="warn", cli_provider=CliProvider.AGY, calls=160))
     assert throttle(manager, "MODEL_CLI").level == "WARN_80"

@@ -19,6 +19,7 @@ import polars as pl
 import requests
 import yaml
 
+from core.clock import utc_now_iso
 from core.contracts import LedgerProtocol, SiloId, ZoneId, canonical_json_hash
 from core.schemas import LedgerEvent
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
@@ -28,7 +29,6 @@ from evaluation.prospective.vault_storage import (
     append_prospective_manifest,
     atomic_write_parquet_to_vault,
     check_vault_capacity,
-    utc_now_iso,
 )
 from registry.ledger import AppendOnlyLedger
 

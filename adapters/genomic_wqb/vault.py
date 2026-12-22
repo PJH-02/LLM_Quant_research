@@ -22,6 +22,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from core.contracts import ZoneId
 from core.exceptions import PolicyViolationError, QuantOSException, ZoneAccessDeniedError
+from core.paths import REPO_ROOT as _REPO_ROOT
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 
 __all__ = [
@@ -33,7 +34,6 @@ __all__ = [
     "WqbCredentials",
 ]
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_ZONE_CONFIG = _REPO_ROOT / "policies" / "zones.yaml"
 _KEY_FILENAME = "wq_vault.fernet.key"
 _CREDENTIAL_SUFFIX = ".wqcred"

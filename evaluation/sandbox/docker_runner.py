@@ -39,15 +39,17 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
-from typing import IO, Literal
+from typing import IO, Final, Literal
 
 import polars as pl
 
 from core.contracts import ZoneId
 from core.exceptions import PolicyViolationError, QuantOSException, ZoneAccessDeniedError
+from core.paths import REPO_ROOT as _REPO_ROOT
 from core.zones import ZonePaths, load_zone_config
 
 __all__ = [
+    "SANDBOX_DIR",
     "STAGE_PREFIX",
     "DockerTierARunner",
     "SandboxBuildError",
@@ -58,6 +60,7 @@ __all__ = [
 
 SandboxStatus = Literal["OK", "TIMEOUT", "OOM_KILLED", "POLICY_DENIED", "RUNTIME_ERROR"]
 
+SANDBOX_DIR: Final = Path(__file__).resolve().parent
 DOCKERFILE_NAME = "Dockerfile.tier_a"
 ENTRYPOINT_NAME = "entrypoint.py"
 SANDBOX_LABEL = "quant-os.sandbox=tier-a"
@@ -104,7 +107,6 @@ _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _DIRECTORY_ATTRIBUTE = getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x10)
 _O_BINARY = getattr(os, "O_BINARY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_ZONE_CONFIG = _REPO_ROOT / "policies" / "zones.yaml"
 
 _MEMORY_RE = re.compile(r"([0-9]{1,13})([bkmg]?)", re.ASCII | re.IGNORECASE)

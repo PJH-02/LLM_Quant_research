@@ -9,13 +9,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from core.contracts import ZoneId
+from core.paths import REPO_ROOT
 from core.zones import assert_zone_boundary, load_zone_config
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 
 __all__ = ["build_parser", "main"]
 
-_DEFAULT_ZONES_CONFIG = Path(__file__).resolve().parents[2] / "policies" / "zones.yaml"
+_DEFAULT_ZONES_CONFIG = REPO_ROOT / "policies" / "zones.yaml"
 
 
 def build_parser() -> argparse.ArgumentParser:

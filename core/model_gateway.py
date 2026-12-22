@@ -13,6 +13,7 @@ import yaml
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from pydantic import ValidationError
 
+from core.budget import BudgetManager
 from core.cli_adapters import (
     CliInvocationResult,
     CliRunner,
@@ -20,6 +21,7 @@ from core.cli_adapters import (
     extract_json_text,
     sha256_hex,
 )
+from core.clock import utc_iso
 from core.contracts import (
     CliProvider,
     JobStatus,
@@ -60,10 +62,6 @@ class _Route:
     effort: str
 
 
-def _utc_stamp(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat(timespec="microseconds").removesuffix("+00:00") + "Z"
-
-
 def _parse_routes(entries: list[dict[str, Any]]) -> list[_Route]:
     return [
         _Route(CliProvider(entry["cli"]), str(entry["model"]), str(entry.get("effort", "medium")))
@@ -102,10 +100,14 @@ class ModelGateway:
         self._default_timeout = float(breaker["default_timeout_sec"])
         self._patterns = tuple(str(p) for p in config["quota_error_patterns"])
         self._runner = runner
-        self._budget = budget_mgr
+        self._budget: BudgetManager = budget_mgr
         self._ledger = ledger
         self._transcript_dir = transcript_dir
         self._silo = silo
+
+    @property
+    def budget(self) -> BudgetManager:
+        return self._budget
 
     # ------------------------------------------------------------------ routing
     def _eligible(self, task_role: str, exclude_family: str | None) -> list[_Route]:
@@ -236,7 +238,7 @@ class ModelGateway:
                 event_id=key,
                 idempotency_key=key,
                 event_type="MODEL_CLI_INVOCATION",
-                timestamp=_utc_stamp(datetime.now(UTC)),
+                timestamp=utc_iso(datetime.now(UTC)),
                 actor="model_gateway",
                 node_id="local",
                 campaign_id=job.mandate_id,
@@ -374,7 +376,7 @@ class ModelGateway:
             self._record(job, seq, prompt, result, route.effort)
             if quota:
                 lease.used = False
-                cooldown = _utc_stamp(datetime.now(UTC) + self._cooldown)
+                cooldown = utc_iso(datetime.now(UTC) + self._cooldown)
                 self._budget.mark_cli_quota_exhausted(route.provider, cooldown)
                 exhausted.add(route.provider)
                 last_cooldown = cooldown

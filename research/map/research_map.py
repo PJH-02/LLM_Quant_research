@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from functools import partial
 from typing import Any
 
+from core.clock import utc_now_iso
 from core.contracts import (
     EvidenceStatus,
     ExecutionStatus,
@@ -25,7 +26,6 @@ from core.contracts import (
 from core.exceptions import AppendOnlyViolationError, ZoneAccessDeniedError
 from core.schemas import LedgerEvent, LessonRecord, MapCellRecord, VerdictRecord
 from registry.ledger import AppendOnlyLedger
-from research.cycle.autopsy import utc_stamp
 from research.cycle.controller import _CycleLedger
 
 _COORDINATES = ("silo", "mechanism_family", "data_category", "horizon_bucket", "representation")
@@ -553,7 +553,7 @@ class DeterministicResearchMap:
             LedgerEvent(
                 event_id=event_id,
                 event_type="CARD_SUSPECT",
-                timestamp=utc_stamp(),
+                timestamp=utc_now_iso(),
                 actor="research_map",
                 node_id=context.get("node_id") or metadata.get("node_id") or "UNKNOWN",
                 campaign_id=card["campaign_id"],

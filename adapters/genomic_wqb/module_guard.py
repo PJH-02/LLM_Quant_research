@@ -29,6 +29,7 @@ import yaml
 
 from adapters.genomic_wqb.nosubmit_client import is_submit_url
 from core.exceptions import PolicyViolationError
+from core.paths import REPO_ROOT as _REPO_ROOT
 
 __all__ = [
     "EXT_PACKAGE",
@@ -89,7 +90,6 @@ FORBIDDEN_MODULES: frozenset[str] = frozenset(
 EXT_PACKAGE = "genomic_wqb_ext"
 EXT_SERVER_PACKAGE = f"{EXT_PACKAGE}.server"
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 _POLICY_PATH = _REPO_ROOT / "policies" / "wq_accounts.yaml"
 _MOUNT_MARK = "__w0_genomic_wqb_mount__"
 _LOAD_LOCK = threading.RLock()

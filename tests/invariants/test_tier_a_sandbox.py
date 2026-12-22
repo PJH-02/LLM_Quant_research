@@ -25,6 +25,7 @@ from core.contracts import ZoneId
 from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
 from core.zones import ZonePaths, load_zone_config
 from evaluation.sandbox.docker_runner import (
+    SANDBOX_DIR,
     STAGE_PREFIX,
     DockerTierARunner,
     SandboxConfig,
@@ -39,7 +40,6 @@ from evaluation.sandbox.leakage_checks import (
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_SANDBOX_DIR = _REPO_ROOT / "evaluation" / "sandbox"
 _ZONES_YAML = _REPO_ROOT / "policies" / "zones.yaml"
 _START_MS = int(datetime(2022, 1, 3, tzinfo=UTC).timestamp() * 1000)
 _MINUTE_MS = 60_000
@@ -1372,7 +1372,7 @@ def _leftover_containers() -> list[str]:
 def built_runner() -> Iterator[DockerTierARunner]:
     _docker_ready()
     runner = DockerTierARunner(SandboxConfig(timeout_sec=120))
-    runner.build_image_if_needed(_SANDBOX_DIR)
+    runner.build_image_if_needed(SANDBOX_DIR)
     yield runner
     assert _leftover_containers() == []
 
@@ -1597,7 +1597,7 @@ def test_docker_large_log_streams_keep_host_memory_bounded(
 def test_docker_timeout_kills_container_and_discards_output(tmp_path: Path) -> None:
     _docker_ready()
     runner = DockerTierARunner(SandboxConfig(timeout_sec=15))
-    runner.build_image_if_needed(_SANDBOX_DIR)
+    runner.build_image_if_needed(SANDBOX_DIR)
     src = (
         "import time\n\nimport polars as pl\n\n"
         "def compute_forecast(bars: pl.DataFrame) -> pl.DataFrame:\n"
@@ -1621,7 +1621,7 @@ def test_docker_timeout_kills_container_and_discards_output(tmp_path: Path) -> N
 def test_docker_memory_limit_oom_killed(tmp_path: Path) -> None:
     _docker_ready()
     runner = DockerTierARunner(SandboxConfig(memory_limit="256m", timeout_sec=120))
-    runner.build_image_if_needed(_SANDBOX_DIR)
+    runner.build_image_if_needed(SANDBOX_DIR)
     src = (
         "import polars as pl\n\n"
         "def compute_forecast(bars: pl.DataFrame) -> pl.DataFrame:\n"

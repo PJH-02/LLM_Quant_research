@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import JsonValue
 
+from core.clock import utc_now_iso
 from core.contracts import SiloId, ZoneId, canonical_json_hash
 from core.exceptions import PolicyViolationError
 from core.file_lock import exclusive_file_lock
@@ -272,7 +273,7 @@ class ExposureGraph:
                     "exposures",
                     {
                         "exposure_id": exposure_id,
-                        "exposed_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                        "exposed_at_utc": utc_now_iso(),
                         **record,
                     },
                     idempotency_key=exposure_id,
@@ -306,7 +307,7 @@ class ExposureGraph:
             LedgerEvent(
                 event_id=event_id,
                 event_type="human_direction",
-                timestamp=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                timestamp=utc_now_iso(),
                 actor=actor,
                 node_id=actor,
                 campaign_id=mandate["campaign_id"],

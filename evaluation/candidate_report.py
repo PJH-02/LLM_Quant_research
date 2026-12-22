@@ -26,10 +26,10 @@ from pydantic import (
 from core.contracts import canonical_json_hash
 from core.exceptions import SchemaValidationError as _SchemaValidationError
 from core.file_lock import exclusive_file_lock
+from core.paths import SRC_ROOT
 from core.schemas import HypothesisCard
 from evaluation.freeze import (
     OUTCOME_EVENT_TYPE,
-    ROOT,
     FreezeApprovalError,
     FrozenBundle13,
     RecordedFreeze,
@@ -73,7 +73,7 @@ REQUIRED_REPORT_FIELDS: Final = (
     "reproduction_and_parity",
     "known_limitations",
 )
-TEMPLATE_PATH: Final = ROOT / "evaluation" / "templates" / "candidate_report.md.j2"
+TEMPLATE_PATH: Final = SRC_ROOT / "evaluation" / "templates" / "candidate_report.md.j2"
 TEMPLATE_SHA256: Final = "c6311acc1649351ad0bbe1d62fceadcbdfdcdfbb86078caa0b1ad75e4f93afc3"
 HISTORICAL_BANNER: Final = "HISTORICAL_PASS (NOT INDEPENDENT_OOS)"
 REPORT_ACTOR: Final = "own.candidate_report"

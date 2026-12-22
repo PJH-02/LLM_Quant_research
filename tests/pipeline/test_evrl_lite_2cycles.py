@@ -22,6 +22,7 @@ from typing import Any
 
 import numpy as np
 import polars as pl
+import pytest
 import yaml
 
 from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge
@@ -38,7 +39,7 @@ from core.prompt_compiler import (
 )
 from core.schemas import PromptJob
 from evaluation.own_judge import OwnStage0To3Judge
-from evaluation.sandbox.docker_runner import CONTAINER_PREFIX, DockerTierARunner
+from evaluation.sandbox.docker_runner import CONTAINER_PREFIX, SANDBOX_DIR, DockerTierARunner
 from registry.ledger import AppendOnlyLedger
 from research.cycle.controller import CycleController
 from research.cycle.slot_allocator import EVRL_LITE_DEFAULT_SLOTS
@@ -1046,7 +1047,7 @@ def _build_harness(tmp_path: Path) -> _Harness:
     contexts = _SpyContextCompiler()
     factsheet = yaml.safe_load((_REPO_ROOT / policy.cost.factsheet).read_text(encoding="utf-8"))
     sandbox = DockerTierARunner()
-    sandbox.build_image_if_needed(_REPO_ROOT / "evaluation" / "sandbox")
+    sandbox.build_image_if_needed(SANDBOX_DIR)
     containers_before = _docker_inventory()
 
     controller = CycleController(
@@ -1078,6 +1079,7 @@ def _build_harness(tmp_path: Path) -> _Harness:
     )
 
 
+@pytest.mark.docker
 def test_evrl_lite_completes_two_full_cycles_end_to_end(tmp_path: Path) -> None:
     h = _build_harness(tmp_path)
     mandate, ledger_path, budget_path = h.mandate, h.ledger_path, h.budget_path

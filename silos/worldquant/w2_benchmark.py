@@ -11,12 +11,12 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
-from datetime import UTC, datetime
 from typing import Final, Literal, get_args
 
 from pydantic import JsonValue
 
 from adapters.genomic_wqb.headless_runner import WQSimOutcome
+from core.clock import utc_now_iso
 from core.contracts import SiloId, WQLifecycleState, ZoneId, canonical_json_hash
 from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
 from core.schemas import LedgerEvent
@@ -536,7 +536,7 @@ class W2BenchmarkRunner:
         event = LedgerEvent(
             event_id=f"w2_arm_{digest}",
             event_type=_EVENT_TYPE,
-            timestamp=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            timestamp=utc_now_iso(),
             actor="w2_benchmark",
             node_id="local",
             campaign_id="wq_commercial",

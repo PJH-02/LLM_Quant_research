@@ -16,12 +16,12 @@ import sqlite3
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Final
 
-from core.contracts import ZoneId, canonical_json_hash
+from core.clock import utc_now_iso as _utc_now
+from core.contracts import ZoneId, canonical_json, canonical_json_hash
 from core.exceptions import AppendOnlyViolationError, PolicyViolationError, ZoneAccessDeniedError
 from core.file_lock import exclusive_file_lock
 from core.schemas import LedgerEvent, VerdictRecord, WQCheckSnapshot, WQManualSubmitRecord
@@ -136,16 +136,6 @@ _ZONE_TOKEN: Final = re.compile(r"(?<![a-z0-9])zone[ _.-]?([abc])(?![a-z0-9])", 
 _EVENT_IDEMPOTENCY_FIELDS: Final = ("event_type", "campaign_id", "silo", "spec_hash")
 
 
-def _utc_now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _canonical_json(value: Any) -> str:
-    return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-    )
-
-
 def _quote(identifier: str) -> str:
     if not _IDENTIFIER.fullmatch(identifier):
         raise ValueError(f"invalid SQL identifier {identifier!r}")
@@ -254,7 +244,7 @@ def _sql_value(column: str, value: Any) -> Any:
     if isinstance(value, (dict, list)):
         if not column.endswith("_json"):
             raise ValueError(f"column {column!r} does not take JSON values")
-        return _canonical_json(value)
+        return canonical_json(value)
     raise ValueError(f"unsupported value type {type(value).__name__} for column {column!r}")
 
 
@@ -557,7 +547,7 @@ class AppendOnlyLedger:
             raise TypeError(f"event must be a LedgerEvent, got {type(event).__name__}")
         # Re-validate: model_construct() can build an instance that skipped validation.
         event = LedgerEvent.model_validate(event.model_dump(mode="python", exclude_none=False))
-        payload_json = _canonical_json(event.payload)
+        payload_json = canonical_json(event.payload)
         supersedes = event.payload.get("supersedes_event_id")
         if supersedes is not None and (not isinstance(supersedes, str) or not supersedes.strip()):
             raise ValueError("payload.supersedes_event_id must be a non-blank string")

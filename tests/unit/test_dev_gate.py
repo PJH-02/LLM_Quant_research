@@ -434,7 +434,9 @@ def test_major4_phase_selection_and_docker_marker_injection(tmp_path: Path) -> N
     assert not dev_gate.build_test_commands(dag, ["T0_01"], skip_docker=False)[1]
 
 
-def test_repo_check_runs_without_plans_dir(tmp_path: Path) -> None:
+def test_repo_check_runs_without_plans_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The child's working directory is inside the outer pytest basetemp.
+    monkeypatch.setenv("PYTEST_ADDOPTS", f'--basetemp="{(tmp_path / "pytest").as_posix()}"')
     (tmp_path / "core").mkdir()
     (tmp_path / "core" / "ok.py").write_text("VALUE: int = 1\n", encoding="utf-8")
     (tmp_path / "tests").mkdir()

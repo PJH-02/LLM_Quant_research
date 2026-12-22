@@ -22,11 +22,11 @@ from adapters.genomic_wqb.headless_runner import (
     WQSimOutcome,
 )
 from core.contracts import WQLifecycleState
+from core.paths import REPO_ROOT as _REPO_ROOT
 
 __all__ = ["DORMANT_THRESHOLD", "W05BaselineEngine"]
 
 DORMANT_THRESHOLD = 5
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 _UNLEARNABLE = frozenset(
     {
         WQLifecycleState.CHECK_UNVERIFIED,

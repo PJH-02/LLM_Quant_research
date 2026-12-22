@@ -8,12 +8,13 @@ import math
 import os
 import shutil
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
+
+from core.clock import utc_now_iso
 
 _SCAN_CHUNK_BYTES = 65536
 _GIB_BYTES = float(1024**3)
@@ -44,11 +45,6 @@ class DiskCapacityStatus:
 
 class VaultCorruptionError(RuntimeError):
     """Raised when a vault file fails NUL-byte or Parquet integrity verification."""
-
-
-def utc_now_iso() -> str:
-    """Return current UTC timestamp formatted to match core.schemas._UtcTimestamp."""
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _validate_threshold(threshold_bytes: int) -> None:

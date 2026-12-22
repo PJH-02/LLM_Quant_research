@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any, Literal
 
+from core.clock import utc_now_iso
 from core.contracts import WQLifecycleState
 from core.schemas import WQCheckSnapshot
 from silos.worldquant.account_router import AccountRoleError
@@ -50,10 +50,6 @@ class WQEvaluationResult:
     check_snapshot: WQCheckSnapshot
     corr_blocked_ids: tuple[str, ...]
     report_summary: dict[str, Any]
-
-
-def _utc_now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _finite_float_or_none(value: Any) -> float | None:
@@ -391,7 +387,7 @@ def evaluate_tier2_submission_checks(
     if not isinstance(account_alias, str) or not account_alias.strip():
         raise ValueError("account_alias must be a non-blank string")
 
-    checked_at_utc = _utc_now()
+    checked_at_utc = utc_now_iso()
     effective_is_summary_fallback = _is_summary_fallback_response(
         check_response, is_summary_fallback
     )

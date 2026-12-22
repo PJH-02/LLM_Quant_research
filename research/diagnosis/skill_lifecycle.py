@@ -16,9 +16,10 @@ from typing import Any, Final, Literal
 
 import yaml
 
-from core.contracts import SiloId, ZoneId, canonical_json_hash
+from core.contracts import SiloId, ZoneId, canonical_json, canonical_json_hash
 from core.exceptions import AppendOnlyViolationError, ZoneAccessDeniedError
 from core.file_lock import exclusive_file_lock
+from core.paths import REPO_ROOT as _REPO_ROOT
 from core.prompt_compiler import (
     CampaignSkillPins,
     InvalidSkillProposalError,
@@ -179,7 +180,6 @@ _STARTED_TABLES = ("events", "cards", "runs", "cycle_plans")
 _FINAL_STATUSES = frozenset({"APPROVED", "ROLLED_BACK"})
 _RESULT_FIELDS = {"schema_first_pass", "flagged_defect"}
 _ARMS = {"baseline", "candidate"}
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 _QUERY_LIMIT = 100_000
 
 FixtureCategory = Literal["SCHEMA", "KNOWN_DEFECT", "CLEAN"]
@@ -1003,9 +1003,7 @@ class SkillLifecycleManager:
 
     @staticmethod
     def _json_bytes(data: dict[str, Any]) -> bytes:
-        return json.dumps(
-            data, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-        ).encode("utf-8")
+        return canonical_json(data).encode("utf-8")
 
     def _event(
         self,

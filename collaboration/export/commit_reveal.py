@@ -31,7 +31,9 @@ from collaboration.schema.export_models import (
     loads_strict,
     scan_content,
 )
+from core.clock import UTC_TIMESTAMP_FORMAT as _STAMP_FORMAT
 from core.contracts import canonical_json_hash
+from core.paths import REPO_ROOT
 
 __all__ = [
     "DEFAULT_ACL_PATH",
@@ -40,10 +42,9 @@ __all__ = [
     "reveal_and_verify_challenge",
 ]
 
-DEFAULT_ACL_PATH: Final = Path(__file__).resolve().parents[2] / "policies" / "peer_acl.yaml"
+DEFAULT_ACL_PATH: Final = REPO_ROOT / "policies" / "peer_acl.yaml"
 _PATH_ID_ADAPTER: Final = TypeAdapter(_PathId)
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
-_STAMP_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 _StrictStr = Annotated[str, Field(strict=True)]
 _Hash = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{64}$")]
 

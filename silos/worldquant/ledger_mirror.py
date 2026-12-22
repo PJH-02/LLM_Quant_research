@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import math
-from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import JsonValue
 
+from core.clock import utc_now_iso
 from core.contracts import SiloId, ZoneId, canonical_json_hash
 from core.exceptions import ZoneAccessDeniedError
 from core.schemas import LedgerEvent, WQManualSubmitRecord
@@ -15,10 +15,6 @@ from registry.ledger import AppendOnlyLedger
 from silos.worldquant.judge import WQEvaluationResult
 
 __all__ = ["WQZoneCLedgerMirror"]
-
-
-def _utc_now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _require_nonneg_int(value: int, name: str) -> int:
@@ -147,7 +143,7 @@ class WQZoneCLedgerMirror:
         if not isinstance(note, str):
             raise TypeError("note must be a string")
 
-        recorded_at = _utc_now()
+        recorded_at = utc_now_iso()
         verification: Literal["PLATFORM_CONFIRMED", "USER_REPORTED"] = (
             "PLATFORM_CONFIRMED" if platform_confirmed else "USER_REPORTED"
         )
@@ -205,7 +201,7 @@ class WQZoneCLedgerMirror:
         ):
             raise ValueError("alpha_ids must be a list of non-blank strings")
 
-        now_utc = _utc_now()
+        now_utc = utc_now_iso()
         event_payload: dict[str, JsonValue] = {
             "account": account_alias,
             "period": period,

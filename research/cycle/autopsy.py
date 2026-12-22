@@ -11,6 +11,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 
 from core.budget import BudgetManager
+from core.clock import utc_iso
 from core.context_compiler import ContextCompiler, ContextItem, ContextMode
 from core.contracts import (
     CliProvider,
@@ -26,7 +27,6 @@ from core.exceptions import CliQuotaExhaustedError, PolicyViolationError, Schema
 from core.model_gateway import ModelGateway
 from core.prompt_compiler import PromptCompiler
 from core.schemas import (
-    BudgetDelta,
     BudgetRequest,
     HypothesisCard,
     LessonRecord,
@@ -39,10 +39,6 @@ from research.hypothesis.registration import load_mandate_policy
 
 Role = Literal["DIRECTOR", "RESEARCHER", "ENGINEER", "REVIEWER"]
 _FAMILY = {CliProvider.CODEX: "openai", CliProvider.CLAUDE: "anthropic", CliProvider.AGY: "google"}
-
-
-def utc_stamp() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def stage_reached(verdict: VerdictRecord) -> int:
@@ -147,9 +143,7 @@ class SkillRunner:
                 budget_reservation_id=reservation.reservation_id,
                 max_tool_calls=0,
                 max_output_tokens=4096,
-                deadline=(datetime.now(UTC) + timedelta(seconds=timeout)).strftime(
-                    "%Y-%m-%dT%H:%M:%S.%fZ"
-                ),
+                deadline=utc_iso(datetime.now(UTC) + timedelta(seconds=timeout)),
                 output_schema_version="1.0",
             )
             compiled = self.prompts.compile_job(
@@ -174,14 +168,7 @@ class SkillRunner:
         finally:
             # Gateway normally settles its lease, including retries. A failure before
             # handoff (or an injected gateway) can leave the initial reservation open.
-            try:
-                self.budget.settle(reservation.reservation_id, BudgetDelta(), "CANCELLED")
-            except ValueError as exc:
-                if (
-                    str(exc)
-                    != f"reservation {reservation.reservation_id!r} is unknown or already settled"
-                ):
-                    raise
+            self.budget.cancel_if_open(reservation.reservation_id)
         if result.status is not JobStatus.OK or not isinstance(result.artifact, dict):
             raise SchemaValidationError(
                 f"{skill} returned {result.status.value}: {result.limitations}"
@@ -259,7 +246,7 @@ class AutopsyAndLessonExtractor:
                 ).mandate
                 runner = SkillRunner(
                     mandate,
-                    self._gateway._budget,
+                    self._gateway.budget,
                     self._prompts,
                     self._contexts,
                     self._gateway,

@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from core.contracts import OwnLifecycleState, ZoneId, canonical_json_hash
 from core.exceptions import PolicyViolationError
 from core.file_lock import exclusive_file_lock
+from core.paths import REPO_ROOT, SRC_ROOT
 from core.schemas import CohortContract, HypothesisCard, LedgerEvent
 from core.zones import load_zone_config
 from evaluation.cohort import LocalCohortManager
@@ -76,8 +77,8 @@ PRIMARY_COST_MODEL: Final = "perp:stress/robust_1"
 RECOGNIZED_EXECUTION_MODES: Final = frozenset({"taker", "maker", "multi_leg", "carry"})
 RECOGNIZED_ORDER_TYPES: Final = frozenset({"TAKER", "MAKER"})
 RECOGNIZED_FILL_POLICIES: Final = frozenset({"NEXT_BAR_CLOSE"})
-ROOT: Final = Path(__file__).resolve().parents[1]
-_FACTSHEET: Final = ROOT / "silos" / "crypto" / "factsheet.yaml"
+ROOT: Final = REPO_ROOT
+_FACTSHEET: Final = SRC_ROOT / "silos" / "crypto" / "factsheet.yaml"
 _METADATA: Final = ("venue_fee_tier", "funding_source", "tick_size_source")
 _QUERY_LIMIT: Final = 100_000
 _ZERO_FEE: Final = "perp:base/base"

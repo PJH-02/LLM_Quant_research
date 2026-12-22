@@ -198,7 +198,7 @@ def validate_dag(dag_path: Path, repo_root: Path) -> DagValidationResult:
 
 
 def main(argv: list[str] | None = None) -> int:
-    root = Path(__file__).resolve().parents[1]
+    root = _ROOT
     parser = argparse.ArgumentParser(description="Validate plans/TASK_DAG.yaml")
     parser.add_argument("--dag", type=Path, default=root / "plans" / "TASK_DAG.yaml")
     parser.add_argument("--repo-root", type=Path, default=root)

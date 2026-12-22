@@ -43,7 +43,7 @@ import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Final, Literal, cast
@@ -53,6 +53,7 @@ import polars as pl
 import yaml
 from numpy.typing import NDArray
 
+from core.clock import utc_now_iso
 from core.contracts import (
     ExecutionStatus,
     OwnLifecycleState,
@@ -60,9 +61,10 @@ from core.contracts import (
     ZoneId,
     canonical_json_hash,
 )
+from core.paths import REPO_ROOT as _ROOT
 from core.schemas import HypothesisCard, LedgerEvent, ResearchMandate, VerdictRecord
 from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
-from evaluation.sandbox.docker_runner import DockerTierARunner
+from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
 from evaluation.statistics.cost_models import (
     CostFeasibilityResult,
     compute_pessimistic_cost_and_c_star,
@@ -118,13 +120,11 @@ SMOKE_MAX_RUNS: Final = 2
 REPEATED_MIN_RUNS: Final = 20
 LEDGER_FILENAME: Final = "zone_a_synthetic_replay.sqlite"
 
-_ROOT: Final = Path(__file__).resolve().parents[2]
 MANDATE_PATH: Final = _ROOT / "policies" / "mandates" / "synthetic_replay_t3_03.yaml"
 _EXTERNAL_REPOS: Final = (
     Path.home() / "Desktop" / "crypto_research",
     Path.home() / "Desktop" / "GenomicWQB",
 )
-_SANDBOX_DIR: Final = _ROOT / "evaluation" / "sandbox"
 _ACTOR: Final = "synthetic_replay"
 _DATASET: Final = "synthetic_replay_bars"
 
@@ -463,10 +463,6 @@ def _score(net_t: float | None) -> float:
     return net_t if net_t is not None else -math.inf
 
 
-def _utc_now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
 def _window(start_bar: int, end_bar: int) -> dict[str, int]:
     """Bar-index window in milliseconds (no calendar is attached outside the mandate)."""
     return {"start_ms": start_bar * BAR_MS, "end_ms_exclusive": end_bar * BAR_MS}
@@ -685,7 +681,7 @@ class _RunWriter:
             LedgerEvent(
                 event_id=event_id,
                 event_type=kind,
-                timestamp=_utc_now(),
+                timestamp=utc_now_iso(),
                 actor=_ACTOR,
                 node_id="local",
                 campaign_id=self.campaign_id,
@@ -2496,7 +2492,7 @@ def run_full_pipeline_replay(
     )
 
     runner = DockerTierARunner()
-    runner.build_image_if_needed(_SANDBOX_DIR)
+    runner.build_image_if_needed(SANDBOX_DIR)
     work = root / "work"
     work.mkdir()
     outcomes: list[RunOutcome] = []

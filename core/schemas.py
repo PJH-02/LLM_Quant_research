@@ -101,21 +101,6 @@ class MarketDataContract(_Snapshot):
         return self
 
 
-class SimulatorCapabilities(_Snapshot):
-    backend: _NonBlank
-    instruments: list[str] = Field(default_factory=list)
-    resolutions: list[str] = Field(default_factory=list)
-    order_types: list[str] = Field(default_factory=list)
-    fill_models: list[str] = Field(default_factory=list)
-    queue: bool = False
-    funding: bool = False
-    dividend: bool = False
-    borrow: bool = False
-    roll: bool = False
-    margin: bool = False
-    multileg: bool = False
-
-
 class DataManifest(_Snapshot):
     manifest_id: _NonBlank
     dataset_id: _NonBlank
@@ -309,14 +294,6 @@ class VerdictRecord(_Snapshot):
                 "REFUTED_IN_SCOPE requires a refutation CI upper bound or evidence reference"
             )
         return self
-
-
-class ScopeVerdictRecord(_Snapshot):
-    hypothesis_version: _NonBlank
-    scope: _JsonObject
-    outcome: Literal["REFUTED", "REJECTED_INCONCLUSIVE", "SUPPORTED"]
-    verdict_id: _NonBlank
-    recorded_at: _UtcTimestamp | None = None
 
 
 class ExposureEvent(_Snapshot):

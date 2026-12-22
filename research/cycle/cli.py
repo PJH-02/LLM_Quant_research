@@ -17,22 +17,22 @@ from pydantic import JsonValue
 from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge
 from core.budget import BudgetManager
 from core.cli_adapters import CliInvocationResult, CliRunner, SubprocessCliRunner, sha256_hex
+from core.clock import utc_now_iso
 from core.context_compiler import ContextCompiler
 from core.contracts import CliProvider, canonical_json_hash
 from core.model_gateway import ModelGateway
+from core.paths import REPO_ROOT as _ROOT
 from core.prompt_compiler import PromptCompiler
 from core.schemas import LedgerEvent
 from evaluation.own_judge import OwnStage0To3Judge
-from evaluation.sandbox.docker_runner import DockerTierARunner
+from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
 from registry.ledger import AppendOnlyLedger
 from research.hypothesis.registration import load_mandate_policy
 from research.hypothesis.triage import DeterministicTriageEngine
 from research.knowledge.fts_store import FTSKnowledgeStore
 
-from .autopsy import utc_stamp
 from .controller import _OFFLINE_SOURCE, CycleController
 
-_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_MANDATE = _ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
 _DEFAULT_LEGACY = Path.home() / "Desktop" / "crypto_research"
 _SYMBOLS = ["SYNTH-A", "SYNTH-B", "SYNTH-C"]
@@ -372,7 +372,7 @@ def build_controller(
         LedgerEvent(
             event_id=binding,
             event_type="EVRL_LEDGER_SOURCE",
-            timestamp=utc_stamp(),
+            timestamp=utc_now_iso(),
             actor="cycle_cli",
             node_id="local",
             campaign_id=policy.mandate.campaign_id,
@@ -452,7 +452,7 @@ def main(argv: list[str] | None = None) -> int:
         data_root=args.data_root,
     )
     if not offline and args.cycles:
-        controller._sandbox.build_image_if_needed(_ROOT / "evaluation/sandbox")
+        controller._sandbox.build_image_if_needed(SANDBOX_DIR)
     results = controller.run_campaign(args.cycles, seed=args.seed, use_sandbox=not offline)
     if args.json:
         print(json.dumps(results, ensure_ascii=True, sort_keys=True))

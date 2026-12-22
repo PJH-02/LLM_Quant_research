@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import json
 import math
 import re
 import unicodedata
@@ -21,7 +20,13 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from yaml.nodes import MappingNode
 
-from core.contracts import EvidenceClass, EvidenceStatus, ExecutionStatus, OwnLifecycleState
+from core.contracts import (
+    EvidenceClass,
+    EvidenceStatus,
+    ExecutionStatus,
+    OwnLifecycleState,
+    canonical_json,
+)
 from core.exceptions import PolicyViolationError
 
 HANDOFF_SCHEMA: Final = "t2_03.freeze_handoff/1"
@@ -215,9 +220,7 @@ def plain(value: Any) -> Any:
 
 
 def canonical_bytes(payload: Mapping[str, Any]) -> bytes:
-    return json.dumps(
-        plain(payload), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-    ).encode("utf-8")
+    return canonical_json(plain(payload)).encode("utf-8")
 
 
 def object_keys(value: object, keys: set[str] | frozenset[str]) -> bool:

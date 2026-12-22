@@ -24,6 +24,7 @@ import yaml
 from adapters.crypto_legacy.bt_bridge import build_cost_model, run_legacy_backtest
 from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge
 from core.budget import BudgetManager
+from core.clock import utc_now_iso
 from core.context_compiler import ContextCompiler, ContextItem
 from core.contracts import (
     EvidenceStatus,
@@ -42,6 +43,7 @@ from core.exceptions import (
 )
 from core.file_lock import exclusive_file_lock
 from core.model_gateway import ModelGateway
+from core.paths import REPO_ROOT as _ROOT
 from core.prompt_compiler import PromptCompiler
 from core.schemas import (
     EDARequest,
@@ -70,10 +72,9 @@ from research.observation.cross_eda import ALLOWED_STATISTICS
 from research.observation.eda_runner import BoundedEDARunner
 from research.observation.fixed_panels import run_fixed_monitoring
 
-from .autopsy import AutopsyAndLessonExtractor, SkillRunner, stage_reached, utc_stamp
+from .autopsy import AutopsyAndLessonExtractor, SkillRunner, stage_reached
 from .slot_allocator import FixedSlotAllocator, SlotAllocatorProtocol
 
-_ROOT = Path(__file__).resolve().parents[2]
 _STEPS = [
     "ORIENT",
     "OBSERVE-FIXED",
@@ -352,7 +353,7 @@ class CycleController:
             LedgerEvent(
                 event_id=event_id,
                 event_type=kind,
-                timestamp=utc_stamp(),
+                timestamp=utc_now_iso(),
                 actor="cycle_controller",
                 node_id="local",
                 campaign_id=self.mandate.campaign_id,

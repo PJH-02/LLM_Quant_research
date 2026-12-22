@@ -24,6 +24,7 @@ from adapters.genomic_wqb.headless_runner import WQCandidateSpec
 from core.contracts import JobStatus, LedgerProtocol, SiloId, ZoneId, canonical_json_hash
 from core.exceptions import BudgetExceededError, CliQuotaExhaustedError, ZoneAccessDeniedError
 from core.model_gateway import ModelGateway
+from core.paths import REPO_ROOT
 from core.schemas import BudgetRequest, JobResult, LedgerEvent, PromptJob
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 
@@ -31,7 +32,7 @@ _LOG = logging.getLogger(__name__)
 _MAX_DEPTH = 8
 _MAX_DATA_DEPTH = 32
 _MAX_CANDIDATES_PER_TEMPLATE = 8
-_DEFAULT_SKILL_DIR = Path(__file__).resolve().parents[2] / "skills" / "wq"
+_DEFAULT_SKILL_DIR = REPO_ROOT / "skills" / "wq"
 _Skill = Literal["WQ_TEMPLATE", "WQ_FAILURE_DIAGNOSIS"]
 _SKILL_FILES: dict[_Skill, str] = {
     "WQ_TEMPLATE": "template.md",
@@ -552,7 +553,7 @@ def _execute_wq_skill(
                 {"cli": provider.value, "model": model, "effort": effort}
             )
             # The gateway settles the initial reservation and reserves any retries itself.
-            reservation = gateway._budget.reserve(
+            reservation = gateway.budget.reserve(
                 BudgetRequest(
                     request_id=job_id,
                     cli_provider=provider,
