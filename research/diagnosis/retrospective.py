@@ -20,8 +20,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Final
 
-from core.contracts import JobStatus, ZoneId, canonical_json_hash
 from core.context_compiler import ContextCompiler, ContextItem
+from core.contracts import JobStatus, ZoneId, canonical_json_hash
 from core.exceptions import QuantOSException, ZoneAccessDeniedError
 from core.model_gateway import ModelGateway
 from core.prompt_compiler import PromptCompiler
@@ -250,7 +250,9 @@ class ProceduralRetrospectiveEngine:
             raise RuntimeError(f"{table} result reached the query limit; refusing a partial read")
         return rows
 
-    def _defect_lessons(self, campaign_id: str) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    def _defect_lessons(
+        self, campaign_id: str
+    ) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
         """Active, unsuperseded PROCEDURAL/IMPL_DEFECT lessons whose source runs are in-campaign."""
         lessons = self._table("lessons")
         superseded = {row["supersedes_seq_id"] for row in lessons if row["supersedes_seq_id"]}
@@ -308,7 +310,9 @@ class ProceduralRetrospectiveEngine:
             for row in self._events(campaign_id, event_type):
                 payload = _json(row["payload_json"], f"event {row['event_id']} payload")
                 if not isinstance(payload, dict):
-                    raise ValueError(f"event {row['event_id']} payload must be an object")
+                    raise ValueError(  # noqa: TRY004 - malformed ledger row, not a caller type error
+                        f"event {row['event_id']} payload must be an object"
+                    )
                 if fields is not None:
                     payload = {key: payload[key] for key in fields if key in payload}
                 item = {"event_id": row["event_id"], "event_type": event_type, "payload": payload}
@@ -368,15 +372,16 @@ class ProceduralRetrospectiveEngine:
     def generate_skill_proposal(self, campaign_id: str) -> dict[str, Any]:
         """Ask a subscription CLI for one minimal Skill diff and persist it as PROPOSED."""
         inputs = self.collect_procedural_inputs(campaign_id)
-        if not (
-            inputs["impl_defect_lessons"] or inputs["schema_errors"] or inputs["tool_misuse"]
-        ):
+        if not (inputs["impl_defect_lessons"] or inputs["schema_errors"] or inputs["tool_misuse"]):
             raise NoProceduralRecordsError(
                 f"campaign {campaign_id!r} has no procedural defect records to retrospect"
             )
-        proposal_id = "skp_" + canonical_json_hash(
-            {"campaign_id": campaign_id, "inputs_sha256": inputs["inputs_sha256"]}
-        )[:16]
+        proposal_id = (
+            "skp_"
+            + canonical_json_hash(
+                {"campaign_id": campaign_id, "inputs_sha256": inputs["inputs_sha256"]}
+            )[:16]
+        )
         existing = self._ledger.query_events(
             table="skill_proposals", filters={"proposal_id": proposal_id}, limit=1
         )
@@ -575,4 +580,3 @@ class ProceduralRetrospectiveEngine:
             "policy_version": POLICY_VERSION,
             "status": "PROPOSED",
         }
-

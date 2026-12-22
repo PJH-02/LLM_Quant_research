@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -48,7 +49,9 @@ def make_ledger(tmp_path: Path, name: str = "research.sqlite") -> AppendOnlyLedg
     return ledger
 
 
-def add_run(ledger: AppendOnlyLedger, run_id: str, *, campaign: str = CAMPAIGN, stage: int = 2) -> None:
+def add_run(
+    ledger: AppendOnlyLedger, run_id: str, *, campaign: str = CAMPAIGN, stage: int = 2
+) -> None:
     ledger.insert_record(
         "runs",
         {
@@ -197,7 +200,9 @@ def make_prompt_compiler(tmp_path: Path) -> PromptCompiler:
     """Copy the pinned skills and activate the markdown-only retrospective skill."""
     skills = tmp_path / "skills_copy"
     shutil.copytree(ROOT / "skills", skills)
-    manifest = yaml.safe_load((ROOT / "policies" / "skill_manifest.yaml").read_text(encoding="utf-8"))
+    manifest = yaml.safe_load(
+        (ROOT / "policies" / "skill_manifest.yaml").read_text(encoding="utf-8")
+    )
     for entry in manifest["skills"]:
         if entry["skill_id"] == SKILL_ID:
             entry["active_in_evrl_lite"] = True
@@ -231,7 +236,9 @@ class Harness:
         assert table_count(self.ledger, "skill_proposals") == 0
 
 
-def engine_for(tmp_path: Path, **kwargs: Any) -> tuple[ProceduralRetrospectiveEngine, AppendOnlyLedger]:
+def engine_for(
+    tmp_path: Path, **kwargs: Any
+) -> tuple[ProceduralRetrospectiveEngine, AppendOnlyLedger]:
     harness = Harness(tmp_path, defects=0)
     return (
         ProceduralRetrospectiveEngine(
@@ -251,7 +258,9 @@ def test_collect_returns_only_procedural_records(tmp_path: Path) -> None:
     add_lesson(ledger, "other_campaign_lesson", runs=["run_other"])
     old = add_lesson(ledger, "superseded_lesson")
     add_lesson(ledger, "replacement_lesson", supersedes=old)
-    add_event(ledger, "ev_schema", "SCHEMA_VALIDATION_ERROR", {"job_id": "j1", "detail": "bad json"})
+    add_event(
+        ledger, "ev_schema", "SCHEMA_VALIDATION_ERROR", {"job_id": "j1", "detail": "bad json"}
+    )
     add_event(ledger, "ev_tool", "TOOL_MISUSE", {"job_id": "j2", "tool": "eda_request"})
     add_event(ledger, "ev_other_type", "SOMETHING_ELSE", {"x": 1})
     add_event(ledger, "ev_other_campaign", "TOOL_MISUSE", {"x": 1}, campaign="other_campaign")
@@ -259,13 +268,25 @@ def test_collect_returns_only_procedural_records(tmp_path: Path) -> None:
         ledger,
         "ev_invocation",
         "MODEL_CLI_INVOCATION",
-        {"job_id": "j3", "cli_provider": "codex", "wall_time_sec": 2.5, "tokens": 100, "exit_code": 0},
+        {
+            "job_id": "j3",
+            "cli_provider": "codex",
+            "wall_time_sec": 2.5,
+            "tokens": 100,
+            "exit_code": 0,
+        },
     )
     add_event(
         ledger,
         "ev_invocation_2",
         "MODEL_CLI_INVOCATION",
-        {"job_id": "j4", "cli_provider": "codex", "wall_time_sec": 1.5, "tokens": 50, "exit_code": 0},
+        {
+            "job_id": "j4",
+            "cli_provider": "codex",
+            "wall_time_sec": 1.5,
+            "tokens": 50,
+            "exit_code": 0,
+        },
     )
 
     inputs = harness.engine.collect_procedural_inputs(CAMPAIGN)
@@ -275,7 +296,11 @@ def test_collect_returns_only_procedural_records(tmp_path: Path) -> None:
     assert [item["event_id"] for item in inputs["schema_errors"]] == ["ev_schema"]
     assert [item["event_id"] for item in inputs["tool_misuse"]] == ["ev_tool"]
     assert len(inputs["invocations"]) == 2
-    assert inputs["usage"] == {"invocation_count": 2, "total_wall_time_sec": 4.0, "total_tokens": 150.0}
+    assert inputs["usage"] == {
+        "invocation_count": 2,
+        "total_wall_time_sec": 4.0,
+        "total_tokens": 150.0,
+    }
     assert set(inputs["record_refs"]) == {
         "lesson_0",
         "lesson_1",
@@ -305,7 +330,7 @@ def test_collect_rejects_invalid_latency_measurements(tmp_path: Path, wall: Any)
     harness = Harness(tmp_path, defects=0)
     bad = {"job_id": "j", "cli_provider": "agy", "wall_time_sec": wall, "exit_code": 0}
     # nan cannot be stored as canonical JSON; store its string form instead.
-    if isinstance(wall, float) and wall != wall:
+    if isinstance(wall, float) and math.isnan(wall):
         bad["wall_time_sec"] = "nan"
     add_event(harness.ledger, "ev_inv", "MODEL_CLI_INVOCATION", bad)
     with pytest.raises(ValueError, match="wall_time_sec"):
@@ -329,7 +354,9 @@ CONTAMINATED_PAYLOADS = [
 
 
 @pytest.mark.parametrize("payload", CONTAMINATED_PAYLOADS)
-def test_retrospective_blocks_oos_winner_or_stage4_inputs(tmp_path: Path, payload: dict[str, Any]) -> None:
+def test_retrospective_blocks_oos_winner_or_stage4_inputs(
+    tmp_path: Path, payload: dict[str, Any]
+) -> None:
     harness = Harness(tmp_path, defects=2)
     add_lesson(harness.ledger, "tainted", payload=payload)
     with pytest.raises(RetrospectiveContaminationError):
@@ -382,7 +409,9 @@ def test_triggers_on_3_impl_defects(tmp_path: Path) -> None:
     assert harness.engine.should_trigger(CAMPAIGN) is True
 
 
-def test_trigger_ignores_market_suspect_superseded_and_other_campaign_lessons(tmp_path: Path) -> None:
+def test_trigger_ignores_market_suspect_superseded_and_other_campaign_lessons(
+    tmp_path: Path,
+) -> None:
     harness = Harness(tmp_path, defects=2)
     add_lesson(harness.ledger, "market", kind="MARKET", lesson_type="DEV_POSITIVE_PATTERN")
     add_lesson(harness.ledger, "suspect", status="SUSPECT")
@@ -475,7 +504,9 @@ def test_skill_proposal_cannot_target_policy_or_judge_files(tmp_path: Path, targ
 
 def test_policy_target_rejection_is_specific(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
-    harness.reply_with(proposal_reply(harness.refs()[:1], affected_skill="policies/release_policy.yaml"))
+    harness.reply_with(
+        proposal_reply(harness.refs()[:1], affected_skill="policies/release_policy.yaml")
+    )
     with pytest.raises(SkillApprovalError, match="skills/"):
         harness.engine.generate_skill_proposal(CAMPAIGN)
 
@@ -513,7 +544,9 @@ def test_generate_fails_closed_on_gateway_failure(tmp_path: Path) -> None:
 def test_generate_refuses_markdown_only_skill_in_shipped_manifest(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     shipped = PromptCompiler(ROOT / "skills", ROOT / "policies" / "skill_manifest.yaml")
-    engine = ProceduralRetrospectiveEngine(shipped, ContextCompiler(), harness.gateway, harness.ledger)
+    engine = ProceduralRetrospectiveEngine(
+        shipped, ContextCompiler(), harness.gateway, harness.ledger
+    )
     with pytest.raises(PolicyViolationError, match="markdown_only"):
         engine.generate_skill_proposal(CAMPAIGN)
     harness.assert_no_side_effects()
@@ -696,7 +729,9 @@ def test_evaluate_guards(tmp_path: Path) -> None:
     with pytest.raises(TypeError):
         life.manager.evaluate_proposal_on_fixed_fixtures("skp_ok", "not callable")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="proposal_id"):
-        life.manager.evaluate_proposal_on_fixed_fixtures(" ", runner_returning(GOOD_SCORES, GOOD_SCORES))
+        life.manager.evaluate_proposal_on_fixed_fixtures(
+            " ", runner_returning(GOOD_SCORES, GOOD_SCORES)
+        )
 
 
 def test_approve_pins_for_next_campaign_and_rollback_logs_trace(tmp_path: Path) -> None:
@@ -716,7 +751,9 @@ def test_approve_pins_for_next_campaign_and_rollback_logs_trace(tmp_path: Path) 
 
     rows = life.ledger.query_events(table="skill_proposals")
     assert [row["status"] for row in rows] == ["PROPOSED", "EVALUATED", "APPROVED"]
-    (event,) = life.ledger.query_events(table="events", filters={"event_type": "SKILL_PROPOSAL_APPROVED"})
+    (event,) = life.ledger.query_events(
+        table="events", filters={"event_type": "SKILL_PROPOSAL_APPROVED"}
+    )
     assert event["actor"] == "PJH" and event["campaign_id"] == CAMPAIGN
     payload = json.loads(event["payload_json"])
     assert payload["skill_version"] == version and payload["rollback_version"] == "1.0.0"
@@ -749,7 +786,9 @@ def test_approve_requires_human_approver(tmp_path: Path) -> None:
             )
     with pytest.raises(SkillApprovalError, match="human_approver"):
         life.manager.approve_and_pin_for_next_campaign(
-            "skp_1", human_approver=None, next_campaign_id=NEXT_CAMPAIGN  # type: ignore[arg-type]
+            "skp_1",
+            human_approver=None,
+            next_campaign_id=NEXT_CAMPAIGN,  # type: ignore[arg-type]
         )
     assert life.counts() == before
 
@@ -790,7 +829,12 @@ def test_approve_rejects_campaign_that_already_started(tmp_path: Path, table: st
     else:
         life.ledger.insert_record(
             "cycle_plans",
-            {"cycle_id": "cy1", "campaign_id": NEXT_CAMPAIGN, "status": "PLANNED", "payload_json": {}},
+            {
+                "cycle_id": "cy1",
+                "campaign_id": NEXT_CAMPAIGN,
+                "status": "PLANNED",
+                "payload_json": {},
+            },
         )
     before = life.counts()
     with pytest.raises(SkillApprovalError, match="already started"):
@@ -929,6 +973,8 @@ def test_events_are_stamped_utc(tmp_path: Path) -> None:
     life.manager.approve_and_pin_for_next_campaign(
         "skp_1", human_approver="PJH", next_campaign_id=NEXT_CAMPAIGN
     )
-    (event,) = life.ledger.query_events(table="events", filters={"event_type": "SKILL_PROPOSAL_APPROVED"})
-    stamp = datetime.fromisoformat(event["event_timestamp_utc"].replace("Z", "+00:00"))
+    (event,) = life.ledger.query_events(
+        table="events", filters={"event_type": "SKILL_PROPOSAL_APPROVED"}
+    )
+    stamp = datetime.fromisoformat(event["event_timestamp_utc"])
     assert stamp.tzinfo is not None and abs((datetime.now(UTC) - stamp).total_seconds()) < 120

@@ -177,7 +177,9 @@ class SkillLifecycleManager:
                 f"got {manifest_path}"
             )
         if not manifest_path.parent.is_dir():
-            raise FileNotFoundError(f"pin manifest directory does not exist: {manifest_path.parent}")
+            raise FileNotFoundError(
+                f"pin manifest directory does not exist: {manifest_path.parent}"
+            )
         self._path = manifest_path
         self._lock_path = manifest_path.with_name(manifest_path.name + ".lock")
         self._ledger = ledger
