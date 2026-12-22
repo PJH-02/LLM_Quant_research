@@ -50,7 +50,7 @@
 - [ ] `T0_03`: `eda_requests`, `eda_queries` 테이블에 append-only `UPDATE`/`DELETE` 트리거 추가
 - [ ] `T0_07`: `src/core/cli_adapters.extract_json_text`의 깊은 중첩 JSON `RecursionError` 방어
 - [ ] `T1A_02`: `src/silos/worldquant/judge.py`에서 중첩 `is.requires_submit_only_check` 플래그 점검
-- [ ] `T1B_09`: `tests/pipeline/test_evrl_lite_2cycles.py::test_evrl_lite_completes_two_full_cycles_end_to_end`에 `@pytest.mark.docker` 마커 추가 (Docker 중지 시 `-m "not docker"`에서 실패하는 현상 해소)
+- [x] `T1B_09`: `tests/pipeline/test_evrl_lite_2cycles.py::test_evrl_lite_completes_two_full_cycles_end_to_end`에 `@pytest.mark.docker` 마커 추가 (Wave 1 `b4717e4` 완료)
 - [ ] `T1B_09`: E2E 원장 검증에서 IS exposure `root_id`/`card_version`/`stage` 교차 확인 보강, Fixture 13 변경되지 않은 mandate 전달 점검
 - [ ] `T2_01`: `ZoneBAuditSink` 정체성 재검사와 `os.open` 사이 TOCTOU(`MINOR-3`) 보강
 - [ ] `T2_02`: cohort 등록 증명에 `record_idempotency.created_at_utc` 사용, cohort 트리거를 마이그레이션으로 이관, `_writer`/`_reader` 비공개 속성 참조 제거
