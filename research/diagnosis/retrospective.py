@@ -24,15 +24,24 @@ from core.context_compiler import ContextCompiler, ContextItem
 from core.contracts import JobStatus, ZoneId, canonical_json_hash
 from core.exceptions import QuantOSException, ZoneAccessDeniedError
 from core.model_gateway import ModelGateway
-from core.prompt_compiler import PromptCompiler
+from core.prompt_compiler import PromptCompiler, normalized_sha256
 from core.schemas import BudgetDelta, BudgetRequest, PromptJob
 from registry.ledger import AppendOnlyLedger
+from research.diagnosis.procedural_handoff import derive_impl_defect_lessons
 from research.diagnosis.skill_lifecycle import (
     POLICY_VERSION,
     InvalidSkillProposalError,
     SkillApprovalError,
+    canonical_campaign_id,
     validate_proposal_rows,
     validate_skill_target,
+)
+from research.diagnosis.skill_patch import (
+    TrustedPathError,
+    _tokens,
+    apply_skill_patch,
+    parse_single_target_diff,
+    read_trusted_text,
 )
 
 __all__ = [
@@ -44,6 +53,7 @@ __all__ = [
 ]
 
 SKILL_ID: Final = "procedural_retrospective"
+GUARD_CODES: Final[frozenset[str]] = frozenset()
 _ROLE: Final = "RESEARCHER"
 _CONTEXT_MODE: Final = "RETROSPECTIVE"
 _JOB_TIMEOUT_SEC: Final = 180
@@ -67,14 +77,19 @@ _INVOCATION_FIELDS: Final[tuple[str, ...]] = (
 )
 _BARRED_STAGES: Final = frozenset({4, 5})
 
-_TOKEN_SPLIT: Final = re.compile(r"[^0-9a-z]+")
-_CAMEL_BOUNDARY: Final = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _Tokens = tuple[str, ...]
-
-
-def _tokens(text: str) -> _Tokens:
-    split = _CAMEL_BOUNDARY.sub("_", text).lower()
-    return tuple(token for token in _TOKEN_SPLIT.split(split) if token)
+_WINDOW_KEYS = {"window", "windows", "split", "segment", "period", "sample", "phase"}
+_BARRED_WINDOWS = {
+    "oos",
+    "holdout",
+    "heldout",
+    "test",
+    "prospective",
+    "forward",
+    "live",
+    "sealed",
+    "validation",
+}
 
 
 def _patterns(*names: str) -> frozenset[_Tokens]:
@@ -148,7 +163,14 @@ def _stage_hit(leaf: object) -> bool:
     return isinstance(leaf, str) and bool({"4", "5"} & set(_tokens(leaf)))
 
 
-def _scan(value: Any, where: str, *, stage_context: bool = False) -> None:
+def _scan(
+    value: Any,
+    where: str,
+    *,
+    stage_context: bool = False,
+    zone_context: bool = False,
+    window_context: bool = False,
+) -> None:
     """Raise when ``value`` carries any evaluation-side marker, at any nesting depth.
 
     Keys and text are screened for barred tokens. Anything below a ``stage``/``stages`` key
@@ -160,18 +182,34 @@ def _scan(value: Any, where: str, *, stage_context: bool = False) -> None:
             hit = _barred_hit(str(key))
             if hit is not None:
                 raise RetrospectiveContaminationError(f"{path}: barred field name ({hit})")
-            below_stage = stage_context or bool({"stage", "stages"} & set(_tokens(str(key))))
-            _scan(child, path, stage_context=below_stage)
+            tokens = set(_tokens(str(key)))
+            _scan(
+                child,
+                path,
+                stage_context=stage_context or bool({"stage", "stages"} & tokens),
+                zone_context=zone_context or "zone" in tokens,
+                window_context=window_context or bool(_WINDOW_KEYS & tokens),
+            )
     elif isinstance(value, (list, tuple)):
         for index, child in enumerate(value):
-            _scan(child, f"{where}[{index}]", stage_context=stage_context)
+            _scan(
+                child,
+                f"{where}[{index}]",
+                stage_context=stage_context,
+                zone_context=zone_context,
+                window_context=window_context,
+            )
     else:
+        if zone_context and (not isinstance(value, str) or value != "ZONE_A"):
+            raise RetrospectiveContaminationError(f"{where}: zone {value!r} is barred")
         if stage_context and _stage_hit(value):
             raise RetrospectiveContaminationError(f"{where}: stage {value!r} is barred")
         if isinstance(value, str):
             hit = _barred_hit(value)
             if hit is not None:
                 raise RetrospectiveContaminationError(f"{where}: barred text ({hit})")
+            if window_context and _BARRED_WINDOWS.intersection(_tokens(value)):
+                raise RetrospectiveContaminationError(f"{where}: window {value!r} is barred")
 
 
 def _json(raw: str, what: str) -> Any:
@@ -192,19 +230,14 @@ def _measurement(value: object, name: str, event_id: str) -> float:
     return float(value)
 
 
-def _nonblank(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{name} must be a non-blank string, got {value!r}")
-    return value
-
-
 def _campaign(campaign_id: object) -> str:
     """A campaign identity must be exact (no padding) and free of evaluation-side markers."""
-    name = _nonblank(campaign_id, "campaign_id")
-    if name != name.strip():
-        raise ValueError(f"campaign_id must not have surrounding whitespace: {name!r}")
-    _scan(name, "campaign_id")
-    return name
+    if isinstance(campaign_id, str):
+        _scan(campaign_id, "campaign_id")
+    try:
+        return canonical_campaign_id(campaign_id)
+    except SkillApprovalError as exc:
+        raise ValueError(f"invalid campaign_id {campaign_id!r}") from exc
 
 
 def _artifact_schema() -> dict[str, Any]:
@@ -270,18 +303,11 @@ class ProceduralRetrospectiveEngine:
     def _defect_lessons(
         self, campaign_id: str
     ) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
-        """Distinct active IMPL_DEFECT occurrences whose source runs all belong to the campaign.
-
-        Only PROCEDURAL lessons are read and only the runs those lessons cite. A lesson counts
-        when its failure tags really contain ``IMPL_DEFECT``; identical rows collapse into one
-        occurrence. A lesson touching the campaign whose sources are unresolved, mixed or
-        conflicting raises ``InvalidProvenanceError``; lessons with no resolvable source run
-        cannot be attributed to any campaign and are not eligible.
-        """
+        """Find active implementation defects with complete, development-only provenance."""
         lessons = self._table("lessons", {"learning_kind": "PROCEDURAL"})
         superseded = {row["supersedes_seq_id"] for row in lessons if row["supersedes_seq_id"]}
         selected: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
-        seen: set[str] = set()
+        runs_by_id: dict[str, list[dict[str, Any]]] = {}
         for lesson in lessons:
             if (
                 lesson["lesson_type"] != "IMPL_DEFECT"
@@ -290,44 +316,54 @@ class ProceduralRetrospectiveEngine:
             ):
                 continue
             tags = _json(lesson["failure_tags_json"], "lesson failure_tags_json")
-            if not isinstance(tags, list) or "IMPL_DEFECT" not in tags:
+            if (
+                not isinstance(tags, list)
+                or "IMPL_DEFECT" not in tags
+                or "DATA_GAP" in tags
+                or "BLOCKED_DATA" in tags
+            ):
                 continue
             source_ids = _json(lesson["source_runs_json"], "lesson source_runs_json")
-            if not isinstance(source_ids, list) or not all(
-                isinstance(run_id, str) and run_id for run_id in source_ids
-            ):
-                raise InvalidProvenanceError(
-                    f"lesson {lesson['lesson_id']} source_runs must be a list of run ids"
-                )
+            valid_ids = (
+                [item for item in source_ids if isinstance(item, str) and item.strip()]
+                if isinstance(source_ids, list)
+                else []
+            )
             source_runs: list[dict[str, Any]] = []
             unresolved: list[str] = []
-            for run_id in dict.fromkeys(source_ids):
-                found = self._table("runs", {"run_id": run_id})
+            for run_id in dict.fromkeys(valid_ids):
+                if run_id not in runs_by_id:
+                    runs_by_id[run_id] = self._table("runs", {"run_id": run_id})
+                found = runs_by_id[run_id]
                 source_runs.extend(found)
                 if not found:
                     unresolved.append(run_id)
             campaigns = {run["campaign_id"] for run in source_runs}
             if campaign_id not in campaigns:
                 continue
-            if unresolved or campaigns != {campaign_id}:
-                raise InvalidProvenanceError(
-                    f"lesson {lesson['lesson_id']} has unresolved ({unresolved}) or "
-                    f"mixed-campaign ({sorted(map(str, campaigns))}) source runs"
+            for run in source_runs:
+                if _stage_hit(run["stage"]):
+                    raise RetrospectiveContaminationError(
+                        f"lesson {lesson['lesson_id']} derives from stage {run['stage']} run {run['run_id']}"
+                    )
+            if (
+                unresolved
+                or campaigns != {campaign_id}
+                or len(valid_ids) != len(source_ids)
+                or len(set(valid_ids)) != len(valid_ids)
+                or any(
+                    type(run["stage"]) is not int or run["stage"] not in (0, 1, 2, 3)
+                    for run in source_runs
                 )
-            occurrence = canonical_json_hash(
-                {
-                    "runs": sorted(set(source_ids)),
-                    "hypothesis_version": lesson["hypothesis_version"],
-                    "scope": _json(lesson["scope_json"], "lesson scope_json"),
-                    "tags": tags,
-                    "payload": _json(lesson["payload_json"], "lesson payload_json"),
-                }
-            )
-            if occurrence in seen:
-                continue
-            seen.add(occurrence)
+            ):
+                raise InvalidProvenanceError(
+                    f"lesson {lesson['lesson_id']} has invalid development source runs"
+                )
             selected.append((lesson, source_runs))
         return selected
+
+    def sync_procedural_lessons(self, campaign_id: str) -> tuple[str, ...]:
+        return derive_impl_defect_lessons(self._ledger, campaign_id)
 
     def _events(self, campaign_id: str, event_type: str) -> list[dict[str, Any]]:
         return self._table("events", {"event_type": event_type, "campaign_id": campaign_id})
@@ -341,32 +377,18 @@ class ProceduralRetrospectiveEngine:
         """
         _campaign(campaign_id)
         lessons: list[dict[str, Any]] = []
+        seen: set[str] = set()
         for lesson, source_runs in self._defect_lessons(campaign_id):
             lesson_id = lesson["lesson_id"]
             for run in source_runs:
-                if run["stage"] in _BARRED_STAGES:
-                    raise RetrospectiveContaminationError(
-                        f"lesson {lesson_id} derives from stage {run['stage']} run {run['run_id']}"
-                    )
                 _scan(
-                    {
-                        "run_id": run["run_id"],
-                        "card_id": run["card_id"],
-                        "root_id": run["root_id"],
-                        "campaign_id": run["campaign_id"],
-                        "stage": run["stage"],
-                        "execution_status": run["execution_status"],
-                        "payload": _json(run["payload_json"], "run payload_json"),
-                    },
+                    {**run, "payload_json": _json(run["payload_json"], "run payload_json")},
                     f"lesson {lesson_id} source run {run['run_id']}",
                 )
             _scan(
                 {
-                    "lesson_id": lesson_id,
-                    "lesson_type": lesson["lesson_type"],
-                    "hypothesis_version": lesson["hypothesis_version"],
-                    "failed_prediction": lesson["failed_prediction"],
-                    "claim_type": lesson["claim_type"],
+                    key: _json(value, f"lesson {key}") if key.endswith("_json") else value
+                    for key, value in lesson.items()
                 },
                 f"lesson {lesson_id}",
             )
@@ -380,7 +402,16 @@ class ProceduralRetrospectiveEngine:
                 "payload": _json(lesson["payload_json"], "lesson payload_json"),
             }
             _scan(item, f"lesson {lesson_id}")
-            lessons.append(item)
+            occurrence = normalized_sha256(
+                json.dumps(
+                    sorted(set(item["source_runs"])),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+            if occurrence not in seen:
+                seen.add(occurrence)
+                lessons.append(item)
 
         def event_items(event_type: str, fields: Iterable[str] | None) -> list[dict[str, Any]]:
             items: list[dict[str, Any]] = []
@@ -447,11 +478,19 @@ class ProceduralRetrospectiveEngine:
         _campaign(campaign_id)
         if campaign_ended:
             return True
-        return len(self._defect_lessons(campaign_id)) >= self._trigger_count
+        sources = {run["run_id"] for _, runs in self._defect_lessons(campaign_id) for run in runs}
+        return len(sources) >= self._trigger_count
 
     # ------------------------------------------------------------------ generate
     def generate_skill_proposal(self, campaign_id: str) -> dict[str, Any]:
         """Ask a subscription CLI for one minimal Skill diff and persist it as PROPOSED."""
+        campaign_id = _campaign(campaign_id)
+        if self._prompts.evrl_mode != "FULL" or SKILL_ID not in self._prompts.full_evrl_skills:
+            raise RetrospectiveGenerationError(
+                "procedural_retrospective requires a Full EVRL PromptCompiler"
+            )
+        if self._prompts.campaign_id not in (None, campaign_id):
+            raise InvalidSkillProposalError("compiler snapshot belongs to a different campaign")
         inputs = self.collect_procedural_inputs(campaign_id)
         if not (inputs["impl_defect_lessons"] or inputs["schema_errors"] or inputs["tool_misuse"]):
             raise NoProceduralRecordsError(
@@ -468,7 +507,6 @@ class ProceduralRetrospectiveEngine:
             return self._cached_proposal(existing, campaign_id, proposal_id, inputs)
         artifact, proposer = self._ask_model(campaign_id, inputs)
         proposal = self._validated(artifact, campaign_id, proposal_id, inputs)
-        self._check_proposal(proposal, campaign_id, proposal_id, inputs)
         self._ledger.insert_record(
             "skill_proposals",
             {
@@ -620,77 +658,16 @@ class ProceduralRetrospectiveEngine:
         proposal_id: str,
         inputs: dict[str, Any],
     ) -> dict[str, Any]:
-        """Return a stored proposal only after it passes the same checks as a new one."""
+        """Check cached content against the same baseline and input records as fresh output."""
         stored = validate_proposal_rows(proposal_id, rows)
         proposal = {key: value for key, value in stored.items() if key != "proposer"}
-        self._check_proposal(proposal, campaign_id, proposal_id, inputs)
+        artifact = {key: stored[key] for key in _artifact_schema()["required"]}
+        rebuilt = self._validated(artifact, campaign_id, proposal_id, inputs)
+        if proposal != rebuilt:
+            raise InvalidSkillProposalError(
+                f"cached proposal {proposal_id!r} differs from current inputs"
+            )
         return proposal
-
-    def _check_proposal(
-        self,
-        proposal: dict[str, Any],
-        campaign_id: str,
-        proposal_id: str,
-        inputs: dict[str, Any],
-    ) -> None:
-        """Complete schema, identity, evidence, path and contamination check of a proposal."""
-        expected = {
-            "proposal_id", "campaign_id", "affected_skill", "evidence_refs", "minimal_diff",
-            "test_fixtures", "regression_risks", "rollback_version", "proposed_version",
-            "inputs_sha256", "policy_version", "status",
-        }  # fmt: skip
-        if set(proposal) != expected:
-            raise InvalidSkillProposalError(
-                f"proposal {proposal_id!r} fields differ from the schema: {sorted(set(proposal) ^ expected)}"
-            )
-        _scan(proposal, "proposal")
-        for name in ("minimal_diff", "rollback_version", "proposed_version"):
-            _nonblank(proposal[name], name)
-        for name in ("evidence_refs", "test_fixtures", "regression_risks"):
-            values = proposal[name]
-            if (
-                not isinstance(values, list)
-                or not values
-                or not all(isinstance(item, str) and item.strip() for item in values)
-            ):
-                raise InvalidSkillProposalError(f"{name} must be a non-empty list of strings")
-        if (
-            proposal["proposal_id"] != proposal_id
-            or proposal["campaign_id"] != campaign_id
-            or proposal["inputs_sha256"] != inputs["inputs_sha256"]
-            or proposal["policy_version"] != POLICY_VERSION
-            or proposal["status"] != "PROPOSED"
-        ):
-            raise InvalidSkillProposalError(
-                f"proposal {proposal_id!r} identity differs from the current retrospective input"
-            )
-        skill = validate_skill_target(proposal["affected_skill"])
-        pinned = self._pinned_skills()
-        if skill not in pinned:
-            raise SkillApprovalError(
-                f"{skill!r} is not a manifest-pinned Skill markdown under skills/"
-            )
-        unknown = [
-            ref for ref in proposal["evidence_refs"] if ref not in set(inputs["record_refs"])
-        ]
-        if unknown:
-            raise InvalidSkillProposalError(
-                f"evidence_refs not among the collected procedural records: {unknown}"
-            )
-        current = self._prompts.skill_entry(pinned[skill]).version
-        if proposal["rollback_version"] != current:
-            raise InvalidSkillProposalError(
-                f"rollback_version {proposal['rollback_version']!r} must equal the pinned "
-                f"version {current!r} of {skill}"
-            )
-        if proposal["proposed_version"] != f"{current}+{proposal_id}":
-            raise InvalidSkillProposalError(f"proposed_version must be {current}+{proposal_id}")
-
-    def _pinned_skills(self) -> dict[str, str]:
-        return {
-            f"skills/{self._prompts.skill_entry(skill_id).file}": skill_id
-            for skill_id in sorted(self._prompts.skill_ids)
-        }
 
     def _validated(
         self,
@@ -701,10 +678,21 @@ class ProceduralRetrospectiveEngine:
     ) -> dict[str, Any]:
         _scan(artifact, "proposal")
         skill = validate_skill_target(artifact["affected_skill"])
-        pinned = self._pinned_skills()
-        if skill not in pinned:
+        pins = {
+            f"skills/{self._prompts.manifest_entry(skill_id).file}": skill_id
+            for skill_id in self._prompts.skill_ids
+        }
+        if skill not in pins:
             raise SkillApprovalError(
                 f"{skill!r} is not a manifest-pinned Skill markdown under skills/"
+            )
+        skill_id = pins[skill]
+        manifest = self._prompts.manifest_entry(skill_id)
+        baseline = self._prompts.skill_entry(skill_id)
+        rollback = artifact["rollback_version"]
+        if rollback != baseline.version:
+            raise InvalidSkillProposalError(
+                f"rollback_version {rollback!r} must equal the pinned version {baseline.version!r} of {skill}"
             )
         known = set(inputs["record_refs"])
         refs = artifact["evidence_refs"]
@@ -713,23 +701,24 @@ class ProceduralRetrospectiveEngine:
             raise InvalidSkillProposalError(
                 f"evidence_refs not among the collected procedural records: {unknown}"
             )
-        current = self._prompts.skill_entry(pinned[skill]).version
-        rollback = artifact["rollback_version"]
-        if rollback != current:
-            raise InvalidSkillProposalError(
-                f"rollback_version {rollback!r} must equal the pinned version {current!r} of {skill}"
-            )
-        return {
+        if baseline == manifest:
+            _, text = read_trusted_text(self._prompts._source_root, manifest.file, suffix=".md")
+            if normalized_sha256(text) != manifest.sha256:
+                raise TrustedPathError(code="FS_HASH", detail=skill)
+        else:
+            text = self._prompts.skill_text(skill_id)
+        patch = parse_single_target_diff(artifact["minimal_diff"], skill)
+        candidate = apply_skill_patch(text, patch)
+        proposal = {
+            **artifact,
             "proposal_id": proposal_id,
             "campaign_id": campaign_id,
-            "affected_skill": skill,
-            "evidence_refs": list(refs),
-            "minimal_diff": artifact["minimal_diff"],
-            "test_fixtures": list(artifact["test_fixtures"]),
-            "regression_risks": list(artifact["regression_risks"]),
-            "rollback_version": rollback,
-            "proposed_version": f"{rollback}+{proposal_id}",
+            "proposed_version": f"{manifest.version}+{proposal_id}",
+            "baseline_sha256": baseline.sha256,
+            "candidate_sha256": normalized_sha256(candidate),
             "inputs_sha256": inputs["inputs_sha256"],
             "policy_version": POLICY_VERSION,
             "status": "PROPOSED",
         }
+        _scan(proposal, "proposal")
+        return proposal

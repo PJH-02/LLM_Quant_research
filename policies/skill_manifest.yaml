@@ -175,3 +175,6 @@ model_adapters:
     version: "1.0.0"
     file: model_adapters/codex_adapter.yaml
     sha256: 8919346cb7b1f183c9901a95af4db48570839bd5bb532aeaf5196605481b1b56
+# Full EVRL (P3, 09 §4.5 / 11 §5.11): markdown_only skills compiled only by a PromptCompiler
+# constructed with evrl_mode="FULL". Lite compilers ignore this list.
+full_evrl_skills: [procedural_retrospective]

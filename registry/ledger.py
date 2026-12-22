@@ -3,7 +3,7 @@
 Every zone (and every researcher, UD-02) owns a separate SQLite file. Writers serialize on
 an ``exclusive_file_lock`` held on a sidecar ``.lock`` file and run each write inside a
 ``BEGIN IMMEDIATE`` transaction; readers use plain WAL snapshots and never take the lock.
-Append-only tables are protected by SQLite triggers (``001_init.sql``), so corrections are
+Append-only tables are protected by SQLite migration triggers, so corrections are
 new rows rather than updates.
 """
 
@@ -35,7 +35,15 @@ __all__ = [
 ]
 
 MIGRATION_PATH: Final = Path(__file__).resolve().parent / "migrations" / "001_init.sql"
-SCHEMA_VERSION: Final = 1
+MIGRATIONS: Final[tuple[tuple[int, str, Path], ...]] = (
+    (1, "001_init", MIGRATION_PATH),
+    (
+        2,
+        "002_skill_proposals_append_only",
+        MIGRATION_PATH.with_name("002_skill_proposals_append_only.sql"),
+    ),
+)
+SCHEMA_VERSION: Final = 2
 APPEND_ONLY_MESSAGE: Final = "append_only_table_mutation_forbidden"
 ZONE_MISMATCH_MESSAGE: Final = "zone_mismatch"
 
@@ -82,6 +90,7 @@ APPEND_ONLY_TABLES: Final[frozenset[str]] = frozenset(
         "wq_checks",
         "wq_submission_history",
         "prompt_jobs",
+        "skill_proposals",
     }
 )
 # events and wq_submission_history only accept validated models through their own methods.
@@ -432,7 +441,7 @@ class AppendOnlyLedger:
 
     # ------------------------------------------------------------------ schema
     def initialize(self) -> None:
-        """Apply ``001_init.sql`` and bind the file to this zone in the same transaction.
+        """Apply the schema migrations in order, binding the zone in the first transaction.
 
         An existing file that belongs to another zone (or is not a ledger) is refused before
         any statement of the migration runs. Any failure leaves this handle uninitialized.
@@ -440,20 +449,31 @@ class AppendOnlyLedger:
         self._columns = {}
         if not self.db_path.parent.is_dir():
             raise FileNotFoundError(f"ledger directory does not exist: {self.db_path.parent}")
-        statements = _split_sql(MIGRATION_PATH.read_text(encoding="utf-8"))
-        keywords = [_sql_keyword(statement) for statement in statements]
-        if keywords.count("BEGIN IMMEDIATE") != 1 or keywords.count("COMMIT") != 1:
-            raise RuntimeError("migration must contain exactly one BEGIN IMMEDIATE and COMMIT")
         with exclusive_file_lock(self.lock_path, timeout_sec=self._lock_timeout_sec):
+            scripts = []
+            for version, name, path in sorted(MIGRATIONS):
+                statements = _split_sql(path.read_text(encoding="utf-8"))
+                keywords = [_sql_keyword(statement) for statement in statements]
+                if keywords.count("BEGIN IMMEDIATE") != 1 or keywords.count("COMMIT") != 1:
+                    raise RuntimeError(
+                        f"migration {name} must contain exactly one BEGIN IMMEDIATE and COMMIT"
+                    )
+                scripts.append((version, statements, keywords))
             if self.db_path.exists():
                 self._precheck_existing()
             conn = self._connect(create=True)
             try:
-                columns: dict[str, frozenset[str]] = {}
-                for statement, keyword in zip(statements, keywords, strict=True):
-                    if keyword == "COMMIT":
-                        columns = self._bind_identity(conn)
-                    conn.execute(statement)
+                for version, statements, keywords in scripts:
+                    for statement, keyword in zip(statements, keywords, strict=True):
+                        if keyword == "COMMIT":
+                            if version == 1:
+                                self._bind_identity(conn)
+                            elif version not in self._schema_versions(conn):
+                                raise RuntimeError(f"migration version {version} was not recorded")
+                        conn.execute(statement)
+                if self._schema_versions(conn) != set(range(1, SCHEMA_VERSION + 1)):
+                    raise RuntimeError("ledger schema migration versions are incomplete")
+                columns = self._load_columns(conn)
                 mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
                 if str(mode).lower() != "wal":
                     raise RuntimeError(f"ledger journal_mode must be WAL, got {mode!r}")
@@ -472,6 +492,10 @@ class AppendOnlyLedger:
             tables = conn.execute(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'"
             ).fetchone()[0]
+            if stored is not None:
+                latest = max(self._schema_versions(conn), default=0)
+                if latest > SCHEMA_VERSION:
+                    raise RuntimeError(f"ledger schema version {latest} is newer than this build")
         finally:
             conn.close()
         if stored is not None and stored != self.zone.value:
@@ -483,8 +507,12 @@ class AppendOnlyLedger:
                 f"{self.db_path} holds tables but no ledger zone identity; refusing to adopt it"
             )
 
-    def _bind_identity(self, conn: sqlite3.Connection) -> dict[str, frozenset[str]]:
-        """Inside the migration transaction: claim or verify the zone, then load columns."""
+    @staticmethod
+    def _schema_versions(conn: sqlite3.Connection) -> set[int]:
+        return {row[0] for row in conn.execute("SELECT version FROM schema_migrations")}
+
+    def _bind_identity(self, conn: sqlite3.Connection) -> None:
+        """Claim or verify the zone inside the first migration transaction."""
         stored = self._stored_zone(conn)
         if stored is None:
             conn.execute(
@@ -495,9 +523,11 @@ class AppendOnlyLedger:
             raise ZoneAccessDeniedError(
                 f"zone_mismatch: {self.db_path} belongs to {stored}, not {self.zone.value}"
             )
-        versions = {r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}
-        if SCHEMA_VERSION not in versions:
-            raise RuntimeError(f"migration version {SCHEMA_VERSION} was not recorded")
+        if 1 not in self._schema_versions(conn):
+            raise RuntimeError("migration version 1 was not recorded")
+
+    @staticmethod
+    def _load_columns(conn: sqlite3.Connection) -> dict[str, frozenset[str]]:
         columns = {
             name: frozenset(
                 r["name"] for r in conn.execute("SELECT name FROM pragma_table_info(?)", (name,))
