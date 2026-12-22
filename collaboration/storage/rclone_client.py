@@ -61,12 +61,23 @@ class RcloneDriveClient:
             }[zone]
         ):
             raise ZoneAccessDeniedError(f"Remote root is not permitted for {zone}")
-        resolved_configs = [
-            self._normalize_config_path(str(item.get("config_path", "")), candidate_zone)
-            for candidate_zone, item in zones.items()
-            if candidate_zone in ("ZONE_A", "ZONE_B", "ZONE_C") and isinstance(item, dict)
-        ]
+        resolved_configs = []
+        for candidate_zone, item in zones.items():
+            if candidate_zone not in ("ZONE_A", "ZONE_B", "ZONE_C") or not isinstance(item, dict):
+                continue
+            try:
+                candidate_path = self._normalize_config_path(
+                    str(item.get("config_path", "")), candidate_zone
+                )
+            except ZoneAccessDeniedError as exc:
+                if candidate_zone == zone:
+                    raise
+                raise ZoneAccessDeniedError(
+                    f"storage config entry for {candidate_zone} is invalid"
+                ) from exc
+            resolved_configs.append(candidate_path)
         if len(resolved_configs) != len(set(resolved_configs)):
+            # Defense in depth: retain uniqueness even if path rules change later.
             raise ZoneAccessDeniedError("Zone rclone config paths must be distinct")
         backoff = config.get("backoff", {})
         self.max_retries = int(backoff.get("max_retries", 4))
@@ -83,8 +94,18 @@ class RcloneDriveClient:
             or self.metadata_timeout_sec <= 0
         ):
             raise ValueError("rclone wall-clock timeouts must be positive")
-        self.rclone_idle_timeout = str(timeouts["idle"])
-        self.rclone_connect_timeout = str(timeouts["connect"])
+        duration_pattern = re.compile(r"^(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+$")
+        for key in ("idle", "connect"):
+            if key not in timeouts:
+                raise ValueError(f"storage config timeouts missing required key: {key}")
+            value = timeouts[key]
+            if not isinstance(value, str) or duration_pattern.fullmatch(value) is None:
+                raise ValueError(f"storage config timeout {key} must be a positive rclone duration")
+            components = re.findall(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)", value)
+            if not any(float(amount) > 0 for amount, _unit in components):
+                raise ValueError(f"storage config timeout {key} must be a positive rclone duration")
+        self.rclone_idle_timeout = timeouts["idle"]
+        self.rclone_connect_timeout = timeouts["connect"]
         self._runner = cmd_runner
         self._sleep = time.sleep
 

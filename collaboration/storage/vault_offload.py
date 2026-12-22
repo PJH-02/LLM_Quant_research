@@ -77,6 +77,9 @@ def offload_old_vault_partitions(
                 continue
             if path.is_symlink() or path.is_junction() or not stat.S_ISREG(path.lstat().st_mode):
                 raise ValueError(f"vault contains a reparse file: {path}")
+            file_stat = path.lstat()
+            if file_stat.st_nlink > 1:
+                raise ValueError(f"vault contains a hard-linked file: {path}")
             resolved = path.resolve(strict=True)
             if not resolved.is_relative_to(root):
                 raise ValueError(f"vault candidate resolves outside vault root: {path}")
@@ -147,10 +150,33 @@ def offload_old_vault_partitions(
                 }
             )
             ledger.append_event(event)
-        with manifest.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(manifest_record, sort_keys=True, allow_nan=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        already_recorded = False
+        if manifest.exists():
+            with manifest.open("r", encoding="utf-8") as existing:
+                for line in existing:
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if (
+                        isinstance(record, dict)
+                        and record.get("path") == manifest_record["path"]
+                        and record.get("sha256") == digest
+                    ):
+                        already_recorded = True
+                        break
+        if not already_recorded:
+            needs_separator = manifest.exists() and manifest.stat().st_size > 0
+            if needs_separator:
+                with manifest.open("rb") as existing:
+                    existing.seek(-1, os.SEEK_END)
+                    needs_separator = existing.read(1) != b"\n"
+            with manifest.open("a", encoding="utf-8") as fh:
+                if needs_separator:
+                    fh.write("\n")
+                fh.write(json.dumps(manifest_record, sort_keys=True, allow_nan=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
         path.unlink()
         offloaded.append(str(path))
     return offloaded

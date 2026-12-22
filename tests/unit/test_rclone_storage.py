@@ -52,6 +52,263 @@ def _config(path: Path, *, retries: int = 2) -> Path:
     return path
 
 
+def _single_zone_config(path: Path, config_path: str) -> Path:
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "mode": "rclone_cli_copy",
+                "zone_remotes": {
+                    "ZONE_A": {"config_path": config_path, "remote_root": "zone_a_gdrive:root"}
+                },
+                "backoff": {"max_retries": 0, "base_delay_sec": 0.0},
+                "timeouts": {
+                    "transfer_wall_sec": 1.0,
+                    "metadata_wall_sec": 1.0,
+                    "idle": "5m",
+                    "connect": "30s",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+@pytest.mark.parametrize("key", ["transfer_wall_sec", "metadata_wall_sec"])
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan"), 0, -1])
+def test_wall_timeout_invalid_values_are_rejected(tmp_path: Path, key: str, value: float) -> None:
+    cfg = _config(tmp_path / "drive.yaml")
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    data["timeouts"][key] = value
+    cfg.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="wall-clock timeouts"):
+        RcloneDriveClient("ZONE_A", cfg, cmd_runner=_ok)
+
+
+@pytest.mark.parametrize("timeouts", [None, "bad", pytest.param("missing", id="missing-key")])
+def test_timeouts_mapping_is_required(tmp_path: Path, timeouts: Any) -> None:
+    cfg = _config(tmp_path / "drive.yaml")
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    if timeouts == "missing":
+        del data["timeouts"]
+    else:
+        data["timeouts"] = timeouts
+    cfg.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(TypeError, match="timeouts mapping"):
+        RcloneDriveClient("ZONE_A", cfg, cmd_runner=_ok)
+
+
+@pytest.mark.parametrize(
+    "config_path",
+    [
+        "C:/x/zone_a/rclone_zone_a.conf",
+        "zones/zone_a/rclone_zone_a.conf",
+        "C:/QuantResearchOS/zones/zone_b/rclone_zone_a.conf",
+        "C:/QuantResearchOS/zones/zone_a/rclone_zone_b.conf",
+        "C:/QuantResearchOS/zones/zone_a/other.conf",
+    ],
+)
+def test_single_zone_config_path_clauses_are_pinned(tmp_path: Path, config_path: str) -> None:
+    cfg = _single_zone_config(tmp_path / "drive.yaml", config_path)
+    with pytest.raises(ZoneAccessDeniedError):
+        RcloneDriveClient("ZONE_A", cfg, cmd_runner=_ok)
+
+
+@pytest.mark.parametrize("missing", ["idle", "connect"])
+def test_missing_rclone_duration_key_is_value_error(tmp_path: Path, missing: str) -> None:
+    cfg = _config(tmp_path / "drive.yaml")
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    del data["timeouts"][missing]
+    cfg.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ValueError, match=missing):
+        RcloneDriveClient("ZONE_A", cfg, cmd_runner=_ok)
+
+
+@pytest.mark.parametrize("value", ["", "0s", "0m0s", "-5s", "abc", "5d", None, 30, True])
+@pytest.mark.parametrize("key", ["idle", "connect"])
+def test_invalid_rclone_duration_is_value_error(tmp_path: Path, key: str, value: Any) -> None:
+    cfg = _config(tmp_path / "drive.yaml")
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    data["timeouts"][key] = value
+    cfg.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ValueError, match=key):
+        RcloneDriveClient("ZONE_A", cfg, cmd_runner=_ok)
+
+
+@pytest.mark.parametrize("idle,connect", [("5m", "30s"), ("1h30m", "500ms"), ("1.5s", "1.5s")])
+def test_valid_rclone_durations_pass_through(tmp_path: Path, idle: str, connect: str) -> None:
+    cfg = _config(tmp_path / "drive.yaml")
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    data["timeouts"].update(idle=idle, connect=connect)
+    cfg.write_text(yaml.safe_dump(data), encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def runner(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return _ok(args, **kwargs)
+
+    client = RcloneDriveClient("ZONE_A", cfg, cmd_runner=runner)
+    client._run("copyto", "a", "b")
+    assert f"--timeout={idle}" in calls[0] and f"--contimeout={connect}" in calls[0]
+
+
+def test_malformed_sibling_config_error_names_sibling(tmp_path: Path) -> None:
+    cfg = _config(tmp_path / "drive.yaml")
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    data["zone_remotes"]["ZONE_C"]["config_path"] = "bad/path.conf"
+    cfg.write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ZoneAccessDeniedError, match="storage config entry for ZONE_C is invalid"):
+        RcloneDriveClient("ZONE_A", cfg, cmd_runner=_ok)
+
+
+def test_offload_rejects_hard_link_before_any_upload_or_write(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    outside = tmp_path / "outside.parquet"
+    outside.write_bytes(b"shared")
+    linked = vault / "linked.parquet"
+    os.link(outside, linked)
+    _old(linked)
+
+    class Client:
+        zone = ZoneId.ZONE_B
+        uploads = 0
+
+        def upload_immutable_snapshot(
+            self, local_file: Path, remote_rel_path: str, *, expected_sha256: str
+        ) -> dict[str, Any]:
+            self.uploads += 1
+            return {"sha256": expected_sha256, "bytes": local_file.stat().st_size, "complete": True}
+
+    client = Client()
+    ledger = AppendOnlyLedger(tmp_path / "hardlink.sqlite3", ZoneId.ZONE_B)
+    ledger.initialize()
+    with pytest.raises(ValueError, match="hard-linked"):
+        offload_old_vault_partitions(
+            vault,
+            client,
+            ledger=ledger,
+            timestamp="2026-12-22T00:00:00Z",
+            actor="a",
+            node_id="n",
+            campaign_id="c",
+            silo=SiloId.CR,
+            policy_version="1",
+            visibility="LOCAL",
+        )
+    assert client.uploads == 0 and outside.exists() and linked.exists()
+    assert outside.stat().st_ino == linked.stat().st_ino and outside.stat().st_nlink == 2
+    assert ledger.query_events() == [] and not (vault / "offload_manifest.jsonl").exists()
+
+
+@pytest.mark.parametrize("with_ledger", [False, True])
+def test_offload_retry_after_unlink_crash_deduplicates_manifest_and_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_ledger: bool
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    part = vault / "retry.parquet"
+    part.write_bytes(b"retry")
+    _old(part)
+
+    class Client:
+        zone = ZoneId.ZONE_B
+
+        def upload_immutable_snapshot(
+            self, local_file: Path, remote_rel_path: str, *, expected_sha256: str
+        ) -> dict[str, Any]:
+            return {
+                "sha256": expected_sha256,
+                "bytes": local_file.stat().st_size,
+                "complete": True,
+                "remote_path": remote_rel_path,
+            }
+
+    ledger = AppendOnlyLedger(tmp_path / "retry.sqlite3", ZoneId.ZONE_B) if with_ledger else None
+    if ledger is not None:
+        ledger.initialize()
+    kwargs: dict[str, Any] = {}
+    if ledger is not None:
+        kwargs = {
+            "ledger": ledger,
+            "timestamp": "2026-12-22T00:00:00Z",
+            "actor": "a",
+            "node_id": "n",
+            "campaign_id": "c",
+            "silo": SiloId.CR,
+            "policy_version": "1",
+            "visibility": "LOCAL",
+        }
+    real_unlink = Path.unlink
+    fail_once = True
+
+    def crash_unlink(self: Path, *args: Any, **kw: Any) -> None:
+        nonlocal fail_once
+        if self == part and fail_once:
+            fail_once = False
+            raise OSError("crash before unlink")
+        real_unlink(self, *args, **kw)
+
+    monkeypatch.setattr(Path, "unlink", crash_unlink)
+    with pytest.raises(OSError, match="crash before unlink"):
+        offload_old_vault_partitions(vault, Client(), **kwargs)
+    offload_old_vault_partitions(vault, Client(), **kwargs)
+    records = [
+        json.loads(line)
+        for line in (vault / "offload_manifest.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(records) == 1 and records[0]["path"] == "retry.parquet"
+    assert records[0]["sha256"] == hashlib.sha256(b"retry").hexdigest()
+    assert not part.exists()
+    if ledger is not None:
+        assert len(ledger.query_events(filters={"event_type": "VAULT_PARTITION_OFFLOADED"})) == 1
+
+
+def test_offload_manifest_keeps_distinct_paths_and_repairs_missing_newline(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    manifest = vault / "offload_manifest.jsonl"
+    manifest.write_text('{"path":"keep","sha256":"none"}', encoding="utf-8")
+    first = vault / "first.parquet"
+    second = vault / "second.parquet"
+    first.write_bytes(b"same")
+    second.write_bytes(b"same")
+    _old(first)
+    _old(second)
+
+    class Client:
+        zone = ZoneId.ZONE_B
+
+        def upload_immutable_snapshot(
+            self, local_file: Path, remote_rel_path: str, *, expected_sha256: str
+        ) -> dict[str, Any]:
+            return {
+                "sha256": expected_sha256,
+                "bytes": local_file.stat().st_size,
+                "complete": True,
+                "remote_path": remote_rel_path,
+            }
+
+    ledger = AppendOnlyLedger(tmp_path / "distinct.sqlite3", ZoneId.ZONE_B)
+    ledger.initialize()
+    offload_old_vault_partitions(
+        vault,
+        Client(),
+        ledger=ledger,
+        timestamp="2026-12-22T00:00:00Z",
+        actor="a",
+        node_id="n",
+        campaign_id="c",
+        silo=SiloId.CR,
+        policy_version="1",
+        visibility="LOCAL",
+    )
+    records = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 3
+    assert {item["path"] for item in records[1:]} == {"first.parquet", "second.parquet"}
+    assert len(ledger.query_events(filters={"event_type": "VAULT_PARTITION_OFFLOADED"})) == 2
+
+
 def _ok(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     if args[1] == "sha256sum":
         return subprocess.CompletedProcess(
@@ -93,7 +350,7 @@ def test_zone_separation_enforces_distinct_rclone_configs(tmp_path: Path) -> Non
     )
     bad = tmp_path / "bad.yaml"
     bad.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    with pytest.raises(ZoneAccessDeniedError, match="rclone config is not permitted"):
+    with pytest.raises(ZoneAccessDeniedError, match="rclone config is not permitted for ZONE_A"):
         RcloneDriveClient("ZONE_A", bad)
     raw["zone_remotes"]["ZONE_A"]["config_path"] = (
         "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf"
@@ -110,7 +367,7 @@ def test_zone_separation_enforces_distinct_rclone_configs(tmp_path: Path) -> Non
         "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf"
     )
     bad.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    with pytest.raises(ZoneAccessDeniedError, match="rclone config is not permitted"):
+    with pytest.raises(ZoneAccessDeniedError, match="storage config entry for ZONE_B is invalid"):
         RcloneDriveClient("ZONE_A", bad)
     raw["zone_remotes"]["ZONE_A"]["config_path"] = (
         "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf"
@@ -119,7 +376,7 @@ def test_zone_separation_enforces_distinct_rclone_configs(tmp_path: Path) -> Non
         "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf"
     )
     bad.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    with pytest.raises(ZoneAccessDeniedError, match="rclone config is not permitted"):
+    with pytest.raises(ZoneAccessDeniedError, match="storage config entry for ZONE_B is invalid"):
         RcloneDriveClient("ZONE_A", bad)
     raw["zone_remotes"]["ZONE_B"]["config_path"] = (
         "C:/QuantResearchOS/zones/zone_b/rclone_zone_b.conf"
