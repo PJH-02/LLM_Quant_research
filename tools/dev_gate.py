@@ -740,10 +740,14 @@ def _tool_step(name: str, cmd: list[str], repo_root: Path) -> bool:
 
 def _static_targets(repo_root: Path, base_ref: str) -> tuple[list[str], list[str]]:
     """Lint targets (dirs + every changed .py) and mypy targets (production .py only)."""
-    changed = sorted(
-        f
-        for f in _changed_files(repo_root, base_ref)
-        if f.endswith(".py") and (repo_root / f).is_file()
+    changed = (
+        sorted(
+            f
+            for f in _changed_files(repo_root, base_ref)
+            if f.endswith(".py") and (repo_root / f).is_file()
+        )
+        if (repo_root / ".git").exists()
+        else []
     )
     lint = [d for d in LINT_DIRS if (repo_root / d).is_dir()]
     types = [d for d in TYPE_DIRS if (repo_root / d).is_dir()]
@@ -754,6 +758,25 @@ def _static_targets(repo_root: Path, base_ref: str) -> tuple[list[str], list[str
     lint += [f for f in changed if not covered(f, lint)]
     types += [f for f in changed if not f.startswith("tests/") and not covered(f, types)]
     return lint, types
+
+
+def run_repo_check(skip_docker: bool, base_ref: str, repo_root: Path) -> int:
+    """Run repository-wide checks without requiring ``plans/TASK_DAG.yaml``."""
+    lint, types = _static_targets(repo_root, base_ref)
+    py = sys.executable
+    ok = True
+    ok &= _tool_step("1a. ruff check", [py, "-m", "ruff", "check", *lint], repo_root)
+    ok &= _tool_step(
+        "1b. ruff format --check", [py, "-m", "ruff", "format", "--check", *lint], repo_root
+    )
+    ok &= _tool_step("2. mypy", [py, "-m", "mypy", *types], repo_root)
+    ok &= _step("3. forbidden path/import AST audit", scan_forbidden_ast(repo_root, base_ref))
+    pytest_cmd = [py, "-m", "pytest", "-q"]
+    if skip_docker:
+        pytest_cmd = _exclude_docker(pytest_cmd)
+    ok &= _tool_step("4. pytest", pytest_cmd, repo_root)
+    print("GATE PASSED" if ok else "GATE FAILED")
+    return 0 if ok else 1
 
 
 def run_gate(
@@ -820,6 +843,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Run the dev-loop gate")
     p.add_argument("--task")
     p.add_argument("--phase-gate")
+    p.add_argument("--repo-check", action="store_true")
     p.add_argument("--skip-docker", action="store_true")
     p.add_argument("--base-ref", default="main")
     p.add_argument("--allow-missing-external", action="store_true")
@@ -839,8 +863,12 @@ def main(argv: list[str] | None = None) -> int:
     snapshot = None
     if args.pre_run_snapshot:
         snapshot = json.loads(args.pre_run_snapshot.read_text(encoding="utf-8"))
+    if args.repo_check:
+        if args.task or args.phase_gate:
+            p.error("--repo-check cannot be combined with --task or --phase-gate")
+        return run_repo_check(args.skip_docker, args.base_ref, args.repo_root)
     if not args.task and not args.phase_gate:
-        p.error("--task or --phase-gate is required")
+        p.error("--task, --phase-gate, or --repo-check is required")
     return run_gate(
         args.task,
         args.phase_gate,

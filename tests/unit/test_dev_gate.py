@@ -69,11 +69,17 @@ def _write_dag(root: Path, tasks: dict[str, dict]) -> Path:
     return dag
 
 
-def test_validate_dag_passes_canonical_dag() -> None:
-    result = validate_dag.validate_dag(REPO_ROOT / "plans" / "TASK_DAG.yaml", REPO_ROOT)
+def test_validate_dag_passes_synthetic_multi_phase_dag(tmp_path: Path) -> None:
+    t0 = _task(["core/a.py"])
+    t0["spec_file"] = "plans/tasks/T0_01.md"
+    t1 = _task(["research/b.py"], depends_on=["T0_01"], family="openai", reviewer_family="google")
+    t1["phase"] = "P1"
+    t1["spec_file"] = "plans/tasks/T1_01.md"
+    dag = _write_dag(tmp_path, {"T0_01": t0, "T1_01": t1})
+    result = validate_dag.validate_dag(dag, tmp_path)
     assert result.errors == []
     assert result.ok
-    assert result.task_count == 32
+    assert result.task_count == 2
 
 
 def test_validate_dag_rejects_parallel_path_overlap(tmp_path: Path) -> None:
@@ -391,8 +397,27 @@ def test_major3_external_repo_branch_head_and_dirty(tmp_path: Path) -> None:
     assert dev_gate.check_external_repos_clean(missing, allow_missing=True) == []
 
 
-def test_major4_phase_selection_and_docker_marker_injection() -> None:
-    dag = validate_dag.load_dag(REPO_ROOT / "plans" / "TASK_DAG.yaml")
+def test_major4_phase_selection_and_docker_marker_injection(tmp_path: Path) -> None:
+    t0 = _task(["core/a.py"])
+    t0["phase"] = "P0"
+    t0["spec_file"] = "plans/tasks/T0_01.md"
+    t0["acceptance_cmd"] = "pytest -q tests/unit/test_a.py"
+    t1 = _task(["adapters/b.py"], depends_on=["T0_01"])
+    t1["phase"] = "P1A"
+    t1["spec_file"] = "plans/tasks/T1A_01.md"
+    t2 = _task(["evaluation/c.py"], depends_on=["T1A_01"])
+    t2["phase"] = "P2"
+    t2["spec_file"] = "plans/tasks/T2_01.md"
+    t2["requires_docker"] = True
+    dag_path = _write_dag(tmp_path, {"T0_01": t0, "T1A_01": t1, "T2_01": t2})
+    dag_data = yaml.safe_load(dag_path.read_text(encoding="utf-8"))
+    dag_data["phases"] = {
+        "P0": {"tasks": ["T0_01"]},
+        "P1A": {"tasks": ["T1A_01"]},
+        "P2": {"tasks": ["T2_01"]},
+    }
+    dag_path.write_text(yaml.safe_dump(dag_data), encoding="utf-8")
+    dag = validate_dag.load_dag(dag_path)
     _, errors = dev_gate.select_phase_tasks(dag, "P9")
     assert errors
     p0, _ = dev_gate.select_phase_tasks(dag, "P0")
@@ -407,6 +432,17 @@ def test_major4_phase_selection_and_docker_marker_injection() -> None:
     assert docker_tasks
     assert dev_gate.build_test_commands(dag, docker_tasks[:1], skip_docker=False)[1]
     assert not dev_gate.build_test_commands(dag, ["T0_01"], skip_docker=False)[1]
+
+
+def test_repo_check_runs_without_plans_dir(tmp_path: Path) -> None:
+    (tmp_path / "core").mkdir()
+    (tmp_path / "core" / "ok.py").write_text("VALUE: int = 1\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_ok.py").write_text(
+        "def test_ok() -> None:\n    assert True\n", encoding="utf-8"
+    )
+    assert not (tmp_path / "plans").exists()
+    assert dev_gate.main(["--repo-check", "--skip-docker", "--repo-root", str(tmp_path)]) == 0
 
 
 def test_major5_changed_python_files_join_static_checks(tmp_path: Path) -> None:

@@ -2,7 +2,7 @@
 name = "quant-research-os"
 version = "0.1.0"
 description = "Quant Research OS (V4.3.1-E1) — agentic research platform"
-readme = "README_OS.md"
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2.9.0",

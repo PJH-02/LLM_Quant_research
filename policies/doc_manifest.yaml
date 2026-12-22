@@ -20,43 +20,19 @@ entries:
     doc_type: "ARCHIVE"
     researcher_indexable: false
   # Tier 2: Active Specification
-  - path: "00_project_context_and_handoff_v4_3_1.md"
-    doc_type: "ACTIVE_SPEC"
-    researcher_indexable: false
-  - path: "00A_decision_log_v4_3_1.md"
-    doc_type: "ACTIVE_SPEC"
-    researcher_indexable: false
-  - path: "01_global_research_constitution_v4_3_1.md"
-    doc_type: "ACTIVE_SPEC"
-    researcher_indexable: false
-  - path: "02_silos_and_research_profiles_v4_3_1.md"
-    doc_type: "ACTIVE_SPEC"
-    researcher_indexable: false
-  - path: "03_defense_engine_v4_3_1.md"
-    doc_type: "ACTIVE_SPEC"
-    researcher_indexable: false
-  - path: "04_knowledge_and_evaluation_governance_v4_3_1.md"
-    doc_type: "ACTIVE_SPEC"
-    researcher_indexable: false
-  - path: "05_architecture_and_migration_v4_3_1.md"
-    doc_type: "ACTIVE_SPEC"
-    researcher_indexable: false
-  - path: "06_attack_engine_v4_3_1.md"
-    doc_type: "ACTIVE_SPEC"
-    researcher_indexable: false
-  - path: "07_collaboration_models_and_shared_data_v4_3_1.md"
-    doc_type: "ACTIVE_SPEC"
-    researcher_indexable: false
-  - path: "08_external_materials_and_bootstrap_v4_3_1.md"
-    doc_type: "ACTIVE_SPEC"
-    researcher_indexable: false
-  - path: "09_research_cycle_and_learning_loop_v4_3_1.md"
-    doc_type: "ACTIVE_SPEC"
-    researcher_indexable: false
-  - path: "11_prompt_and_research_harness_v4_3_1.md"
-    doc_type: "ACTIVE_SPEC"
-    researcher_indexable: false
   - path: "README.md"
+    doc_type: "ACTIVE_SPEC"
+    researcher_indexable: false
+  - path: "docs/01_ARCHITECTURE.md"
+    doc_type: "ACTIVE_SPEC"
+    researcher_indexable: false
+  - path: "docs/02_DESIGN_INTENT.md"
+    doc_type: "ACTIVE_SPEC"
+    researcher_indexable: false
+  - path: "docs/03_REMAINING_WORK.md"
+    doc_type: "ACTIVE_SPEC"
+    researcher_indexable: false
+  - path: "docs/04_TEAM_COLLABORATION.md"
     doc_type: "ACTIVE_SPEC"
     researcher_indexable: false
   # Tier 3: Runtime Policy (Controller only)
