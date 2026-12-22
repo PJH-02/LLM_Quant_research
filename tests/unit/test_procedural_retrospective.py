@@ -787,8 +787,8 @@ def test_approve_requires_human_approver(tmp_path: Path) -> None:
     with pytest.raises(SkillApprovalError, match="human_approver"):
         life.manager.approve_and_pin_for_next_campaign(
             "skp_1",
-            human_approver=None,
-            next_campaign_id=NEXT_CAMPAIGN,  # type: ignore[arg-type]
+            human_approver=None,  # type: ignore[arg-type]
+            next_campaign_id=NEXT_CAMPAIGN,
         )
     assert life.counts() == before
 
