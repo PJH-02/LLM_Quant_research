@@ -23,7 +23,7 @@ from evaluation.statistics.same_spec_placebo import run_same_spec_placebo
 
 @pytest.fixture
 def factsheet() -> dict[str, Any]:
-    path = Path(__file__).resolve().parents[2] / "silos" / "crypto" / "factsheet.yaml"
+    path = Path(__file__).resolve().parents[2] / "src" / "silos" / "crypto" / "factsheet.yaml"
     return dict(yaml.safe_load(path.read_text(encoding="utf-8")))
 
 

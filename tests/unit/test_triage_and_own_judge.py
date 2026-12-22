@@ -54,15 +54,15 @@ from research.observation.cross_eda import ALLOWED_STATISTICS
 
 REPO = Path(__file__).resolve().parents[2]
 MANDATE_PATH = REPO / "policies" / "mandates" / "crypto_evrl_lite_c1.yaml"
-FACTSHEET_PATH = REPO / "silos" / "crypto" / "factsheet.yaml"
+FACTSHEET_PATH = REPO / "src" / "silos" / "crypto" / "factsheet.yaml"
 PRIMARY = "perp:stress/robust_1"
 DATASET = "crypto_legacy_campaign_1"
 IMPLEMENTATION_FILES = (
-    REPO / "research" / "hypothesis" / "__init__.py",
-    REPO / "research" / "hypothesis" / "card_validator.py",
-    REPO / "research" / "hypothesis" / "triage.py",
-    REPO / "research" / "hypothesis" / "registration.py",
-    REPO / "evaluation" / "own_judge.py",
+    REPO / "src" / "research" / "hypothesis" / "__init__.py",
+    REPO / "src" / "research" / "hypothesis" / "card_validator.py",
+    REPO / "src" / "research" / "hypothesis" / "triage.py",
+    REPO / "src" / "research" / "hypothesis" / "registration.py",
+    REPO / "src" / "evaluation" / "own_judge.py",
 )
 
 
@@ -492,7 +492,7 @@ def test_triage_5_class_without_score_summing_and_latency_blocked(
     assert {k: v.triage_class for k, v in again.items()} == {
         k: v.triage_class for k, v in decisions.items()
     }
-    source = (REPO / "research" / "hypothesis" / "triage.py").read_text(encoding="utf-8")
+    source = (REPO / "src" / "research" / "hypothesis" / "triage.py").read_text(encoding="utf-8")
     assert "score" not in source.lower()
     tree = ast.parse(source)
     assert not any(

@@ -72,7 +72,7 @@ oos:
   allowed_in_zone_a: false
 
 cost:
-  factsheet: silos/crypto/factsheet.yaml
+  factsheet: src/silos/crypto/factsheet.yaml
   stage_3_primary_cost_model: "perp:stress/robust_1" # 10bp round-trip fee + 2 ticks slippage
   reference_cost_models: # reported next to the primary only; never decision inputs
     - "perp:stress/base"

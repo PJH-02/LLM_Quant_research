@@ -73,7 +73,7 @@ from core.schemas import CohortContract, VerdictRecord
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from evaluation.cohort import LocalCohortManager
 from evaluation.exposure import ExposureGraph
-from evaluation.sandbox.docker_runner import DockerTierARunner, SandboxConfig
+from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner, SandboxConfig
 from evaluation.zone_b import (
     LOOKAHEAD_COVERAGE_INSUFFICIENT,
     REDACTED_STRATEGY_ERROR,
@@ -96,7 +96,6 @@ from registry.ledger import AppendOnlyLedger
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ZONES_YAML = _REPO_ROOT / "policies" / "zones.yaml"
 _RELEASE_POLICY = _REPO_ROOT / "policies" / "release_policy.yaml"
-_SANDBOX_DIR = _REPO_ROOT / "evaluation" / "sandbox"
 _HOUR_MS = 3_600_000
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 _N_BARS = 24 * 45  # 45 days of hourly bars: long enough to avoid the short-sample warning
@@ -2580,7 +2579,7 @@ def docker_tier_a() -> Iterator[Callable[[_Env], ZoneBTrustedRunner]]:
     info = subprocess.run(["docker", "info"], capture_output=True, check=False)
     if info.returncode != 0:
         pytest.fail("Docker daemon unavailable: T2_01 requires Docker (requires_docker: true)")
-    DockerTierARunner(SandboxConfig(timeout_sec=120)).build_image_if_needed(_SANDBOX_DIR)
+    DockerTierARunner(SandboxConfig(timeout_sec=120)).build_image_if_needed(SANDBOX_DIR)
 
     def make(env: _Env) -> ZoneBTrustedRunner:
         tier_a = DockerTierARunner(SandboxConfig(timeout_sec=120), zone_map=env.zone_map)

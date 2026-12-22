@@ -187,16 +187,18 @@ def test_dev_gate_rejects_unowned_path_edit(tmp_path: Path) -> None:
 
 
 def test_scan_forbidden_ast_catches_submit_push_and_archive(tmp_path: Path) -> None:
-    (tmp_path / "adapters").mkdir()
-    (tmp_path / "core").mkdir()
-    (tmp_path / "adapters" / "bad.py").write_text(
+    (tmp_path / "src" / "adapters").mkdir(parents=True)
+    (tmp_path / "src" / "core").mkdir(parents=True)
+    (tmp_path / "src" / "adapters" / "bad.py").write_text(
         "from GenomicWQB.server import submit_push\n", encoding="utf-8"
     )
-    (tmp_path / "core" / "bad2.py").write_text('PATH = "archive_v4_1/foo.md"\n', encoding="utf-8")
-    (tmp_path / "core" / "bad3.py").write_text(
+    (tmp_path / "src" / "core" / "bad2.py").write_text(
+        'PATH = "archive_v4_1/foo.md"\n', encoding="utf-8"
+    )
+    (tmp_path / "src" / "core" / "bad3.py").write_text(
         "def f(c):\n    return c.submit_alpha(1)\n", encoding="utf-8"
     )
-    (tmp_path / "core" / "good.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "core" / "good.py").write_text("x = 1\n", encoding="utf-8")
     errors = dev_gate.scan_forbidden_ast(tmp_path)
     joined = "\n".join(errors)
     assert "bad.py" in joined and "bad2.py" in joined and "bad3.py" in joined
@@ -233,7 +235,7 @@ def _scan(tmp_path: Path, rel: str, source: str) -> list[str]:
 
 
 def test_blocker1_nosubmit_client_only_exempts_blocking_def(tmp_path: Path) -> None:
-    rel = "adapters/genomic_wqb/nosubmit_client.py"
+    rel = "src/adapters/genomic_wqb/nosubmit_client.py"
     clean = (
         "class NoSubmitWqbClient:\n"
         "    def submit_alpha(self, *a: object) -> None:\n"
@@ -257,7 +259,7 @@ def test_blocker1_aliased_imports_and_nested_calls(tmp_path: Path) -> None:
         "    def m(self):\n"
         "        return fn()\n"
     )
-    joined = "\n".join(_scan(tmp_path, "research/x.py", src))
+    joined = "\n".join(_scan(tmp_path, "src/research/x.py", src))
     assert "import of submit_alpha" in joined
     assert "GenomicWQB.server.worker" in joined
     assert "check_sweep" in joined and "wqb_backend" in joined
@@ -275,12 +277,12 @@ def test_blocker1_aliased_imports_and_nested_calls(tmp_path: Path) -> None:
     ],
 )
 def test_blocker2_alpha_unseal_writes_detected(tmp_path: Path, src: str) -> None:
-    assert any("ALPHA_UNSEAL" in e for e in _scan(tmp_path, "core/u.py", src))
+    assert any("ALPHA_UNSEAL" in e for e in _scan(tmp_path, "src/core/u.py", src))
 
 
 @pytest.mark.parametrize("literal", [r"r'history\example.md'", "'archive_v4_1\\\\foo.md'"])
 def test_blocker2_windows_archive_paths_detected(tmp_path: Path, literal: str) -> None:
-    errors = _scan(tmp_path, "core/w.py", f"P = {literal}\n")
+    errors = _scan(tmp_path, "src/core/w.py", f"P = {literal}\n")
     assert any("archive path" in e for e in errors)
 
 
@@ -434,11 +436,19 @@ def test_major4_phase_selection_and_docker_marker_injection(tmp_path: Path) -> N
     assert not dev_gate.build_test_commands(dag, ["T0_01"], skip_docker=False)[1]
 
 
+def test_runtime_dirs_exist_and_are_scanned() -> None:
+    for directory in dev_gate.RUNTIME_DIRS:
+        runtime_dir = REPO_ROOT / directory
+        assert runtime_dir.is_dir(), directory
+        assert next(runtime_dir.rglob("*.py"), None) is not None, directory
+    assert (REPO_ROOT / dev_gate.SUBMIT_BLOCK_FILE).is_file()
+
+
 def test_repo_check_runs_without_plans_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # The child's working directory is inside the outer pytest basetemp.
     monkeypatch.setenv("PYTEST_ADDOPTS", f'--basetemp="{(tmp_path / "pytest").as_posix()}"')
-    (tmp_path / "core").mkdir()
-    (tmp_path / "core" / "ok.py").write_text("VALUE: int = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "core").mkdir(parents=True)
+    (tmp_path / "src" / "core" / "ok.py").write_text("VALUE: int = 1\n", encoding="utf-8")
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_ok.py").write_text(
         "def test_ok() -> None:\n    assert True\n", encoding="utf-8"
@@ -498,7 +508,7 @@ def test_blocking_override_allows_docstring_and_exception_message(tmp_path: Path
     ],
 )
 def test_dynamic_forbidden_imports(tmp_path: Path, source: str) -> None:
-    assert any("forbidden WQB import" in e for e in _scan(tmp_path, "core/dynamic.py", source))
+    assert any("forbidden WQB import" in e for e in _scan(tmp_path, "src/core/dynamic.py", source))
 
 
 @pytest.mark.parametrize(
@@ -513,7 +523,7 @@ def test_dynamic_forbidden_imports(tmp_path: Path, source: str) -> None:
 )
 def test_submission_url_expressions(tmp_path: Path, expr: str) -> None:
     assert any(
-        "submission URL" in e for e in _scan(tmp_path, "core/urls.py", f"session.post({expr})")
+        "submission URL" in e for e in _scan(tmp_path, "src/core/urls.py", f"session.post({expr})")
     )
 
 
@@ -559,7 +569,7 @@ def test_gate_audits_changed_python_across_repo(tmp_path: Path) -> None:
     ],
 )
 def test_windows_environment_write_variants(tmp_path: Path, source: str) -> None:
-    assert any("ALPHA_UNSEAL" in e for e in _scan(tmp_path, "core/env.py", source))
+    assert any("ALPHA_UNSEAL" in e for e in _scan(tmp_path, "src/core/env.py", source))
 
 
 def test_audit_ignores_unrelated_receivers_values_and_prose(tmp_path: Path) -> None:
@@ -574,7 +584,7 @@ def test_audit_ignores_unrelated_receivers_values_and_prose(tmp_path: Path) -> N
         "label = 'history'\n"
         "def f(os):\n    os.environ['ALPHA_UNSEAL'] = '1'\n"
     )
-    assert _scan(tmp_path, "core/ordinary.py", source) == []
+    assert _scan(tmp_path, "src/core/ordinary.py", source) == []
 
 
 @pytest.mark.parametrize(
@@ -592,7 +602,7 @@ def test_audit_ignores_unrelated_receivers_values_and_prose(tmp_path: Path) -> N
 )
 def test_archive_path_components(tmp_path: Path, expr: str) -> None:
     source = f"from pathlib import Path, PurePath\nimport os\npath = {expr}"
-    assert any("archive path" in e for e in _scan(tmp_path, "core/paths.py", source))
+    assert any("archive path" in e for e in _scan(tmp_path, "src/core/paths.py", source))
 
 
 @pytest.mark.parametrize("kind", ["untracked", "staged rename", "committed rename"])

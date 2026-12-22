@@ -502,7 +502,7 @@ def test_rolling_correlation_reports_a_measured_breakdown() -> None:
 
 
 def test_factsheet_has_confirmed_clocks_costs_and_data_gaps() -> None:
-    path = Path(__file__).resolve().parents[2] / "silos" / "korea" / "factsheet.yaml"
+    path = Path(__file__).resolve().parents[2] / "src" / "silos" / "korea" / "factsheet.yaml"
     sheet = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert sheet["timezone"] == "Asia/Seoul"
     assert sheet["sessions"]["research_regular"] == ["09:00", "15:45"]

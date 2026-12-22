@@ -13,7 +13,7 @@
 flowchart TB
   H["Human Research Director<br/>예산·정책·Ed25519 동결 승인·수동 BRAIN 제출"]
 
-  subgraph GW["공통 기반 (core / registry / policies)"]
+  subgraph GW["공통 기반 (src/core / src/registry / policies)"]
     MG["Model Gateway<br/>구독 CLI 전용: agy · claude · codex<br/>유료 API 키 제거 · 쿼터 서킷브레이커"]
     PC["Prompt / Context Compiler<br/>6계층 프롬프트 · SHA-256 핀 · provenance"]
     LED[("Append-Only SQLite Ledger<br/>BEFORE UPDATE/DELETE 트리거 차단")]
@@ -53,13 +53,13 @@ flowchart TB
   MG --- PC
   CYC --> LED
   CYC --> BUD
-  CR -->|"adapters/crypto_legacy"| OBS
+  CR -->|"src/adapters/crypto_legacy"| OBS
   CR -->|"alpha.bt · alpha.stats"| JDG
   JDG -->|"IS 통과 후보 · 인간 Ed25519 동결 승인"| TR --> TJ --> RF
   PV --> TR
   RF -->|"허용된 집계 정보만"| KN
   RF --> REP1["Candidate Report<br/>LIVE_PILOT_READY"]
-  GW_REPO -->|"adapters/genomic_wqb"| NS
+  GW_REPO -->|"src/adapters/genomic_wqb"| NS
   NS --> W05 --> WJ
   W1 --> WJ
   W2 --> WJ
@@ -93,25 +93,25 @@ flowchart LR
   - `IS`: `2022-01-01 ~ 2024-12-31`
   - `OOS`: `2025-01-01 ~` (Zone B 격리; Zone A 경로 및 `crypto_research/data/sealed` 접근 차단)
   - Stage 3 기본 비관 비용: `perp:stress/robust_1` (왕복 수수료 10bp + 2틱 슬리피지). `0% fee`는 참고 열로만 병기.
-- **Full EVRL 확장 (`research/`)**:
-  - `research/cycle/controller.py` + `research/map/research_map.py`: 적응형 슬롯 할당, 반증 조건 재개방(reopen), 노출·시행 횟수 추적.
-  - `research/diagnosis/`: OOS 격리 절차 회고(`retrospective.py`), `IMPL_DEFECT` 핸드오프(`procedural_handoff.py`), 단일 파일 무-퍼즈 패치(`skill_patch.py`), Ed25519 서명 기반 스킬 승인/롤백 및 원장 마이그레이션(`skill_authorization.py`, `skill_lifecycle.py`, `002_skill_proposals_append_only.sql`).
-  - `evaluation/freeze.py` + `evaluation/zone_b/`: Ed25519 동결 승인, `TrustedRunner`, `TrustedJudge`, `ReleaseFilter`, 서명 핸드오프, `Candidate Report`.
-  - `evaluation/prospective/binance_ingestor.py`: Binance 1m·funding·OI 일일 수집(Prospective Vault).
-  - `evaluation/synthetic/full_pipeline_replay.py`: 합성 DGP 기반 전체 파이프라인 재현 및 회귀 픽스처 검증.
+- **Full EVRL 확장 (`src/research/`)**:
+  - `src/research/cycle/controller.py` + `src/research/map/research_map.py`: 적응형 슬롯 할당, 반증 조건 재개방(reopen), 노출·시행 횟수 추적.
+  - `src/research/diagnosis/`: OOS 격리 절차 회고(`retrospective.py`), `IMPL_DEFECT` 핸드오프(`procedural_handoff.py`), 단일 파일 무-퍼즈 패치(`skill_patch.py`), Ed25519 서명 기반 스킬 승인/롤백 및 원장 마이그레이션(`skill_authorization.py`, `skill_lifecycle.py`, `002_skill_proposals_append_only.sql`).
+  - `src/evaluation/freeze.py` + `src/evaluation/zone_b/`: Ed25519 동결 승인, `TrustedRunner`, `TrustedJudge`, `ReleaseFilter`, 서명 핸드오프, `Candidate Report`.
+  - `src/evaluation/prospective/binance_ingestor.py`: Binance 1m·funding·OI 일일 수집(Prospective Vault).
+  - `src/evaluation/synthetic/full_pipeline_replay.py`: 합성 DGP 기반 전체 파이프라인 재현 및 회귀 픽스처 검증.
 
 ---
 
 ## 3. WorldQuant BRAIN 파이프라인 (Zone C)
 
-- **물리적 무제출 가드 (`adapters/genomic_wqb/nosubmit_client.py`)**:
+- **물리적 무제출 가드 (`src/adapters/genomic_wqb/nosubmit_client.py`)**:
   - `module_guard.py`가 `GenomicWQB`의 순수 lint/canonicalisation 모듈만 허용(`server/{app,worker,submit_push,superalpha}.py` 등 import 금지).
   - `NoSubmitWqbClient`와 `SafeWqbSessionFacade`가 메서드·HTTP 세션·URL 정규화 계층 모두에서 `/alphas/*/submit` 경로를 차단합니다.
-- **2계층 계정 라우팅 (`silos/worldquant/account_router.py`, `judge.py`)**:
+- **2계층 계정 라우팅 (`src/silos/worldquant/account_router.py`, `judge.py`)**:
   - 1차 시뮬레이션 및 핵심 지표(`METRIC_CHECKED`): 다계정 풀(`standard` + `research_consultant`).
   - 2차 공식 검사·상관 검증(`SUBMISSION_CHECKED` ~ `SUBMITTABLE`): `research_consultant` 계정 전용.
   - `PENDING`/`ERROR`/미확인/summary fallback 응답은 절대 `SUBMITTABLE`로 승격하지 않습니다.
-- **모듈 구성 (`silos/worldquant/`)**:
+- **모듈 구성 (`src/silos/worldquant/`)**:
   - `w05_baseline.py`: 0-LLM GA 베이스라인.
   - `w1_seeder.py`: 공개 문헌(Pool A)만 허용하는 지식 시딩 및 실패 진단.
   - `w2_benchmark.py`: GA vs LLM 비교 벤치마크.
@@ -123,13 +123,14 @@ flowchart LR
 
 | 경로 | 역할 |
 |---|---|
-| `core/` | 공통 계약(`contracts.py`), 스키마(`schemas.py`), 예외(`exceptions.py`), 예산(`budget.py`), 구독 CLI 어댑터(`cli_adapters.py`), 모델 게이트웨이(`model_gateway.py`), 6계층 프롬프트·컨텍스트 컴파일러(`prompt_compiler.py`, `context_compiler.py`), 파일 락(`file_lock.py`), Zone 경계(`zones.py`) |
-| `registry/` | Append-only SQLite 원장(`ledger.py`) 및 스키마 마이그레이션(`migrations/001_init.sql`, `002_skill_proposals_append_only.sql`) |
-| `adapters/` | `crypto_legacy/` (읽기 전용 데이터 브리지, O0 인벤토리, 기존 노출 임포터), `genomic_wqb/` (no-submit 가드, 모듈 허용목록, Fernet 볼트, headless runner) |
-| `research/` | `knowledge/` (FTS5 + 원자 로더), `observation/` (고정 패널, Bounded EDA), `hypothesis/` (카드 검증, triage, spec lock), `map/` (Research Map), `cycle/` (Controller, Autopsy, CLI), `diagnosis/` (절차 회고, 스킬 패치/서명/라이프사이클) |
-| `evaluation/` | `sandbox/` (Docker Tier A 이미지·러너·누수 점검), `statistics.py`, `own_judge.py`, `cohort.py`, `exposure.py`, `freeze.py`, `freeze_trust.py`, `candidate_report.py`, `zone_b/`, `prospective/`, `synthetic/` |
-| `silos/` | `crypto/factsheet.yaml`, `worldquant/` (2계층 Judge·라우터·W0.5/W1/W2·수동 제출 CLI), `korea/` (PIT 감사·활성화 대기) |
-| `collaboration/` | `schema/` (Export/Import 스키마), `export/` (commit-reveal), `ingest/` (검증·격리·매처), `storage/` (Windows rclone Drive 클라이언트·SSD 캐시·G: 볼트 오프로드 — 실연동 보류) |
+| `src/` | 런타임 Python 패키지 및 패키지 데이터 |
+| `src/core/` | 공통 계약(`contracts.py`), 스키마(`schemas.py`), 예외(`exceptions.py`), 예산(`budget.py`), 구독 CLI 어댑터(`cli_adapters.py`), 모델 게이트웨이(`model_gateway.py`), 6계층 프롬프트·컨텍스트 컴파일러(`prompt_compiler.py`, `context_compiler.py`), 파일 락(`file_lock.py`), Zone 경계(`zones.py`) |
+| `src/registry/` | Append-only SQLite 원장(`ledger.py`) 및 스키마 마이그레이션(`migrations/001_init.sql`, `002_skill_proposals_append_only.sql`) |
+| `src/adapters/` | `crypto_legacy/` (읽기 전용 데이터 브리지, O0 인벤토리, 기존 노출 임포터), `genomic_wqb/` (no-submit 가드, 모듈 허용목록, Fernet 볼트, headless runner) |
+| `src/research/` | `knowledge/` (FTS5 + 원자 로더), `observation/` (고정 패널, Bounded EDA), `hypothesis/` (카드 검증, triage, spec lock), `map/` (Research Map), `cycle/` (Controller, Autopsy, CLI), `diagnosis/` (절차 회고, 스킬 패치/서명/라이프사이클) |
+| `src/evaluation/` | `sandbox/` (Docker Tier A 이미지·러너·누수 점검), `statistics.py`, `own_judge.py`, `cohort.py`, `exposure.py`, `freeze.py`, `freeze_trust.py`, `candidate_report.py`, `zone_b/`, `prospective/`, `synthetic/` |
+| `src/silos/` | `crypto/factsheet.yaml`, `worldquant/` (2계층 Judge·라우터·W0.5/W1/W2·수동 제출 CLI), `korea/` (PIT 감사·활성화 대기) |
+| `src/collaboration/` | `schema/` (Export/Import 스키마), `export/` (commit-reveal), `ingest/` (검증·격리·매처), `storage/` (Windows rclone Drive 클라이언트·SSD 캐시·G: 볼트 오프로드 — 실연동 보류) |
 | `skills/` | 런타임 프롬프트 템플릿(20개 `.md`, `policies/skill_manifest.yaml`로 SHA-256 고정 — 위치 변경 금지) |
 | `policies/` | 런타임 정책 YAML (`model_routing.yaml`, `zones.yaml`, `doc_manifest.yaml`, `trust_anchors.yaml`, `wq_accounts.yaml`, `peer_acl.yaml`, `silo_backlog.yaml`, `drive_storage.yaml`, `mandates/*.yaml` 등) |
 | `knowledge/` | Pool A/B/C 지식 원자(`knowledge/atoms/*.yaml`) 및 코퍼스 매니페스트(`knowledge/corpus/`) |

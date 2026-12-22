@@ -184,7 +184,7 @@ def _assert_no_side_effects(root: Path) -> None:
 
 def _factsheet() -> dict[str, Any]:
     loaded: dict[str, Any] = yaml.safe_load(
-        (_REPO_ROOT / "silos" / "crypto" / "factsheet.yaml").read_text(encoding="utf-8")
+        (_REPO_ROOT / "src" / "silos" / "crypto" / "factsheet.yaml").read_text(encoding="utf-8")
     )
     return loaded
 
@@ -2488,7 +2488,9 @@ def test_valid_signals_have_no_problem() -> None:
 def test_fixture_strategy_clock_mismatch_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dgp, "BAR_MS", dgp.BAR_MS + 1)
     with pytest.raises(RuntimeError, match="fixture strategy clock is out of step"):
-        runpy.run_path(str(_REPO_ROOT / "evaluation" / "synthetic" / "full_pipeline_replay.py"))
+        runpy.run_path(
+            str(_REPO_ROOT / "src" / "evaluation" / "synthetic" / "full_pipeline_replay.py")
+        )
 
 
 @pytest.mark.parametrize("stage", [None, True, -1, 4])

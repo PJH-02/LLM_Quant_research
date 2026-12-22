@@ -77,7 +77,7 @@ oos:
   allowed_in_zone_a: false
 
 cost:
-  factsheet: silos/crypto/factsheet.yaml
+  factsheet: src/silos/crypto/factsheet.yaml
   stage_3_primary_cost_model: "perp:stress/robust_1"
   reference_cost_models:
     - "perp:stress/base"

@@ -164,7 +164,7 @@ def test_discovery_2020_2021_and_is_2022_2024_window_split(
 
 
 def test_factsheet_primary_cost_is_pessimistic_not_zero_fee() -> None:
-    facts = yaml.safe_load((REPO / "silos/crypto/factsheet.yaml").read_text(encoding="utf-8"))
+    facts = yaml.safe_load((REPO / "src/silos/crypto/factsheet.yaml").read_text(encoding="utf-8"))
     models = facts["cost_models"]
     assert facts["stage_3_primary"] == "perp_taker_pessimistic"
     assert models["perp_taker_pessimistic"]["scenario"] == "perp:stress/robust_1"

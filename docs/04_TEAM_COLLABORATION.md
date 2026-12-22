@@ -52,7 +52,7 @@ uv run python tools/dev_gate.py --repo-check --skip-docker
 
 ## 4. 팀원 간 연구 결과·아이디어 교환 절차
 
-`collaboration/` 모듈은 팀원이 각자 로컬 원장에서 수행한 연구를 **사후 공유**하기 위해 설계되었습니다(`UD-02`).
+`src/collaboration/` 모듈은 팀원이 각자 로컬 원장에서 수행한 연구를 **사후 공유**하기 위해 설계되었습니다(`UD-02`).
 
 1. **초기 모드 (`SOLO_INDEPENDENT_SESSIONS`)**: 헌장 서명 전에는 `policies/peer_acl.yaml`이 외부 피어 Import/Export를 fail-closed로 차단합니다.
 2. **멀티 연구자 전환 (`MULTI_RESEARCHER`)**:
@@ -60,8 +60,8 @@ uv run python tools/dev_gate.py --repo-check --skip-docker
    - `external_peers`에 팀원 식별자와 `own_artifact_dir` / `wq_artifact_dir`을 등록합니다.
    - `C:/QuantResearchOS/exchange/{own,wq}-research-exchange`에 비공개 교환 저장소를 클론합니다.
 3. **교환 규칙**:
-   - `collaboration/export/commit_reveal.py`로 스키마 검증 및 해시 고정된 Export 레코드만 내보냅니다.
-   - `collaboration/ingest/importer.py`가 해시·크기·ACL·스키마를 검증하고 이상 레코드는 격리(quarantine)합니다.
+   - `src/collaboration/export/commit_reveal.py`로 스키마 검증 및 해시 고정된 Export 레코드만 내보냅니다.
+   - `src/collaboration/ingest/importer.py`가 해시·크기·ACL·스키마를 검증하고 이상 레코드는 격리(quarantine)합니다.
    - Zone B 원시 OOS 데이터나 WQ 비밀키/세션 쿠키는 어떤 경우에도 교환 저장소에 올리지 않습니다.
 
 ---

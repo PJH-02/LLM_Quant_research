@@ -44,17 +44,17 @@ FORBIDDEN_WQB_MODULES: tuple[str, ...] = (
 )
 
 RUNTIME_DIRS: tuple[str, ...] = (
-    "core",
-    "research",
-    "evaluation",
-    "adapters",
-    "silos",
-    "registry",
-    "collaboration",
+    "src/core",
+    "src/research",
+    "src/evaluation",
+    "src/adapters",
+    "src/silos",
+    "src/registry",
+    "src/collaboration",
 )
 LINT_DIRS: tuple[str, ...] = (*RUNTIME_DIRS, "tools", "tests")
 TYPE_DIRS: tuple[str, ...] = (*RUNTIME_DIRS, "tools")
-SUBMIT_BLOCK_FILE = "adapters/genomic_wqb/nosubmit_client.py"
+SUBMIT_BLOCK_FILE = "src/adapters/genomic_wqb/nosubmit_client.py"
 SUBMIT_METHOD = "submit_alpha"
 SUBMISSION_URL = re.compile(r"/alphas/(?:[^/\s]+/)+submit(?:[/?#\s]|$)")
 UNSEAL = "ALPHA_UNSEAL"

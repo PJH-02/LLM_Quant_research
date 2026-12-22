@@ -336,14 +336,14 @@ def _offline_context(tmp_path: Path) -> tuple[Any, ...]:
 
 
 _SCOPE_ROOTS = (
-    "core",
-    "research",
+    "src/core",
+    "src/research",
     "skills",
-    "evaluation",
-    "adapters",
-    "silos",
-    "registry",
-    "collaboration",
+    "src/evaluation",
+    "src/adapters",
+    "src/silos",
+    "src/registry",
+    "src/collaboration",
     "policies",
     "knowledge",
     "scripts",
@@ -351,14 +351,14 @@ _SCOPE_ROOTS = (
 )
 _REQUIRED_PY_ROOTS = frozenset(
     {
-        "core",
-        "research",
+        "src/core",
+        "src/research",
         "skills",
-        "evaluation",
-        "adapters",
-        "silos",
-        "registry",
-        "collaboration",
+        "src/evaluation",
+        "src/adapters",
+        "src/silos",
+        "src/registry",
+        "src/collaboration",
         "knowledge",
         "tools",
     }
@@ -371,7 +371,13 @@ def _discover_python_roots() -> set[str]:
     for entry in ROOT.iterdir():
         if not entry.is_dir() or entry.name.startswith(".") or entry.name in _EXCLUDED_ROOTS:
             continue
-        if next(entry.rglob("*.py"), None) is not None:
+        if entry.name == "src":
+            roots.update(
+                f"src/{child.name}"
+                for child in entry.iterdir()
+                if child.is_dir() and next(child.rglob("*.py"), None) is not None
+            )
+        elif next(entry.rglob("*.py"), None) is not None:
             roots.add(entry.name)
     return roots
 
@@ -479,6 +485,9 @@ def test_w0_static_and_runtime_nosubmit_gate(tmp_path: Path) -> None:
     assert _REQUIRED_PY_ROOTS <= discovered, sorted(_REQUIRED_PY_ROOTS - discovered)
     assert discovered <= set(_SCOPE_ROOTS), sorted(discovered - set(_SCOPE_ROOTS))
     assert not list(ROOT.glob("*.py")), "top-level python files escape the no-submit audit"
+    assert not list((ROOT / "src").glob("*.py")), (
+        "loose src python files escape the no-submit audit"
+    )
     for directory, findings in _audit_roots(ROOT, sorted(discovered)).items():
         assert findings == [], directory
     _probe_method_level_block(tmp_path)

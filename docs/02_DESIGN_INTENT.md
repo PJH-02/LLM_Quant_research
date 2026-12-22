@@ -42,7 +42,7 @@
 
 ### 구독 CLI 전용 AI 실행 & 유료 API 차단
 - 런타임 LLM은 **구독 CLI (`agy`, `claude`, `codex`) 전용**이며 월간 USD API 예산을 두지 않습니다.
-- `core/cli_adapters.py`는 subprocess 호출 시 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` 환경변수를 제거해 의도치 않은 종량제 과금 폴백을 차단합니다.
+- `src/core/cli_adapters.py`는 subprocess 호출 시 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` 환경변수를 제거해 의도치 않은 종량제 과금 폴백을 차단합니다.
 - 일 호출 수, 세션 시간, 쿼터 소진 패턴 기반 서킷브레이커로 통제하며 전체 CLI 소진 시 체크포인트 저장 후 중단합니다.
 
 ### Own Crypto 비관 비용 및 구간 고정
@@ -57,10 +57,10 @@
 | 불변 가드 | 구현 위치 | 의도 |
 |---|---|---|
 | **`C:/QuantResearchOS` 분리** | `policies/zones.yaml`, `scripts/bootstrap_zones_windows.ps1` | Git 코드 저장소는 팀원 공유용이므로 SQLite 원장, Zone C Fernet 볼트/세션 쿠키, Ed25519 키, Zone B OOS 봉인 데이터를 OS NTFS ACL이 걸린 저장소 외부 경로에 격리합니다. 또한 저장소 경로에 비ASCII 문자(`박제형`)가 포함될 수 있어 런타임 상태 분리가 더 안전합니다. |
-| **Append-Only SQLite 원장** | `registry/ledger.py`, `registry/migrations/*.sql` | `BEFORE UPDATE`/`BEFORE DELETE` 트리거로 과거 실행·노출·판정·스킬 제안 이력의 위변조를 차단합니다. |
+| **Append-Only SQLite 원장** | `src/registry/ledger.py`, `src/registry/migrations/*.sql` | `BEFORE UPDATE`/`BEFORE DELETE` 트리거로 과거 실행·노출·판정·스킬 제안 이력의 위변조를 차단합니다. |
 | **Zero Mock / Fail-Closed** | 전 모듈 | 예외 삼킴, 조용한 fallback, 가짜 수치 하드코딩, 허용오차 완화를 금지합니다. 예를 들어 `policies/trust_anchors.yaml`이 비어 있으면 동결/스킬 승인이 통과되지 않고 즉시 실패합니다. |
-| **SHA-256 고정 스킬 프롬프트** | `policies/skill_manifest.yaml`, `core/prompt_compiler.py` | 에이전트 역할·규칙 프롬프트가 런타임에 몰래 변조되는 것을 방지합니다. 스킬 변경은 `skill_patch.py` + `skill_authorization.py`(Ed25519 서명) + 고정 픽스처 회귀 테스트를 거쳐야 합니다. |
-| **FTS5 검색 인덱스 차단 목록** | `policies/doc_manifest.yaml`, `research/knowledge/fts_store.py` | 폐기 문서·아카이브·봉인 문서나 프롬프트 파일이 연구자 지식 검색에 섞여 오염되는 것을 방지합니다. |
-| **교차 계열 적대적 검증** | `core/model_gateway.py`, `tools/review_attest.py` | 구현 모델과 감사·부검·리뷰 모델을 반드시 다른 계열(`google` / `anthropic` / `openai`)로 분리해 동일 모델의 맹점을 줄입니다. |
-| **Windows / 비ASCII / UTF-8 방어** | `pyproject.toml`, `core/file_lock.py`, `core/cli_adapters.py` | Windows 경로(`박제형`)의 editable install 깨짐(`dev-mode-exact = true`), cp949 인코딩 오류(`PYTHONUTF8=1`), PowerShell 5.1/cmd 인자 인젝션, `msvcrt.locking` 차이를 구조적으로 흡수합니다. |
-| **외부 고정 저장소 불변성** | `adapters/`, `tools/dev_gate.py` | `crypto_research`(`59e13d6`)와 `GenomicWQB`(`2f57dd2`)는 읽기 전용 의존성으로만 참조합니다. |
+| **SHA-256 고정 스킬 프롬프트** | `policies/skill_manifest.yaml`, `src/core/prompt_compiler.py` | 에이전트 역할·규칙 프롬프트가 런타임에 몰래 변조되는 것을 방지합니다. 스킬 변경은 `skill_patch.py` + `skill_authorization.py`(Ed25519 서명) + 고정 픽스처 회귀 테스트를 거쳐야 합니다. |
+| **FTS5 검색 인덱스 차단 목록** | `policies/doc_manifest.yaml`, `src/research/knowledge/fts_store.py` | 폐기 문서·아카이브·봉인 문서나 프롬프트 파일이 연구자 지식 검색에 섞여 오염되는 것을 방지합니다. |
+| **교차 계열 적대적 검증** | `src/core/model_gateway.py`, `tools/review_attest.py` | 구현 모델과 감사·부검·리뷰 모델을 반드시 다른 계열(`google` / `anthropic` / `openai`)로 분리해 동일 모델의 맹점을 줄입니다. |
+| **Windows / 비ASCII / UTF-8 방어** | `pyproject.toml`, `src/core/file_lock.py`, `src/core/cli_adapters.py` | Windows 경로(`박제형`)의 editable install 깨짐(`dev-mode-exact = true`), cp949 인코딩 오류(`PYTHONUTF8=1`), PowerShell 5.1/cmd 인자 인젝션, `msvcrt.locking` 차이를 구조적으로 흡수합니다. |
+| **외부 고정 저장소 불변성** | `src/adapters/`, `tools/dev_gate.py` | `crypto_research`(`59e13d6`)와 `GenomicWQB`(`2f57dd2`)는 읽기 전용 의존성으로만 참조합니다. |

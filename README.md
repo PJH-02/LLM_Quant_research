@@ -32,13 +32,14 @@ LLM_Quant_research/
   README.md                   # 프로젝트 개요 및 온보딩 진입점
   AGENTS.md, CLAUDE.md        # AI 코딩 에이전트 규칙
   docs/                       # 01 최신 설계 · 02 구현 의도 · 03 잔여 작업 · 04 협업 방안
-  core/                       # 계약·스키마·예산·구독 CLI 게이트웨이·프롬프트/컨텍스트 컴파일러·Zone
-  registry/                   # append-only SQLite 원장 + 마이그레이션
-  adapters/                   # crypto_legacy (read-only) · genomic_wqb (no-submit)
-  research/                   # knowledge · observation · hypothesis · map · cycle · diagnosis
-  evaluation/                 # sandbox(Docker Tier A) · statistics · own_judge · zone_b · freeze · prospective
-  silos/                      # crypto · worldquant · korea(대기)
-  collaboration/              # commit-reveal export · import/quarantine · storage(rclone 보류)
+  src/                        # 런타임 Python 패키지
+    core/                     # 계약·스키마·예산·구독 CLI 게이트웨이·프롬프트/컨텍스트 컴파일러·Zone
+    registry/                 # append-only SQLite 원장 + 마이그레이션
+    adapters/                 # crypto_legacy (read-only) · genomic_wqb (no-submit)
+    research/                 # knowledge · observation · hypothesis · map · cycle · diagnosis
+    evaluation/               # sandbox(Docker Tier A) · statistics · own_judge · zone_b · freeze · prospective
+    silos/                    # crypto · worldquant · korea(대기)
+    collaboration/            # commit-reveal export · import/quarantine · storage(rclone 보류)
   skills/                     # 런타임 프롬프트 템플릿 20종 (SHA-256 고정 — 수정/이동 금지)
   policies/                   # 런타임 정책 YAML
   knowledge/                  # Pool A/B/C 지식 원자 및 코퍼스 매니페스트

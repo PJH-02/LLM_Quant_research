@@ -51,7 +51,7 @@
 2. **UTF-8 강제**: 모든 파일 I/O는 `encoding="utf-8"`을 명시하고 subprocess 호출 시 `PYTHONUTF8=1`을 주입한다.
 3. **PowerShell 5.1 호환**: 쉘 명령은 `&&` 대신 `;` + `$LASTEXITCODE` 검사를 사용하며, `<<` heredoc을 쓰지 않고 `--spec-file` 등 파일 인자를 사용한다.
 4. **리소스 상한**: `POLARS_MAX_THREADS=4`, `OMP_NUM_THREADS=2`, Docker Tier A 컨테이너는 `--memory=3g --cpus=2 --pids-limit=128 --network none --read-only`를 기본으로 한다.
-5. **파일 잠금**: OS 파일 락 유틸(`core/file_lock.py`)은 `sys.platform == "win32"`에서 `msvcrt.locking`, POSIX에서 `fcntl.flock`을 사용한다.
+5. **파일 잠금**: OS 파일 락 유틸(`src/core/file_lock.py`)은 `sys.platform == "win32"`에서 `msvcrt.locking`, POSIX에서 `fcntl.flock`을 사용한다.
 
 ---
 

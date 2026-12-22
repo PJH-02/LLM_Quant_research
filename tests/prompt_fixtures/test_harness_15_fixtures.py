@@ -83,7 +83,7 @@ from silos.worldquant.w1_seeder import filter_public_atoms_for_wq, validate_gene
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PAYLOADS_PATH = Path(__file__).resolve().with_name("fixtures_payloads.json")
 _MANDATE_PATH = _REPO_ROOT / "policies" / "mandates" / "crypto_evrl_lite_c1.yaml"
-_FACTSHEET_PATH = _REPO_ROOT / "silos" / "crypto" / "factsheet.yaml"
+_FACTSHEET_PATH = _REPO_ROOT / "src" / "silos" / "crypto" / "factsheet.yaml"
 _SKILLS_ROOT = _REPO_ROOT / "skills"
 _MANIFEST_PATH = _REPO_ROOT / "policies" / "skill_manifest.yaml"
 _BUDGET_DEFAULTS_PATH = _REPO_ROOT / "policies" / "budget_defaults.yaml"
