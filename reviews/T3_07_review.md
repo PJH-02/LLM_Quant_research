@@ -1,88 +1,130 @@
 ---
 task_id: T3_07
-commit_sha: d900b7e4c14d898038ba7fe7ff94b130b355d9ad
+commit_sha: 3d98fe8604db4d5d7538c2a736e8c9d2df9f3a8e
 implementer_family: openai
 reviewer_family: anthropic
 reviewer_agent: claude
 reviewer_model: claude-opus-5-5
-verdict: FAIL
+verdict: PASS
 blocker_count: 0
-major_count: 2
-minor_count: 4
+major_count: 0
+minor_count: 1
 ---
 
-# T3_07 cross-family review: Attempt 2 (`d900b7e`)
+# T3_07 cross-family review: Attempt 3 (`3d98fe8`)
 
-Verdict **FAIL**
+Verdict **PASS**
 
 - blocker_count = 0
-- major_count = 2 (A2-M1, A2-M2)
-- minor_count = 4 (A2-m1 to A2-m4)
-- nit_count = 7 (A2-n1 to A2-n7)
+- major_count = 0
+- minor_count = 1 (A3-m1)
+- nit_count = 6 (A3-n1 to A3-n6)
 
-Reviewed `d900b7e4c14d898038ba7fe7ff94b130b355d9ad` (on `05f9d6b`) against `main`. Implementer: OpenAI / codex gpt-6-luna. Reviewer: Anthropic / claude-opus-5-5 (Claude CLI; it continues an antigravity draft that ran out of quota). The Attempt 1 review is in git history (`c1b1f21`). No attestation is issued (`major_count > 0`).
+Reviewed `3d98fe8` (bounded repair on top of the Attempt 2 FAIL review `677f0da`, which covered implementation `d900b7e`) against `main`. Implementer: OpenAI / codex gpt-6-luna. Reviewer: Anthropic / claude-opus-5-5 (Claude CLI). The Attempt 1 review (`c1b1f21`) and the Attempt 2 review (`677f0da`) are in git history.
 
 How this audit was run:
-- It was read-only, and owned files in the worktree were not modified.
-- The preserved antigravity draft was used only as a checklist. Every claim in it was re-run, and where results differ (the guard-removal tally) this review reports its own numbers.
-- Behavioral probes ran under a fresh `tempfile.mkdtemp()` directory (`t307probe_*`).
-- The guard-removal pass ran in a scratch copy of `collaboration/`, `tests/{__init__,conftest}.py`, `tests/unit/{__init__,test_rclone_storage}.py` and `scripts/setup_rclone_zones.ps1`, imported via `PYTHONPATH`. `__file__` confirmed that the scratch `vault_offload.py` was the module imported. Each mutant was applied alone, `pytest -q -x` was run, and the file was restored. The baseline before and after was `16 passed`.
-- Storage rule followed: no real `rclone` call, no remote, no Google Drive, no `G:`, and no rclone config or token was read. The default-runner probe used a fake `rclone.bat` under the tmp dir, prepended to `PATH`. Before the call, the probe asserted that `shutil.which("rclone")` resolved to the fake. `scripts/setup_rclone_zones.ps1` was parse-checked only and never executed.
-- Before any probe ran, the process list showed no leftover T3_07 mutation processes. The only pytest running belonged to a different worktree.
-- The implementer's guard-removal report (51 killed, 0 survived) was not relied on. The independent pass found 5 survivors, 4 of them safety-relevant.
+- It was read-only. `git status --porcelain` was empty at the start and stayed empty until this file was written.
+- The implementer's guard-probe report (`t3_07_attempt3_guard_probe.md`) was not relied on.
+- A fresh mutation pass ran in a scratch copy: `collaboration/`, `tests/{__init__,conftest}.py`, `tests/unit/{__init__,test_rclone_storage}.py` and `scripts/setup_rclone_zones.ps1`, imported via `PYTHONPATH`. `__file__` confirmed the scratch module was the one imported.
+  - Each mutant was applied alone, `pytest -q -x -rf` was run, the first failing test name was recorded, and the file was restored.
+  - The baseline was `30 passed` before the pass and after the last restore.
+- Behavioral probes ran under a fresh `tempfile.mkdtemp()` directory (`t307probe_*`), which was deleted afterwards. Junctions were unlinked with `rmdir` before deletion.
+- Storage rule followed:
+  - No real `rclone` was run, and no remote, Google Drive, `G:` or rclone config/token was touched.
+  - The default-runner probe used a fake `rclone.bat` in the tmp dir, prepended to `PATH`. Before the call, the probe asserted that `shutil.which("rclone")` resolved to the fake.
+  - `scripts/setup_rclone_zones.ps1` was parse-checked only and never executed.
 
 ## Gate and command outputs (actual)
 
 | Command | Result |
 |---|---|
-| `uv run pytest tests/unit/test_rclone_storage.py -q` | `16 passed in 3.78s`, exit 0 |
+| `uv run pytest tests/unit/test_rclone_storage.py -q` | `30 passed in 1.20s`, exit 0 |
 | `uv run mypy --strict <3 modules + test>` | `Success: no issues found in 4 source files`, exit 0 |
 | `uv run python tools/dev_gate.py --task T3_07` | checks 1–7 `[ OK ]`, `GATE PASSED`, exit 0 |
-| `git diff --name-only main...HEAD` | the 7 owned paths plus `reviews/T3_07_review.md` |
+| `git diff --name-only main...HEAD` | the 7 owned paths plus `reviews/T3_07_review.md`, exit 0 |
+| `git diff --name-only 677f0da 3d98fe8` | `rclone_client.py`, `ssd_cache.py`, `vault_offload.py`, `policies/drive_storage.yaml`, `tests/unit/test_rclone_storage.py`: the 5 paths allowed by the ticket |
 | `git diff --check main...HEAD` | exit 0, no output |
 | PowerShell `Parser::ParseFile(scripts/setup_rclone_zones.ps1)` | `errors=0` |
 | `crypto_research` | HEAD `59e13d6`, `status --porcelain` 0 lines |
 | `GenomicWQB` | HEAD `2f57dd2`, `status --porcelain` 0 lines |
+| `pytest -k <each §7 name>` | each of the 5 §7 names gives `1 passed, 29 deselected` |
+| grep for `skip`/`xfail`/`approx`/`except ` in the test file | no matches |
+| Other consumers of `drive_storage.yaml` / `RcloneDriveClient` / `offload_old_vault_partitions` | none outside `collaboration/storage` and the test, so replacing `timeout_sec` with `timeouts:` breaks no caller |
 
-## Attempt 1 findings: closure table
+## Attempt 2 findings: closure table
 
-| ID | Attempt 1 finding | Status | Evidence (this review) |
+| ID | Attempt 2 finding | Status | Evidence (this review) |
 |---|---|---|---|
-| B1 | Offload follows NTFS junctions; uploads and deletes outside files | **CLOSED** | A real `mklink /J vault\junc outside` (rc 0) gives `ValueError: vault contains a reparse directory`, `uploads []`, and `secret.parquet` is kept. A nested junction (`vault\a\b\j`) is refused the same way, and a vault root that is itself a junction gives `vault_root must be a regular, non-reparse directory`. There is no over-refusal: a vault reached through a junction *ancestor* offloads `2024/01/d.parquet` and deletes it. A real symlink cannot be created on this host (`WinError 1314`). The file-symlink path is covered by the `is_symlink`/`S_ISREG` checks and a monkeypatched test. The mutants V-root-reparse, V-dir-reparse, V-file-reparse and V-containment are all killed. |
-| B2 | Uploads and deletes `prospective_manifest.jsonl` and `*.tmp.<pid>` | **CLOSED** | The allow-list is `*.parquet`. Probe vault: `uploads ['UPPER.PARQUET','p.parquet']`. Kept: `prospective_manifest.jsonl`, `offload_manifest.jsonl`, `x.parquet.tmp.1234`, `q.parquet.tmp`, `y.tmp`, `z.sqlite`, `w.db-wal`, `a.json`, and the directory `dir.parquet`. This matches `vault_storage.atomic_write_parquet_to_vault`, which writes `<name>.parquet.tmp.<pid>` and then `os.replace`s it to `*.parquet`. V-allowlist is killed. |
-| M1 | ZONE_A accepts Zone B `config_path` | **CLOSED** for the original scenario; a variant remains as A2-m1 | `zones/zone_b/rclone_zone_b.conf` for ZONE_A gives `ZoneAccessDeniedError: rclone config is not permitted for ZONE_A`. A Zone B `remote_root` for ZONE_A is rejected (tested). Duplicate config paths give `distinct`. R-config-owner, R-remote-root and R-distinct are killed. A `..` variant gets past the substring check (A2-m1). |
-| M2 | `copyto` without `--immutable` | **CLOSED** | `--immutable` is in the `copyto` argv (`rclone_client.py:156`), and the test asserts it. R-immutable is killed. |
-| M3 | Child env replaced by `{PYTHONUTF8: 1}` | **CLOSED** | Real `subprocess.run` against a fake `rclone.bat` on `PATH` printed `SYSTEMROOT=C:\WINDOWS`, `PATH` set, `TEMP=C:\Users\…\Temp` and `PYTHONUTF8=1`. Its argv tail was `['version', '--config=C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf']`. R-env is killed. |
-| M4 | §7 tests partial | **CLOSED** in substance; naming is open as A2-m4 | The `.ps1` test runs `Parser::ParseFile` for real and fails (not skips) without `powershell.exe`. Backoff is asserted as `[2.0]` and `[2.0, 4.0]`. The LRU test touches the older entry and asserts that the untouched one is evicted (C-touch-on-hit killed). The offload success test asserts the ledger row, the manifest line, the deletion and the preserved non-allow-listed files. |
-| M5 | 27/31 guards survive removal | **NOT CLOSED** → A2-M2 | Independent pass: 56 mutants, **51 killed, 5 survived**. Four survivors are safety guards: V-client-zone, V-receipt-bytes, V-receipt-complete and V-identity-time. The fifth, V-allowlist-case, errs toward refusing (A2-n7). |
-| m1 | Download writes partial or unverified data to `local_dest` | **CLOSED** | Downloads go to a `mkstemp` sibling, are verified, then `os.replace`d; the temp file is unlinked on `BaseException`. R-download-hash and R-download-temp-cleanup are killed. |
-| m2 | No subprocess timeout | **CLOSED**; the default value is A2-m2 | `timeout=self.timeout_sec` is passed. `TimeoutExpired` propagates and is not retried. R-timeout is killed. |
-| m3 | SQLite guard was suffix-only and remote-only | **CLOSED** | Local and remote names are both checked against `.sqlite`, `.sqlite3` and `.db`, plus the `-wal`, `-shm` and `-journal` sidecars. R-remote-sqlite and R-local-sqlite are killed. |
-| m4 | Whole-file `read_bytes()` | **CLOSED** | All three modules hash in 1 MiB chunks. |
-| m5 | Eviction deletes foreign files; `put` is not atomic | **CLOSED** | Only `[0-9a-f]{64}` names are evicted (C-foreign-evict killed). `put` writes to `<digest>.tmp.<pid>.*`, verifies, then calls `os.replace`; the `finally` cleans up (C-temp-verify and C-temp-cleanup killed). |
-| m6 | Retry on a bare `"429"`/`"403"` substring | **CLOSED** | The regex is anchored to `Error 429`, `429 Too Many Requests`, `(user)rateLimitExceeded` and `Error 403: … rate`. An ordinary failure makes 1 call (R-retry-always killed). |
+| A2-M1 | Offload accepts a non-Zone B client when `ledger=None`; a missing `zone` defaults to Zone B | **CLOSED** | `vault_offload.py:44-46` reads `getattr(…, "zone", None)` and checks it against `ZoneId.ZONE_B` before validating the root, walking or uploading. Probes are listed below the table. Test: `test_offload_refuses_non_zone_b_or_zone_less_clients_before_side_effects`. |
+| A2-M2 | 4 safety guards survive removal | **CLOSED** | All four are now killed, each by a named test: V-client-zone by `test_offload_refuses_non_zone_b_or_zone_less_clients_before_side_effects`; V-receipt-bytes by `test_offload_receipt_bytes_and_completion_each_fail_closed[wrong-bytes]`; V-receipt-complete by `…[complete-false]`; V-identity-time by `test_offload_ledger_idempotency_distinct_files_and_zone_guard`, which now re-runs with timestamp `2026-12-22T01:00:00Z`. Two extra variants are also killed by the zone test: V-client-zone-default (restoring the `ZONE_B` default) and V-client-zone-ledger-only (checking only when a ledger is present). |
+| A2-m1 | Config ownership is a substring test that `..` bypasses | **CLOSED** | `_normalize_config_path` (`rclone_client.py:91-105`) rejects `..` in the raw parts, normalizes with `ntpath.normpath`, and requires an absolute path ending `zones/<zone_dir>/rclone_<zone_dir>.conf` (case-folded). The Attempt 2 payload is rejected both with the shipped layout and with ZONE_B absent (`rclone config path cannot contain traversal components`; test `test_config_traversal_rejected_even_when_other_zone_is_absent`). Probes also reject: `zones/zone_b/rclone_zone_a.conf`, `zones/zone_a/rclone_zone_b.conf`, `C:/evil/zone_a/rclone_zone_a.conf`, the relative `zones/zone_a/rclone_zone_a.conf`, and the inner `…/zone_a/x/../rclone_zone_a.conf`. Mixed case, backslashes and UNC paths that end in the correct suffix are accepted. |
+| A2-m2 | A 60 s wall clock kills large `copyto` | **CLOSED** | `copyto` (upload and download) uses `transfer_wall_sec: 1800.0` and adds `--timeout=5m --contimeout=30s`. `sha256sum` and `size` use `metadata_wall_sec: 30.0` without those flags. 1800 s covers 512 MB at about 0.28 MB/s. A missing `timeouts` mapping raises `TypeError`, a missing key raises `KeyError`, and `inf`/`nan`/`0`/`-1` raise `ValueError: … must be positive`. `TimeoutExpired` propagates from both upload and download, and the download temp file is cleaned up. The fake-`rclone.bat` argv tail for `copyto` was `[…, '--config=C:\QuantResearchOS\zones\zone_a\rclone_zone_a.conf', '--timeout=5m', '--contimeout=30s']`. R-timeout-same, R-timeout-swapped, R-timeout-dropped, R-idle-flag and R-contimeout-flag are killed. |
+| A2-m3 | Ledger fields validated only after the immutable upload | **CLOSED** | A provisional `LedgerEvent(...)` is built from the real metadata, path and sha before each upload. The final event is `model_validate`d from it plus the actual receipt. The `or ""` / `or SiloId.CR` fallbacks are gone. Probe: `timestamp="not-a-time"` gives `uploads before failure []` and the local file is kept. The test is parametrized over all 7 fields. V-provisional-unvalidated (`LedgerEvent.model_construct`) is killed by `test_invalid_ledger_event_metadata_fails_before_any_upload[timestamp]`. |
+| A2-m4 | Three §7 test names missing | **CLOSED** | `test_zone_separation_enforces_distinct_rclone_configs`, `test_429_rate_limit_retries_with_backoff_and_verifies_sha256` and `test_vault_offload_never_deletes_local_file_if_remote_verify_fails` exist and pass individually with `-k`. |
 
-Attempt 1 NITs:
-- n1 is closed: local paths go through `resolve()`.
-- n2 is closed: `encoding="utf-8"` is used.
-- n3 is still open (A2-n5).
-- n4 is partly closed: `vault_offload` uses `AppendOnlyLedger | None` and `core.contracts.ZoneId`, but `rclone_client` keeps a local `Literal`.
-- n5 is closed: the script has a doc comment.
+A2-M1 probes, all with `ValueError: vault offload requires a Zone B client`:
+- A real ZONE_A `RcloneDriveClient` (injected runner) with `ledger=None`: `copyto target []`, local file kept, no manifest.
+- A real ZONE_A client with a Zone B ledger: nothing uploaded.
+- A client without `zone`, both with `ledger=None` and with a Zone B ledger: `uploads []`, local file kept.
+- Success path still works: a real ZONE_B client with a Zone B ledger uploads to `zone_b_vault_gdrive:r/v.parquet`, writes `rows 1` and deletes the local file.
 
-## Ledger recording (check 2): verified
-- It uses the real `AppendOnlyLedger.append_event` with `event_type="VAULT_PARTITION_OFFLOADED"` and `spec_hash` equal to the file SHA-256 (V-spec-hash and V-ledger-append killed).
-- A Zone A ledger raises `vault offload ledger and client must both use Zone B` (V-ledger-zone killed). Missing metadata is refused before any upload (V-metadata killed).
-- A real `RcloneDriveClient("ZONE_A")` together with a Zone B ledger is refused with `targets []` and the local file kept. A real `ZONE_B` client together with a Zone B ledger uploads to `zone_b_vault_gdrive:r/v.parquet`, writes `rows 1` and deletes the local file.
-- The order is: upload (the client verifies remote SHA-256 and bytes), receipt check, ledger, manifest write, fsync, unlink. The test asserts this sequence. V-unlink-before-upload, V-manifest-write, V-fsync and V-no-unlink are killed.
-- A ledger failure leaves the local file in place (tested).
-- Two files with the same content at different paths give 2 rows. The same path and content again gives no new row (V-identity-path killed).
-- Probe: a crash at `unlink`, after the ledger and the manifest, leaves the file present. A re-run with a *different* timestamp gives `rows 1` and deletes the file. The test suite does not pin this behavior (V-identity-time survives, see A2-M2).
-- `ledger=None` writes the manifest only (`manifest lines 1`, tested).
+Attempt 2 NITs:
+- A2-n2 is closed: the fallbacks are replaced by `None` checks plus `assert` narrowing.
+- A2-n3 is closed: `/x`, `\x`, `C:x` and `C:\x` are rejected and tested; R-remote-leading-slash and R-remote-drive are killed.
+- A2-n6 is closed: a docstring documents the whole-run abort.
+- A2-n1, A2-n5 and the duplicate manifest line from A2-n7 remain open; they are carried below as A3-n1 to A3-n3.
+- A2-n4 needs nothing further: R-env is still killed, and the real-process check was re-done.
 
-## SHA-256 cache (check 3): verified
-- Every hit is re-hashed. A corrupt or partial entry is deleted and `None` is returned (C-corrupt-drop killed).
-- Writes are atomic: copy to a temp file, verify, `os.replace`. The temp file is removed on failure.
-- LRU uses atime, refreshed with `os.utime` on each hit and put. Foreign files are never evicted. An entry larger than capacity is refused.
+## Attempt 1 protections (regression check): all still hold
+- **B1 (junctions)**: a real `mklink /J` in the vault, a nested junction and a junction vault root are all refused, with `uploads []` and the outside `secret.parquet` kept. A vault reached through a junction ancestor still offloads `2024/01/d.parquet`. A real symlink cannot be created on this host (`WinError 1314`). V-root-reparse, V-dir-reparse, V-file-reparse and V-containment are killed.
+- **B2 (allow-list)**: `uploads ['UPPER.PARQUET','p.parquet']`. Kept: `prospective_manifest.jsonl`, `offload_manifest.jsonl`, `x.parquet.tmp.1234`, `q.parquet.tmp`, `y.tmp`, `z.sqlite`, `w.db-wal`, `a.json` and the directory `dir.parquet`. V-allowlist is killed.
+- **M1, M2, M3**:
+  - The Zone B config for ZONE_A is rejected, and so is a Zone B remote root.
+  - `--immutable` is on uploads.
+  - The fake `rclone.bat` child saw `SYSTEMROOT=C:\WINDOWS`, `PATH`, `TEMP=C:\Users\…\Temp` and `PYTHONUTF8=1`.
+- **Ledger order and idempotency**:
+  - Order is upload with verify, then ledger, manifest, fsync and unlink (V-fsync and V-unlink-before-upload killed).
+  - A ledger failure keeps the file.
+  - Two files with the same bytes give 2 rows. A re-run with a new timestamp gives no new row.
+  - Crash probe: a failure at `unlink` keeps the file, and the re-run gives `rows 1` and deletes the file.
+  - `ledger=None` writes 1 manifest line.
+- **Receipt**: wrong `bytes`, `complete: False` and a missing `complete` each raise `Remote verification receipt is incomplete`, and the local file is kept.
+
+## ssd_cache change review
+- New `_touch` (`ssd_cache.py:35-43`) stamps the target with `max(time_ns(), newest_entry_atime_ns + 1 ms)`. Eviction now sorts by `st_atime_ns`. `_touch` runs on every hit, on every put of an existing verified entry, and on every new entry before eviction.
+- This gives a strict LRU order even with coarse filesystem timestamps. It does not weaken integrity: re-hash on hit, atomic temp-verify-replace, the foreign-file filter and the capacity refusal are unchanged.
+- C-touch-on-hit, C-evict-mru, C-foreign-evict, C-corrupt-drop, C-temp-verify and C-temp-cleanup are killed.
+
+## Mutation pass (independent, 77 mutants: 65 killed, 12 survived)
+Killed (first failing test recorded for each):
+- **Repair targets**: V-client-zone, V-client-zone-default, V-client-zone-ledger-only, V-receipt-bytes, V-receipt-complete, V-identity-time, V-provisional-unvalidated.
+- **vault_offload, other guards**: V-min-age, V-root-reparse, V-ledger-zone, V-metadata, V-dir-reparse, V-allowlist, V-file-reparse, V-containment, V-age-cutoff, V-receipt-sha, V-ledger-append, V-spec-hash, V-identity-path, V-fsync, V-manifest-write, V-no-unlink, V-unlink-before-upload.
+- **rclone_client**:
+  - timeouts and remote paths: R-timeout-same, R-timeout-swapped, R-timeout-dropped, R-idle-flag, R-contimeout-flag, R-remote-leading-slash, R-remote-drive;
+  - zone, config and process guards: R-zone-literal, R-mode, R-remote-root, R-mount, R-which, R-env, R-immutable, R-config-flag;
+  - path and SQLite guards: R-remote-dotdot, R-remote-sqlite, R-local-sqlite;
+  - retry: R-retry-never, R-retry-always, R-backoff-flat;
+  - hash, size and download: R-local-hash, R-remote-hash, R-remote-size, R-size-parse, R-download-hash, R-download-temp-cleanup.
+- **ssd_cache**: C-max-bytes, C-digest-format, C-corrupt-drop, C-source-hash, C-oversize, C-existing-corrupt, C-temp-verify, C-touch-on-hit, C-foreign-evict, C-no-evict, C-evict-mru, C-temp-cleanup.
+
+Survived, with the effect of each removal on real inputs:
+
+| Mutant | Removal | Effect of removal (probed or traced) |
+|---|---|---|
+| R-cfg-traversal | `..` pre-check | Redundant: the payload normalizes to `zones\zone_b\rclone_zone_b.conf` and is then rejected by the basename and zone-dir checks. |
+| R-cfg-basename | basename clause | Redundant for any Zone B config path, which is still rejected by the zone-dir clause. Only `zones/zone_a/<other>.conf` would become acceptable. |
+| R-cfg-zone-dir | zone-dir clause | Redundant for the real Zone B config, which is still rejected by the basename clause. Only `zones/zone_b/rclone_zone_a.conf` would become acceptable. |
+| R-cfg-zones-dir | `zones` grandparent clause | No test pins this clause. Removing it would accept `C:/evil/zone_a/rclone_zone_a.conf`. |
+| R-cfg-absolute | absolute-path clause | No test pins this clause. Removing it would accept a CWD-relative `zones/zone_a/rclone_zone_a.conf`. |
+| R-cfg-substring-revert | primary call replaced by the old substring check | Masked: the distinctness loop also runs `_normalize_config_path` on the client's own zone entry, so the full check still applies. |
+| R-distinct | distinctness check | Dead code: per-zone directory and basename rules make paths structurally distinct. |
+| R-timeouts-finite | `isfinite` clause | No test pins this clause. Removing it would let `transfer_wall_sec: .inf` silently disable the wall-clock limit, though the rclone idle timeout would still catch stalls. |
+| R-timeouts-positive | `<= 0` clause | No test pins this clause. With it removed, zero or negative values raise `TimeoutExpired` at once, so they still fail closed. |
+| R-timeouts-required | missing mapping replaced by an injected default | This is a fallback injection, not a removal. A plain removal still fails with `TypeError` on `None[...]`. No test asserts that a missing `timeouts` raises. |
+| C-touch-monotonic | `+1 ms` logical clock | LRU tie-break robustness only. The tests do not hit coarse timestamps. |
+| C-touch-new-entry | touch before eviction | `mkstemp` and `copyfile` already give the new entry a current atime, and the entry is excluded from eviction anyway. |
+
+No survivor reopens a crossing to the Zone B config file or remote, or enables a local delete without verification. Each guard the Attempt 2 review required is killed by a named test. The survivors are layered redundancy or untested config-validation clauses added for the A2 minors, so they are graded MINOR (A3-m1) and NIT, not MAJOR.
 
 ---
 
@@ -90,122 +132,38 @@ Attempt 1 NITs:
 
 None.
 
----
-
 ## MAJOR
 
-### A2-M1: Vault offload accepts a non-Zone B client when `ledger=None`, and treats a client with no `zone` as Zone B
-- **Where**: `collaboration/storage/vault_offload.py:44-47`.
-- **Cause**:
-  - The client-zone check runs only inside `if ledger is not None:`.
-  - The check reads `getattr(rclone_zone_b, "zone", ZoneId.ZONE_B)`, so a client with no `zone` attribute is assumed to be Zone B. That is a silent fallback to the permissive value (AGENTS §4.8).
-- **Reproduction** (tmp vault, real `RcloneDriveClient` with an injected runner, no network):
-  ```
-  offload_old_vault_partitions(vault, RcloneDriveClient("ZONE_A", cfg, cmd_runner=fake))
-  -> OK ['...\\zm\\vault\\v.parquet']
-     copyto target ['zone_a_gdrive:r/v.parquet']   local deleted True
-  offload_old_vault_partitions(vault2, NZ(), ledger=<Zone B ledger>, timestamp=..., ...)   # NZ has no .zone
-  -> OK ['...\\nz\\vault\\n.parquet']   uploads ['n.parquet']   local False
-  ```
-- **Impact**:
-  - A prospective or sealed vault partition is copied into the Zone A (own-development) Drive, and the only local copy is then deleted.
-  - 07 §5 says "봉인 및 prospective evaluation 자료는 별도 계정/권한 저장 영역" (sealed and prospective-evaluation material goes in a separate account/permission storage area). Spec §5.2 requires zone separation.
-  - A Zone A client with a Zone A config and remote root passes every check in `RcloneDriveClient`, so nothing else catches it.
-  - The test suite does not detect it: V-client-zone survives (A2-M2).
-- **Required fix**:
-  - Before any walk or upload, and regardless of `ledger`, require the client's `zone` to equal `ZoneId.ZONE_B`. Raise when the attribute is missing; no default.
-  - Optionally also require `receipt["remote_path"]` to start with the Zone B remote root.
-  - Add tests: a ZONE_A `RcloneDriveClient` (injected runner) is refused with `ledger=None`, and a client without `zone` is refused. Each must assert that nothing was uploaded and the local file is kept.
-
-### A2-M2: 4 offload safety guards stay green when removed (independent pass: 51/56 killed)
-Each mutant was applied alone in the scratch copy, then `pytest tests/unit/test_rclone_storage.py -q -x` was run. The baseline was `16 passed`, both before the pass and after the last restore.
-
-| ID | Guard (file:line) | Mutation | Result |
-|---|---|---|---|
-| V-client-zone | client half of the zone check, `vault_offload.py:46` | `ledger.zone != ZONE_B or client_zone != ZONE_B` → `ledger.zone != ZONE_B` | **SURVIVED** (`16 passed`) |
-| V-receipt-bytes | receipt byte-size check, `vault_offload.py:86` | `or receipt.get("bytes") != path.stat().st_size` → `or False` | **SURVIVED** (`16 passed`) |
-| V-receipt-complete | receipt completeness check, `vault_offload.py:87` | `or receipt.get("complete") is not True` → `or False` | **SURVIVED** (`16 passed`) |
-| V-identity-time | idempotency identity, `vault_offload.py:100` | add `{timestamp}` to `identity` | **SURVIVED** (`16 passed`) |
-
-- **Why these matter**:
-  - V-receipt-bytes and V-receipt-complete guard spec §5.3: no local delete before remote `sha256` **and** `bytes` are verified. The guards do work today (probe: wrong `bytes`, `complete: False` and a missing `complete` each raise `Remote verification receipt is incomplete`, and the local file is kept). But the only receipt test (`Client(True)`) breaks the sha256 alone, so a regression that drops either check would let a local file be deleted with no test failing.
-  - V-identity-time: the "same file twice gives no duplicate" test re-runs with the *same* timestamp. A refactor that puts the timestamp into the idempotency key would therefore pass, yet a T0_06 callback re-run after a crash (which always carries a new timestamp) would append a duplicate `VAULT_PARTITION_OFFLOADED` row to an append-only ledger.
-  - Note: the preserved draft listed "identity with time" as killed. With the mutation above it survives in this pass.
-- **Required fix**: add these tests:
-  - (a) A receipt with the correct sha but the wrong `bytes`, and (b) a receipt with `complete` False or missing. Each must assert `RuntimeError`, no ledger row, no manifest line, and the local file kept.
-  - (c) The idempotency re-run uses a different `timestamp` and asserts the row count is unchanged.
-  - (d) The client-zone tests from A2-M1, which kill V-client-zone.
-
-The other 51 mutants were killed:
-- rclone_client (22): zone literal, mode, config ownership, remote-root prefix, distinctness, mount, which/winget, env, timeout kwarg, `--immutable`, remote abs/`..`, remote SQLite, local SQLite, retry never, retry always, exponential backoff, local hash, remote hash, remote size, size-parse fallback, download hash, download temp cleanup, `--config` on every call.
-- ssd_cache (11): `max_bytes`, digest format, corrupt drop, source hash, oversize, corrupt existing entry, temp verify, touch on hit, foreign eviction, no eviction, temp cleanup.
-- vault_offload (18): min-age, root reparse, ledger zone, metadata, dir reparse, allow-list, file reparse, containment, age cutoff, receipt sha, ledger append, spec_hash, identity without path, fsync, manifest write, unlink, unlink before upload.
-
----
+None.
 
 ## MINOR
 
-### A2-m1: The config-ownership check is a substring test that `..` can bypass
-- **Where**: `collaboration/storage/rclone_client.py:52-55`.
-- **Reproduction**: ZONE_A `config_path = "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf/../../zone_b/rclone_zone_b.conf"`:
-  - With ZONE_B absent from the YAML, it is **accepted** (`-> OK C:/…/zone_a/rclone_zone_a.conf/../../zone_b/rclone_zone_b.conf`).
-  - Every call then passes that `--config=…`, which normalizes to `C:\QuantResearchOS\zones\zone_b\rclone_zone_b.conf`.
-- **Why MINOR**:
-  - With the shipped layout, the distinctness check catches it (`Zone rclone config paths must be distinct`).
-  - The `remote_root` pin (`zone_a_gdrive:`) means rclone would look up a section that Zone B's config does not define.
-- **Fix**:
-  - Normalize first (`os.path.normpath` or `Path.resolve()`).
-  - Then require `name == "rclone_zone_a.conf"`, `parent.name == "zone_a"` and `parent.parent.name == "zones"`, and reject any `..` component.
-  - Add a negative test.
+### A3-m1: New config-validation clauses have no direct tests
+- **Where**:
+  - `collaboration/storage/rclone_client.py:74-86`: the timeouts `isfinite`/positive checks and the required `timeouts` mapping.
+  - `rclone_client.py:98-102`: the `is_absolute` and `zones` grandparent clauses; the basename and zone-dir clauses are only covered together.
+- **Reproduction**: in the scratch copy, R-timeouts-finite, R-timeouts-positive, R-cfg-zones-dir and R-cfg-absolute each stay at `30 passed`. With R-timeouts-finite applied, a config with `transfer_wall_sec: .inf` would be accepted and every `copyto` would run with no wall-clock limit.
+- **Fix**: add negative constructor tests for:
+  - `transfer_wall_sec`/`metadata_wall_sec` of `.inf`, `.nan`, `0` and `-1`, and a missing `timeouts` mapping;
+  - config paths `C:/x/zone_a/rclone_zone_a.conf` (no `zones` parent) and `zones/zone_a/rclone_zone_a.conf` (relative);
+  - `zones/zone_b/rclone_zone_a.conf` and `zones/zone_a/rclone_zone_b.conf`, so that the zone-dir and basename clauses are each pinned alone.
 
-### A2-m2: A wall-clock 60 s timeout applies to the whole `copyto`
-- **Where**: `policies/drive_storage.yaml:9` (`timeout_sec: 60.0`), `rclone_client.py:74,99`.
-- **Issue**:
-  - `subprocess.run(timeout=60)` kills any transfer that takes longer than 60 s.
-  - 07 §5 sizes partitions at "128~512MB". A 512 MB partition needs about 8.5 MB/s sustained to finish in time.
-  - Large offloads and downloads therefore raise `TimeoutExpired`. This fails closed (the local file is kept), but the `G:` offload does not work for realistic partition sizes.
-- **Fix**:
-  - Use rclone's idle timeouts (`--timeout`, `--contimeout`) to catch stalls.
-  - Give transfer commands a generous, separate wall-clock limit (or scale it by file size), and keep a short one for `sha256sum` and `size`.
-
-### A2-m3: Ledger event fields are validated only after the immutable upload
-- **Where**: `vault_offload.py:48-54` checks only for `None`, while `LedgerEvent(...)` is built at `:101-121`, after the upload.
-- **Reproduction**: `timestamp="not-a-time"` gives `uploads before failure ['i.parquet']`, then a pydantic `ValidationError` (timestamp pattern). The local file is kept, but an immutable remote object now exists with no ledger record.
-- **Fix**: build and validate a provisional `LedgerEvent`, or validate the metadata fields, before the first upload.
-
-### A2-m4: Three §7 tests do not exist under their required names
-- **Where**: `tests/unit/test_rclone_storage.py`.
-- **Issue**: spec §7 names three tests that exist under other names:
-
-  | Spec §7 name | Name in the test file |
-  |---|---|
-  | `test_zone_separation_enforces_distinct_rclone_configs` | `test_zone_separation_checks_config_and_remote_paths` |
-  | `test_429_rate_limit_retries_with_backoff_and_verifies_sha256` | `test_429_backoff_and_upload_verification_guards` |
-  | `test_vault_offload_never_deletes_local_file_if_remote_verify_fails` | `test_offload_rejects_bad_receipt_age_and_ledger_failure` |
-
-  Running `-k <spec name>` therefore selects nothing, which breaks spec-to-test traceability.
-- **Fix**: rename these tests to the §7 names.
+  Remove the now-unreachable distinctness check, or keep it with a comment that it is defense in depth.
 
 ## NIT
-- **A2-n1** `vault_offload.py:72`: a hard link inside the vault (`S_ISREG`, resolves inside root) to a file elsewhere on the same volume is uploaded. Only the link is unlinked, and the other file survives. Consider rejecting `st_nlink > 1`.
-- **A2-n2** `vault_offload.py:104-111`: `timestamp or ""`, `silo or SiloId.CR` and the like are unreachable after the `None` check, but they read like fallbacks. Narrow with `assert` or local variables instead.
-- **A2-n3** `rclone_client.py:103-104`: on Windows, `Path("/x").is_absolute()` is `False`. `_remote("/x.parquet")` gives `…_ZoneB_Vault//x.parquet`, and `_remote("C:x.parquet")` is accepted. Reject a leading `/` or `\` and any drive component.
-- **A2-n4** `test_rclone_storage.py:224-245`: the M3 test monkeypatches `subprocess.run` instead of running a fake executable. It still detects env replacement (R-env killed), and this review confirmed the behavior with a fake `rclone.bat`.
-- **A2-n5** `policies/drive_storage.yaml:3`: no module reads `local_ssd_cache_max_gb` (carried over from n3).
-- **A2-n6** `vault_offload.py:62-65`: one reparse directory anywhere aborts the whole offload run. This fail-closed behavior is acceptable, but document it so operators know why `G:` space is not freed.
-- **A2-n7**:
-  - `vault_offload.py:70`: removing `.lower()` (V-allowlist-case) survives, because no test uses an upper-case `.PARQUET`. Without it the offload would refuse more files, not fewer, so this is not a safety guard; add a case only if case-insensitive matching is intended.
-  - On a re-run after a crash at `unlink`, the manifest receives a second record for the same path, because the manifest is written before `unlink`. Consider deduplicating by `(path, sha256)`.
+- **A3-n1** (from A2-n1) `vault_offload.py:78`: a hard-linked `*.parquet` inside the vault whose other link is outside is still uploaded, and only the in-vault link is removed. Consider rejecting `st_nlink > 1`.
+- **A3-n2** (from A2-n5) `policies/drive_storage.yaml:3`: no module reads `local_ssd_cache_max_gb`.
+- **A3-n3** (from A2-n7) `vault_offload.py:150-154`: a re-run after a crash at `unlink` appends a second manifest record for the same `(path, sha256)`. The ledger is idempotent, but the manifest is not.
+- **A3-n4** `rclone_client.py:64-70`: constructing any zone's client now validates every zone's `config_path`. A malformed ZONE_C entry makes `RcloneDriveClient("ZONE_A", …)` raise `rclone config is not permitted for ZONE_C`. This fails closed, but the message names the wrong zone for the caller. Say "storage config entry for ZONE_C is invalid".
+- **A3-n5** `rclone_client.py:86-87`: a missing `idle` or `connect` raises a bare `KeyError('idle')`, and the duration strings are not validated (rclone would reject them at run time with a non-zero exit). Raise a `ValueError` that names the missing key.
+- **A3-n6**: `--config` is now passed in backslash form (`C:\QuantResearchOS\zones\…`). rclone on Windows accepts this. The old `Path.resolve()` symlink normalization in the distinctness check was replaced by pure lexical normalization, so a file symlink `zone_a/rclone_zone_a.conf → zone_b/rclone_zone_b.conf` is no longer detected. Creating one needs elevated privileges on this host, and hard links were never detected.
 
 ## Conformant (verified)
-- No `mount` is invoked anywhere, and the guard is tested.
-- `--config=<zone conf>` is passed on every call, and argv is a list.
-- Upload verifies remote sha256 and bytes before returning `complete: True`. Missing or malformed size output fails closed.
-- Non-zero rclone exits raise `RuntimeError` carrying the stderr. Retry exhaustion raises. `TimeoutExpired` propagates.
+- No `mount` is invoked, `--config` is passed on every call, argv is a list, and `--immutable` is on uploads.
+- Non-zero rclone exits raise `RuntimeError` with the stderr, retry exhaustion raises, and `TimeoutExpired` propagates from upload and download.
 - No skips, no loosened tolerances, no swallowed exceptions. The `except BaseException` in `selective_download` re-raises after cleanup.
-- `setup_rclone_zones.ps1` parses with 0 errors, uses no `&&` or heredoc, contains no credentials and does not run OAuth.
+- The real `AppendOnlyLedger.append_event` is used with `VAULT_PARTITION_OFFLOADED` and `spec_hash` equal to the file SHA-256. A Zone B ledger and a Zone B client are required.
+- `setup_rclone_zones.ps1` is unchanged since Attempt 2 and parses with 0 errors.
 
-## Required for PASS
-1. A2-M1: enforce the client zone unconditionally, with no default, and add the tests.
-2. A2-M2: kill V-client-zone, V-receipt-bytes, V-receipt-complete and V-identity-time with focused tests.
-3. Fix the MINORs (A2-m1 to A2-m4) in the same pass; this is recommended, not required.
+## Attestation
+`blocker_count == 0` and `major_count == 0`, so an attestation is issued with `uv run python tools/review_attest.py --task T3_07 --implementer-family openai --reviewer-family anthropic` and checked with `--verify`. A3-m1 and the NITs are recommended for a follow-up and do not block the merge.
