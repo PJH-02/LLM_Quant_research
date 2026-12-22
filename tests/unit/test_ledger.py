@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+import registry.ledger as ledger_module
 from core.contracts import LedgerProtocol, SiloId, ZoneId
 from core.exceptions import AppendOnlyViolationError, PolicyViolationError, ZoneAccessDeniedError
 from core.file_lock import exclusive_file_lock
@@ -96,6 +97,11 @@ MINIMAL_RECORDS: dict[str, dict[str, Any]] = {
         "checked_at_utc": TS,
     },
     "prompt_jobs": {"job_id": "job-1", "zone": "ZONE_A"},
+    "skill_proposals": {
+        "proposal_id": "p1",
+        "skill_name": "skills/common/eda_plan.md",
+        "status": "PROPOSED",
+    },
 }
 
 
@@ -178,7 +184,8 @@ def test_schema_initializes_all_tables_and_views(ledger: AppendOnlyLedger) -> No
             assert f"trg_{table}_no_delete" in triggers
             assert f"trg_{table}_no_replace" in triggers
         assert conn.execute("SELECT version, name FROM schema_migrations").fetchall() == [
-            (1, "001_init")
+            (1, "001_init"),
+            (2, "002_skill_proposals_append_only"),
         ]
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert conn.execute("SELECT zone FROM ledger_identity").fetchall() == [("ZONE_A",)]
@@ -196,7 +203,49 @@ def test_schema_initializes_all_tables_and_views(ledger: AppendOnlyLedger) -> No
         "skill_version",
         "context_mode",
     ]
-    assert len(APPEND_ONLY_TABLES) == 12
+    assert len(APPEND_ONLY_TABLES) == 13
+
+
+def test_v1_ledger_upgrades_to_skill_proposal_triggers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = AppendOnlyLedger(tmp_path / "zone_a_ledger.sqlite", ZoneId.ZONE_A)
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger_module, "MIGRATIONS", ((1, "001_init", ledger_module.MIGRATION_PATH),))
+        patch.setattr(ledger_module, "SCHEMA_VERSION", 1)
+        ledger.initialize()
+        ledger.insert_record("skill_proposals", MINIMAL_RECORDS["skill_proposals"])
+    ledger.initialize()
+    with closing(_raw(ledger.db_path)) as conn:
+        assert conn.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        ).fetchall() == [
+            (1,),
+            (2,),
+        ]
+        triggers = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'skill_proposals'"
+        )
+        assert {row[0] for row in triggers} == {
+            f"trg_skill_proposals_no_{action}" for action in ("update", "delete", "replace")
+        }
+        for statement in (
+            "UPDATE skill_proposals SET status = 'APPROVED'",
+            "DELETE FROM skill_proposals",
+            "INSERT OR REPLACE INTO skill_proposals SELECT * FROM skill_proposals",
+        ):
+            with pytest.raises(sqlite3.DatabaseError, match=APPEND_ONLY_MESSAGE):
+                conn.execute(statement)
+    assert _count(ledger.db_path, "skill_proposals") == 1
+
+
+def test_newer_schema_version_refused(ledger: AppendOnlyLedger) -> None:
+    with closing(_raw(ledger.db_path)) as conn:
+        conn.execute("INSERT INTO schema_migrations VALUES (?, ?, ?)", (3, "003_future", TS))
+    with pytest.raises(RuntimeError, match="ledger schema version 3 is newer than this build"):
+        ledger.initialize()
+    with pytest.raises(RuntimeError, match="not initialized"):
+        ledger.query_events()
 
 
 def test_uninitialized_ledger_refuses_io(tmp_path: Path) -> None:
@@ -242,6 +291,7 @@ def test_append_only_triggers_block_update_and_delete(
 @pytest.mark.parametrize("table", ["schema_migrations", "ledger_identity", "record_idempotency"])
 def test_bookkeeping_tables_are_append_only(ledger: AppendOnlyLedger, table: str) -> None:
     ledger.insert_record("runs", MINIMAL_RECORDS["runs"], idempotency_key="k-1")
+    before = _count(ledger.db_path, table)
     conn = _raw(ledger.db_path)
     try:
         with pytest.raises(sqlite3.DatabaseError, match=APPEND_ONLY_MESSAGE):
@@ -250,7 +300,7 @@ def test_bookkeeping_tables_are_append_only(ledger: AppendOnlyLedger, table: str
             conn.execute(f'INSERT OR REPLACE INTO "{table}" SELECT * FROM "{table}"')
     finally:
         conn.close()
-    assert _count(ledger.db_path, table) == 1
+    assert _count(ledger.db_path, table) == before
 
 
 def test_ledger_duplicate_append_only_key_raises_domain_error(ledger: AppendOnlyLedger) -> None:

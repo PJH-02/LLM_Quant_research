@@ -1524,3 +1524,114 @@ def test_adapter_settings_must_be_single_line_nonblank_strings(
     manifest.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
     with pytest.raises(PolicyViolationError, match=key):
         PromptCompiler(skills, manifest)
+
+
+@pytest.mark.parametrize("mode", ["LITE", "FULL"])
+def test_retrospective_compiles_only_in_full_evrl(mode: Literal["LITE", "FULL"]) -> None:
+    prompts = PromptCompiler(SKILLS_ROOT, MANIFEST, evrl_mode=mode)
+    task_id = "procedural_retrospective"
+    pack = ContextCompiler().compile(
+        role="RESEARCHER", task_id=task_id, context_mode="RETROSPECTIVE", candidates=[]
+    )
+    args: dict[str, Any] = {
+        "job": make_job(pack, task_id=task_id),
+        "context_pack": pack,
+        "policy_digest_vars": DIGEST_VARS,
+        "task_inputs": {"campaign_ref": "c1", "process_record_refs": ["r1"]},
+        "output_schema": OUTPUT_SCHEMA,
+        "cli_provider": "claude",
+    }
+    assert prompts.evrl_mode == mode
+    assert prompts.full_evrl_skills == {task_id}
+    if mode == "FULL":
+        assert '"c1"' in prompts.compile_job(**args).text()
+    else:
+        with pytest.raises(PolicyViolationError, match="is markdown_only \\(Full EVRL\\)"):
+            prompts.compile_job(**args)
+
+
+def test_full_evrl_refuses_unlisted_markdown_only_skill() -> None:
+    prompts = PromptCompiler(SKILLS_ROOT, MANIFEST, evrl_mode="FULL")
+    pack = ContextCompiler().compile(
+        role="RESEARCHER", task_id="academic_extension", context_mode="KNOWLEDGE", candidates=[]
+    )
+    with pytest.raises(PolicyViolationError, match="not activated for Full EVRL"):
+        prompts.compile_job(
+            job=make_job(pack, task_id="academic_extension"),
+            context_pack=pack,
+            policy_digest_vars=DIGEST_VARS,
+            task_inputs={"paper_ref": "r1"},
+            output_schema=OUTPUT_SCHEMA,
+            cli_provider="claude",
+        )
+
+
+@pytest.mark.parametrize("skill_id", ["insight_discovery", "missing"])
+def test_full_evrl_manifest_requires_markdown_only_membership(
+    corpus_copy: tuple[Path, Path], skill_id: str
+) -> None:
+    skills, manifest = corpus_copy
+    data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    data["full_evrl_skills"] = [skill_id]
+    manifest.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(PolicyViolationError, match="skill manifest: full_evrl_skills"):
+        PromptCompiler(skills, manifest)
+
+
+def test_manifest_without_full_evrl_key_loads(corpus_copy: tuple[Path, Path]) -> None:
+    skills, manifest = corpus_copy
+    data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    del data["full_evrl_skills"]
+    manifest.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    assert PromptCompiler(skills, manifest, evrl_mode="FULL").full_evrl_skills == frozenset()
+
+
+@pytest.mark.parametrize("case", ["valid", "hash", "placeholder"])
+def test_campaign_pins_validate_and_compile_effective_skill(
+    compiler: PromptCompiler, case: str
+) -> None:
+    from core.contracts import canonical_json_hash
+    from core.prompt_compiler import CampaignSkillPins, PinnedSkillContent, normalized_sha256
+
+    skill_id = "insight_discovery"
+    entry = compiler.manifest_entry(skill_id)
+    text = compiler.skill_text(skill_id) + "\nConfirm the input fields.\n"
+    if case == "placeholder":
+        text += "{{unknown_field}}\n"
+    digest = "0" * 64 if case == "hash" else normalized_sha256(text)
+    version = "1.0.0+p1"
+    pins = CampaignSkillPins(
+        "c2",
+        {skill_id: PinnedSkillContent(skill_id, version, digest, text)},
+        canonical_json_hash(
+            {
+                "campaign_id": "c2",
+                "skills": {
+                    skill_id: {
+                        "version": version,
+                        "sha256": digest,
+                    }
+                },
+            }
+        ),
+    )
+    if case != "valid":
+        with pytest.raises(PolicyViolationError):
+            PromptCompiler(SKILLS_ROOT, MANIFEST, campaign_pins=pins)
+        return
+    prompts = PromptCompiler(SKILLS_ROOT, MANIFEST, campaign_pins=pins)
+    assert prompts.campaign_id == "c2"
+    assert prompts.manifest_entry(skill_id) == entry
+    assert prompts.skill_entry(skill_id).version == version
+    assert prompts.skill_entry(skill_id).sha256 == digest
+    assert prompts.skill_text(skill_id) == text
+    pack = researcher_pack()
+    result = prompts.compile_job(
+        job=make_job(pack, skill_version=version),
+        context_pack=pack,
+        policy_digest_vars=DIGEST_VARS,
+        task_inputs=INSIGHT_INPUTS,
+        output_schema=OUTPUT_SCHEMA,
+        cli_provider="claude",
+    )
+    assert "Confirm the input fields." in result.text()
