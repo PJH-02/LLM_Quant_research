@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import ntpath
 import os
 import re
 import shutil
@@ -11,7 +13,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
 import yaml
@@ -47,12 +49,10 @@ class RcloneDriveClient:
         if not isinstance(zones, dict) or zone not in zones:
             raise ValueError(f"Missing storage configuration for {zone}")
         zone_cfg = zones[zone]
-        self.rclone_config = str(zone_cfg["config_path"])
+        raw_config_path = str(zone_cfg["config_path"])
+        normalized_config_path = self._normalize_config_path(raw_config_path, zone)
+        self.rclone_config = str(normalized_config_path)
         self.remote_root = str(zone_cfg["remote_root"])
-        expected_dir = {"ZONE_A": "zone_a", "ZONE_B": "zone_b", "ZONE_C": "zone_c"}[zone]
-        normalized = self.rclone_config.replace("\\", "/").lower()
-        if f"/zones/{expected_dir}/rclone_{expected_dir}.conf" not in normalized:
-            raise ZoneAccessDeniedError(f"rclone config is not permitted for {zone}")
         if not self.remote_root.startswith(
             {
                 "ZONE_A": "zone_a_gdrive:",
@@ -62,18 +62,47 @@ class RcloneDriveClient:
         ):
             raise ZoneAccessDeniedError(f"Remote root is not permitted for {zone}")
         resolved_configs = [
-            Path(str(item.get("config_path", ""))).resolve()
-            for item in zones.values()
-            if isinstance(item, dict)
+            self._normalize_config_path(str(item.get("config_path", "")), candidate_zone)
+            for candidate_zone, item in zones.items()
+            if candidate_zone in ("ZONE_A", "ZONE_B", "ZONE_C") and isinstance(item, dict)
         ]
         if len(resolved_configs) != len(set(resolved_configs)):
             raise ZoneAccessDeniedError("Zone rclone config paths must be distinct")
         backoff = config.get("backoff", {})
         self.max_retries = int(backoff.get("max_retries", 4))
         self.base_delay_sec = float(backoff.get("base_delay_sec", 2.0))
-        self.timeout_sec = float(config.get("timeout_sec", 60.0))
+        timeouts = config.get("timeouts")
+        if not isinstance(timeouts, dict):
+            raise TypeError("storage config requires a timeouts mapping")
+        self.transfer_timeout_sec = float(timeouts["transfer_wall_sec"])
+        self.metadata_timeout_sec = float(timeouts["metadata_wall_sec"])
+        if (
+            not math.isfinite(self.transfer_timeout_sec)
+            or not math.isfinite(self.metadata_timeout_sec)
+            or self.transfer_timeout_sec <= 0
+            or self.metadata_timeout_sec <= 0
+        ):
+            raise ValueError("rclone wall-clock timeouts must be positive")
+        self.rclone_idle_timeout = str(timeouts["idle"])
+        self.rclone_connect_timeout = str(timeouts["connect"])
         self._runner = cmd_runner
         self._sleep = time.sleep
+
+    @staticmethod
+    def _normalize_config_path(raw_path: str, zone: ZoneId) -> PureWindowsPath:
+        path = PureWindowsPath(raw_path)
+        if ".." in path.parts:
+            raise ZoneAccessDeniedError("rclone config path cannot contain traversal components")
+        normalized = PureWindowsPath(ntpath.normpath(raw_path.replace("/", "\\")))
+        zone_dir = {"ZONE_A": "zone_a", "ZONE_B": "zone_b", "ZONE_C": "zone_c"}[zone]
+        if (
+            not normalized.is_absolute()
+            or normalized.name.casefold() != f"rclone_{zone_dir}.conf"
+            or normalized.parent.name.casefold() != zone_dir
+            or normalized.parent.parent.name.casefold() != "zones"
+        ):
+            raise ZoneAccessDeniedError(f"rclone config is not permitted for {zone}")
+        return normalized
 
     def _run(self, command: str, *args: str) -> subprocess.CompletedProcess[str]:
         if command == "mount":
@@ -89,19 +118,35 @@ class RcloneDriveClient:
             executable = binary
         else:
             executable = "rclone"
+        command_args = [executable, command, *args, f"--config={self.rclone_config}"]
+        if command == "copyto":
+            command_args.extend(
+                [
+                    f"--timeout={self.rclone_idle_timeout}",
+                    f"--contimeout={self.rclone_connect_timeout}",
+                ]
+            )
         return runner(
-            [executable, command, *args, f"--config={self.rclone_config}"],
+            command_args,
             capture_output=True,
             text=True,
             encoding="utf-8",
             check=False,
             env={**os.environ, "PYTHONUTF8": "1"},
-            timeout=self.timeout_sec,
+            timeout=(
+                self.transfer_timeout_sec if command == "copyto" else self.metadata_timeout_sec
+            ),
         )
 
     def _remote(self, rel_path: str) -> str:
-        candidate = Path(rel_path)
-        if candidate.is_absolute() or ".." in candidate.parts or not rel_path:
+        candidate = PureWindowsPath(rel_path)
+        if (
+            not rel_path
+            or rel_path.startswith(("/", "\\"))
+            or candidate.is_absolute()
+            or candidate.drive
+            or ".." in candidate.parts
+        ):
             raise ValueError("remote_rel_path must be a non-empty relative path")
         parts = [part.lower() for part in candidate.parts]
         if any(

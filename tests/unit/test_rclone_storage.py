@@ -39,6 +39,12 @@ def _config(path: Path, *, retries: int = 2) -> Path:
                 "mode": "rclone_cli_copy",
                 "zone_remotes": zones,
                 "backoff": {"max_retries": retries, "base_delay_sec": 2.0},
+                "timeouts": {
+                    "transfer_wall_sec": 1800.0,
+                    "metadata_wall_sec": 30.0,
+                    "idle": "5m",
+                    "connect": "30s",
+                },
             }
         ),
         encoding="utf-8",
@@ -56,7 +62,7 @@ def _ok(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
 
-def test_zone_separation_checks_config_and_remote_paths(tmp_path: Path) -> None:
+def test_zone_separation_enforces_distinct_rclone_configs(tmp_path: Path) -> None:
     cfg = _config(tmp_path / "drive.yaml")
     calls: list[list[str]] = []
 
@@ -75,7 +81,7 @@ def test_zone_separation_checks_config_and_remote_paths(tmp_path: Path) -> None:
         assert all(
             any(
                 f"--config=c:/quantresearchos/zones/{expected}/rclone_{expected}.conf"
-                in arg.lower()
+                in arg.replace("\\", "/").lower()
                 for arg in call
             )
             for call in calls[-3:]
@@ -104,7 +110,7 @@ def test_zone_separation_checks_config_and_remote_paths(tmp_path: Path) -> None:
         "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf"
     )
     bad.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    with pytest.raises(ZoneAccessDeniedError, match="distinct"):
+    with pytest.raises(ZoneAccessDeniedError, match="rclone config is not permitted"):
         RcloneDriveClient("ZONE_A", bad)
     raw["zone_remotes"]["ZONE_A"]["config_path"] = (
         "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf"
@@ -113,7 +119,7 @@ def test_zone_separation_checks_config_and_remote_paths(tmp_path: Path) -> None:
         "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf"
     )
     bad.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    with pytest.raises(ZoneAccessDeniedError, match="distinct"):
+    with pytest.raises(ZoneAccessDeniedError, match="rclone config is not permitted"):
         RcloneDriveClient("ZONE_A", bad)
     raw["zone_remotes"]["ZONE_B"]["config_path"] = (
         "C:/QuantResearchOS/zones/zone_b/rclone_zone_b.conf"
@@ -131,7 +137,7 @@ def test_zone_separation_checks_config_and_remote_paths(tmp_path: Path) -> None:
         RcloneDriveClient("ZONE_D", bad)  # type: ignore[arg-type]
 
 
-def test_429_backoff_and_upload_verification_guards(
+def test_429_rate_limit_retries_with_backoff_and_verifies_sha256(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _config(tmp_path / "drive.yaml")
@@ -166,7 +172,18 @@ def test_429_backoff_and_upload_verification_guards(
     assert calls == 2
     with pytest.raises(ValueError, match="mount"):
         client._run("mount")
-    for rel in ("../escape", "", "x.sqlite", "x.sqlite3", "x.db-wal", "x.sqlite-journal"):
+    for rel in (
+        "../escape",
+        "",
+        "/absolute.parquet",
+        "\\absolute.parquet",
+        "C:relative.parquet",
+        "C:\\absolute.parquet",
+        "x.sqlite",
+        "x.sqlite3",
+        "x.db-wal",
+        "x.sqlite-journal",
+    ):
         with pytest.raises(ValueError):
             client._remote(rel)
     with pytest.raises(DriveIntegrityError, match="Local snapshot"):
@@ -250,7 +267,7 @@ def test_rclone_timeout_is_configurable_and_surfaces_expiration(
 ) -> None:
     cfg = _config(tmp_path / "drive.yaml")
     raw = yaml.safe_load(cfg.read_text(encoding="utf-8"))
-    raw["timeout_sec"] = 3.25
+    raw["timeouts"]["metadata_wall_sec"] = 3.25
     cfg.write_text(yaml.safe_dump(raw), encoding="utf-8")
     client = RcloneDriveClient("ZONE_A", cfg)
     monkeypatch.setattr("collaboration.storage.rclone_client.shutil.which", lambda _: "fake-rclone")
@@ -264,6 +281,132 @@ def test_rclone_timeout_is_configurable_and_surfaces_expiration(
     with pytest.raises(subprocess.TimeoutExpired):
         client._run("version")
     assert received == [3.25]
+
+
+def test_transfer_and_metadata_commands_use_separate_timeouts_and_flags(
+    tmp_path: Path,
+) -> None:
+    cfg = _config(tmp_path / "drive.yaml")
+    raw = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    raw["timeouts"] = {
+        "transfer_wall_sec": 1800.0,
+        "metadata_wall_sec": 20.0,
+        "idle": "5m",
+        "connect": "30s",
+    }
+    cfg.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    source = tmp_path / "source.parquet"
+    source.write_bytes(b"payload")
+    digest = hashlib.sha256(b"payload").hexdigest()
+    seen: list[tuple[list[str], float]] = []
+
+    def runner(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append((args, kwargs["timeout"]))
+        if args[1] == "sha256sum":
+            return subprocess.CompletedProcess(args, 0, f"{digest} source.parquet", "")
+        if args[1] == "size":
+            return subprocess.CompletedProcess(args, 0, '{"bytes": 7}', "")
+        if args[1] == "copyto" and args[2].startswith("zone_a_gdrive:"):
+            Path(args[3]).write_bytes(b"payload")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    client = RcloneDriveClient("ZONE_A", cfg, cmd_runner=runner)
+    client.upload_immutable_snapshot(source, "source.parquet", expected_sha256=digest)
+    destination = tmp_path / "download.parquet"
+    client.selective_download("source.parquet", destination, expected_sha256=digest)
+    copies = [(args, timeout) for args, timeout in seen if args[1] == "copyto"]
+    metadata = [(args, timeout) for args, timeout in seen if args[1] in {"sha256sum", "size"}]
+    assert len(copies) == 2 and all(timeout == 1800.0 for _, timeout in copies)
+    assert all("--timeout=5m" in args and "--contimeout=30s" in args for args, _ in copies)
+    assert len(metadata) == 2 and all(timeout == 20.0 for _, timeout in metadata)
+    assert all(
+        "--timeout=5m" not in args and "--contimeout=30s" not in args for args, _ in metadata
+    )
+
+
+def test_upload_and_download_propagate_transfer_timeout(tmp_path: Path) -> None:
+    cfg = _config(tmp_path / "drive.yaml")
+    source = tmp_path / "source.parquet"
+    source.write_bytes(b"payload")
+    digest = hashlib.sha256(b"payload").hexdigest()
+    received: list[float] = []
+
+    def expire(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        received.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    client = RcloneDriveClient("ZONE_A", cfg, cmd_runner=expire)
+    with pytest.raises(subprocess.TimeoutExpired):
+        client.upload_immutable_snapshot(source, "source.parquet", expected_sha256=digest)
+    destination = tmp_path / "download.parquet"
+    with pytest.raises(subprocess.TimeoutExpired):
+        client.selective_download("source.parquet", destination, expected_sha256=digest)
+    assert received == [1800.0, 1800.0]
+    assert not destination.exists() and not list(tmp_path.glob("download.parquet.tmp.*"))
+
+
+def test_config_traversal_rejected_even_when_other_zone_is_absent(tmp_path: Path) -> None:
+    cfg = _config(tmp_path / "drive.yaml")
+    raw = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    del raw["zone_remotes"]["ZONE_B"]
+    raw["zone_remotes"]["ZONE_A"]["config_path"] = (
+        "C:/QuantResearchOS/zones/zone_a/rclone_zone_a.conf/../../zone_b/rclone_zone_b.conf"
+    )
+    cfg.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ZoneAccessDeniedError, match="config"):
+        RcloneDriveClient("ZONE_A", cfg)
+
+
+def test_offload_refuses_non_zone_b_or_zone_less_clients_before_side_effects(
+    tmp_path: Path,
+) -> None:
+    cfg = _config(tmp_path / "drive.yaml")
+    calls: list[list[str]] = []
+
+    def runner(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return _ok(args, **kwargs)
+
+    zone_a = RcloneDriveClient("ZONE_A", cfg, cmd_runner=runner)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    part = vault / "p.parquet"
+    part.write_bytes(b"preserve")
+    _old(part)
+    with pytest.raises(ValueError, match="Zone B client"):
+        offload_old_vault_partitions(vault, zone_a)
+    assert calls == [] and part.exists()
+    assert not (vault / "offload_manifest.jsonl").exists()
+
+    class ZoneLessClient:
+        def __init__(self) -> None:
+            self.uploads = 0
+
+        def upload_immutable_snapshot(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            self.uploads += 1
+            return {}
+
+    zone_less = ZoneLessClient()
+    with pytest.raises(ValueError, match="Zone B client"):
+        offload_old_vault_partitions(vault, zone_less)  # type: ignore[arg-type]
+    ledger = AppendOnlyLedger(tmp_path / "ledger.sqlite3", ZoneId.ZONE_B)
+    ledger.initialize()
+    with pytest.raises(ValueError, match="Zone B client"):
+        offload_old_vault_partitions(
+            vault,
+            zone_less,  # type: ignore[arg-type]
+            ledger=ledger,
+            timestamp="2026-12-22T00:00:00Z",
+            actor="actor",
+            node_id="node",
+            campaign_id="campaign",
+            silo=SiloId.CR,
+            policy_version="1",
+            visibility="LOCAL",
+        )
+    assert zone_less.uploads == 0 and part.exists()
+    assert ledger.query_events() == []
+    assert not (vault / "offload_manifest.jsonl").exists()
 
 
 def test_download_uses_verified_atomic_destination_and_sqlite_guards(tmp_path: Path) -> None:
@@ -434,7 +577,7 @@ def test_offload_success_writes_ledger_then_removes_only_allowlisted_snapshots(
     )
 
 
-def test_offload_rejects_bad_receipt_age_and_ledger_failure(
+def test_vault_offload_never_deletes_local_file_if_remote_verify_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     vault = tmp_path / "vault"
@@ -490,6 +633,117 @@ def test_offload_rejects_bad_receipt_age_and_ledger_failure(
     assert fresh.exists()
 
 
+@pytest.mark.parametrize(
+    "receipt_overrides",
+    [
+        {"bytes": 999},
+        {"complete": False},
+        {"complete": None},
+    ],
+    ids=["wrong-bytes", "complete-false", "missing-complete"],
+)
+def test_offload_receipt_bytes_and_completion_each_fail_closed(
+    tmp_path: Path, receipt_overrides: dict[str, Any]
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    part = vault / "receipt.parquet"
+    part.write_bytes(b"receipt")
+    _old(part)
+    ledger = AppendOnlyLedger(tmp_path / "receipt.sqlite3", ZoneId.ZONE_B)
+    ledger.initialize()
+
+    class Client:
+        zone = ZoneId.ZONE_B
+        uploads = 0
+
+        def upload_immutable_snapshot(
+            self, local_file: Path, remote_rel_path: str, *, expected_sha256: str
+        ) -> dict[str, Any]:
+            self.uploads += 1
+            receipt = {
+                "sha256": expected_sha256,
+                "bytes": local_file.stat().st_size,
+                "complete": True,
+            }
+            receipt.update(receipt_overrides)
+            if "complete" in receipt_overrides and receipt_overrides["complete"] is None:
+                del receipt["complete"]
+            return receipt
+
+    client = Client()
+    with pytest.raises(RuntimeError, match="Remote verification receipt is incomplete"):
+        offload_old_vault_partitions(
+            vault,
+            client,
+            ledger=ledger,
+            timestamp="2026-12-22T00:00:00Z",
+            actor="actor",
+            node_id="node",
+            campaign_id="campaign",
+            silo=SiloId.CR,
+            policy_version="1",
+            visibility="LOCAL",
+        )
+    assert client.uploads == 1 and part.exists()
+    assert ledger.query_events() == []
+    assert not (vault / "offload_manifest.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid_value"),
+    [
+        ("timestamp", "not-a-time"),
+        ("actor", ""),
+        ("node_id", ""),
+        ("campaign_id", ""),
+        ("silo", "BAD_SILO"),
+        ("policy_version", ""),
+        ("visibility", ""),
+    ],
+    ids=["timestamp", "actor", "node-id", "campaign-id", "silo", "policy", "visibility"],
+)
+def test_invalid_ledger_event_metadata_fails_before_any_upload(
+    tmp_path: Path, field: str, invalid_value: Any
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    part = vault / "invalid-metadata.parquet"
+    part.write_bytes(b"retain")
+    _old(part)
+    ledger = AppendOnlyLedger(tmp_path / "invalid-metadata.sqlite3", ZoneId.ZONE_B)
+    ledger.initialize()
+
+    class Client:
+        zone = ZoneId.ZONE_B
+
+        def __init__(self) -> None:
+            self.uploads = 0
+
+        def upload_immutable_snapshot(
+            self, local_file: Path, remote_rel_path: str, *, expected_sha256: str
+        ) -> dict[str, Any]:
+            self.uploads += 1
+            return {"sha256": expected_sha256, "bytes": local_file.stat().st_size, "complete": True}
+
+    client = Client()
+    metadata: dict[str, Any] = {
+        "timestamp": "2026-12-22T00:00:00Z",
+        "actor": "actor",
+        "node_id": "node",
+        "campaign_id": "campaign",
+        "silo": SiloId.CR,
+        "policy_version": "1",
+        "visibility": "LOCAL",
+    }
+    metadata[field] = invalid_value
+    with pytest.raises(ValueError):
+        offload_old_vault_partitions(vault, client, ledger=ledger, **metadata)
+    assert client.uploads == 0 and part.exists()
+    assert ledger.query_events() == []
+    assert not (vault / "offload_manifest.jsonl").exists()
+
+
 def test_offload_ledger_idempotency_distinct_files_and_zone_guard(tmp_path: Path) -> None:
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -515,7 +769,7 @@ def test_offload_ledger_idempotency_distinct_files_and_zone_guard(tmp_path: Path
 
     ledger = AppendOnlyLedger(tmp_path / "ledger.sqlite3", ZoneId.ZONE_B)
     ledger.initialize()
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "ledger": ledger,
         "timestamp": "2026-12-21T00:00:00Z",
         "actor": "a",
@@ -525,11 +779,12 @@ def test_offload_ledger_idempotency_distinct_files_and_zone_guard(tmp_path: Path
         "policy_version": "1",
         "visibility": "LOCAL",
     }
-    offload_old_vault_partitions(vault, Client(), **kwargs)  # type: ignore[arg-type]
+    offload_old_vault_partitions(vault, Client(), **kwargs)
     assert len(ledger.query_events(filters={"event_type": "VAULT_PARTITION_OFFLOADED"})) == 2
     first.write_bytes(b"a")
     _old(first)
-    offload_old_vault_partitions(vault, Client(), **kwargs)  # type: ignore[arg-type]
+    kwargs["timestamp"] = "2026-12-22T01:00:00Z"
+    offload_old_vault_partitions(vault, Client(), **kwargs)
     assert len(ledger.query_events(filters={"event_type": "VAULT_PARTITION_OFFLOADED"})) == 2
     zone_a_ledger = AppendOnlyLedger(tmp_path / "ledger_a.sqlite3", ZoneId.ZONE_A)
     zone_a_ledger.initialize()

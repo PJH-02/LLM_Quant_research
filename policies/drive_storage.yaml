@@ -6,4 +6,10 @@ zone_remotes:
   ZONE_B: { config_path: "C:/QuantResearchOS/zones/zone_b/rclone_zone_b.conf", remote_root: "zone_b_vault_gdrive:QuantResearch_ZoneB_Vault" }
   ZONE_C: { config_path: "C:/QuantResearchOS/zones/zone_c/rclone_zone_c.conf", remote_root: "zone_c_gdrive:QuantResearch/wq_commercial" }
 backoff: { max_retries: 4, base_delay_sec: 2.0 }
-timeout_sec: 60.0
+# Wall-clock limit covers transfers of 128-512 MB partitions; rclone idle and connect limits detect stalled links.
+# Metadata verification uses a short limit.
+timeouts:
+  transfer_wall_sec: 1800.0
+  metadata_wall_sec: 30.0
+  idle: 5m
+  connect: 30s
