@@ -33,6 +33,7 @@ __all__ = [
     "InvalidSkillProposalError",
     "SkillApprovalError",
     "SkillLifecycleManager",
+    "validate_proposal_rows",
     "validate_skill_target",
 ]
 
@@ -160,6 +161,107 @@ def _regressions(baseline: Mapping[str, float], candidate: Mapping[str, float]) 
     return worse
 
 
+def _row_payload(row: Mapping[str, Any], proposal_id: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(row["payload_json"])
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise InvalidSkillProposalError(
+            f"proposal {proposal_id!r} row {row.get('seq_id')} payload is not JSON"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise InvalidSkillProposalError(f"proposal {proposal_id!r} payload must be an object")
+    return payload
+
+
+def validate_proposal_rows(proposal_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Validate every stored row of one proposal and return its PROPOSED payload.
+
+    Shared by generation (cache hit) and the lifecycle entry points so that a persisted row
+    is held to the same schema, identity and state-transition rules as a new proposal: the
+    first row is ``PROPOSED``, every row repeats the proposal identity in its columns and
+    payload, ``EVALUATED`` rows carry self-consistent fixture evidence, and nothing but
+    ``ROLLED_BACK`` follows ``APPROVED``.
+    """
+    first = _row_payload(rows[0], proposal_id)
+    if any(
+        not isinstance(first.get(field), str) or not first[field].strip()
+        for field in _PROPOSAL_FIELDS
+    ):
+        raise InvalidSkillProposalError(
+            f"proposal {proposal_id!r} lacks {list(_PROPOSAL_FIELDS)} string fields"
+        )
+    if first["proposal_id"] != proposal_id:
+        raise InvalidSkillProposalError(f"proposal row {proposal_id!r} carries another id")
+    validate_skill_target(first["affected_skill"])
+    if first["proposed_version"] != f"{first['rollback_version']}+{proposal_id}":
+        raise InvalidSkillProposalError(
+            f"proposal {proposal_id!r} proposed_version must be rollback_version+proposal_id"
+        )
+    previous: str | None = None
+    approved = False
+    for row in rows:
+        payload = _row_payload(row, proposal_id)
+        status = row["status"]
+        if (
+            row["proposal_id"] != proposal_id
+            or row["skill_name"] != first["affected_skill"]
+            or row["skill_version"] != first["proposed_version"]
+            or payload.get("status") != status
+        ):
+            raise InvalidSkillProposalError(
+                f"proposal {proposal_id!r} row {row['seq_id']} columns disagree with its payload"
+            )
+        for field in _PROPOSAL_FIELDS:
+            if payload.get(field) != first[field]:
+                raise InvalidSkillProposalError(
+                    f"proposal {proposal_id!r} row {row['seq_id']} changes {field}"
+                )
+        _check_transition(proposal_id, previous, status, approved=approved)
+        approved = approved or status == "APPROVED"
+        if status == "EVALUATED":
+            _check_evaluation(proposal_id, payload)
+        previous = status
+    return first
+
+
+def _check_transition(
+    proposal_id: str, previous: str | None, status: object, *, approved: bool
+) -> None:
+    if previous is None:
+        if status != "PROPOSED":
+            raise InvalidSkillProposalError(
+                f"proposal {proposal_id!r} must start as PROPOSED, got {status!r}"
+            )
+        return
+    if status == "EVALUATED":
+        legal = not approved
+    elif status == "APPROVED":
+        legal = previous == "EVALUATED"
+    elif status == "ROLLED_BACK":
+        legal = approved
+    else:
+        legal = False
+    if not legal:
+        raise InvalidSkillProposalError(
+            f"proposal {proposal_id!r} has an illegal transition {previous!r} -> {status!r}"
+        )
+
+
+def _check_evaluation(proposal_id: str, payload: Mapping[str, Any]) -> None:
+    scores = payload.get("fixture_scores")
+    if not isinstance(scores, Mapping):
+        raise InvalidSkillProposalError(f"proposal {proposal_id!r} evaluation has no scores")
+    baseline = _scores(scores.get("baseline"), "baseline")
+    candidate = _scores(scores.get("candidate"), "candidate")
+    regressed = _regressions(baseline, candidate)
+    if payload.get("regressions") != regressed or payload.get("fixture_regression_passed") is not (
+        not regressed
+    ):
+        raise InvalidSkillProposalError(
+            f"proposal {proposal_id!r} evaluation flag or regressions disagree with its scores"
+        )
+
+
 class SkillLifecycleManager:
     """Evaluate, approve, pin and roll back Skill proposals (append-only, local)."""
 
@@ -231,18 +333,7 @@ class SkillLifecycleManager:
         rows = self._rows(proposal_id)
         if not rows:
             raise SkillApprovalError(f"unknown proposal {proposal_id!r}")
-        payload = json.loads(rows[0]["payload_json"])
-        if not isinstance(payload, dict) or any(
-            not isinstance(payload.get(field), str) or not payload[field].strip()
-            for field in _PROPOSAL_FIELDS
-        ):
-            raise InvalidSkillProposalError(
-                f"proposal {proposal_id!r} lacks {list(_PROPOSAL_FIELDS)} string fields"
-            )
-        if payload["proposal_id"] != proposal_id:
-            raise InvalidSkillProposalError(f"proposal row {proposal_id!r} carries another id")
-        validate_skill_target(payload["affected_skill"])
-        return payload, rows
+        return validate_proposal_rows(proposal_id, rows), rows
 
     def _status_row(
         self, payload: dict[str, Any], status: str, key: str, extra: dict[str, Any]
@@ -334,18 +425,16 @@ class SkillLifecycleManager:
         evaluated = [row for row in rows if row["status"] == "EVALUATED"]
         if not evaluated:
             raise SkillApprovalError(f"proposal {proposal_id!r} is not evaluated on fixed fixtures")
-        stored = json.loads(evaluated[-1]["payload_json"])
-        scores = stored.get("fixture_scores")
-        if not isinstance(scores, Mapping):
-            raise InvalidSkillProposalError(f"proposal {proposal_id!r} evaluation has no scores")
-        baseline = _scores(scores.get("baseline"), "baseline")
-        candidate = _scores(scores.get("candidate"), "candidate")
-        regressed = _regressions(baseline, candidate)
-        if regressed or stored.get("fixture_regression_passed") is not True:
+        stored = json.loads(evaluated[-1]["payload_json"])  # shape checked in _proposal
+        if stored["fixture_regression_passed"] is not True:
             raise SkillApprovalError(
-                f"proposal {proposal_id!r} regressed on fixed fixtures: {regressed}"
+                f"proposal {proposal_id!r} regressed on fixed fixtures: {stored['regressions']}"
             )
-        return {"baseline": baseline, "candidate": candidate}
+        scores = stored["fixture_scores"]
+        return {
+            "baseline": _scores(scores["baseline"], "baseline"),
+            "candidate": _scores(scores["candidate"], "candidate"),
+        }
 
     # ----------------------------------------------------------------- approval
     def approve_and_pin_for_next_campaign(

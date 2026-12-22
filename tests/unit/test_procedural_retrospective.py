@@ -15,13 +15,14 @@ import yaml
 
 from core.cli_adapters import CliInvocationResult, detect_quota_exhaustion, sha256_hex
 from core.context_compiler import ContextCompiler
-from core.contracts import CliProvider, SiloId, ZoneId
+from core.contracts import CliProvider, SiloId, ZoneId, canonical_json_hash
 from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
 from core.model_gateway import ModelGateway
 from core.prompt_compiler import PromptCompiler
 from core.schemas import BudgetDelta, BudgetRequest, BudgetReservation, LedgerEvent
 from registry.ledger import AppendOnlyLedger
 from research.diagnosis.retrospective import (
+    InvalidProvenanceError,
     NoProceduralRecordsError,
     ProceduralRetrospectiveEngine,
     RetrospectiveContaminationError,
@@ -77,6 +78,7 @@ def add_lesson(
     scope: dict[str, Any] | None = None,
     payload: dict[str, Any] | None = None,
     supersedes: int | None = None,
+    tags: list[str] | None = None,
 ) -> int:
     run_ids = runs if runs is not None else [f"run_{lesson_id}"]
     if runs is None:
@@ -88,7 +90,7 @@ def add_lesson(
         "hypothesis_version": "hyp_1",
         "scope_json": scope or {"window": "IS"},
         "source_runs_json": run_ids,
-        "failure_tags_json": ["IMPL_DEFECT"],
+        "failure_tags_json": tags if tags is not None else ["IMPL_DEFECT"],
         "status": status,
         "payload_json": payload or {"note": "schema field missing"},
     }
@@ -978,3 +980,503 @@ def test_events_are_stamped_utc(tmp_path: Path) -> None:
     )
     stamp = datetime.fromisoformat(event["event_timestamp_utc"])
     assert stamp.tzinfo is not None and abs((datetime.now(UTC) - stamp).total_seconds()) < 120
+
+
+# ===================================================================== B1/M1/M2 repairs
+def assert_refused_before_model(harness: Harness) -> None:
+    assert harness.runner.prompts == [] and harness.budget.reserved == []
+    harness.assert_no_side_effects()
+
+
+@pytest.mark.parametrize(
+    ("event_type", "payload"),
+    [
+        pytest.param(
+            "SCHEMA_VALIDATION_ERROR",
+            {"meta": [{"evaluation_result": "PASS", "failure_outcome": "FAIL"}]},
+            id="nested-outcome-keys",
+        ),
+        pytest.param(
+            "SCHEMA_VALIDATION_ERROR", {"meta": [{"sample": "HISTORICAL_PASS"}]}, id="outcome-word"
+        ),
+        pytest.param(
+            "TOOL_MISUSE",
+            {"events": [{"window": "PROSPECTIVE", "stage": [4, 5]}]},
+            id="prospective-stage-list",
+        ),
+        pytest.param("TOOL_MISUSE", {"detail": {"stage": [5]}}, id="stage-list-only"),
+        pytest.param("TOOL_MISUSE", {"stage_ids": [4]}, id="stage-ids-key"),
+        pytest.param("TOOL_MISUSE", {"scope": {"stage": {"n": "4"}}}, id="stage-nested-object"),
+        pytest.param("SCHEMA_VALIDATION_ERROR", {"detail": "FAILED"}, id="failed-word"),
+        pytest.param(
+            "MODEL_CLI_INVOCATION",
+            {"wall_time_sec": 2, "stage": 4, "scope": {"window": "OOS"}},
+            id="invocation-extras",
+        ),
+    ],
+)
+def test_raw_event_payload_is_screened_before_projection(
+    tmp_path: Path, event_type: str, payload: dict[str, Any]
+) -> None:
+    harness = Harness(tmp_path)
+    add_event(harness.ledger, "ev_raw", event_type, payload)
+    with pytest.raises(RetrospectiveContaminationError):
+        harness.engine.collect_procedural_inputs(CAMPAIGN)
+    with pytest.raises(RetrospectiveContaminationError):
+        harness.engine.generate_skill_proposal(CAMPAIGN)
+    assert_refused_before_model(harness)
+
+
+def test_process_metrics_and_stage_two_stay_collectable(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    add_event(
+        harness.ledger,
+        "ev_ok",
+        "SCHEMA_VALIDATION_ERROR",
+        {"schema_first_pass_rate": 0.8, "stage": 2, "stages": [1, 2], "SCHEMA_FIRST_PASS_RATE": 1},
+    )
+    add_event(
+        harness.ledger,
+        "ev_inv_ok",
+        "MODEL_CLI_INVOCATION",
+        {"job_id": "j", "wall_time_sec": 2, "tokens": 5, "note": {"stage": 3}},
+    )
+    inputs = harness.engine.collect_procedural_inputs(CAMPAIGN)
+    assert {"ev_ok", "ev_inv_ok"} <= set(inputs["record_refs"])
+    assert inputs["usage"]["total_wall_time_sec"] == 2.0
+
+
+@pytest.mark.parametrize(
+    "run_payload",
+    [
+        pytest.param({"scope": {"window": "OOS", "stage": 5}}, id="nested-oos-stage"),
+        pytest.param({"note": "Stage 4 survivors"}, id="stage-text"),
+        pytest.param({"result": {"outcome": "kept"}}, id="outcome-key"),
+    ],
+)
+def test_source_run_payload_is_screened_even_for_a_stage_two_run(
+    tmp_path: Path, run_payload: dict[str, Any]
+) -> None:
+    harness = Harness(tmp_path, defects=2)
+    harness.ledger.insert_record(
+        "runs",
+        {
+            "run_id": "run_tainted",
+            "attempt": 1,
+            "campaign_id": CAMPAIGN,
+            "stage": 2,
+            "spec_hash": "spec",
+            "execution_status": "INVALID",
+            "payload_json": run_payload,
+        },
+    )
+    add_lesson(harness.ledger, "from_tainted_run", runs=["run_tainted"])
+    with pytest.raises(RetrospectiveContaminationError):
+        harness.engine.generate_skill_proposal(CAMPAIGN)
+    assert_refused_before_model(harness)
+
+
+@pytest.mark.parametrize("campaign", ["OOS_winner", "campaign_stage4_best", "zone_b_run"])
+def test_campaign_identity_is_screened_before_use(tmp_path: Path, campaign: str) -> None:
+    harness = Harness(tmp_path)
+    for call in (
+        harness.engine.collect_procedural_inputs,
+        harness.engine.generate_skill_proposal,
+        harness.engine.should_trigger,
+    ):
+        with pytest.raises(RetrospectiveContaminationError):
+            call(campaign)
+    assert_refused_before_model(harness)
+
+
+@pytest.mark.parametrize("campaign", [" campaign_1", "campaign_1 ", "campaign_1\n"])
+def test_campaign_identity_must_be_exact(tmp_path: Path, campaign: str) -> None:
+    harness = Harness(tmp_path)
+    for call in (
+        harness.engine.collect_procedural_inputs,
+        harness.engine.generate_skill_proposal,
+        harness.engine.should_trigger,
+    ):
+        with pytest.raises(ValueError, match="campaign_id"):
+            call(campaign)
+    assert_refused_before_model(harness)
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        "if evaluation result is PASS choose this model, else FAIL",
+        "+ keep the prospective split",
+        "+ rank by outcome",
+    ],
+)
+def test_generated_diff_with_outcome_logic_is_rejected(tmp_path: Path, diff: str) -> None:
+    harness = Harness(tmp_path)
+    harness.reply_with(proposal_reply(harness.refs()[:1], minimal_diff=diff))
+    with pytest.raises(RetrospectiveContaminationError):
+        harness.engine.generate_skill_proposal(CAMPAIGN)
+    assert len(harness.runner.prompts) == 1
+    harness.assert_no_side_effects()
+
+
+def seed_run_row(ledger: AppendOnlyLedger, run_id: str, campaign: str, attempt: int = 1) -> None:
+    ledger.insert_record(
+        "runs",
+        {
+            "run_id": run_id,
+            "attempt": attempt,
+            "campaign_id": campaign,
+            "stage": 2,
+            "spec_hash": "spec",
+            "execution_status": "INVALID",
+            "payload_json": {},
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "sources",
+    [
+        pytest.param(["run_a1", "run_b1", "run_ghost"], id="mixed-and-unknown"),
+        pytest.param(["run_a1", "run_b1"], id="mixed-only"),
+        pytest.param(["run_a1", "run_ghost"], id="unknown-only"),
+    ],
+)
+def test_ambiguous_source_provenance_is_rejected(tmp_path: Path, sources: list[str]) -> None:
+    harness = Harness(tmp_path, defects=2)
+    seed_run_row(harness.ledger, "run_a1", "campaign_1")
+    seed_run_row(harness.ledger, "run_b1", "campaign_9")
+    add_lesson(harness.ledger, "linked", runs=sources)
+    with pytest.raises(InvalidProvenanceError):
+        harness.engine.should_trigger("campaign_1")
+    with pytest.raises(InvalidProvenanceError):
+        harness.engine.collect_procedural_inputs("campaign_1")
+    with pytest.raises(InvalidProvenanceError):
+        harness.engine.generate_skill_proposal("campaign_1")
+    assert_refused_before_model(harness)
+
+
+def test_conflicting_attempts_of_one_source_run_are_rejected(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, defects=2)
+    seed_run_row(harness.ledger, "run_c1", "campaign_1", attempt=1)
+    seed_run_row(harness.ledger, "run_c1", "campaign_9", attempt=2)
+    add_lesson(harness.ledger, "conflicted", runs=["run_c1"])
+    with pytest.raises(InvalidProvenanceError):
+        harness.engine.collect_procedural_inputs("campaign_1")
+    assert_refused_before_model(harness)
+
+
+def test_non_list_source_runs_are_rejected(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, defects=2)
+    add_lesson(harness.ledger, "odd_sources", runs=[7])  # type: ignore[list-item]
+    with pytest.raises(InvalidProvenanceError):
+        harness.engine.should_trigger(CAMPAIGN)
+
+
+def test_lessons_without_resolvable_sources_are_not_eligible_anywhere(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, defects=2)
+    add_lesson(harness.ledger, "orphan", runs=["run_ghost"])
+    add_lesson(harness.ledger, "no_sources", runs=[])
+    assert harness.engine.should_trigger(CAMPAIGN) is False
+    assert len(harness.engine.collect_procedural_inputs(CAMPAIGN)["impl_defect_lessons"]) == 2
+
+
+def test_duplicate_rows_count_as_one_occurrence(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, defects=0)
+    seed_run_row(harness.ledger, "run_d1", CAMPAIGN)
+    for index in range(3):
+        add_lesson(harness.ledger, f"dup_row_{index}", runs=["run_d1"])
+    assert harness.engine.should_trigger(CAMPAIGN) is False
+    inputs = harness.engine.collect_procedural_inputs(CAMPAIGN)
+    assert [item["lesson_id"] for item in inputs["impl_defect_lessons"]] == ["dup_row_0"]
+
+
+def test_same_lessons_on_distinct_runs_are_distinct_occurrences(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, defects=0)
+    for index in range(3):
+        seed_run_row(harness.ledger, f"run_k{index}", CAMPAIGN)
+        add_lesson(harness.ledger, f"dup_row_{index}", runs=[f"run_k{index}"])
+    assert harness.engine.should_trigger(CAMPAIGN) is True
+
+
+@pytest.mark.parametrize("tags", [["DATA_GAP"], [], ["EVIDENCE_GAP", "DATA_GAP"]])
+def test_only_actual_impl_defect_tags_are_counted(tmp_path: Path, tags: list[str]) -> None:
+    harness = Harness(tmp_path, defects=0)
+    for index in range(3):
+        add_lesson(harness.ledger, f"typed_only_{index}", tags=tags)
+    assert harness.engine.should_trigger(CAMPAIGN) is False
+    assert harness.engine.collect_procedural_inputs(CAMPAIGN)["impl_defect_lessons"] == []
+    with pytest.raises(NoProceduralRecordsError):
+        harness.engine.generate_skill_proposal(CAMPAIGN)
+    assert_refused_before_model(harness)
+
+
+def test_impl_defect_tag_among_other_tags_counts(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, defects=0)
+    for index in range(3):
+        add_lesson(harness.ledger, f"tagged_{index}", tags=["DATA_GAP", "IMPL_DEFECT"])
+    assert harness.engine.should_trigger(CAMPAIGN) is True
+
+
+def test_runs_without_derived_lessons_do_not_trigger(tmp_path: Path) -> None:
+    """No lesson is derived or invented from run/verdict tags (no producer contract yet)."""
+    harness = Harness(tmp_path, defects=0)
+    for index in range(3):
+        seed_run_row(harness.ledger, f"run_v{index}", CAMPAIGN)
+    assert harness.engine.should_trigger(CAMPAIGN) is False
+    with pytest.raises(NoProceduralRecordsError):
+        harness.engine.generate_skill_proposal(CAMPAIGN)
+    assert_refused_before_model(harness)
+
+
+# ------------------------------------------------------------- M2: cached / persisted rows
+def valid_cached_payload(harness: Harness, **overrides: Any) -> dict[str, Any]:
+    inputs = harness.engine.collect_procedural_inputs(CAMPAIGN)
+    proposal_id = (
+        "skp_"
+        + canonical_json_hash({"campaign_id": CAMPAIGN, "inputs_sha256": inputs["inputs_sha256"]})[
+            :16
+        ]
+    )
+    payload: dict[str, Any] = {
+        "proposal_id": proposal_id,
+        "campaign_id": CAMPAIGN,
+        "affected_skill": SKILL,
+        "evidence_refs": [inputs["record_refs"][0]],
+        "minimal_diff": "+ emit schema_version as string",
+        "test_fixtures": ["f1"],
+        "regression_risks": ["r1"],
+        "rollback_version": "1.0.0",
+        "proposed_version": f"1.0.0+{proposal_id}",
+        "inputs_sha256": inputs["inputs_sha256"],
+        "policy_version": "V4.3.1-E1",
+        "status": "PROPOSED",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def store_cached(harness: Harness, payload: dict[str, Any], **columns: Any) -> str:
+    record: dict[str, Any] = {
+        "proposal_id": payload["proposal_id"],
+        "skill_name": payload["affected_skill"],
+        "skill_version": payload["proposed_version"],
+        "proposer": "test",
+        "status": payload["status"],
+        "payload_json": payload,
+    }
+    record.update(columns)
+    harness.ledger.insert_record(
+        "skill_proposals", record, idempotency_key=f"{payload['proposal_id']}:cached"
+    )
+    return str(payload["proposal_id"])
+
+
+def test_clean_cached_proposal_is_returned_without_a_model_call(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    payload = valid_cached_payload(harness)
+    store_cached(harness, payload)
+    assert harness.engine.generate_skill_proposal(CAMPAIGN) == payload
+    assert harness.runner.prompts == [] and harness.budget.reserved == []
+    assert table_count(harness.ledger, "skill_proposals") == 1
+
+
+@pytest.mark.parametrize(
+    ("overrides", "columns", "error"),
+    [
+        pytest.param(
+            {"affected_skill": "evaluation/own_judge.py"}, {}, SkillApprovalError, id="eval-target"
+        ),
+        pytest.param(
+            {"affected_skill": "policies/release_policy.yaml"},
+            {},
+            SkillApprovalError,
+            id="policy-target",
+        ),
+        pytest.param(
+            {"affected_skill": "skills/common/unknown_skill.md"},
+            {},
+            SkillApprovalError,
+            id="unpinned-target",
+        ),
+        pytest.param(
+            {"minimal_diff": "+ OOS winner"}, {}, RetrospectiveContaminationError, id="diff"
+        ),
+        pytest.param({"campaign_id": "campaign_9"}, {}, InvalidSkillProposalError, id="campaign"),
+        pytest.param({"inputs_sha256": "0" * 64}, {}, InvalidSkillProposalError, id="stale-inputs"),
+        pytest.param({"rollback_version": "0.9.0"}, {}, InvalidSkillProposalError, id="rollback"),
+        pytest.param({"evidence_refs": ["invented"]}, {}, InvalidSkillProposalError, id="evidence"),
+        pytest.param({"evidence_refs": []}, {}, InvalidSkillProposalError, id="empty-evidence"),
+        pytest.param({"status": "EVALUATED"}, {}, InvalidSkillProposalError, id="payload-status"),
+        pytest.param({}, {"status": "APPROVED"}, InvalidSkillProposalError, id="column-status"),
+        pytest.param(
+            {}, {"skill_name": "skills/common/other.md"}, InvalidSkillProposalError, id="col-skill"
+        ),
+        pytest.param({}, {"skill_version": "9.9.9"}, InvalidSkillProposalError, id="col-version"),
+        pytest.param({"extra": "field"}, {}, InvalidSkillProposalError, id="extra-field"),
+        pytest.param({"test_fixtures": []}, {}, InvalidSkillProposalError, id="no-fixtures"),
+        pytest.param({"policy_version": "V0"}, {}, InvalidSkillProposalError, id="policy-version"),
+    ],
+)
+def test_cached_proposal_is_revalidated(
+    tmp_path: Path, overrides: dict[str, Any], columns: dict[str, Any], error: type[Exception]
+) -> None:
+    harness = Harness(tmp_path)
+    store_cached(harness, valid_cached_payload(harness, **overrides), **columns)
+    with pytest.raises(error):
+        harness.engine.generate_skill_proposal(CAMPAIGN)
+    assert harness.runner.prompts == [] and harness.budget.reserved == []
+    assert table_count(harness.ledger, "skill_proposals") == 1  # nothing added or changed
+
+
+def append_row(
+    ledger: AppendOnlyLedger,
+    base: dict[str, Any],
+    status: str,
+    extra: dict[str, Any] | None = None,
+    *,
+    columns: dict[str, Any] | None = None,
+) -> None:
+    body = {**base, "status": status, **(extra or {})}
+    record: dict[str, Any] = {
+        "proposal_id": base["proposal_id"],
+        "skill_name": base["affected_skill"],
+        "skill_version": base["proposed_version"],
+        "proposer": "test",
+        "status": status,
+        "payload_json": body,
+    }
+    record.update(columns or {})
+    count = table_count(ledger, "skill_proposals")
+    ledger.insert_record(
+        "skill_proposals", record, idempotency_key=f"{base['proposal_id']}:{status}:x{count}"
+    )
+
+
+def passing_evaluation(**overrides: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "fixture_scores": {"baseline": GOOD_SCORES, "candidate": GOOD_SCORES},
+        "regressions": [],
+        "fixture_regression_passed": True,
+    }
+    body.update(overrides)
+    return body
+
+
+WORSE = {**GOOD_SCORES, "false_alert_rate": 0.5}
+
+
+@pytest.mark.parametrize(
+    ("payload", "columns"),
+    [
+        pytest.param({"campaign_id": "campaign_9"}, {}, id="foreign-campaign"),
+        pytest.param({"affected_skill": "skills/common/other.md"}, {}, id="foreign-skill"),
+        pytest.param({"proposed_version": "1.0.0+other"}, {}, id="foreign-version"),
+        pytest.param({"rollback_version": "0.9.0"}, {}, id="foreign-baseline"),
+        pytest.param({"fixture_regression_passed": False}, {}, id="flag-contradicts-scores"),
+        pytest.param({"regressions": ["false_alert_rate"]}, {}, id="regressions-contradict"),
+        pytest.param(
+            {
+                "fixture_scores": {"baseline": GOOD_SCORES, "candidate": WORSE},
+                "fixture_regression_passed": True,
+            },
+            {},
+            id="true-flag-with-regressing-scores",
+        ),
+        pytest.param({"fixture_scores": {"baseline": GOOD_SCORES}}, {}, id="missing-candidate"),
+        pytest.param({"fixture_scores": None}, {}, id="no-scores"),
+        pytest.param({}, {"skill_name": "skills/common/other.md"}, id="column-skill"),
+        pytest.param({}, {"skill_version": "1.0.0+other"}, id="column-version"),
+        pytest.param({"status": "PROPOSED"}, {}, id="payload-status"),
+    ],
+)
+def test_inconsistent_evaluation_row_blocks_approval_and_evaluation(
+    tmp_path: Path, payload: dict[str, Any], columns: dict[str, Any]
+) -> None:
+    life = Lifecycle(tmp_path)
+    base = seed_proposal(life.ledger)
+    append_row(life.ledger, base, "EVALUATED", passing_evaluation(**payload), columns=columns)
+    before = life.counts()
+    with pytest.raises(InvalidSkillProposalError):
+        life.manager.approve_and_pin_for_next_campaign(
+            "skp_1", human_approver="PJH", next_campaign_id=NEXT_CAMPAIGN
+        )
+    with pytest.raises(InvalidSkillProposalError):
+        life.manager.evaluate_proposal_on_fixed_fixtures(
+            "skp_1", runner_returning(GOOD_SCORES, GOOD_SCORES)
+        )
+    assert life.counts() == before
+
+
+@pytest.mark.parametrize(
+    "sequence",
+    [
+        pytest.param(["APPROVED"], id="approved-without-evaluation"),
+        pytest.param(["EVALUATED", "ROLLED_BACK"], id="rollback-before-approval"),
+        pytest.param(["EVALUATED", "APPROVED", "EVALUATED"], id="evaluation-after-approval"),
+        pytest.param(["EVALUATED", "APPROVED", "PROPOSED"], id="second-proposed"),
+        pytest.param(["EVALUATED", "BOGUS"], id="unknown-status"),
+    ],
+)
+def test_illegal_status_transitions_are_rejected_before_any_effect(
+    tmp_path: Path, sequence: list[str]
+) -> None:
+    life = Lifecycle(tmp_path)
+    base = seed_proposal(life.ledger)
+    for status in sequence:
+        extra = passing_evaluation() if status == "EVALUATED" else {}
+        append_row(life.ledger, base, status, extra)
+    before = life.counts()
+    with pytest.raises(InvalidSkillProposalError):
+        life.manager.approve_and_pin_for_next_campaign(
+            "skp_1", human_approver="PJH", next_campaign_id=NEXT_CAMPAIGN
+        )
+    assert life.counts() == before and life.pin_lines() == []
+
+
+def test_first_row_must_be_proposed(tmp_path: Path) -> None:
+    life = Lifecycle(tmp_path)
+    base = seed_proposal(life.ledger, "skp_x")
+    other = {**base, "proposal_id": "skp_y", "proposed_version": "1.0.0+skp_y"}
+    append_row(life.ledger, other, "EVALUATED", passing_evaluation())
+    with pytest.raises(InvalidSkillProposalError, match="PROPOSED"):
+        life.manager.approve_and_pin_for_next_campaign(
+            "skp_y", human_approver="PJH", next_campaign_id=NEXT_CAMPAIGN
+        )
+    assert life.pin_lines() == []
+
+
+def test_proposed_version_must_derive_from_rollback_and_id(tmp_path: Path) -> None:
+    life = Lifecycle(tmp_path)
+    payload = seed_proposal(life.ledger, "skp_v")
+    payload.update(proposal_id="skp_w", proposed_version="1.0.0+elsewhere")
+    life.ledger.insert_record(
+        "skill_proposals",
+        {
+            "proposal_id": "skp_w",
+            "skill_name": SKILL,
+            "skill_version": "1.0.0+elsewhere",
+            "proposer": "test",
+            "status": "PROPOSED",
+            "payload_json": payload,
+        },
+        idempotency_key="skp_w:PROPOSED",
+    )
+    with pytest.raises(InvalidSkillProposalError, match="proposed_version"):
+        life.manager.evaluate_proposal_on_fixed_fixtures(
+            "skp_w", runner_returning(GOOD_SCORES, GOOD_SCORES)
+        )
+    assert table_count(life.ledger, "skill_proposals", proposal_id="skp_w") == 1
+
+
+def test_consistent_history_still_flows_after_the_new_validation(tmp_path: Path) -> None:
+    life = Lifecycle(tmp_path)
+    life.evaluated()
+    life.manager.approve_and_pin_for_next_campaign(
+        "skp_1", human_approver="PJH", next_campaign_id=NEXT_CAMPAIGN
+    )
+    life.manager.rollback_skill(SKILL, "1.0.0", reason="rollback", human_approver="PJH")
+    with pytest.raises(SkillApprovalError, match="already approved"):
+        life.manager.evaluate_proposal_on_fixed_fixtures(
+            "skp_1", runner_returning(GOOD_SCORES, GOOD_SCORES)
+        )

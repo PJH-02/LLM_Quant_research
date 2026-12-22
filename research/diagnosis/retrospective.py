@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,10 +31,12 @@ from research.diagnosis.skill_lifecycle import (
     POLICY_VERSION,
     InvalidSkillProposalError,
     SkillApprovalError,
+    validate_proposal_rows,
     validate_skill_target,
 )
 
 __all__ = [
+    "InvalidProvenanceError",
     "NoProceduralRecordsError",
     "ProceduralRetrospectiveEngine",
     "RetrospectiveContaminationError",
@@ -84,10 +86,14 @@ _BARRED: Final = _patterns(
     "oos", "out_of_sample", "zone_b", "zoneb", "sealed", "holdout", "hold_out", "held_out",
     "heldout", "live_pilot", "stage_4", "stage_5", "stage4", "stage5", "sharpe", "ranking",
     "rankings", "leaderboard", "verdict", "verdicts", "pass_fail", "passfail", "pass_bit",
-    "passbit", "pass_rate", "fail_rate",
+    "passbit", "pass_rate", "fail_rate", "outcome", "outcomes", "prospective",
+    "evaluation_result", "evaluation_results", "derived_result", "derived_results",
 )  # fmt: skip
 # A *process* metric, not a PASS/FAIL outcome: schema_first_pass_rate is allowed.
 _PROCESS_ALLOWED: Final = _tokens("first_pass_rate")
+_ALLOWED_TEXT: Final = re.compile(r"first[\W_]*pass[\W_]*rate", re.IGNORECASE)
+# Stand-alone upper-case PASS/FAIL outcome words (``HISTORICAL_PASS``, ``FAILED``).
+_OUTCOME_WORD: Final = re.compile(r"(?<![A-Za-z0-9])(?:PASS|FAIL)(?:ED)?(?![A-Za-z0-9])")
 
 
 class RetrospectiveContaminationError(PermissionError):
@@ -100,6 +106,10 @@ class RetrospectiveGenerationError(QuantOSException):
 
 class NoProceduralRecordsError(RetrospectiveGenerationError):
     """The campaign has no procedural defect records to learn from."""
+
+
+class InvalidProvenanceError(RetrospectiveGenerationError):
+    """A defect lesson's source runs are unresolved, mixed-campaign or conflicting."""
 
 
 def _contains(haystack: _Tokens, needle: _Tokens) -> bool:
@@ -125,45 +135,43 @@ def _barred_hit(text: str) -> str | None:
     for pattern in sorted(_BARRED):
         if _contains(tokens, pattern):
             return "_".join(pattern)
+    if _OUTCOME_WORD.search(_ALLOWED_TEXT.sub(" ", text)):
+        return "pass_fail_outcome"
     return None
 
 
-def _walk(value: Any, path: str) -> Iterator[tuple[str, str | None, Any]]:
-    """Yield ``(path, key, leaf)`` for every string key and scalar leaf."""
+def _stage_hit(leaf: object) -> bool:
+    if isinstance(leaf, bool):
+        return False
+    if isinstance(leaf, (int, float)):
+        return leaf in _BARRED_STAGES
+    return isinstance(leaf, str) and bool({"4", "5"} & set(_tokens(leaf)))
+
+
+def _scan(value: Any, where: str, *, stage_context: bool = False) -> None:
+    """Raise when ``value`` carries any evaluation-side marker, at any nesting depth.
+
+    Keys and text are screened for barred tokens. Anything below a ``stage``/``stages`` key
+    (scalar, list or nested object) may not name Stage 4 or 5.
+    """
     if isinstance(value, Mapping):
         for key, child in value.items():
-            yield f"{path}.{key}", str(key), None
-            yield from _walk(child, f"{path}.{key}")
-            if str(key).lower() == "stage" and not isinstance(child, (Mapping, list)):
-                yield f"{path}.{key}", "stage", child
-    elif isinstance(value, (list, tuple)):
-        for index, child in enumerate(value):
-            yield from _walk(child, f"{path}[{index}]")
-    else:
-        yield path, None, value
-
-
-def _scan(value: Any, where: str) -> None:
-    """Raise when ``value`` carries any evaluation-side marker (keys, text or stage 4/5)."""
-    for path, key, leaf in _walk(value, where):
-        if key is not None and leaf is None:
-            hit = _barred_hit(key)
+            path = f"{where}.{key}"
+            hit = _barred_hit(str(key))
             if hit is not None:
                 raise RetrospectiveContaminationError(f"{path}: barred field name ({hit})")
-        elif key == "stage":
-            stage = leaf
-            numeric = (
-                isinstance(stage, (int, float))
-                and not isinstance(stage, bool)
-                and stage in _BARRED_STAGES
-            )
-            text = isinstance(stage, str) and {"4", "5"} & set(_tokens(stage))
-            if numeric or text:
-                raise RetrospectiveContaminationError(f"{path}: stage {stage!r} is barred")
-        elif isinstance(leaf, str):
-            hit = _barred_hit(leaf)
+            below_stage = stage_context or bool({"stage", "stages"} & set(_tokens(str(key))))
+            _scan(child, path, stage_context=below_stage)
+    elif isinstance(value, (list, tuple)):
+        for index, child in enumerate(value):
+            _scan(child, f"{where}[{index}]", stage_context=stage_context)
+    else:
+        if stage_context and _stage_hit(value):
+            raise RetrospectiveContaminationError(f"{where}: stage {value!r} is barred")
+        if isinstance(value, str):
+            hit = _barred_hit(value)
             if hit is not None:
-                raise RetrospectiveContaminationError(f"{path}: barred text ({hit})")
+                raise RetrospectiveContaminationError(f"{where}: barred text ({hit})")
 
 
 def _json(raw: str, what: str) -> Any:
@@ -188,6 +196,15 @@ def _nonblank(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-blank string, got {value!r}")
     return value
+
+
+def _campaign(campaign_id: object) -> str:
+    """A campaign identity must be exact (no padding) and free of evaluation-side markers."""
+    name = _nonblank(campaign_id, "campaign_id")
+    if name != name.strip():
+        raise ValueError(f"campaign_id must not have surrounding whitespace: {name!r}")
+    _scan(name, "campaign_id")
+    return name
 
 
 def _artifact_schema() -> dict[str, Any]:
@@ -253,25 +270,63 @@ class ProceduralRetrospectiveEngine:
     def _defect_lessons(
         self, campaign_id: str
     ) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
-        """Active, unsuperseded PROCEDURAL/IMPL_DEFECT lessons whose source runs are in-campaign."""
-        lessons = self._table("lessons")
+        """Distinct active IMPL_DEFECT occurrences whose source runs all belong to the campaign.
+
+        Only PROCEDURAL lessons are read and only the runs those lessons cite. A lesson counts
+        when its failure tags really contain ``IMPL_DEFECT``; identical rows collapse into one
+        occurrence. A lesson touching the campaign whose sources are unresolved, mixed or
+        conflicting raises ``InvalidProvenanceError``; lessons with no resolvable source run
+        cannot be attributed to any campaign and are not eligible.
+        """
+        lessons = self._table("lessons", {"learning_kind": "PROCEDURAL"})
         superseded = {row["supersedes_seq_id"] for row in lessons if row["supersedes_seq_id"]}
-        runs: dict[str, list[dict[str, Any]]] = {}
-        for run in self._table("runs"):
-            runs.setdefault(run["run_id"], []).append(run)
         selected: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+        seen: set[str] = set()
         for lesson in lessons:
             if (
-                lesson["learning_kind"] != "PROCEDURAL"
-                or lesson["lesson_type"] != "IMPL_DEFECT"
+                lesson["lesson_type"] != "IMPL_DEFECT"
                 or lesson["status"] != "ACTIVE"
                 or lesson["seq_id"] in superseded
             ):
                 continue
+            tags = _json(lesson["failure_tags_json"], "lesson failure_tags_json")
+            if not isinstance(tags, list) or "IMPL_DEFECT" not in tags:
+                continue
             source_ids = _json(lesson["source_runs_json"], "lesson source_runs_json")
-            source_runs = [run for run_id in source_ids for run in runs.get(str(run_id), [])]
-            if any(run["campaign_id"] == campaign_id for run in source_runs):
-                selected.append((lesson, source_runs))
+            if not isinstance(source_ids, list) or not all(
+                isinstance(run_id, str) and run_id for run_id in source_ids
+            ):
+                raise InvalidProvenanceError(
+                    f"lesson {lesson['lesson_id']} source_runs must be a list of run ids"
+                )
+            source_runs: list[dict[str, Any]] = []
+            unresolved: list[str] = []
+            for run_id in dict.fromkeys(source_ids):
+                found = self._table("runs", {"run_id": run_id})
+                source_runs.extend(found)
+                if not found:
+                    unresolved.append(run_id)
+            campaigns = {run["campaign_id"] for run in source_runs}
+            if campaign_id not in campaigns:
+                continue
+            if unresolved or campaigns != {campaign_id}:
+                raise InvalidProvenanceError(
+                    f"lesson {lesson['lesson_id']} has unresolved ({unresolved}) or "
+                    f"mixed-campaign ({sorted(map(str, campaigns))}) source runs"
+                )
+            occurrence = canonical_json_hash(
+                {
+                    "runs": sorted(set(source_ids)),
+                    "hypothesis_version": lesson["hypothesis_version"],
+                    "scope": _json(lesson["scope_json"], "lesson scope_json"),
+                    "tags": tags,
+                    "payload": _json(lesson["payload_json"], "lesson payload_json"),
+                }
+            )
+            if occurrence in seen:
+                continue
+            seen.add(occurrence)
+            selected.append((lesson, source_runs))
         return selected
 
     def _events(self, campaign_id: str, event_type: str) -> list[dict[str, Any]]:
@@ -284,7 +339,7 @@ class ProceduralRetrospectiveEngine:
         Raises ``RetrospectiveContaminationError`` if any collected record (or its source run)
         carries Stage 4/5, OOS/Zone B/sealed, ``LIVE_PILOT_READY``, PASS/FAIL or ranking data.
         """
-        _nonblank(campaign_id, "campaign_id")
+        _campaign(campaign_id)
         lessons: list[dict[str, Any]] = []
         for lesson, source_runs in self._defect_lessons(campaign_id):
             lesson_id = lesson["lesson_id"]
@@ -293,6 +348,28 @@ class ProceduralRetrospectiveEngine:
                     raise RetrospectiveContaminationError(
                         f"lesson {lesson_id} derives from stage {run['stage']} run {run['run_id']}"
                     )
+                _scan(
+                    {
+                        "run_id": run["run_id"],
+                        "card_id": run["card_id"],
+                        "root_id": run["root_id"],
+                        "campaign_id": run["campaign_id"],
+                        "stage": run["stage"],
+                        "execution_status": run["execution_status"],
+                        "payload": _json(run["payload_json"], "run payload_json"),
+                    },
+                    f"lesson {lesson_id} source run {run['run_id']}",
+                )
+            _scan(
+                {
+                    "lesson_id": lesson_id,
+                    "lesson_type": lesson["lesson_type"],
+                    "hypothesis_version": lesson["hypothesis_version"],
+                    "failed_prediction": lesson["failed_prediction"],
+                    "claim_type": lesson["claim_type"],
+                },
+                f"lesson {lesson_id}",
+            )
             item = {
                 "lesson_id": lesson_id,
                 "seq_id": lesson["seq_id"],
@@ -313,6 +390,10 @@ class ProceduralRetrospectiveEngine:
                     raise ValueError(  # noqa: TRY004 - malformed ledger row, not a caller type error
                         f"event {row['event_id']} payload must be an object"
                     )
+                _scan(  # the complete raw record, before any metric projection
+                    {"event_id": row["event_id"], "event_type": row["event_type"], "raw": payload},
+                    f"event {row['event_id']}",
+                )
                 if fields is not None:
                     payload = {key: payload[key] for key in fields if key in payload}
                 item = {"event_id": row["event_id"], "event_type": event_type, "payload": payload}
@@ -363,7 +444,7 @@ class ProceduralRetrospectiveEngine:
     # ------------------------------------------------------------------- trigger
     def should_trigger(self, campaign_id: str, *, campaign_ended: bool = False) -> bool:
         """True on campaign end or once enough unsuperseded IMPL_DEFECT lessons accumulated."""
-        _nonblank(campaign_id, "campaign_id")
+        _campaign(campaign_id)
         if campaign_ended:
             return True
         return len(self._defect_lessons(campaign_id)) >= self._trigger_count
@@ -382,16 +463,12 @@ class ProceduralRetrospectiveEngine:
                 {"campaign_id": campaign_id, "inputs_sha256": inputs["inputs_sha256"]}
             )[:16]
         )
-        existing = self._ledger.query_events(
-            table="skill_proposals", filters={"proposal_id": proposal_id}, limit=1
-        )
+        existing = self._table("skill_proposals", {"proposal_id": proposal_id})
         if existing:
-            stored = _json(existing[0]["payload_json"], "stored proposal")
-            if not isinstance(stored, dict):
-                raise ValueError(f"stored proposal {proposal_id} is not an object")
-            return stored
+            return self._cached_proposal(existing, campaign_id, proposal_id, inputs)
         artifact, proposer = self._ask_model(campaign_id, inputs)
         proposal = self._validated(artifact, campaign_id, proposal_id, inputs)
+        self._check_proposal(proposal, campaign_id, proposal_id, inputs)
         self._ledger.insert_record(
             "skill_proposals",
             {
@@ -536,6 +613,85 @@ class ProceduralRetrospectiveEngine:
             proposer = f"{used['cli_provider']}:{used['model_name']}"
         return dict(result.artifact), proposer
 
+    def _cached_proposal(
+        self,
+        rows: list[dict[str, Any]],
+        campaign_id: str,
+        proposal_id: str,
+        inputs: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Return a stored proposal only after it passes the same checks as a new one."""
+        stored = validate_proposal_rows(proposal_id, rows)
+        proposal = {key: value for key, value in stored.items() if key != "proposer"}
+        self._check_proposal(proposal, campaign_id, proposal_id, inputs)
+        return proposal
+
+    def _check_proposal(
+        self,
+        proposal: dict[str, Any],
+        campaign_id: str,
+        proposal_id: str,
+        inputs: dict[str, Any],
+    ) -> None:
+        """Complete schema, identity, evidence, path and contamination check of a proposal."""
+        expected = {
+            "proposal_id", "campaign_id", "affected_skill", "evidence_refs", "minimal_diff",
+            "test_fixtures", "regression_risks", "rollback_version", "proposed_version",
+            "inputs_sha256", "policy_version", "status",
+        }  # fmt: skip
+        if set(proposal) != expected:
+            raise InvalidSkillProposalError(
+                f"proposal {proposal_id!r} fields differ from the schema: {sorted(set(proposal) ^ expected)}"
+            )
+        _scan(proposal, "proposal")
+        for name in ("minimal_diff", "rollback_version", "proposed_version"):
+            _nonblank(proposal[name], name)
+        for name in ("evidence_refs", "test_fixtures", "regression_risks"):
+            values = proposal[name]
+            if (
+                not isinstance(values, list)
+                or not values
+                or not all(isinstance(item, str) and item.strip() for item in values)
+            ):
+                raise InvalidSkillProposalError(f"{name} must be a non-empty list of strings")
+        if (
+            proposal["proposal_id"] != proposal_id
+            or proposal["campaign_id"] != campaign_id
+            or proposal["inputs_sha256"] != inputs["inputs_sha256"]
+            or proposal["policy_version"] != POLICY_VERSION
+            or proposal["status"] != "PROPOSED"
+        ):
+            raise InvalidSkillProposalError(
+                f"proposal {proposal_id!r} identity differs from the current retrospective input"
+            )
+        skill = validate_skill_target(proposal["affected_skill"])
+        pinned = self._pinned_skills()
+        if skill not in pinned:
+            raise SkillApprovalError(
+                f"{skill!r} is not a manifest-pinned Skill markdown under skills/"
+            )
+        unknown = [
+            ref for ref in proposal["evidence_refs"] if ref not in set(inputs["record_refs"])
+        ]
+        if unknown:
+            raise InvalidSkillProposalError(
+                f"evidence_refs not among the collected procedural records: {unknown}"
+            )
+        current = self._prompts.skill_entry(pinned[skill]).version
+        if proposal["rollback_version"] != current:
+            raise InvalidSkillProposalError(
+                f"rollback_version {proposal['rollback_version']!r} must equal the pinned "
+                f"version {current!r} of {skill}"
+            )
+        if proposal["proposed_version"] != f"{current}+{proposal_id}":
+            raise InvalidSkillProposalError(f"proposed_version must be {current}+{proposal_id}")
+
+    def _pinned_skills(self) -> dict[str, str]:
+        return {
+            f"skills/{self._prompts.skill_entry(skill_id).file}": skill_id
+            for skill_id in sorted(self._prompts.skill_ids)
+        }
+
     def _validated(
         self,
         artifact: dict[str, Any],
@@ -545,10 +701,7 @@ class ProceduralRetrospectiveEngine:
     ) -> dict[str, Any]:
         _scan(artifact, "proposal")
         skill = validate_skill_target(artifact["affected_skill"])
-        pinned = {
-            f"skills/{self._prompts.skill_entry(skill_id).file}": skill_id
-            for skill_id in sorted(self._prompts.skill_ids)
-        }
+        pinned = self._pinned_skills()
         if skill not in pinned:
             raise SkillApprovalError(
                 f"{skill!r} is not a manifest-pinned Skill markdown under skills/"
