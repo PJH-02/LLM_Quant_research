@@ -443,6 +443,89 @@ def _cell(
     return _Cell(symbol, window, *result)
 
 
+_VISIBLE_CAP = 3
+_EXTREME_RESERVED = 2
+_WEAK_Z_RANGE = (0.5, 2.0)
+_COUNT_KEYS = ("n_obs", "count", "sample_size", "observations")
+
+
+def _finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if isfinite(value) else None
+
+
+def _row_key(row: dict[str, Any]) -> tuple[str, str]:
+    return row["symbol"], str(row["window"])
+
+
+def _sample_count(row: dict[str, Any]) -> float | None:
+    for key in _COUNT_KEYS:
+        count = _finite(row["metrics"].get(key))
+        if count is not None:
+            return count
+    return None
+
+
+def _persistent_weak(pool: list[dict[str, Any]]) -> dict[str, Any] | None:
+    low, high = _WEAK_Z_RANGE
+    weak = [row for row in pool if low <= abs(row["z_score"]) < high]
+
+    def rank(row: dict[str, Any]) -> tuple[float, float, float, str, str]:
+        count = _sample_count(row)
+        return (
+            0.0 if count is not None else 1.0,
+            -(count or 0.0),
+            abs(abs(row["z_score"]) - 1.0),
+            *_row_key(row),
+        )
+
+    return min(weak, key=rank, default=None)
+
+
+def _regime_shift(pool: list[dict[str, Any]]) -> dict[str, Any] | None:
+    def rank_change(row: dict[str, Any]) -> float:
+        return abs(_finite(row["metrics"].get("rank_change")) or 0.0)
+
+    def residual_delta(row: dict[str, Any]) -> float:
+        prior = _finite(row["metrics"].get("prior_residual"))
+        return 0.0 if prior is None else abs(row["value"] - prior)
+
+    def dispersion(row: dict[str, Any]) -> float:
+        return _finite(row["metrics"].get("cross_sectional_dispersion")) or 0.0
+
+    for magnitude in (rank_change, residual_delta, dispersion):
+        movers = [row for row in pool if magnitude(row) > 0]
+        if movers:
+            return min(movers, key=lambda row: (-magnitude(row), *_row_key(row)))
+    return None
+
+
+def _diversify(scored: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Pick up to ``_VISIBLE_CAP`` rows: extremes first, then one weak/regime row.
+
+    Two extreme anomalies are reserved; the remaining slot goes to a persistent weak effect,
+    else a regime shift, else the third extreme anomaly. Rows are unique per (symbol, window).
+    """
+    ordered = sorted(scored, key=lambda row: (-abs(row["z_score"]), *_row_key(row)))
+    picked = [{**row, "observation_kind": "EXTREME_ANOMALY"} for row in ordered[:_EXTREME_RESERVED]]
+    taken = {_row_key(row) for row in picked}
+    pool = [row for row in ordered if _row_key(row) not in taken]
+    weak = _persistent_weak(pool)
+    if weak is not None:
+        picked.append({**weak, "observation_kind": "PERSISTENT_WEAK"})
+    else:
+        regime = _regime_shift(pool)
+        if regime is not None:
+            picked.append({**regime, "observation_kind": "REGIME_SHIFT"})
+    for row in pool:
+        if len(picked) >= _VISIBLE_CAP:
+            break
+        if _row_key(row) not in {_row_key(item) for item in picked}:
+            picked.append({**row, "observation_kind": "EXTREME_ANOMALY"})
+    return picked
+
+
 def _rank_cells(cells: list[_Cell], *, residuals: bool) -> list[dict[str, Any]]:
     scored: list[dict[str, Any]] = []
     for window in dict.fromkeys(cell.window for cell in cells):
@@ -484,10 +567,7 @@ def _rank_cells(cells: list[_Cell], *, residuals: bool) -> list[dict[str, Any]]:
                         "metrics": metrics,
                     }
                 )
-    return sorted(
-        scored,
-        key=lambda row: (-abs(row["z_score"]), row["symbol"], str(row["window"])),
-    )[:3]
+    return _diversify(scored)
 
 
 def _panel_rows(

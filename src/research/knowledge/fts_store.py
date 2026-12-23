@@ -13,7 +13,7 @@ from typing import Any
 import yaml
 
 from core.exceptions import SchemaValidationError
-from research.knowledge.atom_loader import KnowledgeAtom
+from research.knowledge.atom_loader import KnowledgeAtom, load_atoms_from_yaml
 
 # doc_type values that can never be indexed, regardless of the researcher_indexable flag.
 _BLOCKED_DOC_TYPES = frozenset({"ARCHIVE", "ACTIVE_SPEC", "RUNTIME_POLICY", "PROMPT"})
@@ -235,6 +235,31 @@ class FTSKnowledgeStore:
                     (cur.lastrowid, atom.atom_id, atom.name, atom.body_text),
                 )
         return len(atoms)
+
+    def seed_default_atoms(self, atoms_dir: Path | None = None) -> int:
+        """Idempotently index every manifest-allowed atom file; return newly indexed count.
+
+        Each file must pass the doc-manifest gate and the atom schema; failures are raised,
+        never skipped. Atoms whose ``atom_id`` is already indexed are left untouched.
+        """
+        directory = self._root / "knowledge" / "atoms" if atoms_dir is None else atoms_dir
+        if not directory.is_dir():
+            return 0
+        files = sorted(
+            path
+            for path in directory.rglob("*")
+            if path.is_file() and path.suffix.lower() in {".yaml", ".yml"}
+        )
+        inserted = 0
+        for file_path in files:
+            self._check_source_path(file_path)
+            atoms = load_atoms_from_yaml(file_path)
+            with closing(self._connect()) as conn:
+                indexed = {row["atom_id"] for row in conn.execute("SELECT atom_id FROM atoms_meta")}
+            fresh = [atom for atom in atoms if atom.atom_id not in indexed]
+            if fresh:
+                inserted += self.index_atoms(fresh, source_path=file_path)
+        return inserted
 
     def search(
         self,
