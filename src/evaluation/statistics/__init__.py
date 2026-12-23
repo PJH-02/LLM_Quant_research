@@ -1,7 +1,7 @@
 """Deterministic accounting and diagnostics for Own evaluation."""
 
 from math import isfinite
-from numbers import Real
+from numbers import Integral, Real
 
 import numpy as np
 from numpy.typing import NDArray
@@ -25,3 +25,37 @@ def _finite_array(values: NDArray[np.generic], name: str, ndim: int) -> NDArray[
     if not np.all(np.isfinite(result)):
         raise ValueError(f"{name} must contain only finite values")
     return result
+
+
+def _integer_at_least(value: object, name: str, minimum: int) -> int:
+    if not isinstance(value, Integral) or isinstance(value, bool) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return int(value)
+
+
+# The statistics modules depend on the shared validators above.
+from .bootstrap import BootstrapSummary, run_block_bootstrap
+from .hac_ablation import HACResult, compute_hac_t_stat
+from .mvs import CheckStatus
+from .sample_sufficiency import (
+    SampleSufficiencyResult,
+    evaluate_sample_sufficiency,
+)
+from .walk_forward import (
+    WalkForwardFoldResult,
+    WalkForwardResult,
+    run_purged_walk_forward,
+)
+
+__all__ = [
+    "BootstrapSummary",
+    "CheckStatus",
+    "HACResult",
+    "SampleSufficiencyResult",
+    "WalkForwardFoldResult",
+    "WalkForwardResult",
+    "compute_hac_t_stat",
+    "evaluate_sample_sufficiency",
+    "run_block_bootstrap",
+    "run_purged_walk_forward",
+]

@@ -1,7 +1,7 @@
 """Factsheet costs on one-way traded notional and a common capital base."""
 
 from dataclasses import dataclass
-from math import fsum
+from math import fsum, isfinite
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -25,6 +25,10 @@ class CostFeasibilityResult:
     c_star_one_way_bp: float | None
     feasible_under_pessimistic: bool | None
     blocked_reason: str | None
+    realistic_rate_bp: float | None = None
+    cost_margin: float | None = None
+    stress_1_5x_feasible: bool | None = None
+    stress_2_0x_feasible: bool | None = None
 
 
 def _profile(config: dict[str, Any], key: str) -> dict[str, Any]:
@@ -176,6 +180,13 @@ def compute_pessimistic_cost_and_c_star(
     zero_fee = _reference_cost(
         models, f"{zero_fee_prefix}_zero_fee_info", tick_bp, turnover, extra_cost, maker=is_maker
     )
+    effective_rate = rate + extra_cost / turnover * 10_000.0 if turnover > 1e-12 else rate
+    realistic_rate = effective_rate if isfinite(effective_rate) else None
+    cost_margin = None
+    if c_star is not None and realistic_rate is not None and realistic_rate > 0:
+        margin = c_star / realistic_rate
+        if isfinite(margin):
+            cost_margin = margin
     return CostFeasibilityResult(
         method=method,
         order_type=execution,
@@ -188,4 +199,8 @@ def compute_pessimistic_cost_and_c_star(
         c_star_one_way_bp=c_star,
         feasible_under_pessimistic=gross_pnl >= pessimistic_cost,
         blocked_reason=None,
+        realistic_rate_bp=realistic_rate,
+        cost_margin=cost_margin,
+        stress_1_5x_feasible=gross_pnl >= 1.5 * pessimistic_cost,
+        stress_2_0x_feasible=gross_pnl >= 2.0 * pessimistic_cost,
     )
