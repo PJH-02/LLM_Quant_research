@@ -228,7 +228,13 @@ def object_keys(value: object, keys: set[str] | frozenset[str]) -> bool:
 
 
 def finite_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """A non-bool int or float that is finite as a float (oversized ints are not)."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def matches(pattern: re.Pattern[str], value: object) -> bool:

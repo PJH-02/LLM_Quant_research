@@ -52,6 +52,7 @@ from evaluation.freeze_trust import (
     HandoffInvalidError,
     TrustAnchors,
     evidence_grade,
+    finite_number,
     load_trust_anchors,
     plain,
     stamp,
@@ -322,28 +323,31 @@ def _performance_metric(
 ) -> Any:
     """Resolve one report metric from its report name or its Own Judge alias.
 
-    Each name is read from ``metrics`` first, then ``uncertainty``. When several names are
-    recorded they must agree, or the report fails closed with ``ValueError``.
+    Each name is read from ``metrics`` first, then ``uncertainty``; a name counts as recorded
+    when its key is present, even with ``None``. Nothing recorded, or only ``None``, is
+    ``UNKNOWN``. Otherwise every recorded name must hold a finite number and all must agree
+    (an explicit ``None`` beside a number is a disagreement), or the report fails closed with
+    ``ValueError``. A lone non-numeric value is left to the report schema.
     """
-    values: list[Any] = []
+    recorded: list[Any] = []
     for key in (name, *aliases):
-        value = metrics.get(key, uncertainty.get(key))
-        if value is not None:
-            values.append(value)
-    if not values:
+        if key in metrics:
+            recorded.append(metrics[key])
+        elif key in uncertainty:
+            recorded.append(uncertainty[key])
+    known = [value for value in recorded if value is not None]
+    if not known:
         return "UNKNOWN"
-    first = values[0]
-    for other in values[1:]:
-        numeric = all(
-            isinstance(item, (int, float)) and not isinstance(item, bool) for item in (first, other)
-        )
-        if not (
-            numeric
-            and math.isfinite(first)
-            and math.isfinite(other)
-            and math.isclose(first, other, rel_tol=1e-12, abs_tol=1e-12)
-        ):
-            raise ValueError(name)
+    first = known[0]
+    numeric = isinstance(first, (int, float)) and not isinstance(first, bool)
+    if numeric and not finite_number(first):
+        raise ValueError(name)
+    if len(recorded) == 1:
+        return first
+    if len(known) != len(recorded) or not all(finite_number(value) for value in known):
+        raise ValueError(name)
+    if not all(math.isclose(first, other, rel_tol=1e-12, abs_tol=1e-12) for other in known[1:]):
+        raise ValueError(name)
     return first
 
 
@@ -487,7 +491,7 @@ def _document(
             "manifest": manifest,
         }
         return _Report.model_validate(document)
-    except (ValidationError, TypeError, ValueError, FreezeApprovalError) as exc:
+    except (ValidationError, TypeError, ValueError, OverflowError, FreezeApprovalError) as exc:
         field = (
             ".".join(map(str, exc.errors()[0]["loc"]))
             if isinstance(exc, ValidationError)
@@ -519,8 +523,10 @@ def check_rendering(rendered: str, evidence_class: str) -> None:
     headings = [line for line in lines if re.match(r"^\s*#{1,2}(?:\s|$)", line)]
     if (
         lines[: len(header)] != header
-        or [line for line in lines if line.lstrip().startswith(GRADE_PREFIX.strip())]
-        != [grade_line]
+        # The template's first line, right after the blank line closing the header, and
+        # nowhere else in the document (not in a section body or fenced block either).
+        or lines[len(header) : len(header) + 2] != ["", grade_line]
+        or rendered.count(GRADE_PREFIX.strip()) != 1
         or headings != ["# Candidate Report", *(f"## {name}" for name in REQUIRED_REPORT_FIELDS)]
         or re.search(r"<!--|-->|<(?:details|div|span|style)\b", rendered, re.IGNORECASE)
         or (
