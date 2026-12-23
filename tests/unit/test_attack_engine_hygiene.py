@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import json
+import math
+import os
+import sqlite3
+import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import polars as pl
 import pytest
 import yaml
 
@@ -14,9 +21,17 @@ from core.exceptions import SchemaValidationError
 from core.schemas import ResearchMandate
 from registry.ledger import AppendOnlyLedger
 from research.hypothesis import DeterministicTriageEngine, load_mandate_policy
+from research.knowledge import fts_store as fts_module
 from research.knowledge.atom_loader import load_atoms_from_yaml
 from research.knowledge.fts_store import ArchiveIndexingForbiddenError, FTSKnowledgeStore
-from research.observation.fixed_panels import _Cell, _rank_cells
+from research.observation.fixed_panels import (
+    _Cell,
+    _cost_to_move,
+    _rank_cells,
+    _relationship_metrics,
+    _secondary_cells,
+    _session,
+)
 from tests.unit.test_triage_and_own_judge import make_card
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -126,6 +141,79 @@ def test_seed_default_atoms_does_not_swallow_schema_errors(mini_repo: Path, tmp_
         store.seed_default_atoms()
 
 
+def test_seed_default_atoms_raises_on_directory_enumeration_error(
+    mini_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    atoms = mini_repo / "knowledge" / "atoms"
+    _write_atoms(atoms / "sub" / "deep.yaml", [_atom("D-1", "nested atom")])
+    store = _store(mini_repo, tmp_path)
+    real_scandir = os.scandir
+
+    def denied(path: Any = ".") -> Any:
+        if Path(path).name == "sub":
+            raise PermissionError(13, "denied", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", denied)
+    with pytest.raises(PermissionError):
+        store.seed_default_atoms()
+    monkeypatch.undo()
+    assert store.seed_default_atoms() == 1
+
+
+def test_seed_default_atoms_rejects_a_file_as_atoms_dir(mini_repo: Path, tmp_path: Path) -> None:
+    store = _store(mini_repo, tmp_path)
+    target = mini_repo / "knowledge" / "atoms" / "one.yaml"
+    _write_atoms(target, [_atom("F-1", "x")])
+    with pytest.raises(NotADirectoryError):
+        store.seed_default_atoms(target)
+
+
+def test_seed_default_atoms_overlapping_calls_are_atomic(
+    mini_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_atoms(
+        mini_repo / "knowledge" / "atoms" / "a.yaml", [_atom("R-1", "one"), _atom("R-2", "two")]
+    )
+    store = _store(mini_repo, tmp_path)
+    real_load = fts_module.load_atoms_from_yaml
+    gate = threading.Barrier(2, timeout=10)
+
+    def loaded_then_wait(path: Path) -> Any:
+        atoms = real_load(path)
+        gate.wait()  # both callers hold their atom list before either touches the database
+        return atoms
+
+    monkeypatch.setattr(fts_module, "load_atoms_from_yaml", loaded_then_wait)
+    results: list[int] = []
+    errors: list[Exception] = []
+
+    def seed() -> None:
+        try:
+            results.append(store.seed_default_atoms())
+        except (SchemaValidationError, sqlite3.Error) as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=seed) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not errors
+    assert sorted(results) == [0, 2]
+    assert {h["atom_id"] for h in store.search("one")} == {"R-1"}
+
+
+def test_index_atoms_still_rejects_duplicates(mini_repo: Path, tmp_path: Path) -> None:
+    path = mini_repo / "knowledge" / "atoms" / "a.yaml"
+    _write_atoms(path, [_atom("X-1", "one")])
+    store = _store(mini_repo, tmp_path)
+    atoms = load_atoms_from_yaml(path)
+    store.index_atoms(atoms, source_path=path)
+    with pytest.raises(SchemaValidationError):
+        store.index_atoms(atoms, source_path=path)
+
+
 def test_seed_default_atoms_indexes_real_repo_atoms(tmp_path: Path) -> None:
     expected = sum(len(load_atoms_from_yaml(path)) for path in sorted(REAL_ATOMS.glob("*.y*ml")))
     assert expected > 0
@@ -141,68 +229,147 @@ def _row_keys(rows: list[dict[str, Any]]) -> list[tuple[str, str]]:
     return [(row["symbol"], str(row["window"])) for row in rows]
 
 
-def _cells() -> list[_Cell]:
-    # One window of eight symbols: two extremes, two weak-but-frequent cells (DDD has more
-    # observations), and noise near zero.
-    values = {"AAA": 6.0, "BBB": -6.0, "CCC": 2.0, "DDD": -2.0, "EEE": 1.0, "FFF": -1.0}
-    counts = {"CCC": 10, "DDD": 50}
-    cells = [
-        _Cell(symbol, "w1", value, {"n_obs": counts[symbol]} if symbol in counts else {})
-        for symbol, value in values.items()
+_PERSISTENT = {"n_obs": 50, "sign_consistency": 0.9}
+
+
+def _cells(weak: dict[str, Any] | None = None) -> list[_Cell]:
+    # Two extremes, two moderate cells (only DDD has verified persistence), a near-extreme
+    # third cell, and noise.
+    return [
+        _Cell("AAA", "w1", 6.0, {}),
+        _Cell("BBB", "w1", -6.0, {}),
+        _Cell("CCC", "w1", 2.0, {"n_obs": 10, "sign_consistency": 0.9}),
+        _Cell("DDD", "w1", -2.0, dict(_PERSISTENT) if weak is None else weak),
+        _Cell("EEE", "w1", 1.0, {}),
+        _Cell("FFF", "w1", -1.0, {}),
+        _Cell("GGG", "w1", 0.0, {}),
+        _Cell("HHH", "w1", 0.0, {}),
     ]
-    cells += [_Cell("GGG", "w1", 0.0, {}), _Cell("HHH", "w1", 0.0, {})]
-    return cells
 
 
-def test_rank_cells_emits_labelled_diverse_deterministic_rows() -> None:
+def test_rank_cells_is_the_exact_top_three_by_abs_z() -> None:
     cells = _cells()
-    rows = _rank_cells(cells, residuals=True)
-    assert rows == _rank_cells(list(reversed(cells)), residuals=True)
-    assert 1 <= len(rows) <= 3  # fixed monitoring still shows at most 3 cells
-    assert len(set(_row_keys(rows))) == len(rows)
-    kinds = [row["observation_kind"] for row in rows]
-    assert kinds[:2] == ["EXTREME_ANOMALY", "EXTREME_ANOMALY"]
-    assert set(kinds) <= {"EXTREME_ANOMALY", "PERSISTENT_WEAK", "REGIME_SHIFT"}
-    assert [row["symbol"] for row in rows[:2]] == ["AAA", "BBB"]
-    assert abs(rows[0]["z_score"]) >= abs(rows[1]["z_score"])
+    rows = _rank_cells(cells, residuals=False)
+    assert rows == _rank_cells(list(reversed(cells)), residuals=False)
+    assert [row["symbol"] for row in rows] == ["AAA", "BBB", "CCC"]
+    assert all(row["observation_kind"] == "EXTREME_ANOMALY" for row in rows)
+    assert [abs(row["z_score"]) for row in rows] == sorted(
+        (abs(row["z_score"]) for row in rows), reverse=True
+    )
     for row in rows:
         assert {"symbol", "window", "value", "z_score", "metrics", "observation_kind"} <= set(row)
-        assert "cross_sectional_dispersion" in row["metrics"]  # residual panel metrics kept
-    third = rows[2]
-    assert third["observation_kind"] == "PERSISTENT_WEAK"
-    assert third["symbol"] == "DDD"  # the weak cell with the larger sample wins
-    assert 0.5 <= abs(third["z_score"]) < 2.0
 
 
-def test_rank_cells_regime_shift_when_no_weak_effect_and_extreme_fallback() -> None:
-    # Only extreme cells and one large prior-residual jump: the spare slot goes to REGIME_SHIFT.
-    regime = [
-        _Cell("AAA", "w1", 50.0, {"prior_residual": 50.0}),
-        _Cell("BBB", "w1", -50.0, {"prior_residual": -50.0}),
-        _Cell("CCC", "w1", 0.0, {"prior_residual": 0.0}),
-        _Cell("DDD", "w1", 0.0, {"prior_residual": 0.0}),
-        _Cell("EEE", "w1", 0.0, {"prior_residual": 0.0}),
-        _Cell("FFF", "w1", 0.0, {"prior_residual": 3.0}),
+def test_persistent_weak_needs_verified_persistence_not_just_a_moderate_z() -> None:
+    cells = _cells()
+    visible = _rank_cells(cells, residuals=False)
+    secondary = _secondary_cells(cells, visible, residuals=False)
+    assert [(row["symbol"], row["observation_kind"]) for row in secondary] == [
+        ("DDD", "PERSISTENT_WEAK")
     ]
-    rows = _rank_cells(regime, residuals=True)
-    assert [row["observation_kind"] for row in rows] == [
-        "EXTREME_ANOMALY",
-        "EXTREME_ANOMALY",
-        "REGIME_SHIFT",
+    assert {row["symbol"] for row in secondary}.isdisjoint(row["symbol"] for row in visible)
+    # Empty metrics, a small sample, or weak consistency never qualify.
+    for metrics in (
+        {},
+        {"n_obs": 10, "sign_consistency": 0.9},
+        {"n_obs": 50, "sign_consistency": 0.5},
+        {"n_obs": 50},
+        {"n_obs": math.nan, "sign_consistency": 0.9},
+    ):
+        weak = _cells(metrics)
+        shown = _rank_cells(weak, residuals=False)
+        assert _secondary_cells(weak, shown, residuals=False) == [], metrics
+    sub = _cells({"n_obs": 40, "subperiod_consistent": True})
+    found = _secondary_cells(sub, _rank_cells(sub, residuals=False), residuals=False)
+    assert [row["symbol"] for row in found] == ["DDD"]
+
+
+def _residual_cells(priors: dict[str, float]) -> list[_Cell]:
+    values = {"AAA": 9.0, "BBB": -8.0, "CCC": 7.0, "DDD": 0.1, "EEE": -0.1, "FFF": 0.2}
+    return [_Cell(s, "w1", v, {"prior_residual": priors[s]}) for s, v in values.items()]
+
+
+def test_unchanged_residuals_are_not_a_regime_shift_and_keep_the_third_anomaly() -> None:
+    cells = _residual_cells(
+        {"AAA": 9.0, "BBB": -8.0, "CCC": 7.0, "DDD": 0.1, "EEE": -0.1, "FFF": 0.2}
+    )
+    visible = _rank_cells(cells, residuals=True)
+    assert [row["symbol"] for row in visible] == ["BBB", "AAA", "CCC"]
+    assert all(row["metrics"]["cross_sectional_dispersion"] > 0 for row in visible)
+    assert all(row["metrics"]["rank_change"] == 0 for row in visible)
+    assert _secondary_cells(cells, visible, residuals=True) == []
+
+
+def test_changed_residual_is_reported_as_regime_shift_outside_the_visible_rows() -> None:
+    cells = _residual_cells(
+        {"AAA": 9.0, "BBB": -8.0, "CCC": 7.0, "DDD": 0.1, "EEE": 4.0, "FFF": 0.2}
+    )
+    visible = _rank_cells(cells, residuals=True)
+    assert [row["symbol"] for row in visible] == ["BBB", "AAA", "CCC"]
+    secondary = _secondary_cells(cells, visible, residuals=True)
+    assert [(row["symbol"], row["observation_kind"]) for row in secondary] == [
+        ("EEE", "REGIME_SHIFT")
     ]
-    assert rows[2]["symbol"] == "FFF"
-
-    # Without residual metrics there is nothing to diversify with: three extremes remain.
-    plain = [_Cell("A", "w1", 10.0, {}), _Cell("B", "w1", -10.0, {}), _Cell("C", "w1", 9.5, {})]
-    plain += [_Cell(f"Z{i:02d}", "w1", 0.0, {}) for i in range(12)]
-    fallback = _rank_cells(plain, residuals=False)
-    assert [row["observation_kind"] for row in fallback] == ["EXTREME_ANOMALY"] * 3
-    assert _row_keys(fallback) == _row_keys(_rank_cells(plain[::-1], residuals=False))
 
 
-def test_rank_cells_empty_without_dispersion() -> None:
-    assert _rank_cells([], residuals=False) == []
-    assert _rank_cells([_Cell("A", "w", 1.0, {}), _Cell("B", "w", 1.0, {})], residuals=False) == []
+def test_duplicate_symbol_window_cells_are_deduplicated_before_selection() -> None:
+    cells = [_Cell("AAA", "w1", 10.0, {}), _Cell("AAA", "w1", -10.0, {})]
+    cells += [
+        _Cell("BBB", "w1", 5.0, {}),
+        _Cell("CCC", "w1", -5.0, {}),
+        _Cell("DDD", "w1", 0.0, {}),
+    ]
+    rows = _rank_cells(cells, residuals=False)
+    keys = _row_keys(rows)
+    assert len(keys) == len(set(keys))
+    assert keys.count(("AAA", "w1")) == 1
+    assert rows == _rank_cells(cells[::-1], residuals=False)
+    secondary = _secondary_cells(cells, rows, residuals=False)
+    assert set(_row_keys(secondary)).isdisjoint(keys)
+
+
+def test_nonfinite_cell_values_are_ignored_not_fatal() -> None:
+    bad: list[Any] = [math.nan, math.inf, -math.inf, True, None]
+    cells = [_Cell(f"BAD{i}", "w1", value, {}) for i, value in enumerate(bad)]
+    good = [_Cell("AAA", "w1", 4.0, {}), _Cell("BBB", "w1", -4.0, {}), _Cell("CCC", "w1", 0.0, {})]
+    cells += [*good, _Cell("DDD", "w1", 0.5, {"prior_residual": math.nan, "n_obs": math.inf})]
+    rows = _rank_cells(cells, residuals=True)
+    assert {row["symbol"] for row in rows} <= {"AAA", "BBB", "CCC", "DDD"}
+    assert all(math.isfinite(row["z_score"]) for row in rows)
+    _secondary_cells(cells, rows, residuals=True)
+    assert (
+        _rank_cells([_Cell("X", "w", math.nan, {}), _Cell("Y", "w", math.inf, {})], residuals=False)
+        == []
+    )
+
+
+def _bars(hours: int, seed: int) -> pl.DataFrame:
+    start = datetime(2021, 1, 1, tzinfo=UTC)
+    ts = [start + timedelta(hours=i) for i in range(hours)]
+    returns = np.random.default_rng(seed).normal(0.0005, 0.01, hours)
+    close = 100.0 * np.cumprod(1.0 + returns)
+    return pl.DataFrame({"ts": ts, "close": close, "_return": returns})
+
+
+def test_real_panel_producers_emit_persistence_evidence() -> None:
+    bars = _bars(24 * 40, 1)
+    sessions = _session(bars, "BTC", "utc_hour")
+    assert len(sessions) == 24
+    for cell in sessions:
+        assert cell.metrics["n_obs"] >= 39
+        assert 0.0 <= cell.metrics["sign_consistency"] <= 1.0
+
+    _, cost = _cost_to_move(bars, "4h", 1.0)
+    assert cost["n_obs"] > 100
+    assert 0.5 <= cost["sign_consistency"] <= 1.0
+
+    reference = _bars(24 * 40, 2).select("ts", "_return")
+    _, residual = _relationship_metrics(bars, {"ETH": reference}, "major_beta_residual", 30)
+    assert residual["n_obs"] == 30
+    assert 0.0 <= residual["sign_consistency"] <= 1.0
+    _, correlation = _relationship_metrics(bars, {"ETH": reference}, "past_major_returns", 1)
+    assert correlation["n_obs"] > 100
+    assert isinstance(correlation["subperiod_consistent"], bool)
 
 
 # ----------------------------------------------------------------------------- triage

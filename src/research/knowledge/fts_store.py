@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NoReturn
 
 import yaml
 
@@ -56,6 +57,24 @@ def _sanitize_fts_query(query: str) -> str:
     """Reduce free text to quoted prefix tokens so FTS5 syntax characters cannot raise."""
     tokens = re.findall(r"\w+", query, flags=re.UNICODE)
     return " AND ".join(f'"{token}"*' for token in tokens)
+
+
+def _reraise(error: OSError) -> NoReturn:
+    """``os.walk`` onerror hook: directory enumeration failures must never look like "empty"."""
+    raise error
+
+
+def _atom_files(directory: Path) -> list[Path]:
+    """Sorted ``*.yaml`` / ``*.yml`` paths below ``directory``; I/O errors propagate."""
+    found: list[Path] = []
+    for current, dirnames, filenames in os.walk(directory, onerror=_reraise, followlinks=False):
+        dirnames.sort()
+        found.extend(
+            Path(current) / name
+            for name in filenames
+            if Path(name).suffix.lower() in {".yaml", ".yml"}
+        )
+    return sorted(found)
 
 
 def _has_private_own_field(value: Any) -> bool:
@@ -193,6 +212,56 @@ class FTSKnowledgeStore:
         conn.execute("DROP TABLE atoms_meta")
         conn.execute("ALTER TABLE atoms_meta_new RENAME TO atoms_meta")
 
+    @staticmethod
+    def _insert_atoms(
+        conn: sqlite3.Connection, atoms: list[KnowledgeAtom], source_path: Path
+    ) -> None:
+        for atom in atoms:
+            cur = conn.execute(
+                "INSERT INTO atoms_meta (atom_id, pool, name, claim_type, source_locator,"
+                " source_family, evidence_scope_json, transfer_status,"
+                " contradictory_evidence_json, is_public_literature, body_text,"
+                " raw_payload_json, indexed_source_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    atom.atom_id,
+                    atom.pool,
+                    atom.name,
+                    atom.claim_type,
+                    atom.source_locator,
+                    atom.source_family,
+                    json.dumps(atom.evidence_scope, ensure_ascii=False),
+                    atom.transfer_status,
+                    json.dumps(atom.contradictory_evidence, ensure_ascii=False),
+                    1 if atom.is_public_literature else 0,
+                    atom.body_text,
+                    json.dumps(atom.raw_payload, ensure_ascii=False, default=str),
+                    source_path.as_posix(),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO atoms_fts (rowid, atom_id, name, body_text) VALUES (?,?,?,?)",
+                (cur.lastrowid, atom.atom_id, atom.name, atom.body_text),
+            )
+
+    def _seed_new_atoms(self, atoms: list[KnowledgeAtom], source_path: Path) -> int:
+        """Insert the not-yet-indexed atoms; check and insert share one write transaction."""
+        conn = self._connect()
+        conn.isolation_level = None  # explicit transaction control
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                indexed = {row["atom_id"] for row in conn.execute("SELECT atom_id FROM atoms_meta")}
+                fresh = [atom for atom in atoms if atom.atom_id not in indexed]
+                if fresh:
+                    self._insert_atoms(conn, fresh, source_path)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+        return len(fresh)
+
     def index_atoms(self, atoms: list[KnowledgeAtom], *, source_path: Path) -> int:
         self._check_source_path(source_path)
         if not atoms:
@@ -208,32 +277,7 @@ class FTSKnowledgeStore:
             if existing:
                 dupes = sorted(row["atom_id"] for row in existing)
                 raise SchemaValidationError(f"atoms already indexed: {dupes}")
-            for atom in atoms:
-                cur = conn.execute(
-                    "INSERT INTO atoms_meta (atom_id, pool, name, claim_type, source_locator,"
-                    " source_family, evidence_scope_json, transfer_status,"
-                    " contradictory_evidence_json, is_public_literature, body_text,"
-                    " raw_payload_json, indexed_source_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        atom.atom_id,
-                        atom.pool,
-                        atom.name,
-                        atom.claim_type,
-                        atom.source_locator,
-                        atom.source_family,
-                        json.dumps(atom.evidence_scope, ensure_ascii=False),
-                        atom.transfer_status,
-                        json.dumps(atom.contradictory_evidence, ensure_ascii=False),
-                        1 if atom.is_public_literature else 0,
-                        atom.body_text,
-                        json.dumps(atom.raw_payload, ensure_ascii=False, default=str),
-                        source_path.as_posix(),
-                    ),
-                )
-                conn.execute(
-                    "INSERT INTO atoms_fts (rowid, atom_id, name, body_text) VALUES (?,?,?,?)",
-                    (cur.lastrowid, atom.atom_id, atom.name, atom.body_text),
-                )
+            self._insert_atoms(conn, atoms, source_path)
         return len(atoms)
 
     def seed_default_atoms(self, atoms_dir: Path | None = None) -> int:
@@ -243,22 +287,14 @@ class FTSKnowledgeStore:
         never skipped. Atoms whose ``atom_id`` is already indexed are left untouched.
         """
         directory = self._root / "knowledge" / "atoms" if atoms_dir is None else atoms_dir
-        if not directory.is_dir():
+        if not directory.exists():
             return 0
-        files = sorted(
-            path
-            for path in directory.rglob("*")
-            if path.is_file() and path.suffix.lower() in {".yaml", ".yml"}
-        )
+        if not directory.is_dir():
+            raise NotADirectoryError(f"atoms_dir is not a directory: {directory}")
         inserted = 0
-        for file_path in files:
+        for file_path in _atom_files(directory):
             self._check_source_path(file_path)
-            atoms = load_atoms_from_yaml(file_path)
-            with closing(self._connect()) as conn:
-                indexed = {row["atom_id"] for row in conn.execute("SELECT atom_id FROM atoms_meta")}
-            fresh = [atom for atom in atoms if atom.atom_id not in indexed]
-            if fresh:
-                inserted += self.index_atoms(fresh, source_path=file_path)
+            inserted += self._seed_new_atoms(load_atoms_from_yaml(file_path), file_path)
         return inserted
 
     def search(
