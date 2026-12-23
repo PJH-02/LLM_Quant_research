@@ -17,9 +17,11 @@ first two and the trusted registration both of them rely on:
   sandboxes on prefixes and on future-perturbed copies of the view (05 §5 dynamic checks,
   ``evaluation.sandbox.leakage_checks``) and quarantines any run whose past signals move.
 * **Trusted Simulation Runner** (this host process). It validates the bars against the
-  frozen instrument and full window coverage and owns the market clock, fills, the Stage 3
-  primary pessimistic cost (``perp:stress/robust_1``) and NAV accounting: a position decided
-  at bar ``t`` executes at the close of bar ``t+1`` and pays the robust cost.
+  frozen instruments (one, or a cross-section on one shared grid) and full window coverage
+  and owns the market clock, fills, funding, the Stage 3 primary pessimistic cost
+  (``perp:stress/robust_1``) and NAV accounting through ``evaluation.simulator``, the same
+  simulator Zone A uses: a position decided at bar ``t`` executes at the close of bar
+  ``t+1`` and pays the robust cost.
 
 Strategy exceptions, stdout/stderr and replay diagnostics never reach the caller; the result
 carries only a fixed redaction token and the detail goes to a Zone B internal audit file.
@@ -80,8 +82,12 @@ from evaluation.sandbox.leakage_checks import (
     run_future_perturbation_test,
     run_prefix_truncation_test,
 )
-from evaluation.statistics.cost_models import compute_pessimistic_cost_and_c_star
-from evaluation.statistics.nav_accounting import compute_nav_metrics
+from evaluation.simulator import (
+    epoch_ms,
+    gross_leverage_exceeds,
+    simulate_target_positions,
+    validate_funding,
+)
 from registry.ledger import AppendOnlyLedger
 
 __all__ = [
@@ -165,8 +171,19 @@ RELEASABLE_FIELDS: Final = (
     "released_at_utc",
 )
 DEFAULT_LEAKAGE_CUTS: Final = 3
+# The simulator metrics a run result carries (the judge checks exactly this set).
+_SIMULATION_METRICS: Final = (
+    "net_calmar",
+    "net_sharpe",
+    "max_drawdown",
+    "trade_count",
+    "net_cagr",
+    "total_return",
+    "pessimistic_cost_ratio",
+    "zero_fee_info_ratio",
+    "c_star_one_way_bp",
+)
 IDENTIFIER: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
-_YEAR_MS: Final = 365 * 86_400_000  # crypto trades every calendar day
 _MAX_SOURCE_BYTES: Final = 1024 * 1024
 _STDERR_TAIL_BYTES: Final = 16 * 1024
 _MAX_TIMEOUT_SEC: Final = 3_600
@@ -286,19 +303,8 @@ def require_zone_b_ledger(
     return ledger
 
 
-def _utc_date(epoch_ms: int) -> str:
-    return datetime.fromtimestamp(epoch_ms / 1000, UTC).date().isoformat()
-
-
 def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def _finite_or_none(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    result = float(value)
-    return result if math.isfinite(result) else None
 
 
 def _is_redirect(st: os.stat_result) -> bool:
@@ -467,7 +473,8 @@ class FrozenTerms:
     contract_sha256: str
     campaign_id: str
     silo: SiloId
-    symbol: str
+    symbol: str  # symbols[0], kept for single-instrument callers
+    symbols: tuple[str, ...]  # every frozen instrument (A1: one, A3: a cross-section)
     tick_bp: float
     window_start: datetime
     window_end: datetime
@@ -542,14 +549,20 @@ def frozen_terms(cohort: CohortContract) -> FrozenTerms:
         silo = SiloId(scope.get("silo"))
     except ValueError:
         raise PolicyViolationError("cohort evidence_scope.silo must be a SiloId") from None
-    symbols = scope.get("symbols")
+    raw_symbols = scope.get("symbols")
+    symbols = (
+        [s for s in raw_symbols if isinstance(s, str)] if isinstance(raw_symbols, list) else []
+    )
     if (
-        not isinstance(symbols, list)
-        or len(symbols) != 1
-        or not isinstance(symbols[0], str)
-        or IDENTIFIER.fullmatch(symbols[0]) is None
+        not isinstance(raw_symbols, list)
+        or not symbols
+        or len(symbols) != len(raw_symbols)
+        or any(IDENTIFIER.fullmatch(s) is None for s in symbols)
+        or len({s.casefold() for s in symbols}) != len(symbols)
     ):
-        raise PolicyViolationError("cohort evidence_scope.symbols must name exactly one symbol")
+        raise PolicyViolationError(
+            "cohort evidence_scope.symbols must be a non-empty list of unique instrument ids"
+        )
 
     basis = cohort.cost_basis
     if basis.get("cost_model") != PRIMARY_COST_MODEL:
@@ -581,6 +594,7 @@ def frozen_terms(cohort: CohortContract) -> FrozenTerms:
         campaign_id=campaign,
         silo=silo,
         symbol=symbols[0],
+        symbols=tuple(symbols),
         tick_bp=tick,
         window_start=start,
         window_end=end,
@@ -613,18 +627,19 @@ class Registration:
 
 
 def exposure_scope_covers_run(terms: FrozenTerms) -> bool:
-    """Whether the exposure scope names the evaluated instrument and spans the whole window.
+    """Whether the exposure scope names every evaluated instrument and spans the whole window.
 
     Exposure checks compare the scope's ``instruments``/``markets`` and ``start_utc``/
-    ``end_utc``; the run evaluates ``symbols[0]`` over ``evaluation_window``. A scope naming
-    another instrument or a narrower interval would make those checks miss the evaluated
-    observations, so independence requires it to cover them.
+    ``end_utc``; the run evaluates every one of ``symbols`` over ``evaluation_window``. A
+    scope missing any evaluated instrument or covering a narrower interval would make those
+    checks miss evaluated observations, so independence requires it to cover them all.
     """
     scope = terms.cohort.evidence_scope
     start = scope_time(scope.get("start_utc"))
     end = scope_time(scope.get("end_utc"), end=True)
+    instruments = known_scope_terms(scope.get("instruments"))
     return (
-        terms.symbol.casefold() in known_scope_terms(scope.get("instruments"))
+        all(symbol.casefold() in instruments for symbol in terms.symbols)
         and bool(known_scope_terms(scope.get("markets")))
         and start is not None
         and end is not None
@@ -868,7 +883,9 @@ def load_registration(ledger: AppendOnlyLedger, cohort_id: str) -> Registration 
             not isinstance(ledger_path, str)
             or not ledger_path.strip()
             or ledger_path != ledger_path.strip()
-            or not os.path.isabs(ledger_path)
+            # A fully qualified path: on Windows a drive-less rooted path (\foo\bar) or an
+            # incomplete UNC path (\\server, \\server\) is not absolute.
+            or not Path(ledger_path).is_absolute()
         ):
             raise PolicyViolationError(f"cohort {cohort_id!r} exposure ledger pin is malformed")
         anchor = _restored_anchor(payload["exposure_cohort_anchor"], cohort_id)
@@ -1162,33 +1179,116 @@ def _load_primary_profile(factsheet_path: Path) -> tuple[dict[str, Any], dict[st
 
 
 def _epoch_ms(series: pl.Series, label: str) -> NDArray[np.int64]:
-    dtype = series.dtype
-    if isinstance(dtype, pl.Datetime):
-        values = series.dt.epoch("ms")
-    elif dtype.is_integer():
-        values = series.cast(pl.Int64)
-    else:
-        raise PolicyViolationError(f"{label} 'ts' must be Datetime or integer epoch ms")
-    if values.null_count():
-        raise PolicyViolationError(f"{label} 'ts' contains null timestamps")
-    return values.to_numpy().astype(np.int64, copy=False)
+    """Lossless epoch ms (sub-millisecond ``Datetime`` values are refused, not truncated)."""
+    try:
+        return epoch_ms(series, label)
+    except ValueError as exc:
+        raise PolicyViolationError(str(exc)) from None
 
 
-def _approved_view(
-    bars: object, terms: FrozenTerms
-) -> tuple[pl.DataFrame, NDArray[np.int64], NDArray[np.float64]]:
-    """Validate the bars against the frozen instrument and window, then cut the view."""
+def _raw_target_dtype_error(signals: pl.DataFrame) -> str | None:
+    """Why the strategy's raw ``target_position`` dtype is refused, checked before any cast."""
+    dtype = signals.schema[SIGNAL_COLUMN]
+    if dtype == pl.Boolean or not dtype.is_numeric():
+        return f"target_position must be a real numeric column, not {dtype}"
+    return None
+
+
+@dataclass(frozen=True)
+class _DeclaredGrid:
+    """The declared bar grid ``start + k * step`` (``k >= 0``) up to ``end``, inclusive.
+
+    Funding is aligned to it before the evaluation attempt is claimed, without reading
+    protected bars; the loaded bars must later be exactly this grid. Membership is checked
+    arithmetically, so a small step never materializes a large array.
+    """
+
+    start: int
+    end: int
+    step: int
+
+    def contains_all(self, ts_ms: NDArray[np.int64]) -> bool:
+        on_step = (ts_ms - self.start) % self.step == 0
+        return bool(np.all((ts_ms >= self.start) & (ts_ms <= self.end) & on_step))
+
+    def equals(self, grid_ts: NDArray[np.int64]) -> bool:
+        return (
+            grid_ts.size > 0
+            and int(grid_ts[0]) == self.start
+            and bool(np.all(np.diff(grid_ts) == self.step))
+            and int(grid_ts[-1]) <= self.end < int(grid_ts[-1]) + self.step
+        )
+
+
+def _declared_grid(terms: FrozenTerms, bar_interval_ms: object) -> _DeclaredGrid:
+    """The grid ``window_start + k * bar_interval_ms <= window_end`` (``k >= 0``).
+
+    A trailing partial interval is allowed (the last bar starts at or before
+    ``window_end``, so a window ending at ``23:59:59Z`` keeps its last hourly bar), but the
+    grid must hold at least the two bars an evaluation needs: ``window_start +
+    bar_interval_ms <= window_end``. Checked before the attempt is claimed and before any
+    OOS byte is read.
+    """
+    if (
+        isinstance(bar_interval_ms, bool)
+        or not isinstance(bar_interval_ms, int)
+        or bar_interval_ms <= 0
+    ):
+        raise PolicyViolationError("funding needs a positive integer bar_interval_ms")
+    start, end = _ms(terms.window_start), _ms(terms.window_end)
+    if start + bar_interval_ms > end:
+        raise PolicyViolationError(
+            "bar_interval_ms leaves fewer than two bars in the cohort evaluation_window"
+        )
+    return _DeclaredGrid(start, end, bar_interval_ms)
+
+
+@dataclass(frozen=True)
+class _View:
+    """The approved view and its keys.
+
+    ``frame`` holds one row per ``(ts, symbol)``: in input order for a single instrument
+    (already strictly increasing), sorted by ``(ts, symbol)`` for a cross-section. ``row_ts``
+    and ``row_symbols`` are its per-row keys (``row_symbols`` is ``None`` for one instrument,
+    whose strategy output needs no ``symbol`` column) and ``grid_ts`` its shared timestamps.
+    """
+
+    frame: pl.DataFrame
+    row_ts: NDArray[np.int64]
+    row_symbols: tuple[str, ...] | None
+    grid_ts: NDArray[np.int64]
+
+
+def _approved_view(bars: object, terms: FrozenTerms) -> _View:
+    """Validate the bars against the frozen instruments and window, then cut the view."""
     if not isinstance(bars, pl.DataFrame):
         raise PolicyViolationError("oos_bars_loader must return a polars DataFrame")
     missing = [c for c in ("ts", "symbol", "close") if c not in bars.columns]
     if missing:
         raise PolicyViolationError(f"OOS bars are missing required columns {missing}")
-    if bars.height < 2:
+    if bars.height < 2 * len(terms.symbols):
         raise PolicyViolationError("OOS evaluation needs at least two bars")
     symbols = bars["symbol"]
-    if symbols.dtype != pl.String or symbols.null_count() or bool((symbols != terms.symbol).any()):
+    if (
+        symbols.dtype != pl.String
+        or symbols.null_count()
+        or set(symbols.unique().to_list()) != set(terms.symbols)
+    ):
         raise PolicyViolationError("OOS bars are not the frozen instrument of the cohort")
-    ts = _epoch_ms(bars["ts"], "OOS bars")
+    row_ts = _epoch_ms(bars["ts"], "OOS bars")
+    names = np.asarray(symbols.to_list(), dtype=np.str_)
+    grid: NDArray[np.int64] | None = None
+    for symbol in terms.symbols:
+        own = row_ts[names == symbol]  # this instrument's bars in input order
+        if np.any(np.diff(own) <= 0):
+            raise PolicyViolationError("OOS bar timestamps must be strictly increasing")
+        if grid is None:
+            grid = own
+        elif not np.array_equal(own, grid):
+            raise PolicyViolationError("OOS bars of every symbol must share one timestamp grid")
+    if grid is None or grid.size < 2:
+        raise PolicyViolationError("OOS evaluation needs at least two bars")
+    ts = grid
     steps = np.diff(ts)
     if np.any(steps <= 0):
         raise PolicyViolationError("OOS bar timestamps must be strictly increasing")
@@ -1208,7 +1308,22 @@ def _approved_view(
     if close.null_count() or not np.all(np.isfinite(prices)) or np.any(prices <= 0):
         raise PolicyViolationError("OOS bar 'close' must be finite and positive")
     view = bars.select([c for c in APPROVED_VIEW_COLUMNS if c in bars.columns])
-    return view, ts, prices.astype(np.float64, copy=False)
+    if len(terms.symbols) == 1:
+        return _View(frame=view, row_ts=row_ts, row_symbols=None, grid_ts=ts)
+    view = view.sort(["ts", "symbol"])
+    return _View(
+        frame=view,
+        row_ts=_epoch_ms(view["ts"], "OOS bars"),
+        row_symbols=tuple(view["symbol"].to_list()),
+        grid_ts=ts,
+    )
+
+
+def _position_panel(positions: NDArray[np.float64], view: _View) -> NDArray[np.float64]:
+    """Positions per bar (one instrument) or as an ``(n_symbols, n_bars)`` panel."""
+    if view.row_symbols is None:
+        return positions
+    return positions.reshape(view.grid_ts.size, -1).T
 
 
 def _sandbox_perspective(zone_map: Mapping[ZoneId, ZonePaths]) -> dict[ZoneId, ZonePaths]:
@@ -1239,11 +1354,16 @@ def _active_cut_coverage(
     behave causally exactly there. ``rng_seed`` (drawn from the OS CSPRNG per run and never
     returned) adds ``max(2, leakage_cuts)`` unpredictable interior cuts, preferably at active
     bars. The seed itself is not part of the returned coverage.
+
+    ``positions`` is one value per bar of ``ts_ms`` or, for a cross-section, an
+    ``(n_symbols, n_bars)`` panel; a bar is active when any instrument holds a position.
     """
     if rng_seed is not None and (
         isinstance(rng_seed, bool) or not isinstance(rng_seed, int) or rng_seed < 0
     ):
         raise PolicyViolationError("rng_seed must be a non-negative integer")
+    if positions is not None and positions.ndim == 2:
+        positions = np.where(np.any(positions != 0.0, axis=0), 1.0, 0.0)
     active = np.flatnonzero(positions != 0.0) if positions is not None else np.array([], dtype=int)
     cuts = set(_default_cuts(ts_ms, leakage_cuts))
     first = last = None
@@ -1305,6 +1425,64 @@ def _random_cuts(
 # --------------------------------------------------------------------------------------
 # runner
 # --------------------------------------------------------------------------------------
+
+
+def _single_symbol_signals(
+    path: Path, ts_ms: NDArray[np.int64]
+) -> tuple[NDArray[np.float64] | None, str]:
+    """Single-instrument target positions aligned to the bar rows (sorted by ``ts``)."""
+    try:
+        signals = pl.read_parquet(path, columns=["ts", SIGNAL_COLUMN])
+        refused = _raw_target_dtype_error(signals)
+        if refused is not None:
+            return None, refused
+        signals = signals.sort("ts")
+        signal_ts = _epoch_ms(signals["ts"], "signals")
+        positions = signals[SIGNAL_COLUMN].cast(pl.Float64, strict=True)
+    except _SIGNAL_ERRORS as exc:
+        return None, f"unusable strategy output: {type(exc).__name__}: {exc}"
+    if signals.height != ts_ms.size or not np.array_equal(signal_ts, ts_ms):
+        return None, "signal timestamps do not match the approved bars one-to-one"
+    values = positions.to_numpy()
+    if positions.null_count() or not np.all(np.isfinite(values)):
+        return None, "target_position contains null or non-finite values"
+    if gross_leverage_exceeds(values[:, None], MAX_ABS_TARGET_POSITION):
+        return None, f"|target_position| exceeds {MAX_ABS_TARGET_POSITION}"
+    return values.astype(np.float64, copy=False), "ok"
+
+
+def _cross_section_signals(
+    path: Path, ts_ms: NDArray[np.int64], symbols: tuple[str, ...]
+) -> tuple[NDArray[np.float64] | None, str]:
+    """Cross-sectional target positions aligned to bar rows sorted by ``(ts, symbol)``."""
+    try:
+        signals = pl.read_parquet(path, columns=["ts", "symbol", SIGNAL_COLUMN])
+        if signals["symbol"].dtype != pl.String:
+            return None, "signal 'symbol' must be a string column"
+        refused = _raw_target_dtype_error(signals)
+        if refused is not None:
+            return None, refused
+        signals = signals.sort(["ts", "symbol"])
+        signal_ts = _epoch_ms(signals["ts"], "signals")
+        positions = signals[SIGNAL_COLUMN].cast(pl.Float64, strict=True)
+    except _SIGNAL_ERRORS as exc:
+        return None, f"unusable strategy output: {type(exc).__name__}: {exc}"
+    if (
+        signals.height != ts_ms.size
+        or not np.array_equal(signal_ts, ts_ms)
+        or tuple(signals["symbol"].to_list()) != symbols
+    ):
+        return None, "signal (ts, symbol) keys do not match the approved bars one-to-one"
+    values = positions.to_numpy()
+    if positions.null_count() or not np.all(np.isfinite(values)):
+        return None, "target_position contains null or non-finite values"
+    # Rows are the bars' (ts, symbol) keys, whole timestamps only: one row per symbol per bar.
+    width = len(set(symbols))
+    if values.size % width:
+        return None, "signal rows do not form whole bars of every symbol"
+    if gross_leverage_exceeds(values.reshape(-1, width), MAX_ABS_TARGET_POSITION):
+        return None, f"gross sum |target_position| exceeds {MAX_ABS_TARGET_POSITION}"
+    return values.astype(np.float64, copy=False), "ok"
 
 
 class ZoneBTrustedRunner:
@@ -1424,6 +1602,8 @@ class ZoneBTrustedRunner:
         cohort_contract: CohortContract,
         oos_bars_loader: Callable[[], pl.DataFrame],
         candidate_id: str | None = None,
+        funding: pl.DataFrame | None = None,
+        bar_interval_ms: int | None = None,
     ) -> dict[str, Any]:
         """4계층 실행:
         1. Strategy Code는 Docker(--network none --read-only) 안에서 승인된 view 데이터만 받아
@@ -1431,11 +1611,31 @@ class ZoneBTrustedRunner:
         2. Trusted Simulation Runner가 Zone B 호스트에서 시계/체결/비관비용(perp:stress/robust_1)
            /NAV 회계 직접 계산.
         3. 전략 코드의 예외/로그/stdout은 Zone B 내부 감사 로그에만 남기고 호출자에게 원문 미반환.
+
+        ``funding`` (optional, host-supplied ``ts``/``symbol``/``funding_rate`` rows) adds
+        realized funding cash flows through ``evaluation.simulator``. It requires the trusted
+        ``bar_interval_ms``: before the attempt is claimed (and before any OOS byte is read)
+        the rows are checked against the frozen instruments and the declared grid
+        ``window_start + k * bar_interval_ms``; the loaded bars must then lie on that grid.
         """
         if not isinstance(cohort_contract, CohortContract):
             raise TypeError("cohort_contract must be a CohortContract")
         registration = require_registration(self._ledger, cohort_contract)
         terms = registration.terms
+        funding_grid: _DeclaredGrid | None = None
+        if funding is not None:
+            funding_grid = _declared_grid(terms, bar_interval_ms)
+            try:
+                rows = validate_funding(funding, terms.symbols)
+            except (ValueError, pl.exceptions.PolarsError) as exc:
+                raise PolicyViolationError(f"invalid funding rows: {exc}") from None
+            settled = rows["ts_ms"].to_numpy().astype(np.int64, copy=False)
+            if not funding_grid.contains_all(settled):
+                raise PolicyViolationError(
+                    "invalid funding rows: a funding timestamp is not on the bar grid"
+                )
+        elif bar_interval_ms is not None:
+            raise PolicyViolationError("bar_interval_ms is only used to align funding rows")
         candidate = _resolve_candidate(terms.cohort, candidate_id)
         frozen_sha = registration.code_sha256[candidate]
         if expected_sha256 != frozen_sha:
@@ -1464,17 +1664,32 @@ class ZoneBTrustedRunner:
         stage = self._new_stage(run_id)
         replay_details: list[str] = []
         try:
-            view, ts_ms, close = _approved_view(oos_bars_loader(), terms)
+            approved = _approved_view(oos_bars_loader(), terms)
+            if funding_grid is not None and not funding_grid.equals(approved.grid_ts):
+                raise PolicyViolationError("OOS bars do not lie on the declared funding bar grid")
+            view = approved.frame
             main = self._private_dir(stage / "main")
             sandbox, view_sha = self._sandbox_call(main, view, source)
             positions, host_detail = self._read_signals(
-                sandbox, main / "out", frozen_sha, view_sha, ts_ms
+                sandbox, main / "out", frozen_sha, view_sha, approved.row_ts, approved.row_symbols
             )
-            coverage = _active_cut_coverage(ts_ms, positions, self._cuts, rng_seed=raw_seed)
+            coverage = _active_cut_coverage(
+                approved.grid_ts,
+                None if positions is None else _position_panel(positions, approved),
+                self._cuts,
+                rng_seed=raw_seed,
+            )
             causal: bool | None = None
             if positions is not None:
                 causal, replay_details = self._causality_replay(
-                    stage, view, positions, source, frozen_sha, coverage, perturb_seed=perturb_seed
+                    stage,
+                    view,
+                    positions,
+                    source,
+                    frozen_sha,
+                    coverage,
+                    perturb_seed=perturb_seed,
+                    multi_symbol=approved.row_symbols is not None,
                 )
         finally:
             shutil.rmtree(stage)
@@ -1508,7 +1723,7 @@ class ZoneBTrustedRunner:
         if positions is not None and coverage["covered"] is not True:
             result["error"] = LOOKAHEAD_COVERAGE_INSUFFICIENT
         elif positions is not None and causal is True:
-            result.update(self._simulate(ts_ms, close, positions, terms.tick_bp))
+            result.update(self._simulate(approved, positions, terms, funding))
             result["execution_status"] = "VALID"
             result["error"] = None
         elif positions is not None:
@@ -1570,8 +1785,13 @@ class ZoneBTrustedRunner:
         expected_sha256: str,
         view_sha: str,
         ts_ms: NDArray[np.int64],
+        symbols: tuple[str, ...] | None = None,
     ) -> tuple[NDArray[np.float64] | None, str]:
-        """Target positions, or ``None`` plus an internal-only reason the output is unusable."""
+        """Target positions, or ``None`` plus an internal-only reason the output is unusable.
+
+        ``ts_ms`` (and, for a cross-section, ``symbols``) are the per-row keys of the bars the
+        strategy saw; the positions come back aligned to those rows.
+        """
         if sandbox.status != "OK" or sandbox.signals_path is None:
             return None, f"sandbox status {sandbox.status} (exit {sandbox.exit_code})"
         meta = json.loads((output / _META_FILE).read_text(encoding="utf-8"))
@@ -1579,21 +1799,9 @@ class ZoneBTrustedRunner:
             raise CodeHashMismatchError("the sandbox executed code other than the frozen hash")
         if meta.get("bars_sha256") != view_sha:
             raise PolicyViolationError("the sandbox read bars other than the approved view")
-        try:
-            signals = pl.read_parquet(sandbox.signals_path, columns=["ts", SIGNAL_COLUMN])
-            signals = signals.sort("ts")
-            signal_ts = _epoch_ms(signals["ts"], "signals")
-            positions = signals[SIGNAL_COLUMN].cast(pl.Float64, strict=True)
-        except _SIGNAL_ERRORS as exc:
-            return None, f"unusable strategy output: {type(exc).__name__}: {exc}"
-        if signals.height != ts_ms.size or not np.array_equal(signal_ts, ts_ms):
-            return None, "signal timestamps do not match the approved bars one-to-one"
-        values = positions.to_numpy()
-        if positions.null_count() or not np.all(np.isfinite(values)):
-            return None, "target_position contains null or non-finite values"
-        if np.any(np.abs(values) > MAX_ABS_TARGET_POSITION):
-            return None, f"|target_position| exceeds {MAX_ABS_TARGET_POSITION}"
-        return values.astype(np.float64, copy=False), "ok"
+        if symbols is not None:
+            return _cross_section_signals(sandbox.signals_path, ts_ms, symbols)
+        return _single_symbol_signals(sandbox.signals_path, ts_ms)
 
     def _causality_replay(
         self,
@@ -1605,15 +1813,23 @@ class ZoneBTrustedRunner:
         coverage: dict[str, Any],
         *,
         perturb_seed: int,
+        multi_symbol: bool = False,
     ) -> tuple[bool, list[str]]:
         """Re-run the strategy on prefixes and future-perturbed views in fresh sandboxes.
 
         A position at ``t`` must not change when bars after ``t`` are removed or perturbed
-        (05 §5 dynamic prefix-truncation / future-perturbation checks).
+        (05 §5 dynamic prefix-truncation / future-perturbation checks). For a cross-section
+        the signals carry ``symbol`` and are compared per ``(ts, symbol)``; every replay view
+        keeps whole timestamps, so a cut covers all instruments of a bar.
         """
         counter = itertools.count(1)
         failures: list[str] = []
-        main_signals = pl.DataFrame({"ts": view["ts"], SIGNAL_COLUMN: main_positions})
+        keys = ["ts", "symbol"] if multi_symbol else ["ts"]
+
+        def frame(bars: pl.DataFrame, positions: NDArray[np.float64]) -> pl.DataFrame:
+            return bars.select(keys).with_columns(pl.Series(SIGNAL_COLUMN, positions))
+
+        main_signals = frame(view, main_positions)
         full_calls = itertools.count(1)
 
         def signal_fn(bars: pl.DataFrame) -> pl.DataFrame:
@@ -1625,16 +1841,17 @@ class ZoneBTrustedRunner:
             call_dir = self._private_dir(stage / f"replay_{next(counter)}")
             try:
                 ts = _epoch_ms(bars["ts"], "replay bars")
+                names = tuple(bars["symbol"].to_list()) if multi_symbol else None
                 sandbox, sha = self._sandbox_call(call_dir, bars, source)
                 positions, detail = self._read_signals(
-                    sandbox, call_dir / "out", frozen_sha, sha, ts
+                    sandbox, call_dir / "out", frozen_sha, sha, ts, names
                 )
             finally:
                 shutil.rmtree(call_dir)
             if positions is None:
                 failures.append(f"{detail}\n{sandbox.stderr_snippet}")
                 raise _ReplayFailedError(detail)
-            return pl.DataFrame({"ts": bars["ts"], SIGNAL_COLUMN: positions})
+            return frame(bars, positions)
 
         try:
             audit = audit_strategy_leakage(signal_fn, view, n_cuts=self._cuts, seed=perturb_seed)
@@ -1665,62 +1882,50 @@ class ZoneBTrustedRunner:
 
     def _simulate(
         self,
-        ts_ms: NDArray[np.int64],
-        close: NDArray[np.float64],
+        view: _View,
         positions: NDArray[np.float64],
-        tick_bp: float,
+        terms: FrozenTerms,
+        funding: pl.DataFrame | None,
     ) -> dict[str, Any]:
-        """Host-side clock, fills, robust_1 cost and NAV (decide at t, execute at t+1 close)."""
-        rate_bp = float(self._primary["one_way_fee_bp"]) + tick_bp * float(
-            self._primary["one_way_slippage_ticks"]
-        )
-        executed = np.concatenate([[0.0], positions[:-1]])
-        returns = close[1:] / close[:-1] - 1.0
-        gross = executed[:-1] * returns
-        traded = np.abs(np.diff(executed))
-        net = gross - traded * (rate_bp / 10_000.0)
-        nav = np.concatenate([[1.0], np.cumprod(1.0 + net)])
-        ruined = np.flatnonzero(nav <= 0.0)
-        last = int(ruined[0]) if ruined.size else nav.size - 1  # a wiped-out account stops
-        nav = nav[: last + 1]
-        gross, traded = gross[:last], traded[:last]
+        """Host-side clock, fills, robust_1 cost, funding and NAV via the unified simulator.
 
-        period_start = _utc_date(int(ts_ms[0]))
-        period_end = _utc_date(int(ts_ms[last]))
-        bar_ms = float(np.median(np.diff(ts_ms)))
-        nav_metrics = compute_nav_metrics(
-            nav,
-            np.zeros_like(nav),
-            periods_per_year=_YEAR_MS / bar_ms,
-            period_start=period_start,
-            period_end=period_end,
+        A position decided at bar ``t`` executes at the close of bar ``t+1``
+        (``evaluation.simulator``); Zone A in-sample accounting uses the same function.
+        """
+        frame = view.frame
+        symbols = (
+            pl.Series("symbol", [terms.symbol] * frame.height, dtype=pl.String)
+            if view.row_symbols is None
+            else frame["symbol"]
         )
-        cost = compute_pessimistic_cost_and_c_star(
-            gross, traded, order_type="TAKER", factsheet=self._factsheet, tick_bp=tick_bp
+        bars = pl.DataFrame({"ts": frame["ts"], "symbol": symbols, "close": frame["close"]})
+        signals = pl.DataFrame(
+            {"ts": frame["ts"], "symbol": symbols, SIGNAL_COLUMN: positions.astype(np.float64)}
         )
-        if cost.method != PRIMARY_COST_MODEL or cost.blocked_reason is not None:
-            raise PolicyViolationError(f"primary cost model unavailable ({cost.method!r})")
-        metrics = {
-            "net_calmar": _finite_or_none(nav_metrics.calmar),
-            "net_sharpe": _finite_or_none(nav_metrics.sharpe_annualized),
-            "max_drawdown": _finite_or_none(nav_metrics.max_drawdown),
-            "trade_count": float(np.count_nonzero(traded)),
-            "net_cagr": _finite_or_none(nav_metrics.cagr),
-            "total_return": _finite_or_none(nav_metrics.total_return),
-            "pessimistic_cost_ratio": _finite_or_none(cost.pessimistic_cost_ratio),
-            "zero_fee_info_ratio": _finite_or_none(cost.zero_fee_info_ratio),
-            "c_star_one_way_bp": _finite_or_none(cost.c_star_one_way_bp),
-        }
+        try:
+            simulation = simulate_target_positions(
+                bars,
+                signals,
+                factsheet=self._factsheet,
+                tick_bp_by_symbol=terms.tick_bp,
+                funding=funding,
+                max_gross_leverage=MAX_ABS_TARGET_POSITION,
+                order_type="TAKER",
+            )
+        except (ValueError, pl.exceptions.PolarsError) as exc:
+            raise PolicyViolationError(f"trusted simulation refused its inputs: {exc}") from None
+        metrics = {key: simulation.metrics[key] for key in _SIMULATION_METRICS}
+        first_ms = int(view.grid_ts[0])
         return {
             "period_start": (
-                period_start
-                if int(ts_ms[0]) % 86_400_000 == 0
-                else stamp(datetime.fromtimestamp(int(ts_ms[0]) / 1000, UTC))
+                simulation.period_start
+                if first_ms % 86_400_000 == 0
+                else stamp(datetime.fromtimestamp(first_ms / 1000, UTC))
             ),
-            "period_end": period_end,
+            "period_end": simulation.period_end,
             "metrics": metrics,
-            "short_sample_warning": bool(nav_metrics.short_sample_warning),
-            "account_ruined": bool(ruined.size),
+            "short_sample_warning": simulation.short_sample_warning,
+            "account_ruined": simulation.account_ruined,
         }
 
     def _write_audit(
