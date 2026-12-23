@@ -14,12 +14,13 @@ Every test works on an isolated zone layout under a neutral temporary directory 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -237,16 +238,10 @@ class _ZoneBRun:
     kwargs: dict[str, Any]
 
 
-def _zone_b(
-    env: _Env,
-    monkeypatch: pytest.MonkeyPatch,
-    source: str,
-    bars: pl.DataFrame,
-    symbols: Sequence[str],
-    *,
-    funding: pl.DataFrame | None = None,
-) -> _ZoneBRun:
-    """Zone B: register, run the sandboxed strategy and capture the host-side simulation."""
+def _registered_strategy(
+    env: _Env, source: str, symbols: Sequence[str]
+) -> tuple[CohortContract, Path, str]:
+    """Write frozen strategy code and register a fresh cohort with its digest."""
     cohort = _cohort(symbols, f"cohort-sim-{uuid.uuid4().hex[:8]}")
     directory = env.root / "frozen"
     directory.mkdir(exist_ok=True)
@@ -261,16 +256,11 @@ def _zone_b(
         release_policy_path=_RELEASE_POLICY,
         clock=lambda: _REGISTER_AT,
     )
-    captured: list[tuple[pl.DataFrame, SimulationResult, dict[str, Any]]] = []
-    original = runner_module.simulate_target_positions
+    return cohort, path, sha
 
-    def spy(bars: pl.DataFrame, signals: pl.DataFrame, **kwargs: Any) -> SimulationResult:
-        simulation = original(bars, signals, **kwargs)
-        captured.append((signals, simulation, kwargs))
-        return simulation
 
-    monkeypatch.setattr(runner_module, "simulate_target_positions", spy)
-    runner = ZoneBTrustedRunner(
+def _runner(env: _Env) -> ZoneBTrustedRunner:
+    return ZoneBTrustedRunner(
         env.zone_b,
         env.vault,
         RestrictedSubprocessRunner(timeout_sec=120),
@@ -280,12 +270,41 @@ def _zone_b(
         leakage_cuts=1,
         cut_seed_factory=lambda: 7,
     )
-    result = runner.run_isolated_strategy(
+
+
+def _attempt_events(env: _Env) -> list[dict[str, Any]]:
+    return env.ledger_b.query_events(
+        table="events", filters={"event_type": runner_module.ATTEMPT_EVENT_TYPE}
+    )
+
+
+def _zone_b(
+    env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    bars: pl.DataFrame,
+    symbols: Sequence[str],
+    *,
+    funding: pl.DataFrame | None = None,
+) -> _ZoneBRun:
+    """Zone B: register, run the sandboxed strategy and capture the host-side simulation."""
+    cohort, path, sha = _registered_strategy(env, source, symbols)
+    captured: list[tuple[pl.DataFrame, SimulationResult, dict[str, Any]]] = []
+    original = runner_module.simulate_target_positions
+
+    def spy(bars: pl.DataFrame, signals: pl.DataFrame, **kwargs: Any) -> SimulationResult:
+        simulation = original(bars, signals, **kwargs)
+        captured.append((signals, simulation, kwargs))
+        return simulation
+
+    monkeypatch.setattr(runner_module, "simulate_target_positions", spy)
+    result = _runner(env).run_isolated_strategy(
         strategy_file=path,
         expected_sha256=sha,
         cohort_contract=cohort,
         oos_bars_loader=lambda: bars,
         funding=funding,
+        bar_interval_ms=None if funding is None else _HOUR_MS,
     )
     assert result["execution_status"] == "VALID", result["error"]
     assert result["leakage_audit_passed"] is True
@@ -650,11 +669,9 @@ def test_runner_refuses_invalid_funding_before_claiming_the_attempt(env: _Env) -
             cohort_contract=cohort,
             oos_bars_loader=lambda: _panel_bars(symbols),
             funding=foreign,
+            bar_interval_ms=_HOUR_MS,
         )
-    attempts = env.ledger_b.query_events(
-        table="events", filters={"event_type": runner_module.ATTEMPT_EVENT_TYPE}
-    )
-    assert attempts == []
+    assert _attempt_events(env) == []
     assert validate_funding(_funding_rows("BTCUSDT"), symbols).height == _N_BARS // 8 - 1
 
 
@@ -749,16 +766,276 @@ def _append_pinned_registration(env: _Env, cohort_id: str, ledger_path: str) -> 
     )
 
 
-def test_drive_less_rooted_exposure_pin_is_refused(env: _Env) -> None:
-    drive_less = "\\foo\\bar\\ledger.db"
-    if os.name == "nt":  # the premise: Python 3.12 calls this path absolute on Windows
-        assert os.path.isabs(drive_less)
-    _append_pinned_registration(env, "cohort-sim-pin-rooted", drive_less)
+@pytest.mark.parametrize(
+    "pinned",
+    [
+        "\\foo\\bar\\ledger.db",  # drive-less rooted
+        "\\\\server",  # incomplete UNC: no share
+        "\\\\server\\",  # incomplete UNC: empty share
+        "zones\\ledger.db",  # relative
+    ],
+)
+def test_non_fully_qualified_exposure_pins_are_refused(env: _Env, pinned: str) -> None:
+    if os.name == "nt" and pinned.startswith("\\"):
+        # The premise of finding 6: Python 3.12 calls these absolute on Windows.
+        assert os.path.isabs(pinned)
+    _append_pinned_registration(env, "cohort-sim-pin-bad", pinned)
     with pytest.raises(PolicyViolationError, match="pin is malformed"):
-        runner_module.load_registration(env.ledger_b, "cohort-sim-pin-rooted")
+        runner_module.load_registration(env.ledger_b, "cohort-sim-pin-bad")
 
+
+def test_fully_qualified_exposure_pins_load(env: _Env) -> None:
     # Control: the same pin with a fully qualified path loads, so only the path is at fault.
-    qualified = str((env.root / "zones" / "ledger.db").resolve())
-    _append_pinned_registration(env, "cohort-sim-pin-full", qualified)
-    registration = runner_module.load_registration(env.ledger_b, "cohort-sim-pin-full")
-    assert registration is not None and registration.exposure_ledger_path == qualified
+    qualified = [str((env.root / "zones" / "ledger.db").resolve())]
+    if os.name == "nt":
+        qualified.append("\\\\server\\share\\zones\\ledger.db")  # full UNC, never opened
+    for index, path in enumerate(qualified):
+        cohort_id = f"cohort-sim-pin-full-{index}"
+        _append_pinned_registration(env, cohort_id, path)
+        registration = runner_module.load_registration(env.ledger_b, cohort_id)
+        assert registration is not None and registration.exposure_ledger_path == path
+
+
+# --------------------------------------------------------------------------------------
+# review repairs (cross-family review of de89a31, findings 2-7)
+# --------------------------------------------------------------------------------------
+
+
+def test_off_grid_funding_fails_preflight_and_allows_a_corrected_retry(env: _Env) -> None:
+    """Finding 2: funding is aligned to the declared grid before the attempt is claimed."""
+    symbols = ("BTCUSDT",)
+    bars = _panel_bars(symbols, seed=5)
+    cohort, path, sha = _registered_strategy(env, _A1_STRATEGY, symbols)
+    runner = _runner(env)
+    loads: list[int] = []
+
+    def loader() -> pl.DataFrame:
+        loads.append(1)
+        return bars
+
+    def run(funding: pl.DataFrame, bar_interval_ms: int | None) -> dict[str, Any]:
+        return runner.run_isolated_strategy(
+            strategy_file=path,
+            expected_sha256=sha,
+            cohort_contract=cohort,
+            oos_bars_loader=loader,
+            funding=funding,
+            bar_interval_ms=bar_interval_ms,
+        )
+
+    good = _funding_rows("BTCUSDT")
+    off_grid = good.with_columns(pl.col("ts") + pl.duration(milliseconds=1))
+    sub_ms = good.with_columns(
+        pl.col("ts").cast(pl.Datetime("us", "UTC")) + pl.duration(microseconds=1)
+    )
+    refusals: list[tuple[pl.DataFrame, int | None, str]] = [
+        (off_grid, _HOUR_MS, "bar grid"),
+        (sub_ms, _HOUR_MS, "sub-millisecond"),
+        (good, None, "bar_interval_ms"),
+        (good, 0, "bar_interval_ms"),
+    ]
+    for funding, interval, match in refusals:
+        with pytest.raises(PolicyViolationError, match=match):
+            run(funding, interval)
+        assert _attempt_events(env) == [] and loads == []
+    with pytest.raises(PolicyViolationError, match="only used to align funding"):
+        runner.run_isolated_strategy(
+            strategy_file=path,
+            expected_sha256=sha,
+            cohort_contract=cohort,
+            oos_bars_loader=loader,
+            bar_interval_ms=_HOUR_MS,
+        )
+    assert _attempt_events(env) == [] and loads == []
+
+    result = run(good, _HOUR_MS)  # the corrected retry still owns the single attempt
+    assert result["execution_status"] == "VALID", result["error"]
+    assert len(_attempt_events(env)) == 1 and loads == [1]
+
+
+def test_loaded_bars_must_lie_on_the_declared_funding_grid(env: _Env) -> None:
+    symbols = ("BTCUSDT",)
+    cohort, path, sha = _registered_strategy(env, _A1_STRATEGY, symbols)
+    # 8-hourly funding is on a 2-hour grid, but the loaded bars are hourly.
+    with pytest.raises(PolicyViolationError, match="declared funding bar grid"):
+        _runner(env).run_isolated_strategy(
+            strategy_file=path,
+            expected_sha256=sha,
+            cohort_contract=cohort,
+            oos_bars_loader=lambda: _panel_bars(symbols),
+            funding=_funding_rows("BTCUSDT"),
+            bar_interval_ms=2 * _HOUR_MS,
+        )
+
+
+_BOOL_A1 = """
+import polars as pl
+
+
+def compute_forecast(bars: pl.DataFrame) -> pl.DataFrame:
+    return bars.select("ts", (pl.col("close") > 0.0).alias("target_position"))
+"""
+
+_STRING_A1 = """
+import polars as pl
+
+
+def compute_forecast(bars: pl.DataFrame) -> pl.DataFrame:
+    return bars.select("ts", pl.lit("0.5").alias("target_position"))
+"""
+
+_BOOL_A3 = """
+import polars as pl
+
+
+def compute_forecast(bars: pl.DataFrame) -> pl.DataFrame:
+    return bars.select("ts", "symbol", (pl.col("symbol") == "BTCUSDT").alias("target_position"))
+"""
+
+_STRING_A3 = """
+import polars as pl
+
+
+def compute_forecast(bars: pl.DataFrame) -> pl.DataFrame:
+    return bars.select(
+        "ts",
+        "symbol",
+        pl.when(pl.col("symbol") == "BTCUSDT")
+        .then(pl.lit("0.5"))
+        .otherwise(pl.lit("0"))
+        .alias("target_position"),
+    )
+"""
+
+
+@pytest.mark.parametrize(
+    ("source", "symbols"),
+    [
+        (_BOOL_A1, ("BTCUSDT",)),
+        (_STRING_A1, ("BTCUSDT",)),
+        (_BOOL_A3, ("BTCUSDT", "ETHUSDT", "SOLUSDT")),
+        (_STRING_A3, ("BTCUSDT", "ETHUSDT", "SOLUSDT")),
+    ],
+    ids=["bool-a1", "string-a1", "bool-a3", "string-a3"],
+)
+def test_zone_b_refuses_non_numeric_target_dtypes(
+    env: _Env, source: str, symbols: tuple[str, ...]
+) -> None:
+    """Finding 3: the raw target dtype is checked before any cast (main and replay reader)."""
+    cohort, path, sha = _registered_strategy(env, source, symbols)
+    result = _runner(env).run_isolated_strategy(
+        strategy_file=path,
+        expected_sha256=sha,
+        cohort_contract=cohort,
+        oos_bars_loader=lambda: _panel_bars(symbols),
+    )
+    assert result["execution_status"] == "INVALID"
+    assert result["error"] == runner_module.REDACTED_STRATEGY_ERROR
+    assert result["metrics"] == {} and result["leakage_audit_passed"] is None
+    audits = list((env.zone_b.root / "audit" / "strategy_runs").glob("*.json"))
+    assert len(audits) == 1
+    assert "real numeric column" in json.loads(audits[0].read_text(encoding="utf-8"))["host_detail"]
+
+
+@pytest.mark.parametrize("dtype", [pl.Boolean, pl.String, pl.Date])
+def test_signal_readers_check_the_raw_target_dtype(tmp_path: Path, dtype: pl.DataType) -> None:
+    ts = _ts_ms(4)
+    values: dict[Any, list[Any]] = {
+        pl.Boolean: [True, False, True, False],
+        pl.String: ["0.5", "0", "1", "0"],
+        pl.Date: [date(2025, 1, 1)] * 4,
+    }
+    single = tmp_path / "single.parquet"
+    pl.DataFrame(
+        {"ts": ts, "target_position": pl.Series(values[dtype], dtype=dtype)}
+    ).write_parquet(single)
+    positions, detail = runner_module._single_symbol_signals(single, ts)
+    assert positions is None and "real numeric column" in detail
+
+    rows_ts = np.repeat(ts, 2)
+    names = ("AAA", "BBB") * 4
+    cross = tmp_path / "cross.parquet"
+    pl.DataFrame(
+        {
+            "ts": rows_ts,
+            "symbol": list(names),
+            "target_position": pl.Series(values[dtype] * 2, dtype=dtype),
+        }
+    ).write_parquet(cross)
+    positions, detail = runner_module._cross_section_signals(cross, rows_ts, names)
+    assert positions is None and "real numeric column" in detail
+
+    numeric = tmp_path / "numeric.parquet"
+    pl.DataFrame(
+        {"ts": ts, "target_position": pl.Series([0, 1, -1, 0], dtype=pl.Int8)}
+    ).write_parquet(numeric)
+    positions, detail = runner_module._single_symbol_signals(numeric, ts)
+    assert detail == "ok" and positions is not None
+    assert positions.tolist() == [0.0, 1.0, -1.0, 0.0]
+
+
+def _sub_ms(frame: pl.DataFrame, unit: str) -> pl.DataFrame:
+    """Cast ``ts`` to ``Datetime(unit)`` and move the first row one unit off the millisecond."""
+    step = pl.duration(microseconds=1) if unit == "us" else pl.duration(nanoseconds=1)
+    ts = pl.col("ts").cast(pl.Datetime("ms", "UTC")).cast(pl.Datetime(unit, "UTC"))
+    first = pl.int_range(pl.len()) == 0
+    return frame.with_columns(pl.when(first).then(ts + step).otherwise(ts).alias("ts"))
+
+
+def _whole_ms(frame: pl.DataFrame, unit: str) -> pl.DataFrame:
+    return frame.with_columns(
+        pl.col("ts").cast(pl.Datetime("ms", "UTC")).cast(pl.Datetime(unit, "UTC"))
+    )
+
+
+@pytest.mark.parametrize("unit", ["us", "ns"])
+@pytest.mark.parametrize("where", ["bars", "signals", "funding"])
+def test_sub_millisecond_timestamps_are_refused(unit: str, where: str) -> None:
+    """Finding 4: epoch-ms normalization is lossless or refused, never truncated."""
+    bars, signals = _frames({"AAA": [100.0, 101.0, 102.0]}, {"AAA": [0.5, 0.5, 0.0]})
+    offset = int(_START.timestamp() * 1000)
+    funding = pl.DataFrame({"ts": [offset + _HOUR_MS], "symbol": ["AAA"], "funding_rate": [0.01]})
+    # Control: whole-millisecond us/ns timestamps are accepted and equal the ms result.
+    exact = _simulate(
+        _whole_ms(bars, unit),
+        _whole_ms(signals, unit),
+        funding=_whole_ms(funding, unit),
+    )
+    reference = _simulate(bars, signals, funding=funding)
+    assert np.array_equal(exact.nav, reference.nav)
+    assert np.array_equal(exact.bar_timestamps_ms, reference.bar_timestamps_ms)
+    frames = {"bars": bars, "signals": signals, "funding": funding}
+    frames[where] = _sub_ms(frames[where], unit)
+    with pytest.raises(ValueError, match="sub-millisecond"):
+        _simulate(frames["bars"], frames["signals"], funding=frames["funding"])
+    with pytest.raises(PolicyViolationError, match="sub-millisecond"):
+        runner_module._epoch_ms(_sub_ms(bars, unit)["ts"], "OOS bars")
+
+
+def test_gross_leverage_cap_has_no_absolute_allowance() -> None:
+    """Finding 5: sum_i |target| <= cap exactly, at the default and at a tiny cap."""
+    bars, signals = _frames({"AAA": [100.0, 101.0, 102.0]}, {"AAA": [1.0 + 5e-13, 0.0, 0.0]})
+    with pytest.raises(ValueError, match="gross leverage"):
+        _simulate(bars, signals)
+    bars, signals = _frames(
+        {"AAA": [100.0, 101.0, 102.0], "BBB": [50.0, 49.0, 51.0]},
+        {"AAA": [4e-13, 0.0, 0.0], "BBB": [-4e-13, 0.0, 0.0]},
+    )
+    with pytest.raises(ValueError, match="gross leverage"):
+        _simulate(bars, signals, max_gross_leverage=1e-15)
+    assert _simulate(bars, signals, max_gross_leverage=8e-13).trade_count == 4
+    bars, signals = _frames({"AAA": [100.0, 101.0, 102.0]}, {"AAA": [1.0, 0.0, 0.0]})
+    assert _simulate(bars, signals).trade_count == 2  # exactly at the cap is allowed
+
+
+@pytest.mark.parametrize("order_type", ["MULTI_LEG", "CARRY", "MAKER", "taker"])
+def test_unsupported_order_types_fail_even_at_zero_turnover(order_type: str) -> None:
+    """Finding 7: only TAKER is accounted for, whether or not anything trades."""
+    flat_bars, flat = _frames(
+        {"AAA": [100.0, 101.0, 102.0], "BBB": [50.0, 49.0, 51.0]},
+        {"AAA": [0.0, 0.0, 0.0], "BBB": [0.0, 0.0, 0.0]},
+    )
+    ticks = {"AAA": 1.0, "BBB": 3.0}
+    assert _simulate(flat_bars, flat, tick_bp_by_symbol=ticks).trade_count == 0
+    with pytest.raises(ValueError, match="order_type"):
+        _simulate(flat_bars, flat, tick_bp_by_symbol=ticks, order_type=order_type)

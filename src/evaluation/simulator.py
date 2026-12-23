@@ -51,15 +51,18 @@ from evaluation.statistics.mvs import MVSBar
 from evaluation.statistics.nav_accounting import NAVMetrics, compute_nav_metrics
 
 __all__ = [
-    "GROSS_LEVERAGE_TOLERANCE",
     "PRIMARY_COST_MODEL",
+    "SUPPORTED_ORDER_TYPES",
     "SimulationResult",
+    "epoch_ms",
     "simulate_target_positions",
     "validate_funding",
 ]
 
 PRIMARY_COST_MODEL: Final = "perp:stress/robust_1"
-GROSS_LEVERAGE_TOLERANCE: Final = 1e-12
+# Phase 1 accounts only for taker execution; MULTI_LEG/CARRY/MAKER costs are deferred.
+SUPPORTED_ORDER_TYPES: Final = ("TAKER",)
+_MS_DIVISOR: Final = {"ms": 1, "us": 1_000, "ns": 1_000_000}
 _YEAR_MS: Final = 365 * 86_400_000  # crypto trades every calendar day
 _COST_RECONCILIATION_ABS_TOL: Final = 1e-9
 _FILL_SCHEMA: Final = {
@@ -135,9 +138,18 @@ def _require_columns(frame: object, columns: tuple[str, ...], label: str) -> pl.
     return frame
 
 
-def _epoch_ms(series: pl.Series, label: str) -> NDArray[np.int64]:
+def epoch_ms(series: pl.Series, label: str) -> NDArray[np.int64]:
+    """Lossless epoch milliseconds of a ``Datetime`` or integer-ms ``ts`` column.
+
+    A ``Datetime`` with sub-millisecond precision is refused rather than truncated, so a
+    timestamp can never silently move onto an earlier bar.
+    """
     dtype = series.dtype
     if isinstance(dtype, pl.Datetime):
+        unit = dtype.time_unit or "us"
+        divisor = _MS_DIVISOR[unit]
+        if divisor > 1 and bool((series.dt.epoch(unit) % divisor != 0).any()):
+            raise ValueError(f"{label} 'ts' has sub-millisecond precision")
         values = series.dt.epoch("ms")
     elif dtype.is_integer():
         values = series.cast(pl.Int64)
@@ -172,7 +184,7 @@ def _keyed(
     frame: pl.DataFrame, label: str
 ) -> tuple[NDArray[np.int64], list[str], NDArray[np.int64]]:
     """Per-row timestamps and symbols plus the row order sorted by ``(symbol, ts)``."""
-    ts = _epoch_ms(frame["ts"], label)
+    ts = epoch_ms(frame["ts"], label)
     symbols = _symbols(frame["symbol"], label)
     order = np.lexsort((ts, np.asarray(symbols, dtype=np.str_)))
     keys = list(zip((symbols[i] for i in order), (int(ts[i]) for i in order), strict=True))
@@ -255,19 +267,28 @@ def _primary_profile(factsheet: Mapping[str, Any]) -> tuple[float, float]:
     return fee, ticks
 
 
-def validate_funding(funding: object, symbols: tuple[str, ...] | list[str]) -> pl.DataFrame:
+def validate_funding(
+    funding: object,
+    symbols: tuple[str, ...] | list[str],
+    grid_ts: NDArray[np.int64] | None = None,
+) -> pl.DataFrame:
     """Normalized funding rows (``ts_ms``, ``symbol``, ``funding_rate``) or ``ValueError``.
 
-    Every precondition failure of this module (including a wrong type) is a ``ValueError``.
-
-    Checks the columns, finite real rates, unique ``(symbol, ts)`` rows and that every
-    symbol is one of ``symbols``. Grid alignment is checked against the bars later.
+    Checks the columns, lossless millisecond timestamps, finite real rates, unique
+    ``(symbol, ts)`` rows and that every symbol is one of ``symbols``. With ``grid_ts``
+    every row must also lie on that bar grid (the simulator checks its own bars' grid).
+    Every precondition failure of this module, including a wrong type, is a ``ValueError``.
     """
     frame = _require_columns(funding, ("ts", "symbol", "funding_rate"), "funding")
     ts, names, _ = _keyed(frame, "funding")
     unknown = sorted(set(names) - set(symbols))
     if unknown:
         raise ValueError(f"funding names symbols outside the simulated universe: {unknown}")
+    if grid_ts is not None:
+        off_grid = ~np.isin(ts, grid_ts)
+        if np.any(off_grid):
+            first = int(ts[np.flatnonzero(off_grid)[0]])
+            raise ValueError(f"funding timestamp {first} is not on the bar grid")
     rates = _real_column(frame["funding_rate"], "funding 'funding_rate'")
     return pl.DataFrame(
         {"ts_ms": ts, "symbol": names, "funding_rate": rates},
@@ -280,19 +301,16 @@ def _funding_panel(funding: pl.DataFrame | None, panel: _Panel) -> NDArray[np.fl
     rates = np.zeros_like(panel.close)
     if funding is None:
         return rates
-    rows = validate_funding(funding, panel.symbols)
+    rows = validate_funding(funding, panel.symbols, panel.ts_ms)
     position = {int(ts): k for k, ts in enumerate(panel.ts_ms)}
     row_of = {symbol: i for i, symbol in enumerate(panel.symbols)}
     for ts, symbol, rate in rows.iter_rows():
-        k = position.get(int(ts))
-        if k is None:
-            raise ValueError(f"funding timestamp {ts} of {symbol!r} is not on the bar grid")
-        rates[row_of[symbol], k] = float(rate)
+        rates[row_of[symbol], position[int(ts)]] = float(rate)
     return rates
 
 
-def _utc_date(epoch_ms: int) -> date:
-    return datetime.fromtimestamp(epoch_ms / 1000, UTC).date()
+def _utc_date(moment_ms: int) -> date:
+    return datetime.fromtimestamp(moment_ms / 1000, UTC).date()
 
 
 # --------------------------------------------------------------------------------------
@@ -317,6 +335,11 @@ def simulate_target_positions(
     leverage ``sum_i |target_position[i, t]|`` must not exceed ``max_gross_leverage``.
     Any violated precondition raises ``ValueError``.
     """
+    if order_type not in SUPPORTED_ORDER_TYPES:
+        raise ValueError(
+            f"order_type {order_type!r} is not supported; the simulator accounts only for "
+            f"{SUPPORTED_ORDER_TYPES} execution"
+        )
     leverage_cap = _real(max_gross_leverage, "max_gross_leverage")
     if leverage_cap <= 0:
         raise ValueError("max_gross_leverage must be positive")
@@ -324,7 +347,7 @@ def simulate_target_positions(
     ticks = _tick_bps(tick_bp_by_symbol, panel.symbols)
     fee_bp, slippage_ticks = _primary_profile(factsheet)
     gross_leverage = np.sum(np.abs(panel.target), axis=0)
-    if np.any(gross_leverage > leverage_cap + GROSS_LEVERAGE_TOLERANCE):
+    if np.any(gross_leverage > leverage_cap):
         raise ValueError(f"gross leverage sum |target_position| exceeds {leverage_cap}")
     funding_rates = _funding_panel(funding, panel)
 

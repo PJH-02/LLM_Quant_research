@@ -82,7 +82,7 @@ from evaluation.sandbox.leakage_checks import (
     run_future_perturbation_test,
     run_prefix_truncation_test,
 )
-from evaluation.simulator import simulate_target_positions, validate_funding
+from evaluation.simulator import epoch_ms, simulate_target_positions, validate_funding
 from registry.ledger import AppendOnlyLedger
 
 __all__ = [
@@ -878,10 +878,9 @@ def load_registration(ledger: AppendOnlyLedger, cohort_id: str) -> Registration 
             not isinstance(ledger_path, str)
             or not ledger_path.strip()
             or ledger_path != ledger_path.strip()
-            or not os.path.isabs(ledger_path)
-            # On Windows a drive-less rooted path (\foo\bar) is "absolute" yet resolves
-            # against whatever drive is current, so a pin must name its drive (or UNC share).
-            or (os.name == "nt" and not Path(ledger_path).drive)
+            # A fully qualified path: on Windows a drive-less rooted path (\foo\bar) or an
+            # incomplete UNC path (\\server, \\server\) is not absolute.
+            or not Path(ledger_path).is_absolute()
         ):
             raise PolicyViolationError(f"cohort {cohort_id!r} exposure ledger pin is malformed")
         anchor = _restored_anchor(payload["exposure_cohort_anchor"], cohort_id)
@@ -1175,16 +1174,55 @@ def _load_primary_profile(factsheet_path: Path) -> tuple[dict[str, Any], dict[st
 
 
 def _epoch_ms(series: pl.Series, label: str) -> NDArray[np.int64]:
-    dtype = series.dtype
-    if isinstance(dtype, pl.Datetime):
-        values = series.dt.epoch("ms")
-    elif dtype.is_integer():
-        values = series.cast(pl.Int64)
-    else:
-        raise PolicyViolationError(f"{label} 'ts' must be Datetime or integer epoch ms")
-    if values.null_count():
-        raise PolicyViolationError(f"{label} 'ts' contains null timestamps")
-    return values.to_numpy().astype(np.int64, copy=False)
+    """Lossless epoch ms (sub-millisecond ``Datetime`` values are refused, not truncated)."""
+    try:
+        return epoch_ms(series, label)
+    except ValueError as exc:
+        raise PolicyViolationError(str(exc)) from None
+
+
+def _raw_target_dtype_error(signals: pl.DataFrame) -> str | None:
+    """Why the strategy's raw ``target_position`` dtype is refused, checked before any cast."""
+    dtype = signals.schema[SIGNAL_COLUMN]
+    if dtype == pl.Boolean or not dtype.is_numeric():
+        return f"target_position must be a real numeric column, not {dtype}"
+    return None
+
+
+@dataclass(frozen=True)
+class _DeclaredGrid:
+    """The declared bar grid ``start + k * step`` (``k >= 0``) up to ``end``, inclusive.
+
+    Funding is aligned to it before the evaluation attempt is claimed, without reading
+    protected bars; the loaded bars must later be exactly this grid. Membership is checked
+    arithmetically, so a small step never materializes a large array.
+    """
+
+    start: int
+    end: int
+    step: int
+
+    def contains_all(self, ts_ms: NDArray[np.int64]) -> bool:
+        on_step = (ts_ms - self.start) % self.step == 0
+        return bool(np.all((ts_ms >= self.start) & (ts_ms <= self.end) & on_step))
+
+    def equals(self, grid_ts: NDArray[np.int64]) -> bool:
+        return (
+            grid_ts.size > 0
+            and int(grid_ts[0]) == self.start
+            and bool(np.all(np.diff(grid_ts) == self.step))
+            and int(grid_ts[-1]) <= self.end < int(grid_ts[-1]) + self.step
+        )
+
+
+def _declared_grid(terms: FrozenTerms, bar_interval_ms: object) -> _DeclaredGrid:
+    if (
+        isinstance(bar_interval_ms, bool)
+        or not isinstance(bar_interval_ms, int)
+        or bar_interval_ms <= 0
+    ):
+        raise PolicyViolationError("funding needs a positive integer bar_interval_ms")
+    return _DeclaredGrid(_ms(terms.window_start), _ms(terms.window_end), bar_interval_ms)
 
 
 @dataclass(frozen=True)
@@ -1371,6 +1409,30 @@ def _random_cuts(
 # --------------------------------------------------------------------------------------
 
 
+def _single_symbol_signals(
+    path: Path, ts_ms: NDArray[np.int64]
+) -> tuple[NDArray[np.float64] | None, str]:
+    """Single-instrument target positions aligned to the bar rows (sorted by ``ts``)."""
+    try:
+        signals = pl.read_parquet(path, columns=["ts", SIGNAL_COLUMN])
+        refused = _raw_target_dtype_error(signals)
+        if refused is not None:
+            return None, refused
+        signals = signals.sort("ts")
+        signal_ts = _epoch_ms(signals["ts"], "signals")
+        positions = signals[SIGNAL_COLUMN].cast(pl.Float64, strict=True)
+    except _SIGNAL_ERRORS as exc:
+        return None, f"unusable strategy output: {type(exc).__name__}: {exc}"
+    if signals.height != ts_ms.size or not np.array_equal(signal_ts, ts_ms):
+        return None, "signal timestamps do not match the approved bars one-to-one"
+    values = positions.to_numpy()
+    if positions.null_count() or not np.all(np.isfinite(values)):
+        return None, "target_position contains null or non-finite values"
+    if np.any(np.abs(values) > MAX_ABS_TARGET_POSITION):
+        return None, f"|target_position| exceeds {MAX_ABS_TARGET_POSITION}"
+    return values.astype(np.float64, copy=False), "ok"
+
+
 def _cross_section_signals(
     path: Path, ts_ms: NDArray[np.int64], symbols: tuple[str, ...]
 ) -> tuple[NDArray[np.float64] | None, str]:
@@ -1379,6 +1441,9 @@ def _cross_section_signals(
         signals = pl.read_parquet(path, columns=["ts", "symbol", SIGNAL_COLUMN])
         if signals["symbol"].dtype != pl.String:
             return None, "signal 'symbol' must be a string column"
+        refused = _raw_target_dtype_error(signals)
+        if refused is not None:
+            return None, refused
         signals = signals.sort(["ts", "symbol"])
         signal_ts = _epoch_ms(signals["ts"], "signals")
         positions = signals[SIGNAL_COLUMN].cast(pl.Float64, strict=True)
@@ -1517,6 +1582,7 @@ class ZoneBTrustedRunner:
         oos_bars_loader: Callable[[], pl.DataFrame],
         candidate_id: str | None = None,
         funding: pl.DataFrame | None = None,
+        bar_interval_ms: int | None = None,
     ) -> dict[str, Any]:
         """4계층 실행:
         1. Strategy Code는 Docker(--network none --read-only) 안에서 승인된 view 데이터만 받아
@@ -1525,19 +1591,30 @@ class ZoneBTrustedRunner:
            /NAV 회계 직접 계산.
         3. 전략 코드의 예외/로그/stdout은 Zone B 내부 감사 로그에만 남기고 호출자에게 원문 미반환.
 
-        ``funding`` (optional, host-supplied ``ts``/``symbol``/``funding_rate`` rows on the bar
-        grid) adds realized funding cash flows through ``evaluation.simulator``; it is checked
-        against the frozen instruments before the attempt is claimed.
+        ``funding`` (optional, host-supplied ``ts``/``symbol``/``funding_rate`` rows) adds
+        realized funding cash flows through ``evaluation.simulator``. It requires the trusted
+        ``bar_interval_ms``: before the attempt is claimed (and before any OOS byte is read)
+        the rows are checked against the frozen instruments and the declared grid
+        ``window_start + k * bar_interval_ms``; the loaded bars must then lie on that grid.
         """
         if not isinstance(cohort_contract, CohortContract):
             raise TypeError("cohort_contract must be a CohortContract")
         registration = require_registration(self._ledger, cohort_contract)
         terms = registration.terms
+        funding_grid: _DeclaredGrid | None = None
         if funding is not None:
+            funding_grid = _declared_grid(terms, bar_interval_ms)
             try:
-                validate_funding(funding, terms.symbols)
+                rows = validate_funding(funding, terms.symbols)
             except (ValueError, pl.exceptions.PolarsError) as exc:
                 raise PolicyViolationError(f"invalid funding rows: {exc}") from None
+            settled = rows["ts_ms"].to_numpy().astype(np.int64, copy=False)
+            if not funding_grid.contains_all(settled):
+                raise PolicyViolationError(
+                    "invalid funding rows: a funding timestamp is not on the bar grid"
+                )
+        elif bar_interval_ms is not None:
+            raise PolicyViolationError("bar_interval_ms is only used to align funding rows")
         candidate = _resolve_candidate(terms.cohort, candidate_id)
         frozen_sha = registration.code_sha256[candidate]
         if expected_sha256 != frozen_sha:
@@ -1567,6 +1644,8 @@ class ZoneBTrustedRunner:
         replay_details: list[str] = []
         try:
             approved = _approved_view(oos_bars_loader(), terms)
+            if funding_grid is not None and not funding_grid.equals(approved.grid_ts):
+                raise PolicyViolationError("OOS bars do not lie on the declared funding bar grid")
             view = approved.frame
             main = self._private_dir(stage / "main")
             sandbox, view_sha = self._sandbox_call(main, view, source)
@@ -1701,21 +1780,7 @@ class ZoneBTrustedRunner:
             raise PolicyViolationError("the sandbox read bars other than the approved view")
         if symbols is not None:
             return _cross_section_signals(sandbox.signals_path, ts_ms, symbols)
-        try:
-            signals = pl.read_parquet(sandbox.signals_path, columns=["ts", SIGNAL_COLUMN])
-            signals = signals.sort("ts")
-            signal_ts = _epoch_ms(signals["ts"], "signals")
-            positions = signals[SIGNAL_COLUMN].cast(pl.Float64, strict=True)
-        except _SIGNAL_ERRORS as exc:
-            return None, f"unusable strategy output: {type(exc).__name__}: {exc}"
-        if signals.height != ts_ms.size or not np.array_equal(signal_ts, ts_ms):
-            return None, "signal timestamps do not match the approved bars one-to-one"
-        values = positions.to_numpy()
-        if positions.null_count() or not np.all(np.isfinite(values)):
-            return None, "target_position contains null or non-finite values"
-        if np.any(np.abs(values) > MAX_ABS_TARGET_POSITION):
-            return None, f"|target_position| exceeds {MAX_ABS_TARGET_POSITION}"
-        return values.astype(np.float64, copy=False), "ok"
+        return _single_symbol_signals(sandbox.signals_path, ts_ms)
 
     def _causality_replay(
         self,
