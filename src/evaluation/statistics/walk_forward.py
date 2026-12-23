@@ -60,6 +60,8 @@ def run_purged_walk_forward(
     This function scores returns supplied by the caller and does not fit models.
     """
     values = _finite_array(np.asarray(net_returns), "net_returns", 1)
+    if np.any(values < -1.0):
+        raise ValueError("net_returns must be >= -1.0")
     size = values.size
     if size == 0 or len(dates) != size or len(trade_counts) != size:
         raise ValueError("Dates, returns and trade counts must have matching non-empty lengths")

@@ -77,19 +77,26 @@ def compute_hac_t_stat(
     lag: int | None = None,
     holding_period_minutes: float | None = None,
     obs_freq_minutes: float | None = None,
-    min_t_stat: float = 0.0,
+    min_t_stat: float = 1.96,
 ) -> HACResult:
     """Estimate Newey–West mean standard error with Bartlett weights.
 
     Each autocovariance uses the full sample length as denominator. Inference
     is undefined for non-positive estimated variance or unrepresentable ratios.
     Automatically selected lags are limited to the observed sample length.
+    Pass an explicit lag or both overlap timing inputs to override lag selection.
+    The default requires a positive statistic above the asymptotic two-sided
+    5% critical value.
     """
     values = _finite_array(np.asarray(returns), "returns", 1)
     size = values.size
     threshold = _finite_number(min_t_stat, "min_t_stat")
     if size == 0:
         raise ValueError("returns must not be empty")
+    if lag is not None and (holding_period_minutes is not None or obs_freq_minutes is not None):
+        raise ValueError("lag cannot be combined with overlap timing inputs")
+    if (holding_period_minutes is None) != (obs_freq_minutes is None):
+        raise ValueError("holding_period_minutes and obs_freq_minutes must be supplied together")
     if lag is not None:
         lag_used = _integer_at_least(lag, "lag", 0)
         if lag_used >= size:

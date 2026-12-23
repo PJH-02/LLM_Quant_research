@@ -26,6 +26,9 @@ class BootstrapSummary:
     p_mdd_exceeds_limit: float
     p_calmar_above_target: float | None
     max_underwater_p95: float
+    calmar_defined_count: int
+    sharpe_defined_count: int
+    ruined_paths: int
 
 
 def _finite_ratio(value: float) -> float | None:
@@ -71,7 +74,9 @@ def run_block_bootstrap(
 
     ``mdd_p95`` is the 5th percentile of signed maximum drawdown, corresponding
     to the 95th percentile of drawdown magnitude. Sharpe and Calmar quantiles
-    use only defined values, as does the Calmar exceedance probability.
+    use defined values, with Calmar set to -1.0 on paths with -100% drawdown.
+    The Calmar exceedance probability uses all resamples when any Calmar is
+    defined. An undefined Calmar contributes no exceedance.
     Underwater duration counts contiguous bars strictly below the prior peak.
     """
     values = _finite_array(np.asarray(returns), "returns", 1)
@@ -91,6 +96,7 @@ def run_block_bootstrap(
     offsets = np.arange(length)
     positive_means = 0
     excessive_drawdowns = 0
+    ruined_paths = 0
     sharpes: list[float] = []
     calmars: list[float] = []
     drawdowns: list[float] = []
@@ -100,6 +106,9 @@ def run_block_bootstrap(
         sample = values[(starts[:, None] + offsets).ravel()[: values.size]]
         index = compute_performance_index(sample)
         sharpe, calmar, mdd, drawdown = _path_metrics(sample, index, frequency)
+        if mdd == -1.0:
+            ruined_paths += 1
+            calmar = -1.0
         if sharpe is not None:
             sharpes.append(sharpe)
         if calmar is not None:
@@ -123,7 +132,10 @@ def run_block_bootstrap(
         mdd_p95=float(np.quantile(drawdowns, 0.05)),
         p_mdd_exceeds_limit=excessive_drawdowns / draws,
         p_calmar_above_target=(
-            sum(value > calmar_target for value in calmars) / len(calmars) if calmars else None
+            sum(value > calmar_target for value in calmars) / draws if calmars else None
         ),
         max_underwater_p95=float(np.quantile(underwater, 0.95)),
+        calmar_defined_count=len(calmars),
+        sharpe_defined_count=len(sharpes),
+        ruined_paths=ruined_paths,
     )

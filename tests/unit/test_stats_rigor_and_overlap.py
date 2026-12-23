@@ -98,6 +98,13 @@ def test_walk_forward_rejects_malformed_inputs(dates, returns, trades, kwargs) -
         run_purged_walk_forward(dates, returns, trades, **kwargs)
 
 
+def test_walk_forward_rejects_returns_below_a_total_loss() -> None:
+    with pytest.raises(ValueError, match="net_returns must be >= -1.0"):
+        run_purged_walk_forward(
+            _days(5), [0.01, 0.01, 0.01, -1.01, 0.02], [1] * 5, n_folds=1, min_fold_bars=2
+        )
+
+
 def test_sufficiency_clusters_cross_sectional_trades_in_half_open_windows() -> None:
     start = datetime(2024, 1, 1, 9, tzinfo=UTC)
     timestamps = [start] * 50 + [start + timedelta(minutes=59), "2024-01-01T11:00:00+01:00"]
@@ -196,6 +203,37 @@ def test_hac_automatic_lag_overlap_and_undefined_inference() -> None:
             compute_hac_t_stat(returns_, lag=lag)
 
 
+def test_hac_requires_significance_by_default() -> None:
+    returns = [-0.02, 0.04]
+    weak = compute_hac_t_stat(returns, lag=0)
+    assert weak.t_stat == pytest.approx(math.sqrt(2) / 3)
+    assert not weak.passed
+    assert compute_hac_t_stat(returns, lag=0, min_t_stat=0.0).passed
+
+    strong = compute_hac_t_stat([0.01, 0.02], lag=0)
+    assert strong.t_stat == pytest.approx(3 * math.sqrt(2))
+    assert strong.passed
+
+
+@pytest.mark.parametrize(
+    "lag,holding,frequency,error",
+    [
+        (None, 240, None, "must be supplied together"),
+        (None, None, 60, "must be supplied together"),
+        (0, 240, None, "lag cannot be combined"),
+        (0, None, 60, "lag cannot be combined"),
+        (0, 240, 60, "lag cannot be combined"),
+    ],
+)
+def test_hac_rejects_incomplete_or_ambiguous_lag_options(
+    lag: int | None, holding: float | None, frequency: float | None, error: str
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        compute_hac_t_stat(
+            [0.01, 0.02], lag=lag, holding_period_minutes=holding, obs_freq_minutes=frequency
+        )
+
+
 def test_bootstrap_is_seeded_and_resamples_whole_blocks() -> None:
     returns = [-0.2, -0.1, 0.5, -0.05, 0.02, 0.07]
     summary = run_block_bootstrap(returns, n_resamples=40, block_length=2, seed=11)
@@ -223,6 +261,7 @@ def test_bootstrap_flat_and_invalid_inputs() -> None:
     flat = run_block_bootstrap([0.01] * 5, n_resamples=2)
     assert flat.sharpe_p05 is flat.calmar_median is flat.p_calmar_above_target is None
     assert flat.mdd_p95 == flat.p_mdd_exceeds_limit == flat.max_underwater_p95 == 0
+    assert flat.calmar_defined_count == flat.sharpe_defined_count == flat.ruined_paths == 0
     for returns, kwargs in [
         ([], {}),
         ([0.0], {"block_length": 0}),
@@ -233,6 +272,31 @@ def test_bootstrap_flat_and_invalid_inputs() -> None:
     ]:
         with pytest.raises(ValueError):
             run_block_bootstrap(returns, **kwargs)
+
+
+def test_bootstrap_counts_liquidated_paths_in_calmar_statistics() -> None:
+    draws, seed = 240, 21
+    result = run_block_bootstrap(
+        [0.5, -1.0, -0.1],
+        n_resamples=draws,
+        block_length=1,
+        periods_per_year=3,
+        seed=seed,
+        high_calmar_target=1.0,
+    )
+    picks = np.random.default_rng(seed).integers(0, 3, size=(draws, 3))
+    ruined = np.any(picks == 1, axis=1)
+    all_gain = np.all(picks == 0, axis=1)
+    all_loss = np.all(picks == 2, axis=1)
+    # Every non-ruined mix of gains and losses has Calmar > 1.0.
+    passes = np.count_nonzero(~(ruined | all_gain | all_loss))
+    assert passes > 0 and np.any(all_gain)
+    assert result.ruined_paths == np.count_nonzero(ruined) > draws / 2
+    assert result.calmar_defined_count == draws - np.count_nonzero(all_gain)
+    assert result.sharpe_defined_count == np.count_nonzero(np.any(picks != picks[:, :1], axis=1))
+    assert result.calmar_p05 == result.calmar_median == -1.0
+    assert result.p_calmar_above_target == passes / draws
+    json.dumps(asdict(result), allow_nan=False)
 
 
 @pytest.mark.parametrize(
@@ -281,6 +345,33 @@ def test_cost_margin_includes_extra_cost_and_preserves_blocked_defaults() -> Non
     assert blocked.blocked_reason
     assert blocked.realistic_rate_bp is blocked.cost_margin is None
     assert blocked.stress_1_5x_feasible is blocked.stress_2_0x_feasible is None
+
+
+@pytest.mark.parametrize(
+    "gross,base,stress_15,stress_20",
+    [
+        (-0.0005, False, False, False),
+        (-0.0004, True, False, False),
+        (-0.0002, True, True, False),
+        (0.0, True, True, True),
+    ],
+)
+def test_cost_stress_reduces_maker_rebates(
+    gross: float, base: bool, stress_15: bool, stress_20: bool
+) -> None:
+    factsheet = {"cost_models": {"maker": {"one_way_fee_bp": -2.0, "one_way_slippage_ticks": 0}}}
+    result = compute_pessimistic_cost_and_c_star(
+        np.array([gross]),
+        np.array([2.0]),
+        order_type="MAKER",
+        factsheet=factsheet,
+        tick_bp=0,
+        maker_capability=True,
+    )
+    assert result.pessimistic_cost_ratio == pytest.approx(-0.0004)
+    assert result.feasible_under_pessimistic is base
+    assert result.stress_1_5x_feasible is stress_15
+    assert result.stress_2_0x_feasible is stress_20
 
 
 def test_required_checks_distinguish_missing_and_resolved_evidence() -> None:

@@ -79,6 +79,7 @@ def compute_pessimistic_cost_and_c_star(
     Turnover is total one-way traded notional divided by capital, summed across
     legs for multi-leg strategies. A taker product follows stage_3_primary.
     A maker profile requires account-specific fees and execution slippage.
+    The 1.5x and 2.0x stress scenarios halve and remove any net rebate.
     """
     if order_type not in ("TAKER", "MAKER", "MULTI_LEG", "CARRY"):
         raise ValueError(f"Unsupported order type: {order_type!r}")
@@ -201,6 +202,6 @@ def compute_pessimistic_cost_and_c_star(
         blocked_reason=None,
         realistic_rate_bp=realistic_rate,
         cost_margin=cost_margin,
-        stress_1_5x_feasible=gross_pnl >= 1.5 * pessimistic_cost,
-        stress_2_0x_feasible=gross_pnl >= 2.0 * pessimistic_cost,
+        stress_1_5x_feasible=gross_pnl >= pessimistic_cost + 0.5 * abs(pessimistic_cost),
+        stress_2_0x_feasible=gross_pnl >= pessimistic_cost + abs(pessimistic_cost),
     )
