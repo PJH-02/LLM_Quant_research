@@ -47,6 +47,7 @@ import threading
 import traceback
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1737,8 +1738,12 @@ def test_pinned_exposure_ledger_refuses_a_swapped_clean_copy(
     assert resolve(env.ledger_a, registration, "cand-1", result) is not None
     assert resolve(clean, registration, "cand-1", result) is None
     # The copy matches the pinned cohort row: only the pinned ledger file tells them apart.
-    unpinned = dataclasses.replace(registration, exposure_ledger_path=None)
+    unpinned = dataclasses.replace(
+        registration, exposure_ledger_path=None, exposure_cohort_anchor=None
+    )
     assert resolve(clean, unpinned, "cand-1", result) is not None
+    path_free = dataclasses.replace(registration, exposure_ledger_path=None)
+    assert resolve(clean, path_free, "cand-1", result) is None  # another ledger history
     moved = dataclasses.replace(registration, exposure_cohort_anchor={**anchor, "cohort_seq_id": 2})
     assert resolve(env.ledger_a, moved, "cand-1", result) is None
     verdict = _judge(env).evaluate_cohort(
@@ -1761,25 +1766,42 @@ def test_pinned_registration_requires_a_matching_local_cohort(env: _Env) -> None
     assert runner_module.load_registration(env.ledger_b, cohort.cohort_id) is None
 
 
-@pytest.mark.parametrize(
-    "pin",
-    [
-        {"exposure_ledger_path": 7},
-        {"exposure_ledger_path": "ledger.sqlite"},
-        {"exposure_cohort_anchor": {"cohort_seq_id": 1}},
-        {
-            "exposure_ledger_path": "ledger.sqlite",
-            "exposure_cohort_anchor": {
-                "cohort_seq_id": True,
-                "cohort_created_at_utc": "x",
-                "idempotency_created_at_utc": "x",
-                "cohort_row_sha256": "x",
-            },
+def _valid_pin(env: _Env) -> dict[str, Any]:
+    return {
+        "exposure_ledger_path": runner_module._norm(env.root / "pinned" / "ledger.sqlite"),
+        "exposure_cohort_anchor": {
+            "cohort_seq_id": 1,
+            "cohort_created_at_utc": runner_module.stamp(_REGISTER_AT),
+            "idempotency_created_at_utc": "2024-12-31T12:00:00Z",
+            "cohort_row_sha256": "c" * 64,
+            "ledger_identity_sha256": "d" * 64,
+            "history_seq": {table: 1 for table in runner_module.HISTORY_TABLES},
+            "history_sha256": "e" * 64,
         },
-    ],
-)
-def test_malformed_exposure_pin_fails_closed(env: _Env, pin: dict[str, Any]) -> None:
-    cohort = _cohort()
+    }
+
+
+_ANCHOR_FIELD_DEFECTS: list[tuple[str, object]] = [
+    ("cohort_seq_id", 0),
+    ("cohort_seq_id", -3),
+    ("cohort_seq_id", True),
+    ("cohort_seq_id", "1"),
+    ("cohort_created_at_utc", "x"),
+    ("cohort_created_at_utc", "2024-12-31T12:00:00"),  # timezone-naive
+    ("idempotency_created_at_utc", "2024-12-31T21:00:00+09:00"),  # not UTC
+    ("idempotency_created_at_utc", None),
+    ("cohort_row_sha256", "x"),
+    ("cohort_row_sha256", "C" * 64),
+    ("ledger_identity_sha256", "d" * 63),
+    ("history_sha256", None),
+    ("history_seq", {"cohorts": 1}),
+    ("history_seq", {table: -1 for table in runner_module.HISTORY_TABLES}),
+    ("history_seq", {table: 0 for table in runner_module.HISTORY_TABLES}),  # seq_id 1 > mark
+    ("history_seq", [1] * len(runner_module.HISTORY_TABLES)),
+]
+
+
+def _append_registration(env: _Env, cohort: CohortContract, pin: Mapping[str, Any]) -> None:
     payload: dict[str, Any] = {
         "cohort_id": cohort.cohort_id,
         "contract": cohort.model_dump(mode="json", exclude_none=False),
@@ -1802,6 +1824,66 @@ def test_malformed_exposure_pin_fails_closed(env: _Env, pin: dict[str, Any]) -> 
             idempotency_key=f"{runner_module.REGISTRATION_EVENT_TYPE}:{cohort.cohort_id}",
         )
     )
+
+
+def test_well_formed_exposure_pin_loads(env: _Env) -> None:
+    cohort = _cohort()
+    pin = _valid_pin(env)
+    _append_registration(env, cohort, pin)
+    registration = runner_module.load_registration(env.ledger_b, cohort.cohort_id)
+    assert registration is not None
+    assert registration.exposure_ledger_path == pin["exposure_ledger_path"]
+    assert registration.exposure_cohort_anchor == pin["exposure_cohort_anchor"]
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        *(f"anchor:{index}" for index in range(len(_ANCHOR_FIELD_DEFECTS))),
+        "anchor:missing-key",
+        "anchor:extra-key",
+        "path:int",
+        "path:blank",
+        "path:padded",
+        "path:relative",
+        "path:only",
+        "anchor:only",
+        "null-pair",
+        "null-path",
+        "null-anchor",
+    ],
+)
+def test_malformed_exposure_pin_fails_closed(env: _Env, defect: str) -> None:
+    pin = _valid_pin(env)
+    anchor = pin["exposure_cohort_anchor"]
+    kind, _, detail = defect.partition(":")
+    if kind == "anchor" and detail.isdigit():
+        key, value = _ANCHOR_FIELD_DEFECTS[int(detail)]
+        anchor[key] = value
+    elif defect == "anchor:missing-key":
+        del anchor["history_sha256"]
+    elif defect == "anchor:extra-key":
+        anchor["note"] = "x"
+    elif defect == "path:int":
+        pin["exposure_ledger_path"] = 7
+    elif defect == "path:blank":
+        pin["exposure_ledger_path"] = "   "
+    elif defect == "path:padded":
+        pin["exposure_ledger_path"] = " " + pin["exposure_ledger_path"]
+    elif defect == "path:relative":
+        pin["exposure_ledger_path"] = "pinned/ledger.sqlite"
+    elif defect == "path:only":
+        del pin["exposure_cohort_anchor"]
+    elif defect == "anchor:only":
+        del pin["exposure_ledger_path"]
+    elif defect == "null-pair":
+        pin = {"exposure_ledger_path": None, "exposure_cohort_anchor": None}
+    elif defect == "null-path":
+        pin["exposure_ledger_path"] = None
+    else:
+        pin["exposure_cohort_anchor"] = None
+    cohort = _cohort()
+    _append_registration(env, cohort, pin)
     with pytest.raises(PolicyViolationError, match="exposure"):
         runner_module.load_registration(env.ledger_b, cohort.cohort_id)
 
@@ -1857,6 +1939,200 @@ def test_backdated_local_cohort_registration_stays_historical(
     assert idem_created is not None and idem_created > datetime(2025, 1, 1, tzinfo=UTC)
     _register(env, cohort)
     _assert_historical(_judge_exposure(env, cohort, env.ledger_a))
+
+
+def test_unpinned_binding_requires_the_cohort_idempotency_record(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    insert = env.ledger_a.insert_record
+
+    def without_idempotency(table: str, row: dict[str, Any], **kwargs: Any) -> int:
+        if table == "cohorts":
+            kwargs.pop("idempotency_key", None)
+        return insert(table, row, **kwargs)
+
+    monkeypatch.setattr(env.ledger_a, "insert_record", without_idempotency)
+    _record_local_exposure(env, monkeypatch, cohort)  # the local classifier still says OOS
+    monkeypatch.undo()
+    with env.ledger_a._reader() as connection:
+        rows = connection.execute(
+            "SELECT * FROM record_idempotency WHERE table_name = 'cohorts'"
+        ).fetchall()
+    assert rows == []
+    with pytest.raises(PolicyViolationError, match="no single idempotency record"):
+        _register(env, cohort, exposure_ledger=env.ledger_a)
+    registration = _register(env, cohort)
+    assert registration.exposure_cohort_anchor is None
+    _assert_historical(_judge_exposure(env, cohort, env.ledger_a))
+
+
+@pytest.mark.parametrize(
+    ("scope", "seen", "classify"),
+    [
+        (  # names another instrument than the evaluated BTCUSDT
+            {"instruments": ["ETHUSDT"]},
+            {"start_utc": "2025-01-05T00:00:00Z", "end_utc": "2025-01-10T00:00:00Z"},
+            True,
+        ),
+        (  # ends before the evaluation window does
+            {"end_utc": "2025-01-31T23:59:59Z"},
+            {"start_utc": "2025-02-05T00:00:00Z", "end_utc": "2025-02-10T00:00:00Z"},
+            True,
+        ),
+        (  # starts after the evaluation window does (only a forged row can claim OOS)
+            {"start_utc": "2025-01-10T00:00:00Z"},
+            {"start_utc": "2025-01-03T00:00:00Z", "end_utc": "2025-01-05T00:00:00Z"},
+            False,
+        ),
+    ],
+)
+def test_exposure_scope_must_cover_the_evaluated_instrument_and_window(
+    env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: dict[str, Any],
+    seen: dict[str, Any],
+    classify: bool,
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope(**scope))
+    manager = _record_local_exposure(env, monkeypatch, cohort, classify=False)
+    # Real access to BTCUSDT inside the evaluated window, outside the claimed scope.
+    env.ledger_a.insert_record(
+        "exposures",
+        {
+            "exposure_id": "manifest:btcusdt-access",
+            "source": "MANIFEST",
+            "evidence_scope_json": {
+                "markets": ["binance_usdm_perp"],
+                "instruments": ["BTCUSDT"],
+                "data_accessed": True,
+                **seen,
+            },
+            "payload_json": {},
+        },
+    )
+    if classify:  # the local classifier compares only the claimed scope and is fooled
+        assert _classify_local(env, manager, cohort) is EvidenceClass.INDEPENDENT_OOS
+    else:
+        _forge_classification(env, cohort)
+    assert runner_module.exposure_scope_covers_run(runner_module.frozen_terms(cohort)) is False
+    assert runner_module.exposure_scope_covers_run(
+        runner_module.frozen_terms(_cohort(evidence_scope=_unexposed_scope()))
+    )
+    with pytest.raises(PolicyViolationError, match="span the whole"):
+        _register(env, cohort, exposure_ledger=env.ledger_a)
+    _register(env, cohort)
+    _assert_historical(_judge_exposure(env, cohort, env.ledger_a))
+
+
+def test_pinned_history_detects_a_same_path_ledger_replacement(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    _record_local_exposure(env, monkeypatch, cohort)
+    # Data access to the evaluation month is recorded before the cohort is registered.
+    ExposureGraph(env.ledger_a).record_manifest_exposure(
+        actor_node="researcher-local",
+        zone=ZoneId.ZONE_A,
+        dataset_version="binance_usdm_perp/2025-01",
+        instrument_set_hash="btcusdt-only",
+        month_bucket="2025-01",
+        source_kind="MANIFEST",
+        artifact_refs=["eda-notebook-1"],
+        parent_exposure_ids=[],
+    )
+    registration = _register(env, cohort, exposure_ledger=env.ledger_a)
+    result = _forged_result(env, cohort, "cand-1")
+    resolve = judge_module.resolve_exposure_binding
+    assert resolve(env.ledger_a, registration, "cand-1", result) is None
+    # A clean history with the same cohort rows replaces the database at the same path.
+    (clean_dir := env.root / "clean_copy").mkdir()
+    clean = AppendOnlyLedger(clean_dir / "ledger.sqlite", ZoneId.ZONE_A)
+    clean.initialize()
+    _record_local_exposure(env, monkeypatch, cohort, ledger=clean)
+    source = sqlite3.connect(clean.db_path)
+    target = sqlite3.connect(env.ledger_a.db_path)
+    try:
+        source.backup(target)
+    finally:
+        source.close()
+        target.close()
+    assert runner_module._norm(env.ledger_a.db_path) == registration.exposure_ledger_path
+    anchor = registration.exposure_cohort_anchor
+    assert anchor is not None
+    replaced = runner_module._exposure_cohort_anchor(env.ledger_a, registration.terms)
+    for key in ("cohort_seq_id", "cohort_created_at_utc", "idempotency_created_at_utc"):
+        assert replaced[key] == anchor[key]
+    assert replaced["cohort_row_sha256"] == anchor["cohort_row_sha256"]
+    assert replaced["history_sha256"] != anchor["history_sha256"]
+    # The path and cohort row alone would accept the replaced, now clean-looking history.
+    rows_only = dataclasses.replace(registration, exposure_cohort_anchor=None)
+    assert resolve(env.ledger_a, rows_only, "cand-1", result) is not None
+    assert resolve(env.ledger_a, registration, "cand-1", result) is None
+    verdict = _judge(env).evaluate_cohort(
+        cohort=cohort,
+        sim_results={"cand-1": result},
+        zone_b_ledger=env.ledger_b,
+        exposure_ledger=env.ledger_a,
+    )["cand-1"]
+    _assert_historical(verdict)
+
+
+def test_pinned_history_tolerates_later_appends(env: _Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    manager = _record_local_exposure(env, monkeypatch, cohort, classify=False)
+    registration = _register(env, cohort, exposure_ledger=env.ledger_a)
+    assert _classify_local(env, manager, cohort) is EvidenceClass.INDEPENDENT_OOS
+    assert _judge_exposure(env, cohort, env.ledger_a).evidence_class is (
+        EvidenceClass.INDEPENDENT_OOS
+    )
+    assert registration.exposure_cohort_anchor is not None
+
+
+def test_exposure_checks_share_one_read_snapshot(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    _record_local_exposure(env, monkeypatch, cohort)
+    registration = _register(env, cohort, exposure_ledger=env.ledger_a)
+    result = _forged_result(env, cohort, "cand-1")
+    opened: list[sqlite3.Connection] = []
+    graph_reads: list[sqlite3.Connection] = []
+    reader = env.ledger_a._reader
+    scope_exposure = ExposureGraph.scope_exposure
+
+    @contextmanager
+    def counting_reader() -> Iterator[sqlite3.Connection]:
+        with reader() as connection:
+            opened.append(connection)
+            yield connection
+
+    def racing_scope_exposure(
+        graph: ExposureGraph, scope: dict[str, Any], candidate_ids: list[str]
+    ) -> tuple[bool, list[str]]:
+        # A concurrent researcher records overlapping data access mid-resolution.
+        env.ledger_a.insert_record(
+            "exposures",
+            {
+                "exposure_id": f"manifest:race-{len(graph_reads)}",
+                "source": "MANIFEST",
+                "evidence_scope_json": {"month_bucket": "2025-01", "data_accessed": True},
+                "payload_json": {},
+            },
+        )
+        with graph._ledger._reader() as connection:
+            graph_reads.append(connection)
+        return scope_exposure(graph, scope, candidate_ids)
+
+    resolve = judge_module.resolve_exposure_binding
+    with monkeypatch.context() as patch:
+        patch.setattr(env.ledger_a, "_reader", counting_reader)
+        patch.setattr(ExposureGraph, "scope_exposure", racing_scope_exposure)
+        binding = resolve(env.ledger_a, registration, "cand-1", result)
+    assert len(opened) == 1 and graph_reads == opened
+    # One snapshot: the append after it started is invisible to every check of this call.
+    assert binding is not None
+    assert resolve(env.ledger_a, registration, "cand-1", result) is None
 
 
 # --------------------------------------------------------------------------------------

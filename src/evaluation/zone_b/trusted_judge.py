@@ -31,12 +31,14 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from core.contracts import (
     EvidenceClass,
@@ -63,6 +65,8 @@ from evaluation.zone_b.trusted_runner import (
     Registration,
     _norm,
     claimed_run_id,
+    exposure_history_pin,
+    exposure_scope_covers_run,
     require_registration,
     require_zone_b_ledger,
     stamp,
@@ -212,6 +216,21 @@ def _classification_minimum(
     )
 
 
+class _SharedSnapshot:
+    """Serve ``ExposureGraph`` reads from an already open reader transaction.
+
+    ``ExposureGraph`` only opens ``ledger._reader()``; handing it this view keeps the graph
+    walk on the same SQLite snapshot as every other provenance read of the resolver.
+    """
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+
+    @contextmanager
+    def _reader(self) -> Iterator[sqlite3.Connection]:
+        yield self._connection
+
+
 def resolve_exposure_binding(
     exposure_ledger: AppendOnlyLedger | None,
     registration: Registration,
@@ -221,9 +240,11 @@ def resolve_exposure_binding(
     """Resolve the cohort, all classifications and candidate admission in one read snapshot.
 
     The ledger must be a Zone A ledger and, when the registration pinned one, that very
-    file and cohort row. The classifications are not trusted on their own: the cohort's
-    local registration time must precede every classified data minimum, and the scope is
-    re-checked against the ledger's exposure graph and every other cohort that used it.
+    file, cohort row and ledger history. The cohort needs exactly one idempotency record.
+    The scope must cover the evaluated instrument and window. The classifications are not
+    trusted on their own: the cohort's local registration time must precede every
+    classified data minimum, and the scope is re-checked against the ledger's exposure
+    graph and every other cohort that used it, all inside the same read snapshot.
     """
     try:
         if exposure_ledger is None or exposure_ledger.zone is not ZoneId.ZONE_A:
@@ -237,6 +258,9 @@ def resolve_exposure_binding(
             or terms.window_start < max(terms.frozen_at, registration.registered_at)
         ):
             return None
+        if not exposure_scope_covers_run(terms):
+            return None
+        anchor = registration.exposure_cohort_anchor
         pinned_path = registration.exposure_ledger_path
         if pinned_path is not None and _norm(exposure_ledger.db_path) != pinned_path:
             return None
@@ -282,29 +306,30 @@ def resolve_exposure_binding(
                     _OTHER_USED_SCOPES, (cohort_id, _CANDIDATE_ACCESS, _CLASSIFICATION)
                 )
             ]
-        if len(idempotency) > 1:
+            exposed, _ = ExposureGraph(
+                cast(AppendOnlyLedger, _SharedSnapshot(connection))
+            ).scope_exposure(scope, list(terms.cohort.candidate_ids))
+            history = (
+                None if anchor is None else exposure_history_pin(connection, anchor["history_seq"])
+            )
+        if len(idempotency) != 1:
             return None
-        idem_row = dict(idempotency[0]) if idempotency else None
+        idem_row = dict(idempotency[0])
         cohort_registered = scope_time(cohort_row["created_at_utc"], allow_date=False)
-        idem_created = (
-            None if idem_row is None else scope_time(idem_row["created_at_utc"], allow_date=False)
-        )
-        if cohort_registered is None or (
-            idem_row is not None
-            and (idem_created is None or idem_row["row_seq_id"] != cohort_row["seq_id"])
+        idem_created = scope_time(idem_row["created_at_utc"], allow_date=False)
+        if (
+            cohort_registered is None
+            or idem_created is None
+            or idem_row["row_seq_id"] != cohort_row["seq_id"]
         ):
             return None
-        anchor = registration.exposure_cohort_anchor
-        if anchor is not None and (
-            idem_row is None
-            or anchor
-            != {
-                "cohort_seq_id": cohort_row["seq_id"],
-                "cohort_created_at_utc": cohort_row["created_at_utc"],
-                "idempotency_created_at_utc": idem_row["created_at_utc"],
-                "cohort_row_sha256": canonical_json_hash(cohort_row),
-            }
-        ):
+        if anchor is not None and anchor != {
+            "cohort_seq_id": cohort_row["seq_id"],
+            "cohort_created_at_utc": cohort_row["created_at_utc"],
+            "idempotency_created_at_utc": idem_row["created_at_utc"],
+            "cohort_row_sha256": canonical_json_hash(cohort_row),
+            **(history or {}),
+        }:
             return None
         # Every admission must have consumed a local budget reservation.
         reservations = [
@@ -325,9 +350,7 @@ def resolve_exposure_binding(
         if not classifications or period_start is None:
             return None
         # A backdated cohorts.created_at_utc cannot predate its own idempotency record.
-        registered_floor = (
-            cohort_registered if idem_created is None else max(cohort_registered, idem_created)
-        )
+        registered_floor = max(cohort_registered, idem_created)
         minima: list[datetime] = []
         for row in classifications:
             minimum = _classification_minimum(row, scope, terms)
@@ -343,9 +366,6 @@ def resolve_exposure_binding(
             ):
                 return None
             minima.append(minimum)
-        exposed, _ = ExposureGraph(exposure_ledger).scope_exposure(
-            scope, list(terms.cohort.candidate_ids)
-        )
         if exposed or any(
             not isinstance(previous, dict) or evidence_scopes_overlap(scope, previous)
             for previous in other_scopes

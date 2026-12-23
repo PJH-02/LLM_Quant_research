@@ -41,6 +41,7 @@ import platform
 import re
 import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -66,6 +67,7 @@ from core.exceptions import (
 )
 from core.schemas import CohortContract, LedgerEvent
 from core.zones import ZonePaths, assert_zone_boundary
+from evaluation.exposure import known_scope_terms, scope_time
 from evaluation.sandbox.docker_runner import (
     STDERR_SNIPPET_CHARS,
     DockerTierARunner,
@@ -86,6 +88,7 @@ __all__ = [
     "APPROVED_VIEW_COLUMNS",
     "ATTEMPT_EVENT_TYPE",
     "DECISION_STATISTICS",
+    "HISTORY_TABLES",
     "ISOLATION_DOCKER",
     "ISOLATION_SUBPROCESS",
     "LEAKAGE_COVERAGE_LIMITS",
@@ -108,6 +111,8 @@ __all__ = [
     "RestrictedSubprocessRunner",
     "ZoneBAuditSink",
     "ZoneBTrustedRunner",
+    "exposure_history_pin",
+    "exposure_scope_covers_run",
     "frozen_terms",
     "load_registration",
     "register_frozen_cohort",
@@ -188,9 +193,20 @@ _SIGNAL_ERRORS: Final[tuple[type[BaseException], ...]] = (
 Isolation = Literal["DOCKER_TIER_A", "RESTRICTED_SUBPROCESS"]
 Clock = Callable[[], datetime]
 CutSeedFactory = Callable[[], int]
-_ANCHOR_KEYS: Final = frozenset(
-    {"cohort_seq_id", "cohort_created_at_utc", "idempotency_created_at_utc", "cohort_row_sha256"}
+# Local ledger tables whose history decides exposure; each row carries a monotonic seq_id.
+HISTORY_TABLES: Final = (
+    "cohorts",
+    "record_idempotency",
+    "exposures",
+    "artifact_refs",
+    "cards",
+    "runs",
+    "verdicts",
+    "events",
 )
+_ANCHOR_TIMES: Final = ("cohort_created_at_utc", "idempotency_created_at_utc")
+_ANCHOR_DIGESTS: Final = ("cohort_row_sha256", "ledger_identity_sha256", "history_sha256")
+_ANCHOR_KEYS: Final = frozenset({"cohort_seq_id", "history_seq", *_ANCHOR_TIMES, *_ANCHOR_DIGESTS})
 
 
 def _os_cut_seed() -> int:
@@ -596,16 +612,74 @@ class Registration:
     exposure_cohort_anchor: dict[str, Any] | None = None
 
 
+def exposure_scope_covers_run(terms: FrozenTerms) -> bool:
+    """Whether the exposure scope names the evaluated instrument and spans the whole window.
+
+    Exposure checks compare the scope's ``instruments``/``markets`` and ``start_utc``/
+    ``end_utc``; the run evaluates ``symbols[0]`` over ``evaluation_window``. A scope naming
+    another instrument or a narrower interval would make those checks miss the evaluated
+    observations, so independence requires it to cover them.
+    """
+    scope = terms.cohort.evidence_scope
+    start = scope_time(scope.get("start_utc"))
+    end = scope_time(scope.get("end_utc"), end=True)
+    return (
+        terms.symbol.casefold() in known_scope_terms(scope.get("instruments"))
+        and bool(known_scope_terms(scope.get("markets")))
+        and start is not None
+        and end is not None
+        and start <= terms.window_start
+        and terms.window_end <= end
+    )
+
+
+def exposure_history_pin(
+    connection: sqlite3.Connection, high_water: Mapping[str, int] | None = None
+) -> dict[str, Any]:
+    """Digest of the ledger identity and of every history row up to the high-water marks.
+
+    Without ``high_water`` the current maxima are pinned. Later appends stay outside the
+    digest, but a different database at the same path (another identity row or any other
+    row up to the marks) yields a different digest.
+    """
+    identity = connection.execute("SELECT * FROM ledger_identity WHERE singleton = 1").fetchall()
+    if len(identity) != 1:
+        raise PolicyViolationError("the exposure ledger has no single identity row")
+    marks: dict[str, int] = {}
+    digest = hashlib.sha256()
+    for table in HISTORY_TABLES:
+        if high_water is None:
+            (mark,) = connection.execute(f"SELECT COALESCE(MAX(seq_id), 0) FROM {table}").fetchone()
+        else:
+            mark = high_water[table]
+        marks[table] = int(mark)
+        rows = connection.execute(
+            f"SELECT * FROM {table} WHERE seq_id <= ? ORDER BY seq_id", (marks[table],)
+        )
+        for row in rows:
+            digest.update(f"{table}:{canonical_json_hash(dict(row))}\n".encode())
+    return {
+        "ledger_identity_sha256": canonical_json_hash(dict(identity[0])),
+        "history_seq": marks,
+        "history_sha256": digest.hexdigest(),
+    }
+
+
 def _exposure_cohort_anchor(
     exposure_ledger: AppendOnlyLedger, terms: FrozenTerms
 ) -> dict[str, Any]:
-    """Anchor the local cohort pre-registration that this Zone B registration relies on."""
+    """Anchor the local cohort pre-registration and the ledger history it relies on."""
     if not isinstance(exposure_ledger, AppendOnlyLedger):
         raise TypeError("exposure_ledger must be an AppendOnlyLedger")
     if exposure_ledger.zone is not ZoneId.ZONE_A:
         raise ZoneAccessDeniedError(
             f"zone_mismatch: the exposure ledger must be a ZONE_A ledger, "
             f"not {exposure_ledger.zone.value}"
+        )
+    if not exposure_scope_covers_run(terms):
+        raise PolicyViolationError(
+            "cohort evidence_scope must name the evaluated instrument and span the whole "
+            "evaluation_window to pin an exposure ledger"
         )
     cohort_id = terms.cohort.cohort_id
     with exposure_ledger._reader() as connection:
@@ -616,6 +690,7 @@ def _exposure_cohort_anchor(
             "SELECT * FROM record_idempotency WHERE table_name = ? AND idempotency_key = ?",
             ("cohorts", cohort_id),
         ).fetchall()
+        history = exposure_history_pin(connection)
     if len(cohorts) != 1:
         raise PolicyViolationError(
             f"cohort {cohort_id!r} has no single local pre-registration in the exposure ledger"
@@ -638,25 +713,41 @@ def _exposure_cohort_anchor(
         raise PolicyViolationError(
             f"cohort {cohort_id!r} idempotency record names another pre-registration row"
         )
-    return {
+    anchor = {
         "cohort_seq_id": int(cohort_row["seq_id"]),
         "cohort_created_at_utc": str(cohort_row["created_at_utc"]),
         "idempotency_created_at_utc": str(idem_row["created_at_utc"]),
         "cohort_row_sha256": canonical_json_hash(cohort_row),
+        **history,
     }
+    return _restored_anchor(anchor, cohort_id)
 
 
-def _restored_anchor(value: object, cohort_id: str) -> dict[str, Any] | None:
-    if value is None:
-        return None
+def _restored_anchor(value: object, cohort_id: str) -> dict[str, Any]:
+    """The anchor, only if every field has its exact format (fails closed otherwise)."""
+    malformed = PolicyViolationError(f"cohort {cohort_id!r} exposure anchor is malformed")
+    if not isinstance(value, dict) or set(value) != _ANCHOR_KEYS:
+        raise malformed
+    seq_id, marks = value["cohort_seq_id"], value["history_seq"]
     if (
-        not isinstance(value, dict)
-        or set(value) != _ANCHOR_KEYS
-        or type(value["cohort_seq_id"]) is not int
-        or any(type(value[key]) is not str for key in _ANCHOR_KEYS - {"cohort_seq_id"})
+        type(seq_id) is not int
+        or seq_id < 1
+        or not isinstance(marks, dict)
+        or set(marks) != set(HISTORY_TABLES)
+        or any(type(mark) is not int or mark < 0 for mark in marks.values())
+        or seq_id > marks["cohorts"]
+        or any(
+            type(value[key]) is not str or _SHA256.fullmatch(value[key]) is None
+            for key in _ANCHOR_DIGESTS
+        )
     ):
-        raise PolicyViolationError(f"cohort {cohort_id!r} exposure anchor is malformed")
-    return dict(value)
+        raise malformed
+    for key in _ANCHOR_TIMES:
+        try:
+            parse_utc(value[key], key)
+        except PolicyViolationError:
+            raise malformed from None
+    return {**value, "history_seq": dict(marks)}
 
 
 def zone_b_event(
@@ -766,12 +857,21 @@ def load_registration(ledger: AppendOnlyLedger, cohort_id: str) -> Registration 
     terms = frozen_terms(CohortContract.model_validate(payload["contract"]))
     if terms.contract_sha256 != payload["contract_sha256"] or terms.cohort.cohort_id != cohort_id:
         raise PolicyViolationError(f"cohort {cohort_id!r} registration is inconsistent")
-    ledger_path = payload.get("exposure_ledger_path")
-    anchor = _restored_anchor(payload.get("exposure_cohort_anchor"), cohort_id)
-    if (ledger_path is None) != (anchor is None) or not (
-        ledger_path is None or (isinstance(ledger_path, str) and ledger_path)
-    ):
+    ledger_path: str | None = None
+    anchor: dict[str, Any] | None = None
+    pinned = "exposure_ledger_path" in payload
+    if pinned != ("exposure_cohort_anchor" in payload):
         raise PolicyViolationError(f"cohort {cohort_id!r} exposure ledger pin is malformed")
+    if pinned:  # both keys present: neither may be null or malformed
+        ledger_path = payload["exposure_ledger_path"]
+        if (
+            not isinstance(ledger_path, str)
+            or not ledger_path.strip()
+            or ledger_path != ledger_path.strip()
+            or not os.path.isabs(ledger_path)
+        ):
+            raise PolicyViolationError(f"cohort {cohort_id!r} exposure ledger pin is malformed")
+        anchor = _restored_anchor(payload["exposure_cohort_anchor"], cohort_id)
     return Registration(
         terms=terms,
         code_sha256=dict(payload["code_sha256"]),
