@@ -13,6 +13,11 @@ Inputs beyond the T1B_06 MVS bundle (``run_mvs_bundle``) read from ``mvs_result`
 - ``evidence`` (optional): ``{"sufficient": bool, ...}`` power / event-count record; an
   explicit ``False`` means the run cannot conclude (``INSUFFICIENT_EVIDENCE``).
 - ``run_id`` (optional): the run the verdict belongs to.
+- ``required_checks`` (optional): ``{check_name: CheckStatus name}``. Any ``ERROR`` makes the
+  run ``INVALID`` (``REQUIRED_CHECK_ERROR``). At Stage 3 a check that is ``REQUIRED``,
+  ``RUNNING``, ``FAIL`` or ``INCONCLUSIVE`` blocks ``ADVANCE`` as ``INCONCLUSIVE + REJECT``
+  (``INSUFFICIENT_EVIDENCE``, ``REQUIRED_CHECK_NOT_PASSED``); only ``PASS`` and
+  ``NOT_APPLICABLE`` let it through.
 
 Economic rejection (``INCONCLUSIVE + REJECT``) and statistical refutation
 (``REFUTED_IN_SCOPE + REJECT``) are kept apart, and neither creates any holding area for a
@@ -48,6 +53,12 @@ __all__ = ["OwnStage0To3Judge", "lifecycle_after_verdict", "record_verdict"]
 
 ECONOMIC_THRESHOLD_NOT_MET: Final = "ECONOMIC_THRESHOLD_NOT_MET"
 INSUFFICIENT_EVIDENCE: Final = "INSUFFICIENT_EVIDENCE"
+REQUIRED_CHECK_NOT_PASSED: Final = "REQUIRED_CHECK_NOT_PASSED"
+REQUIRED_CHECK_ERROR: Final = "REQUIRED_CHECK_ERROR"
+CHECK_STATUSES: Final = frozenset(
+    {"NOT_APPLICABLE", "REQUIRED", "RUNNING", "PASS", "FAIL", "INCONCLUSIVE", "ERROR"}
+)
+_CHECK_NOT_PASSED: Final = frozenset({"REQUIRED", "RUNNING", "FAIL", "INCONCLUSIVE"})
 _NAV_REQUIRED_FLOATS: Final = ("leverage", "total_return", "max_drawdown", "es_95", "var_95")
 _NAV_OPTIONAL_FLOATS: Final = ("cagr", "calmar", "sharpe_annualized", "sortino_annualized")
 _COST_OPTIONAL_FLOATS: Final = (
@@ -66,6 +77,10 @@ def _finite_or_none(value: object) -> float | None:
         return None
     number = float(value)
     return number if math.isfinite(number) else None
+
+
+def _count_or_none(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
 
 
 def _is_finite_real(value: object) -> bool:
@@ -144,6 +159,7 @@ class _Inputs:
         self.refutation: dict[str, Any] | None = None
         self.evidence_sufficient: bool | None = None
         self.run_id: str | None = None
+        self.required_checks: dict[str, str] | None = None
         self._stage = stage
         self._cost = cost
         self._nav = nav
@@ -191,6 +207,7 @@ class _Inputs:
                 self.run_id = run_id
         self._read_evidence(mvs_result.get("evidence"))
         self._read_refutation(mvs_result.get("refutation"))
+        self._read_required_checks(mvs_result.get("required_checks"))
         if self._stage == 3:
             nav_model = mvs_result.get("nav_cost_model")
             primary = self._policy.cost.stage_3_primary_cost_model
@@ -204,6 +221,37 @@ class _Inputs:
             self.invalid("MVS_MALFORMED", "evidence must be a mapping with a bool 'sufficient'")
             return
         self.evidence_sufficient = evidence["sufficient"]
+
+    def _read_required_checks(self, required: object) -> None:
+        if required is None:
+            return
+        if not isinstance(required, Mapping) or not all(
+            isinstance(name, str)
+            and name.strip()
+            and isinstance(status, str)
+            and status in CHECK_STATUSES
+            for name, status in required.items()
+        ):
+            self.invalid(
+                "MVS_MALFORMED",
+                "required_checks must map non-blank check names to CheckStatus names",
+            )
+            return
+        self.required_checks = {name: required[name] for name in sorted(required)}
+        errored = [name for name, status in self.required_checks.items() if status == "ERROR"]
+        if errored:
+            self.invalid(REQUIRED_CHECK_ERROR, f"required checks errored: {errored}")
+
+    def not_passed_check_tags(self) -> list[str]:
+        """Stage 3 tags for required checks that are unrun, running, failed or inconclusive."""
+        if self._stage != 3 or not self.required_checks:
+            return []
+        blocking = [
+            f"CHECK_{name.upper()}_{status}"
+            for name, status in self.required_checks.items()
+            if status in _CHECK_NOT_PASSED
+        ]
+        return [REQUIRED_CHECK_NOT_PASSED, *blocking] if blocking else []
 
     def _read_refutation(self, refutation: object) -> None:
         if refutation is None:
@@ -309,8 +357,13 @@ class OwnStage0To3Judge:
                 ["EXECUTION", cost_result.blocked_reason],
             )
 
-        insufficient = inputs.evidence_sufficient is False or (
-            stage >= 2 and nav_metrics.short_sample_warning
+        # A Stage 3 required check that has not passed leaves the evidence unconcluded:
+        # INCONCLUSIVE + REJECT, never a hold for a later retry (UD-01).
+        check_tags = inputs.not_passed_check_tags()
+        insufficient = (
+            inputs.evidence_sufficient is False
+            or (stage >= 2 and nav_metrics.short_sample_warning)
+            or bool(check_tags)
         )
         refuted = (
             not insufficient
@@ -323,7 +376,7 @@ class OwnStage0To3Judge:
 
         if insufficient:
             status, decision = EvidenceStatus.INCONCLUSIVE, VerdictDecision.REJECT
-            tags = [INSUFFICIENT_EVIDENCE, *economic_tags]
+            tags = [INSUFFICIENT_EVIDENCE, *check_tags, *economic_tags]
         elif stage == 3 and not economic_tags:
             status, decision, tags = EvidenceStatus.SUPPORTED_IN_SCOPE, VerdictDecision.ADVANCE, []
         elif refuted:
@@ -429,6 +482,8 @@ class OwnStage0To3Judge:
             "net_calmar": _finite_or_none(nav.calmar),
             "net_cagr": _finite_or_none(nav.cagr),
             "max_drawdown": _finite_or_none(nav.max_drawdown),
+            "es_95": _finite_or_none(nav.es_95),
+            "max_recovery_bars": _count_or_none(nav.max_recovery_bars),
             "total_return": _finite_or_none(nav.total_return),
             "expected_gross_pnl_ratio": _finite_or_none(cost.expected_gross_pnl_ratio),
             "pessimistic_cost_ratio": _finite_or_none(cost.pessimistic_cost_ratio),
@@ -462,6 +517,8 @@ class OwnStage0To3Judge:
             "invalid_details": inputs.details,
             "reference_columns_informational_only": True,
         }
+        if inputs.required_checks is not None:
+            uncertainty["required_checks"] = dict(inputs.required_checks)
         refutation = inputs.refutation if refuted else None
         content = {
             "scope": scope,

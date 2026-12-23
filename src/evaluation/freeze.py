@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import secrets
 import sys
 from collections.abc import Mapping
@@ -360,6 +361,27 @@ class ISEvidence:
     uncertainty: dict[str, Any]
 
 
+IS_METRIC_ALIASES: Final = (("net_calmar", "calmar"), ("net_sharpe", "sharpe"))
+
+
+def _require_is_metrics(metrics: Mapping[str, Any]) -> None:
+    """Accept the Own Judge metric names or their legacy aliases; fail closed otherwise.
+
+    ``max_drawdown`` is always required. Each alias pair needs at least one finite value;
+    when both names are recorded they must both be finite and agree.
+    """
+    if not finite_number(metrics.get("max_drawdown")):
+        raise FreezeApprovalError(code="F_IS_METRICS")
+    for names in IS_METRIC_ALIASES:
+        present = [metrics[name] for name in names if name in metrics]
+        if not present or not all(finite_number(value) for value in present):
+            raise FreezeApprovalError(code="F_IS_METRICS")
+        if len(present) == 2 and not math.isclose(
+            present[0], present[1], rel_tol=1e-12, abs_tol=1e-12
+        ):
+            raise FreezeApprovalError(code="F_IS_METRICS")
+
+
 def _stage3(ledger: AppendOnlyLedger, card: HypothesisCard, code_hash: str) -> ISEvidence:
     spec_hash = compute_spec_hash(card)
     pending_rows = [
@@ -462,14 +484,9 @@ def _stage3(ledger: AppendOnlyLedger, card: HypothesisCard, code_hash: str) -> I
     }
     stored = ledger_payload(verdict)
     metrics, uncertainty = stored.get("metrics"), stored.get("uncertainty", {})
-    if (
-        not isinstance(metrics, dict)
-        or not isinstance(uncertainty, dict)
-        or any(
-            not finite_number(metrics.get(name)) for name in ("max_drawdown", "calmar", "sharpe")
-        )
-    ):
+    if not isinstance(metrics, dict) or not isinstance(uncertainty, dict):
         raise FreezeApprovalError(code="F_IS_METRICS")
+    _require_is_metrics(metrics)
     return ISEvidence(
         {
             **identity,

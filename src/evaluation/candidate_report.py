@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, Final, Literal, Self
 
 from jinja2 import Environment, StrictUndefined, TemplateError
 from pydantic import (
@@ -21,6 +22,7 @@ from pydantic import (
     JsonValue,
     StringConstraints,
     ValidationError,
+    model_validator,
 )
 
 from core.contracts import canonical_json_hash
@@ -49,6 +51,8 @@ from evaluation.freeze_trust import (
     Clock,
     HandoffInvalidError,
     TrustAnchors,
+    evidence_grade,
+    finite_number,
     load_trust_anchors,
     plain,
     stamp,
@@ -74,8 +78,16 @@ REQUIRED_REPORT_FIELDS: Final = (
     "known_limitations",
 )
 TEMPLATE_PATH: Final = SRC_ROOT / "evaluation" / "templates" / "candidate_report.md.j2"
-TEMPLATE_SHA256: Final = "c6311acc1649351ad0bbe1d62fceadcbdfdcdfbb86078caa0b1ad75e4f93afc3"
+TEMPLATE_SHA256: Final = "89dbc58a1201b64038da65258988d834efb024ab7c91652d5c065d246507abd0"
 HISTORICAL_BANNER: Final = "HISTORICAL_PASS (NOT INDEPENDENT_OOS)"
+GRADE_PREFIX: Final = "Evidence grade: "
+PERFORMANCE_ALIASES: Final = (
+    ("max_drawdown", ()),
+    ("calmar", ("net_calmar",)),
+    ("sharpe", ("net_sharpe",)),
+    ("expected_shortfall", ("es_95",)),
+    ("recovery_period", ("max_recovery_bars",)),
+)
 REPORT_ACTOR: Final = "own.candidate_report"
 
 GUARD_CODES: Final[frozenset[str]] = frozenset(
@@ -129,9 +141,19 @@ class ParityReport(_Strict):
     warmup: Text | Literal["UNKNOWN"] = "UNKNOWN"
 
 
-class _Header(_Strict):
-    title: Literal["Candidate Report"]
+class _Graded(_Strict):
     evidence_class: UsableClass
+    evidence_grade: Literal["H", "P"]
+
+    @model_validator(mode="after")
+    def _grade_matches_class(self) -> Self:
+        if self.evidence_grade != evidence_grade(self.evidence_class):
+            raise ValueError("evidence_grade does not match evidence_class")
+        return self
+
+
+class _Header(_Graded):
+    title: Literal["Candidate Report"]
     warning: Literal["HISTORICAL_PASS (NOT INDEPENDENT_OOS)"] | None
 
 
@@ -201,10 +223,9 @@ class _Selection(_Strict):
     limitation: str | None
 
 
-class _OOS(_Strict):
+class _OOS(_Graded):
     effective_disposition: Literal["LIVE_PILOT_READY"]
     evidence_status: Literal["SUPPORTED_IN_SCOPE"]
-    evidence_class: UsableClass
     released_projection: JSONObject
 
 
@@ -297,6 +318,39 @@ def _reproduction_command(ledger_path: Path, run_id: str) -> str:
     return "uv run python -c " + " ".join(quoted)
 
 
+def _performance_metric(
+    metrics: Mapping[str, Any], uncertainty: Mapping[str, Any], name: str, aliases: tuple[str, ...]
+) -> Any:
+    """Resolve one report metric from its report name or its Own Judge alias.
+
+    Each name is read from ``metrics`` first, then ``uncertainty``; a name counts as recorded
+    when its key is present, even with ``None``. Nothing recorded, or only ``None``, is
+    ``UNKNOWN``. Otherwise every recorded name must hold a finite number and all must agree
+    (an explicit ``None`` beside a number is a disagreement), or the report fails closed with
+    ``ValueError``. A lone non-numeric value is left to the report schema.
+    """
+    recorded: list[Any] = []
+    for key in (name, *aliases):
+        if key in metrics:
+            recorded.append(metrics[key])
+        elif key in uncertainty:
+            recorded.append(uncertainty[key])
+    known = [value for value in recorded if value is not None]
+    if not known:
+        return "UNKNOWN"
+    first = known[0]
+    numeric = isinstance(first, (int, float)) and not isinstance(first, bool)
+    if numeric and not finite_number(first):
+        raise ValueError(name)
+    if len(recorded) == 1:
+        return first
+    if len(known) != len(recorded) or not all(finite_number(value) for value in known):
+        raise ValueError(name)
+    if not all(math.isclose(first, other, rel_tol=1e-12, abs_tol=1e-12) for other in known[1:]):
+        raise ValueError(name)
+    return first
+
+
 def _document(
     frozen: RecordedFreeze,
     bundle: FrozenBundle13,
@@ -328,6 +382,7 @@ def _document(
         costs = plain(bundle.costs_and_fill_policy)
         validate_cost_policy(costs)
         klass = outcome["evidence_class"]
+        grade = evidence_grade(klass)
         metrics = evidence.metrics
         uncertainty = evidence.uncertainty
 
@@ -362,6 +417,7 @@ def _document(
             "header": {
                 "title": "Candidate Report",
                 "evidence_class": klass,
+                "evidence_grade": grade,
                 "warning": HISTORICAL_BANNER if klass == "HISTORICAL_PASS" else None,
             },
             "sections": {
@@ -386,6 +442,7 @@ def _document(
                         "effective_disposition": outcome["to_state"],
                         "evidence_status": outcome["evidence_status"],
                         "evidence_class": klass,
+                        "evidence_grade": grade,
                         "released_projection": outcome["handoff"]["payload"]["released_projection"],
                     },
                     "selection": {
@@ -400,14 +457,8 @@ def _document(
                     ),
                 },
                 "performance_index_metrics": {
-                    name: recorded(name)
-                    for name in (
-                        "max_drawdown",
-                        "calmar",
-                        "sharpe",
-                        "expected_shortfall",
-                        "recovery_period",
-                    )
+                    name: _performance_metric(metrics, uncertainty, name, aliases)
+                    for name, aliases in PERFORMANCE_ALIASES
                 },
                 "yearly_and_stress_episode_table": {
                     "yearly_returns": yearly,
@@ -440,7 +491,7 @@ def _document(
             "manifest": manifest,
         }
         return _Report.model_validate(document)
-    except (ValidationError, TypeError, ValueError, FreezeApprovalError) as exc:
+    except (ValidationError, TypeError, ValueError, OverflowError, FreezeApprovalError) as exc:
         field = (
             ".".join(map(str, exc.errors()[0]["loc"]))
             if isinstance(exc, ValidationError)
@@ -465,9 +516,17 @@ def check_rendering(rendered: str, evidence_class: str) -> None:
     historical = evidence_class == "HISTORICAL_PASS"
     if historical:
         header.append(HISTORICAL_BANNER)
+    try:
+        grade_line = GRADE_PREFIX + evidence_grade(evidence_class)
+    except ValueError:
+        raise SchemaValidationError(code="R_RENDER") from None
     headings = [line for line in lines if re.match(r"^\s*#{1,2}(?:\s|$)", line)]
     if (
         lines[: len(header)] != header
+        # The template's first line, right after the blank line closing the header, and
+        # nowhere else in the document (not in a section body or fenced block either).
+        or lines[len(header) : len(header) + 2] != ["", grade_line]
+        or rendered.count(GRADE_PREFIX.strip()) != 1
         or headings != ["# Candidate Report", *(f"## {name}" for name in REQUIRED_REPORT_FIELDS)]
         or re.search(r"<!--|-->|<(?:details|div|span|style)\b", rendered, re.IGNORECASE)
         or (
@@ -490,6 +549,7 @@ def _render(document: _Report) -> tuple[str, str]:
     try:
         body = environment.from_string(_read_template()).render(
             fields=REQUIRED_REPORT_FIELDS,
+            header=data["header"],
             sections=data["sections"],
         )
     except TemplateError:
