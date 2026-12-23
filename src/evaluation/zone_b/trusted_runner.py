@@ -82,7 +82,12 @@ from evaluation.sandbox.leakage_checks import (
     run_future_perturbation_test,
     run_prefix_truncation_test,
 )
-from evaluation.simulator import epoch_ms, simulate_target_positions, validate_funding
+from evaluation.simulator import (
+    epoch_ms,
+    gross_leverage_exceeds,
+    simulate_target_positions,
+    validate_funding,
+)
 from registry.ledger import AppendOnlyLedger
 
 __all__ = [
@@ -1216,13 +1221,26 @@ class _DeclaredGrid:
 
 
 def _declared_grid(terms: FrozenTerms, bar_interval_ms: object) -> _DeclaredGrid:
+    """The grid ``window_start + k * bar_interval_ms <= window_end`` (``k >= 0``).
+
+    A trailing partial interval is allowed (the last bar starts at or before
+    ``window_end``, so a window ending at ``23:59:59Z`` keeps its last hourly bar), but the
+    grid must hold at least the two bars an evaluation needs: ``window_start +
+    bar_interval_ms <= window_end``. Checked before the attempt is claimed and before any
+    OOS byte is read.
+    """
     if (
         isinstance(bar_interval_ms, bool)
         or not isinstance(bar_interval_ms, int)
         or bar_interval_ms <= 0
     ):
         raise PolicyViolationError("funding needs a positive integer bar_interval_ms")
-    return _DeclaredGrid(_ms(terms.window_start), _ms(terms.window_end), bar_interval_ms)
+    start, end = _ms(terms.window_start), _ms(terms.window_end)
+    if start + bar_interval_ms > end:
+        raise PolicyViolationError(
+            "bar_interval_ms leaves fewer than two bars in the cohort evaluation_window"
+        )
+    return _DeclaredGrid(start, end, bar_interval_ms)
 
 
 @dataclass(frozen=True)
@@ -1428,7 +1446,7 @@ def _single_symbol_signals(
     values = positions.to_numpy()
     if positions.null_count() or not np.all(np.isfinite(values)):
         return None, "target_position contains null or non-finite values"
-    if np.any(np.abs(values) > MAX_ABS_TARGET_POSITION):
+    if gross_leverage_exceeds(values[:, None], MAX_ABS_TARGET_POSITION):
         return None, f"|target_position| exceeds {MAX_ABS_TARGET_POSITION}"
     return values.astype(np.float64, copy=False), "ok"
 
@@ -1458,8 +1476,11 @@ def _cross_section_signals(
     values = positions.to_numpy()
     if positions.null_count() or not np.all(np.isfinite(values)):
         return None, "target_position contains null or non-finite values"
-    starts = np.flatnonzero(np.concatenate([[True], ts_ms[1:] != ts_ms[:-1]]))
-    if np.any(np.add.reduceat(np.abs(values), starts) > MAX_ABS_TARGET_POSITION):
+    # Rows are the bars' (ts, symbol) keys, whole timestamps only: one row per symbol per bar.
+    width = len(set(symbols))
+    if values.size % width:
+        return None, "signal rows do not form whole bars of every symbol"
+    if gross_leverage_exceeds(values.reshape(-1, width), MAX_ABS_TARGET_POSITION):
         return None, f"gross sum |target_position| exceeds {MAX_ABS_TARGET_POSITION}"
     return values.astype(np.float64, copy=False), "ok"
 

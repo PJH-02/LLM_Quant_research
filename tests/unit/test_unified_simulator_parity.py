@@ -14,6 +14,7 @@ Every test works on an isolated zone layout under a neutral temporary directory 
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -34,7 +35,12 @@ from core.contracts import ZoneId
 from core.exceptions import PolicyViolationError
 from core.schemas import CohortContract
 from core.zones import ZonePaths, load_zone_config
-from evaluation.simulator import SimulationResult, simulate_target_positions, validate_funding
+from evaluation.simulator import (
+    SimulationResult,
+    gross_leverage_exceeds,
+    simulate_target_positions,
+    validate_funding,
+)
 from evaluation.zone_b import RestrictedSubprocessRunner, ZoneBTrustedRunner, register_frozen_cohort
 from evaluation.zone_b import trusted_runner as runner_module
 from registry.ledger import AppendOnlyLedger
@@ -239,10 +245,11 @@ class _ZoneBRun:
 
 
 def _registered_strategy(
-    env: _Env, source: str, symbols: Sequence[str]
+    env: _Env, source: str, symbols: Sequence[str], cohort: CohortContract | None = None
 ) -> tuple[CohortContract, Path, str]:
     """Write frozen strategy code and register a fresh cohort with its digest."""
-    cohort = _cohort(symbols, f"cohort-sim-{uuid.uuid4().hex[:8]}")
+    if cohort is None:
+        cohort = _cohort(symbols, f"cohort-sim-{uuid.uuid4().hex[:8]}")
     directory = env.root / "frozen"
     directory.mkdir(exist_ok=True)
     path = directory / f"strategy_{uuid.uuid4().hex[:8]}.py"
@@ -1039,3 +1046,169 @@ def test_unsupported_order_types_fail_even_at_zero_turnover(order_type: str) -> 
     assert _simulate(flat_bars, flat, tick_bp_by_symbol=ticks).trade_count == 0
     with pytest.raises(ValueError, match="order_type"):
         _simulate(flat_bars, flat, tick_bp_by_symbol=ticks, order_type=order_type)
+
+
+# --------------------------------------------------------------------------------------
+# attempt-3 repairs (re-review of e181d16: declared-grid size, shared exact leverage rule)
+# --------------------------------------------------------------------------------------
+
+_MINUTE_MS = 60_000
+
+_CONSTANT_LONG = """
+import polars as pl
+
+
+def compute_forecast(bars: pl.DataFrame) -> pl.DataFrame:
+    return bars.select("ts", pl.lit(1.0).alias("target_position"))
+"""
+
+
+def _three_minute_cohort(symbols: Sequence[str]) -> CohortContract:
+    data = _cohort(symbols, f"cohort-sim-{uuid.uuid4().hex[:8]}").model_dump(mode="json")
+    data["evaluation_window"] = {
+        "start_utc": "2025-01-01T00:00:00Z",
+        "end_utc": "2025-01-01T00:02:59Z",
+    }
+    data["evaluation_at"] = "2025-01-01T00:03:00Z"
+    return CohortContract.model_validate(data)
+
+
+def test_declared_grid_needs_two_bars_before_the_attempt_is_claimed(env: _Env) -> None:
+    """A 5-minute grid inside a 3-minute window fails preflight; a 1-minute retry runs."""
+    symbols = ("BTCUSDT",)
+    cohort, path, sha = _registered_strategy(
+        env, _CONSTANT_LONG, symbols, _three_minute_cohort(symbols)
+    )
+    start = int(_START.timestamp() * 1000)
+    minutes = start + _MINUTE_MS * np.arange(3, dtype=np.int64)
+    bars = _panel_bars(symbols, n=3).with_columns(
+        pl.Series("ts", minutes).cast(pl.Datetime("ms", "UTC"))
+    )
+    funding = pl.DataFrame(
+        {
+            "ts": pl.Series([start, start + 2 * _MINUTE_MS]).cast(pl.Datetime("ms", "UTC")),
+            "symbol": ["BTCUSDT"] * 2,
+            "funding_rate": [0.001, -0.002],
+        }
+    )
+    loads: list[int] = []
+
+    def loader() -> pl.DataFrame:
+        loads.append(1)
+        return bars
+
+    def run(rows: pl.DataFrame, interval: int) -> dict[str, Any]:
+        return _runner(env).run_isolated_strategy(
+            strategy_file=path,
+            expected_sha256=sha,
+            cohort_contract=cohort,
+            oos_bars_loader=loader,
+            funding=rows,
+            bar_interval_ms=interval,
+        )
+
+    # The window-start row lies on the 5-minute grid, so only the two-bar rule refuses it.
+    with pytest.raises(PolicyViolationError, match="fewer than two bars"):
+        run(funding.head(1), 5 * _MINUTE_MS)
+    assert _attempt_events(env) == [] and loads == []
+
+    result = run(funding, _MINUTE_MS)
+    assert result["execution_status"] == "VALID", result["error"]
+    assert len(_attempt_events(env)) == 1 and loads == [1]
+
+
+def test_declared_grid_keeps_a_trailing_partial_interval() -> None:
+    # 2025-01-01T00:00Z..2025-01-10T23:59:59Z on an hourly grid: the last bar is 23:00.
+    terms = runner_module.frozen_terms(_cohort(("BTCUSDT",), "cohort-sim-grid"))
+    grid = runner_module._declared_grid(terms, _HOUR_MS)
+    assert grid.equals(_ts_ms())
+    assert grid.contains_all(_ts_ms()[[0, -1]])
+    assert not grid.contains_all(np.array([int(_ts_ms()[-1]) + _HOUR_MS], dtype=np.int64))
+    with pytest.raises(PolicyViolationError, match="fewer than two bars"):
+        runner_module._declared_grid(terms, 10 * 86_400_000)
+
+
+_JUST_OVER = (0.10, 0.34, float(np.nextafter(0.56, 1.0)))
+_UNEVEN_WEIGHTS = (
+    pytest.param((0.10, 0.34, 0.56), id="0.10+0.34+0.56"),
+    pytest.param((0.33, 0.56, 0.11), id="0.33+0.56+0.11"),
+    pytest.param(_JUST_OVER, id="just-over-cap"),
+)
+
+
+def test_shared_leverage_rule_is_exact_and_order_independent() -> None:
+    assert runner_module.gross_leverage_exceeds is gross_leverage_exceeds  # one shared rule
+    for weights in ((0.10, 0.34, 0.56), (0.33, 0.56, 0.11)):
+        orders = list(itertools.permutations(weights))
+        # Plain left-to-right float sums land on both sides of the cap depending on order.
+        assert {a + b + c for a, b, c in orders} == {1.0, 1.0000000000000002}
+        # The exact (fsum) rule: the decimal sum is 1, every order is within the cap.
+        for order in orders:
+            assert gross_leverage_exceeds(np.array([order]), 1.0) is False
+    for order in itertools.permutations(_JUST_OVER):
+        assert gross_leverage_exceeds(np.array([order]), 1.0) is True
+
+
+@pytest.mark.parametrize("weights", _UNEVEN_WEIGHTS)
+def test_reader_and_simulator_share_one_leverage_decision(
+    tmp_path: Path, weights: tuple[float, float, float]
+) -> None:
+    """The Zone B A3 reader (main and replay) and the simulator accept/refuse alike."""
+    symbols = ("AAA", "BBB", "CCC")
+    exceeds = math.fsum(weights) > 1.0
+    n = 4
+    ts = _ts_ms(n)
+    rows_ts = np.repeat(ts, 3)
+    names = symbols * n
+    targets = [w for _ in range(n) for w in weights]
+    path = tmp_path / "signals.parquet"
+    pl.DataFrame({"ts": rows_ts, "symbol": list(names), "target_position": targets}).write_parquet(
+        path
+    )
+    positions, detail = runner_module._cross_section_signals(path, rows_ts, names)
+    assert (positions is None) is exceeds, detail
+
+    close = {s: [100.0 + i for i in range(n)] for s in symbols}
+    bars, signals = _frames(close, {s: [w] * n for s, w in zip(symbols, weights, strict=True)})
+    if exceeds:
+        with pytest.raises(ValueError, match="gross leverage"):
+            _simulate(bars, signals)
+    else:
+        assert _simulate(bars, signals).trade_count == 3
+
+
+def _weights_strategy(weights: tuple[float, float, float]) -> str:
+    mapping = dict(zip(("BTCUSDT", "ETHUSDT", "SOLUSDT"), weights, strict=True))
+    return (
+        "import polars as pl\n\n"
+        f"_WEIGHTS = {mapping!r}\n\n\n"
+        "def compute_forecast(bars: pl.DataFrame) -> pl.DataFrame:\n"
+        "    weight = pl.col('symbol').replace_strict(_WEIGHTS, return_dtype=pl.Float64)\n"
+        "    return bars.select('ts', 'symbol', weight.alias('target_position'))\n"
+    )
+
+
+@pytest.mark.parametrize("weights", _UNEVEN_WEIGHTS)
+def test_zone_b_leverage_decision_never_splits_between_reader_and_simulator(
+    env: _Env, weights: tuple[float, float, float]
+) -> None:
+    """A refused bar becomes a recorded INVALID run (never a post-claim simulator error);
+    an accepted bar is accepted by the simulator too and the run is VALID."""
+    symbols = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
+    cohort, path, sha = _registered_strategy(env, _weights_strategy(weights), symbols)
+    result = _runner(env).run_isolated_strategy(
+        strategy_file=path,
+        expected_sha256=sha,
+        cohort_contract=cohort,
+        oos_bars_loader=lambda: _panel_bars(symbols),
+    )
+    runs = env.ledger_b.query_events(
+        table="events", filters={"event_type": runner_module.RUN_EVENT_TYPE}
+    )
+    assert len(_attempt_events(env)) == 1 and len(runs) == 1
+    if math.fsum(weights) > 1.0:
+        assert result["execution_status"] == "INVALID"
+        assert result["error"] == runner_module.REDACTED_STRATEGY_ERROR
+    else:
+        assert result["execution_status"] == "VALID", result["error"]
+        assert result["leakage_audit_passed"] is True

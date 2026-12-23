@@ -55,6 +55,7 @@ __all__ = [
     "SUPPORTED_ORDER_TYPES",
     "SimulationResult",
     "epoch_ms",
+    "gross_leverage_exceeds",
     "simulate_target_positions",
     "validate_funding",
 ]
@@ -309,6 +310,22 @@ def _funding_panel(funding: pl.DataFrame | None, panel: _Panel) -> NDArray[np.fl
     return rates
 
 
+def gross_leverage_exceeds(positions: NDArray[np.float64], max_gross_leverage: float) -> bool:
+    """Whether any bar's gross leverage ``sum_i |position[t, i]|`` exceeds the cap.
+
+    ``positions`` is ``(n_bars, n_symbols)``. Each bar is summed with ``math.fsum``: the
+    correctly rounded sum of the exact values, independent of symbol order and of any
+    numpy reduction strategy. The comparison is strict and has no tolerance, and every
+    caller (the simulator and the Zone B signal readers) uses this one function, so they
+    always accept and refuse the same bars.
+    """
+    table = np.abs(np.asarray(positions, dtype=np.float64))
+    if table.ndim != 2:
+        raise ValueError("positions must be a (n_bars, n_symbols) array")
+    cap = float(max_gross_leverage)
+    return any(math.fsum(row) > cap for row in table.tolist())
+
+
 def _utc_date(moment_ms: int) -> date:
     return datetime.fromtimestamp(moment_ms / 1000, UTC).date()
 
@@ -346,8 +363,7 @@ def simulate_target_positions(
     panel = _panel(bars, signals)
     ticks = _tick_bps(tick_bp_by_symbol, panel.symbols)
     fee_bp, slippage_ticks = _primary_profile(factsheet)
-    gross_leverage = np.sum(np.abs(panel.target), axis=0)
-    if np.any(gross_leverage > leverage_cap):
+    if gross_leverage_exceeds(panel.target.T, leverage_cap):
         raise ValueError(f"gross leverage sum |target_position| exceeds {leverage_cap}")
     funding_rates = _funding_panel(funding, panel)
 
