@@ -31,12 +31,14 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from core.contracts import (
     EvidenceClass,
@@ -44,11 +46,12 @@ from core.contracts import (
     ExecutionStatus,
     OwnLifecycleState,
     VerdictDecision,
+    ZoneId,
     canonical_json_hash,
 )
 from core.exceptions import AppendOnlyViolationError, PolicyViolationError
 from core.schemas import CohortContract, VerdictRecord
-from evaluation.exposure import scope_time
+from evaluation.exposure import ExposureGraph, evidence_scopes_overlap, scope_time
 from evaluation.zone_b.trusted_runner import (
     ISOLATION_DOCKER,
     LOOKAHEAD_COVERAGE_INSUFFICIENT,
@@ -60,7 +63,10 @@ from evaluation.zone_b.trusted_runner import (
     Clock,
     FrozenTerms,
     Registration,
+    _norm,
     claimed_run_id,
+    exposure_history_pin,
+    exposure_scope_covers_run,
     require_registration,
     require_zone_b_ledger,
     stamp,
@@ -94,6 +100,25 @@ NON_ISOLATED_EXECUTION: Final = "NON_ISOLATED_EXECUTION"
 LOOKAHEAD: Final = "LOOKAHEAD"
 NOT_SELECTED: Final = "NOT_SELECTED_BY_FROZEN_RULE"
 EXPOSURE_UNVERIFIED: Final = "EXPOSURE_UNVERIFIED"
+_CANDIDATE_ACCESS: Final = "COHORT_CANDIDATE_ACCESS"
+_CLASSIFICATION: Final = "EVIDENCE_CLASSIFICATION"
+# Scopes of every other local cohort that already admitted, classified, judged or ran.
+_OTHER_USED_SCOPES: Final = """
+    SELECT c.evidence_scope_json
+    FROM cohorts AS c
+    WHERE c.cohort_id <> ?
+      AND (
+        EXISTS (
+            SELECT 1 FROM exposures AS e
+            WHERE e.cohort_id = c.cohort_id AND e.source IN (?, ?)
+        )
+        OR EXISTS (SELECT 1 FROM verdicts AS v WHERE v.cohort_id = c.cohort_id)
+        OR EXISTS (
+            SELECT 1 FROM runs AS r
+            WHERE r.stage = 4 AND json_extract(r.payload_json, '$.cohort_id') = c.cohort_id
+        )
+      )
+"""
 _RESULT_METRICS: Final = (
     "net_calmar",
     "net_sharpe",
@@ -191,15 +216,38 @@ def _classification_minimum(
     )
 
 
+class _SharedSnapshot:
+    """Serve ``ExposureGraph`` reads from an already open reader transaction.
+
+    ``ExposureGraph`` only opens ``ledger._reader()``; handing it this view keeps the graph
+    walk on the same SQLite snapshot as every other provenance read of the resolver.
+    """
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+
+    @contextmanager
+    def _reader(self) -> Iterator[sqlite3.Connection]:
+        yield self._connection
+
+
 def resolve_exposure_binding(
     exposure_ledger: AppendOnlyLedger | None,
     registration: Registration,
     candidate_id: str,
     snapshot: Mapping[str, Any],
 ) -> ExposureBinding | None:
-    """Resolve the cohort, all classifications and candidate admission in one read snapshot."""
+    """Resolve the cohort, all classifications and candidate admission in one read snapshot.
+
+    The ledger must be a Zone A ledger and, when the registration pinned one, that very
+    file, cohort row and ledger history. The cohort needs exactly one idempotency record.
+    The scope must cover the evaluated instrument and window. The classifications are not
+    trusted on their own: the cohort's local registration time must precede every
+    classified data minimum, and the scope is re-checked against the ledger's exposure
+    graph and every other cohort that used it, all inside the same read snapshot.
+    """
     try:
-        if exposure_ledger is None:
+        if exposure_ledger is None or exposure_ledger.zone is not ZoneId.ZONE_A:
             return None
         terms = registration.terms
         scope = terms.cohort.evidence_scope
@@ -209,6 +257,12 @@ def resolve_exposure_binding(
             or scope.get("window_exposed_before_evaluation") is not False
             or terms.window_start < max(terms.frozen_at, registration.registered_at)
         ):
+            return None
+        if not exposure_scope_covers_run(terms):
+            return None
+        anchor = registration.exposure_cohort_anchor
+        pinned_path = registration.exposure_ledger_path
+        if pinned_path is not None and _norm(exposure_ledger.db_path) != pinned_path:
             return None
         access_id = "cohort_access:" + canonical_json_hash(
             {"cohort_id": cohort_id, "card_id": candidate_id}
@@ -231,6 +285,10 @@ def resolve_exposure_binding(
                 != canonical_json_hash(scope)
             ):
                 return None
+            idempotency = connection.execute(
+                "SELECT * FROM record_idempotency WHERE table_name = ? AND idempotency_key = ?",
+                ("cohorts", cohort_id),
+            ).fetchall()
             classifications = [
                 dict(row)
                 for row in connection.execute(
@@ -242,6 +300,43 @@ def resolve_exposure_binding(
                 "SELECT * FROM exposures WHERE exposure_id = ? AND cohort_id = ? AND source = ?",
                 (access_id, cohort_id, "COHORT_CANDIDATE_ACCESS"),
             ).fetchall()
+            other_scopes = [
+                json.loads(row["evidence_scope_json"])
+                for row in connection.execute(
+                    _OTHER_USED_SCOPES, (cohort_id, _CANDIDATE_ACCESS, _CLASSIFICATION)
+                )
+            ]
+            exposed, _ = ExposureGraph(
+                cast(AppendOnlyLedger, _SharedSnapshot(connection))
+            ).scope_exposure(scope, list(terms.cohort.candidate_ids))
+            history = (
+                None if anchor is None else exposure_history_pin(connection, anchor["history_seq"])
+            )
+        if len(idempotency) != 1:
+            return None
+        idem_row = dict(idempotency[0])
+        cohort_registered = scope_time(cohort_row["created_at_utc"], allow_date=False)
+        idem_created = scope_time(idem_row["created_at_utc"], allow_date=False)
+        if (
+            cohort_registered is None
+            or idem_created is None
+            or idem_row["row_seq_id"] != cohort_row["seq_id"]
+        ):
+            return None
+        if anchor is not None and anchor != {
+            "cohort_seq_id": cohort_row["seq_id"],
+            "cohort_created_at_utc": cohort_row["created_at_utc"],
+            "idempotency_created_at_utc": idem_row["created_at_utc"],
+            "cohort_row_sha256": canonical_json_hash(cohort_row),
+            **(history or {}),
+        }:
+            return None
+        # Every admission must have consumed a local budget reservation.
+        reservations = [
+            json.loads(row["payload_json"]).get("budget_reservation_id") for row in admitted
+        ]
+        if any(type(value) is not str or not value.strip() for value in reservations):
+            return None
         if len(admitted) != 1:
             return None
         admission = dict(admitted[0])
@@ -254,12 +349,28 @@ def resolve_exposure_binding(
         period_start = scope_time(snapshot.get("period_start"))
         if not classifications or period_start is None:
             return None
+        # A backdated cohorts.created_at_utc cannot predate its own idempotency record.
+        registered_floor = max(cohort_registered, idem_created)
         minima: list[datetime] = []
         for row in classifications:
             minimum = _classification_minimum(row, scope, terms)
             if minimum is None or period_start < minimum:
                 return None
+            captured = scope_time(
+                json.loads(row["payload_json"]).get("prospective_captured_utc"), allow_date=False
+            )
+            if (
+                captured is None
+                or not terms.frozen_at < minimum <= captured
+                or registered_floor > minimum
+            ):
+                return None
             minima.append(minimum)
+        if exposed or any(
+            not isinstance(previous, dict) or evidence_scopes_overlap(scope, previous)
+            for previous in other_scopes
+        ):
+            return None
         return ExposureBinding(
             cohort_row_policy_hash=terms.contract_sha256,
             classification_ids=tuple(row["exposure_id"] for row in classifications),

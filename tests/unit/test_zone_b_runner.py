@@ -34,6 +34,7 @@ MUTATION_KILLS (set ZONE_B_TEST_MUTATION to one row's name and run this module):
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import inspect
 import json
@@ -46,6 +47,7 @@ import threading
 import traceback
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -72,7 +74,7 @@ from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
 from core.schemas import CohortContract, VerdictRecord
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from evaluation.cohort import LocalCohortManager
-from evaluation.exposure import ExposureGraph
+from evaluation.exposure import ExposureGraph, scope_time
 from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner, SandboxConfig
 from evaluation.zone_b import (
     LOOKAHEAD_COVERAGE_INSUFFICIENT,
@@ -471,6 +473,7 @@ def _register(
     *,
     policy: Path = _RELEASE_POLICY,
     at: datetime = _REGISTER_AT,
+    exposure_ledger: AppendOnlyLedger | None = None,
 ) -> runner_module.Registration:
     return register_frozen_cohort(
         env.ledger_b,
@@ -479,6 +482,7 @@ def _register(
         approved_by="pi-approval-desk",
         release_policy_path=policy,
         clock=lambda: at,
+        exposure_ledger=exposure_ledger,
     )
 
 
@@ -491,7 +495,9 @@ def _prepare(
     return files
 
 
-def _subprocess_runner(env: _Env, *, cuts: int = 1) -> ZoneBTrustedRunner:
+def _subprocess_runner(
+    env: _Env, *, cuts: int = 1, cut_seed_factory: Callable[[], int] | None = None
+) -> ZoneBTrustedRunner:
     return ZoneBTrustedRunner(
         env.zone_b,
         env.vault,
@@ -500,6 +506,7 @@ def _subprocess_runner(env: _Env, *, cuts: int = 1) -> ZoneBTrustedRunner:
         zone_map=env.zone_map,
         clock=env.clock,
         leakage_cuts=cuts,
+        cut_seed_factory=cut_seed_factory,
     )
 
 
@@ -1085,6 +1092,167 @@ def test_active_cut_placement() -> None:
     assert coverage["active_bar_count"] == 121
 
 
+def _fixed_cuts(ts: np.ndarray, positions: np.ndarray, cuts: int = 1) -> list[int]:
+    """The cuts a strategy could predict: no secret seed involved."""
+    return list(runner_module._active_cut_coverage(ts, positions, cuts)["cuts_ms"])
+
+
+def _view_ts(n: int = _N_BARS) -> np.ndarray:
+    return int(_START.timestamp() * 1000) + _HOUR_MS * np.arange(n, dtype=np.int64)
+
+
+def test_randomized_cut_placement_keeps_fixed_cuts_and_hides_the_seed() -> None:
+    ts = np.arange(_N_BARS, dtype=np.int64) * _HOUR_MS
+    positions = np.zeros(_N_BARS)
+    positions[300:421] = -1.0
+    fixed = runner_module._active_cut_coverage(ts, positions, 1)
+    assert fixed["randomized"] is False
+    seed = 9876543210123
+    coverage = runner_module._active_cut_coverage(ts, positions, 1, rng_seed=seed)
+    assert coverage == runner_module._active_cut_coverage(ts, positions, 1, rng_seed=seed)
+    assert coverage["randomized"] is True
+    assert str(seed) not in json.dumps(coverage) and "rng_seed" not in coverage
+    extra = sorted(set(coverage["cuts_ms"]) - set(fixed["cuts_ms"]))
+    assert set(fixed["cuts_ms"]) < set(coverage["cuts_ms"]) and len(extra) == 2
+    assert all(int(ts[300]) <= cut <= int(ts[420]) for cut in extra)  # active bars first
+    assert coverage["active_cuts_ms"] == sorted(
+        cut for cut in coverage["cuts_ms"] if int(ts[300]) <= cut <= int(ts[420])
+    )
+    other = runner_module._active_cut_coverage(ts, positions, 1, rng_seed=1234567890987)
+    assert other["cuts_ms"] != coverage["cuts_ms"]
+    wide = runner_module._active_cut_coverage(ts, positions, 4, rng_seed=seed)
+    assert len(set(wide["cuts_ms"]) - set(_fixed_cuts(ts, positions, 4))) == 4
+    # No active bar: random interior cuts are still exercised, coverage stays empty.
+    flat = runner_module._active_cut_coverage(ts, np.zeros(_N_BARS), 1, rng_seed=seed)
+    assert flat["active_cuts_ms"] == [] and flat["first_active_ts_ms"] is None
+    assert len(flat["cuts_ms"]) == len(_fixed_cuts(ts, np.zeros(_N_BARS))) + 2
+    assert all(cut < int(ts[-1]) for cut in flat["cuts_ms"])
+    for bad in (True, -1, 1.0, "7"):
+        with pytest.raises(PolicyViolationError, match="rng_seed"):
+            runner_module._active_cut_coverage(ts, positions, 1, rng_seed=bad)  # type: ignore[arg-type]
+
+
+def _fixed_cut_evader(cuts: list[int]) -> str:
+    """Peeks one bar ahead everywhere except at the cuts a deterministic audit would use."""
+    return (
+        "import polars as pl\n\n"
+        f"_FIXED_CUTS = {sorted(cuts)!r}\n\n\n"
+        "def compute_forecast(bars: pl.DataFrame) -> pl.DataFrame:\n"
+        "    ahead = (pl.col('close').shift(-1) / pl.col('close') - 1.0).fill_null(0.5)\n"
+        "    at_cut = pl.col('ts').dt.epoch('ms').is_in(_FIXED_CUTS)\n"
+        "    return bars.select(\n"
+        "        'ts',\n"
+        "        pl.when(at_cut).then(0.5).otherwise(ahead.clip(-0.9, 0.9)).alias('target_position'),\n"
+        "    )\n"
+    )
+
+
+def test_fixed_cut_evading_lookahead_is_caught_by_secret_cuts(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ts = _view_ts()
+    # Every position of the evader is non-zero, so its fixed cuts are those of all-active bars.
+    fixed = _fixed_cuts(ts, np.ones(_N_BARS))
+    cohort = _cohort(("cand-fixed", "cand-secret"))
+    source = _fixed_cut_evader(fixed)
+    files = _prepare(env, cohort, {"cand-fixed": source, "cand-secret": source})
+    runner = _subprocess_runner(env, cut_seed_factory=lambda: 20_261_223)
+    original = runner_module._active_cut_coverage
+
+    def fixed_only(
+        ts_ms: Any, positions: Any, leakage_cuts: int, *, rng_seed: int | None = None
+    ) -> dict[str, Any]:
+        return original(ts_ms, positions, leakage_cuts)
+
+    with monkeypatch.context() as deterministic:
+        deterministic.setattr(runner_module, "_active_cut_coverage", fixed_only)
+        evaded = _run(runner, files, cohort, "cand-fixed")
+    # Control: with only the predictable cuts the lookahead passes every replay check.
+    assert evaded["leakage_coverage"]["cuts_ms"] == fixed
+    assert evaded["leakage_coverage"]["randomized"] is False
+    assert evaded["execution_status"] == "VALID" and evaded["leakage_audit_passed"] is True
+
+    caught = _run(runner, files, cohort, "cand-secret")
+    coverage = caught["leakage_coverage"]
+    assert coverage["randomized"] is True and coverage["covered"] is True
+    assert set(fixed) < set(coverage["cuts_ms"])
+    assert caught["execution_status"] == "INVALID"
+    assert caught["error"] == runner_module.LOOKAHEAD_REPLAY_ERROR
+    assert caught["leakage_audit_passed"] is False and caught["metrics"] == {}
+    verdict = _judge(env).evaluate_cohort(
+        cohort=cohort,
+        sim_results={"cand-fixed": evaded, "cand-secret": caught},
+        zone_b_ledger=env.ledger_b,
+    )["cand-secret"]
+    assert verdict.execution_status is ExecutionStatus.INVALID
+    assert judge_module.LOOKAHEAD in verdict.failure_tags
+
+
+def test_randomized_cuts_differ_per_run_and_never_leak_the_seed(env: _Env) -> None:
+    seeds = [9876543210123, 1234567890987]
+    drawn = iter(seeds)
+    runner = _subprocess_runner(env, cut_seed_factory=lambda: next(drawn))
+    results = []
+    for index in (1, 2):
+        cohort = _cohort(cohort_id=f"cohort-rand-{index}")
+        files = _prepare(env, cohort, {"cand-1": _LONG_STRATEGY})
+        results.append(_run(runner, files, cohort, "cand-1"))
+    ts = _view_ts()
+    fixed = set(_fixed_cuts(ts, np.ones(_N_BARS)))
+    secrets: list[str] = []
+    for result, seed in zip(results, seeds, strict=True):
+        coverage = result["leakage_coverage"]
+        assert result["execution_status"] == "VALID" and coverage["covered"] is True
+        assert coverage["randomized"] is True
+        assert fixed < set(coverage["cuts_ms"]) and len(coverage["cuts_ms"]) == len(fixed) + 2
+        expected = runner_module._active_cut_coverage(ts, np.ones(_N_BARS), 1, rng_seed=seed)
+        assert coverage["cuts_ms"] == expected["cuts_ms"]
+        digest = hashlib.sha256(f"{result['run_id']}:{seed}:perturb".encode()).hexdigest()
+        secrets += [str(seed), hex(seed), str(int(digest[:16], 16) & ((1 << 63) - 1))]
+    assert results[0]["leakage_coverage"]["cuts_ms"] != results[1]["leakage_coverage"]["cuts_ms"]
+    visible = [json.dumps(result) for result in results]
+    visible += [row["event_json"] for row in env.ledger_b.query_events(table="events")]
+    visible += [_audit_file(env, result).read_text(encoding="utf-8") for result in results]
+    for secret in secrets:
+        assert all(secret not in text for text in visible), secret
+
+
+@pytest.mark.parametrize("seed", [True, False, -1, 1.5, "7", None])
+def test_invalid_cut_seed_fails_closed_before_the_attempt(env: _Env, seed: object) -> None:
+    cohort = _cohort()
+    files = _prepare(env, cohort, {"cand-1": _LONG_STRATEGY})
+    loader = _CountingLoader()
+    runner = _subprocess_runner(env, cut_seed_factory=lambda: seed)  # type: ignore[arg-type,return-value]
+    with pytest.raises(PolicyViolationError, match="cut_seed_factory must return"):
+        _run(runner, files, cohort, "cand-1", loader)
+    assert loader.calls == 0
+    assert _events(env.ledger_b, runner_module.ATTEMPT_EVENT_TYPE) == []
+    assert _events(env.ledger_b, runner_module.RUN_EVENT_TYPE) == []
+
+
+def test_cut_seed_factory_defaults_to_the_os_csprng(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(TypeError, match="cut_seed_factory must be callable"):
+        _subprocess_runner(env, cut_seed_factory=12345)  # type: ignore[arg-type]
+    runner = ZoneBTrustedRunner(
+        env.zone_b,
+        env.vault,
+        RestrictedSubprocessRunner(timeout_sec=120),
+        env.ledger_b,
+        zone_map=env.zone_map,
+        clock=env.clock,
+    )
+    calls: list[int] = []
+
+    def randbits(bits: int) -> int:
+        calls.append(bits)
+        return 31337
+
+    monkeypatch.setattr(runner_module.secrets, "randbits", randbits)
+    assert runner._cut_seed_factory() == 31337 and calls == [64]
+
+
 def _directory_link(path: Path, target: Path) -> None:
     if os.name == "nt":
         subprocess.run(
@@ -1191,11 +1359,17 @@ def test_audit_sink_creates_components_individually(
     assert calls == [(audit, 0o700, False), (audit / "release_rejections", 0o700, False)]
 
 
-def _local_exposure_manager(env: _Env) -> LocalCohortManager:
-    budget = BudgetManager(
-        env.root / "budget.sqlite", _REPO_ROOT / "policies" / "budget_defaults.yaml", env.ledger_a
+def _local_exposure_manager(
+    env: _Env, ledger: AppendOnlyLedger | None = None
+) -> LocalCohortManager:
+    local = env.ledger_a if ledger is None else ledger
+    budget_db = (
+        "budget.sqlite" if local is env.ledger_a else f"budget_{uuid.uuid4().hex[:8]}.sqlite"
     )
-    return LocalCohortManager(env.ledger_a, budget)
+    budget = BudgetManager(
+        env.root / budget_db, _REPO_ROOT / "policies" / "budget_defaults.yaml", local
+    )
+    return LocalCohortManager(local, budget)
 
 
 def _classify_local(
@@ -1205,10 +1379,11 @@ def _classify_local(
     *,
     minimum: str = "2025-01-01T00:00:00Z",
     captured: str | None = "2025-02-16T00:00:00Z",
+    ledger: AppendOnlyLedger | None = None,
 ) -> EvidenceClass:
     return manager.classify_evidence_class(
         cohort=cohort,
-        exposure_graph=ExposureGraph(env.ledger_a),
+        exposure_graph=ExposureGraph(env.ledger_a if ledger is None else ledger),
         frozen_at_utc=cohort.frozen_at,
         data_min_event_utc=minimum,
         prospective_captured_utc=captured,
@@ -1222,8 +1397,10 @@ def _record_local_exposure(
     *,
     admit: bool = True,
     minimum: str = "2025-01-01T00:00:00Z",
+    ledger: AppendOnlyLedger | None = None,
+    classify: bool = True,
 ) -> LocalCohortManager:
-    manager = _local_exposure_manager(env)
+    manager = _local_exposure_manager(env, ledger)
     with monkeypatch.context() as clock:
         clock.setattr(ledger_module, "_utc_now", lambda: runner_module.stamp(_REGISTER_AT))
         assert manager.preregister_cohort(cohort) == cohort.cohort_id
@@ -1232,7 +1409,11 @@ def _record_local_exposure(
             manager.assert_candidate_in_locked_cohort(
                 cohort.cohort_id, candidate, canonical_json_hash(cohort)
             )
-    assert _classify_local(env, manager, cohort, minimum=minimum) is EvidenceClass.INDEPENDENT_OOS
+    if classify:
+        assert (
+            _classify_local(env, manager, cohort, minimum=minimum, ledger=ledger)
+            is EvidenceClass.INDEPENDENT_OOS
+        )
     return manager
 
 
@@ -1283,6 +1464,7 @@ def _additional_classification(
         "wrong-scope-window",
         "absent-admission",
         "extra-historical",
+        "extra-historical-uncaptured",
         "data-outside-window",
         "earlier-period",
         "dropped-table",
@@ -1334,6 +1516,11 @@ def test_unresolved_exposure_stays_historical(
         if variant == "absent-ledger":
             exposure = None
         elif variant == "extra-historical":
+            # Otherwise valid (captured, post-registration minimum): only its class differs.
+            _additional_classification(
+                env, cohort, changes={"evidence_class": EvidenceClass.HISTORICAL_PASS.value}
+            )
+        elif variant == "extra-historical-uncaptured":
             assert (
                 _classify_local(env, manager, cohort, captured=None)
                 is EvidenceClass.HISTORICAL_PASS
@@ -1427,6 +1614,525 @@ def test_resumed_evaluation_downgrades_changed_exposure_binding(
         )["evidence_class"]
         == "HISTORICAL_PASS"
     )
+
+
+def _forge_classification(
+    env: _Env,
+    cohort: CohortContract,
+    *,
+    minimum: str = "2025-01-01T00:00:00Z",
+    captured: str = "2025-02-16T00:00:00Z",
+) -> None:
+    """An INDEPENDENT_OOS classification row with a valid id, written without any check."""
+    (locked,) = env.ledger_a.query_events(table="cohorts", filters={"cohort_id": cohort.cohort_id})
+    record = {
+        "cohort_id": cohort.cohort_id,
+        "source": "EVIDENCE_CLASSIFICATION",
+        "evidence_scope_json": {**cohort.evidence_scope, "data_accessed": False},
+        "payload_json": {
+            "evidence_class": EvidenceClass.INDEPENDENT_OOS.value,
+            "evidence_budget_is_not_fdr_control": True,
+            "policy_hash": canonical_json_hash(cohort),
+            "frozen_at_utc": cohort.frozen_at,
+            "registered_at_utc": locked["created_at_utc"],
+            "data_min_event_utc": minimum,
+            "prospective_captured_utc": captured,
+            "prospective_excluded_months": [],
+            "prior_cohort_scope_used": False,
+        },
+    }
+    exposure_id = "evidence_class:" + canonical_json_hash(record)
+    env.ledger_a.insert_record(
+        "exposures", {"exposure_id": exposure_id, **record}, idempotency_key=exposure_id
+    )
+
+
+def _judge_exposure(
+    env: _Env, cohort: CohortContract, exposure: AppendOnlyLedger | None
+) -> VerdictRecord:
+    result = _forged_result(env, cohort, "cand-1")
+    return _judge(env).evaluate_cohort(
+        cohort=cohort,
+        sim_results={"cand-1": result},
+        zone_b_ledger=env.ledger_b,
+        exposure_ledger=exposure,
+    )["cand-1"]
+
+
+def _assert_historical(verdict: VerdictRecord) -> None:
+    assert verdict.execution_status is ExecutionStatus.VALID
+    assert verdict.evidence_class is EvidenceClass.HISTORICAL_PASS
+    assert judge_module.EXPOSURE_UNVERIFIED in verdict.failure_tags
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_forged_classification_is_rechecked_against_local_exposure(
+    env: _Env, monkeypatch: pytest.MonkeyPatch, overlap: bool
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    _record_local_exposure(env, monkeypatch, cohort, classify=False)
+    graph = ExposureGraph(env.ledger_a)
+    if overlap:  # researcher data access to the evaluation month, recorded before classification
+        graph.record_manifest_exposure(
+            actor_node="researcher-local",
+            zone=ZoneId.ZONE_A,
+            dataset_version="binance_usdm_perp/2025-01",
+            instrument_set_hash="btcusdt-only",
+            month_bucket="2025-01",
+            source_kind="MANIFEST",
+            artifact_refs=["eda-notebook-1"],
+            parent_exposure_ids=[],
+        )
+    assert graph.scope_exposure(cohort.evidence_scope, ["cand-1"])[0] is overlap
+    _forge_classification(env, cohort)
+    _register(env, cohort)
+    verdict = _judge_exposure(env, cohort, env.ledger_a)
+    if overlap:
+        _assert_historical(verdict)
+    else:  # the forged row alone would be accepted: the exposure re-check is what refuses it
+        assert verdict.evidence_class is EvidenceClass.INDEPENDENT_OOS
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_forged_classification_is_rechecked_against_other_cohorts(
+    env: _Env, monkeypatch: pytest.MonkeyPatch, overlap: bool
+) -> None:
+    window = (
+        {} if overlap else {"start_utc": "2024-06-01T00:00:00Z", "end_utc": "2024-06-30T23:59:59Z"}
+    )
+    prior = _cohort(
+        cohort_id="cohort-prior-001",
+        evidence_scope=_unexposed_scope(exposure_check_ref="cohort-prior-001", **window),
+    )
+    _record_local_exposure(env, monkeypatch, prior, classify=False)
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    manager = _record_local_exposure(env, monkeypatch, cohort, classify=False)
+    assert manager._scope_used_by_other_cohort(cohort.cohort_id, cohort.evidence_scope) is overlap
+    _forge_classification(env, cohort)
+    _register(env, cohort)
+    verdict = _judge_exposure(env, cohort, env.ledger_a)
+    if overlap:
+        _assert_historical(verdict)
+    else:
+        assert verdict.evidence_class is EvidenceClass.INDEPENDENT_OOS
+
+
+def test_pinned_exposure_ledger_refuses_a_swapped_clean_copy(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    _record_local_exposure(env, monkeypatch, cohort)
+    registration = _register(env, cohort, exposure_ledger=env.ledger_a)
+    assert registration.exposure_ledger_path == runner_module._norm(env.ledger_a.db_path)
+    assert registration == runner_module.load_registration(env.ledger_b, cohort.cohort_id)
+    anchor = registration.exposure_cohort_anchor
+    assert anchor is not None
+    assert anchor["cohort_created_at_utc"] == runner_module.stamp(_REGISTER_AT)
+    assert anchor["idempotency_created_at_utc"] == runner_module.stamp(_REGISTER_AT)
+    (clean_dir := env.root / "clean_copy").mkdir()
+    clean = AppendOnlyLedger(clean_dir / "ledger.sqlite", ZoneId.ZONE_A)
+    clean.initialize()
+    _record_local_exposure(env, monkeypatch, cohort, ledger=clean)  # identical, clean rows
+    result = _forged_result(env, cohort, "cand-1")
+    resolve = judge_module.resolve_exposure_binding
+    assert resolve(env.ledger_a, registration, "cand-1", result) is not None
+    assert resolve(clean, registration, "cand-1", result) is None
+    # The copy matches the pinned cohort row: only the pinned ledger file tells them apart.
+    unpinned = dataclasses.replace(
+        registration, exposure_ledger_path=None, exposure_cohort_anchor=None
+    )
+    assert resolve(clean, unpinned, "cand-1", result) is not None
+    path_free = dataclasses.replace(registration, exposure_ledger_path=None)
+    assert resolve(clean, path_free, "cand-1", result) is None  # another ledger history
+    moved = dataclasses.replace(registration, exposure_cohort_anchor={**anchor, "cohort_seq_id": 2})
+    assert resolve(env.ledger_a, moved, "cand-1", result) is None
+    verdict = _judge(env).evaluate_cohort(
+        cohort=cohort,
+        sim_results={"cand-1": result},
+        zone_b_ledger=env.ledger_b,
+        exposure_ledger=clean,
+    )["cand-1"]
+    _assert_historical(verdict)
+
+
+def test_pinned_registration_requires_a_matching_local_cohort(env: _Env) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    with pytest.raises(PolicyViolationError, match="no single local pre-registration"):
+        _register(env, cohort, exposure_ledger=env.ledger_a)
+    other = cohort.model_copy(update={"reporting_rule": "another frozen policy"})
+    _local_exposure_manager(env).preregister_cohort(other)
+    with pytest.raises(PolicyViolationError, match="differs from the frozen contract"):
+        _register(env, cohort, exposure_ledger=env.ledger_a)
+    assert runner_module.load_registration(env.ledger_b, cohort.cohort_id) is None
+
+
+def _valid_pin(env: _Env) -> dict[str, Any]:
+    return {
+        "exposure_ledger_path": runner_module._norm(env.root / "pinned" / "ledger.sqlite"),
+        "exposure_cohort_anchor": {
+            "cohort_seq_id": 1,
+            "cohort_created_at_utc": runner_module.stamp(_REGISTER_AT),
+            "idempotency_created_at_utc": "2024-12-31T12:00:00Z",
+            "cohort_row_sha256": "c" * 64,
+            "ledger_identity_sha256": "d" * 64,
+            "history_seq": {table: 1 for table in runner_module.HISTORY_TABLES},
+            "history_sha256": "e" * 64,
+        },
+    }
+
+
+_ANCHOR_FIELD_DEFECTS: list[tuple[str, object]] = [
+    ("cohort_seq_id", 0),
+    ("cohort_seq_id", -3),
+    ("cohort_seq_id", True),
+    ("cohort_seq_id", "1"),
+    ("cohort_created_at_utc", "x"),
+    ("cohort_created_at_utc", "2024-12-31T12:00:00"),  # timezone-naive
+    ("idempotency_created_at_utc", "2024-12-31T21:00:00+09:00"),  # not UTC
+    ("idempotency_created_at_utc", None),
+    ("cohort_row_sha256", "x"),
+    ("cohort_row_sha256", "C" * 64),
+    ("ledger_identity_sha256", "d" * 63),
+    ("history_sha256", None),
+    ("history_seq", {"cohorts": 1}),
+    ("history_seq", {table: -1 for table in runner_module.HISTORY_TABLES}),
+    ("history_seq", {table: 0 for table in runner_module.HISTORY_TABLES}),  # seq_id 1 > mark
+    ("history_seq", [1] * len(runner_module.HISTORY_TABLES)),
+]
+
+
+def _append_registration(env: _Env, cohort: CohortContract, pin: Mapping[str, Any]) -> None:
+    payload: dict[str, Any] = {
+        "cohort_id": cohort.cohort_id,
+        "contract": cohort.model_dump(mode="json", exclude_none=False),
+        "contract_sha256": canonical_json_hash(cohort),
+        "code_sha256": {"cand-1": "a" * 64},
+        "release_policy_sha256": "b" * 64,
+        "approved_by": "pi-approval-desk",
+        **pin,
+    }
+    env.ledger_b.append_event(
+        runner_module.zone_b_event(
+            runner_module.REGISTRATION_EVENT_TYPE,
+            node_id=cohort.cohort_id,
+            campaign_id="crypto_c1",
+            silo=runner_module.SiloId.CR,
+            spec_hash=canonical_json_hash(cohort),
+            actor="zone_b.freeze_registration",
+            timestamp=runner_module.stamp(_REGISTER_AT),
+            payload=payload,
+            idempotency_key=f"{runner_module.REGISTRATION_EVENT_TYPE}:{cohort.cohort_id}",
+        )
+    )
+
+
+def test_well_formed_exposure_pin_loads(env: _Env) -> None:
+    cohort = _cohort()
+    pin = _valid_pin(env)
+    _append_registration(env, cohort, pin)
+    registration = runner_module.load_registration(env.ledger_b, cohort.cohort_id)
+    assert registration is not None
+    assert registration.exposure_ledger_path == pin["exposure_ledger_path"]
+    assert registration.exposure_cohort_anchor == pin["exposure_cohort_anchor"]
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        *(f"anchor:{index}" for index in range(len(_ANCHOR_FIELD_DEFECTS))),
+        "anchor:missing-key",
+        "anchor:extra-key",
+        "path:int",
+        "path:blank",
+        "path:padded",
+        "path:relative",
+        "path:only",
+        "anchor:only",
+        "null-pair",
+        "null-path",
+        "null-anchor",
+    ],
+)
+def test_malformed_exposure_pin_fails_closed(env: _Env, defect: str) -> None:
+    pin = _valid_pin(env)
+    anchor = pin["exposure_cohort_anchor"]
+    kind, _, detail = defect.partition(":")
+    if kind == "anchor" and detail.isdigit():
+        key, value = _ANCHOR_FIELD_DEFECTS[int(detail)]
+        anchor[key] = value
+    elif defect == "anchor:missing-key":
+        del anchor["history_sha256"]
+    elif defect == "anchor:extra-key":
+        anchor["note"] = "x"
+    elif defect == "path:int":
+        pin["exposure_ledger_path"] = 7
+    elif defect == "path:blank":
+        pin["exposure_ledger_path"] = "   "
+    elif defect == "path:padded":
+        pin["exposure_ledger_path"] = " " + pin["exposure_ledger_path"]
+    elif defect == "path:relative":
+        pin["exposure_ledger_path"] = "pinned/ledger.sqlite"
+    elif defect == "path:only":
+        del pin["exposure_cohort_anchor"]
+    elif defect == "anchor:only":
+        del pin["exposure_ledger_path"]
+    elif defect == "null-pair":
+        pin = {"exposure_ledger_path": None, "exposure_cohort_anchor": None}
+    elif defect == "null-path":
+        pin["exposure_ledger_path"] = None
+    else:
+        pin["exposure_cohort_anchor"] = None
+    cohort = _cohort()
+    _append_registration(env, cohort, pin)
+    with pytest.raises(PolicyViolationError, match="exposure"):
+        runner_module.load_registration(env.ledger_b, cohort.cohort_id)
+
+
+def test_exposure_ledger_must_be_zone_a(env: _Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    _record_local_exposure(env, monkeypatch, cohort)
+    with pytest.raises(ZoneAccessDeniedError, match="ZONE_A"):
+        _register(env, cohort, exposure_ledger=env.ledger_b)
+    assert runner_module.load_registration(env.ledger_b, cohort.cohort_id) is None
+    # The same local records written into the Zone B ledger still do not count.
+    _record_local_exposure(env, monkeypatch, cohort, ledger=env.ledger_b)
+    registration = _register(env, cohort)
+    result = _forged_result(env, cohort, "cand-1")
+    resolve = judge_module.resolve_exposure_binding
+    assert resolve(env.ledger_a, registration, "cand-1", result) is not None
+    assert resolve(env.ledger_b, registration, "cand-1", result) is None
+    verdict = _judge(env).evaluate_cohort(
+        cohort=cohort,
+        sim_results={"cand-1": result},
+        zone_b_ledger=env.ledger_b,
+        exposure_ledger=env.ledger_b,
+    )["cand-1"]
+    _assert_historical(verdict)
+
+
+def test_backdated_local_cohort_registration_stays_historical(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    manager = _local_exposure_manager(env)
+    insert = env.ledger_a.insert_record
+
+    def backdate(table: str, row: dict[str, Any], **kwargs: Any) -> int:
+        if table == "cohorts":  # claims registration before the window; the ledger clock disagrees
+            row = {**row, "created_at_utc": runner_module.stamp(_REGISTER_AT)}
+        return insert(table, row, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.ledger_a, "insert_record", backdate)
+        manager.preregister_cohort(cohort)
+    manager.assert_candidate_in_locked_cohort(
+        cohort.cohort_id, "cand-1", canonical_json_hash(cohort)
+    )
+    assert _classify_local(env, manager, cohort) is EvidenceClass.INDEPENDENT_OOS
+    with env.ledger_a._reader() as connection:
+        (idem,) = connection.execute(
+            "SELECT created_at_utc FROM record_idempotency "
+            "WHERE table_name = 'cohorts' AND idempotency_key = ?",
+            (cohort.cohort_id,),
+        ).fetchall()
+    idem_created = scope_time(idem["created_at_utc"], allow_date=False)
+    assert idem_created is not None and idem_created > datetime(2025, 1, 1, tzinfo=UTC)
+    _register(env, cohort)
+    _assert_historical(_judge_exposure(env, cohort, env.ledger_a))
+
+
+def test_unpinned_binding_requires_the_cohort_idempotency_record(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    insert = env.ledger_a.insert_record
+
+    def without_idempotency(table: str, row: dict[str, Any], **kwargs: Any) -> int:
+        if table == "cohorts":
+            kwargs.pop("idempotency_key", None)
+        return insert(table, row, **kwargs)
+
+    monkeypatch.setattr(env.ledger_a, "insert_record", without_idempotency)
+    _record_local_exposure(env, monkeypatch, cohort)  # the local classifier still says OOS
+    monkeypatch.undo()
+    with env.ledger_a._reader() as connection:
+        rows = connection.execute(
+            "SELECT * FROM record_idempotency WHERE table_name = 'cohorts'"
+        ).fetchall()
+    assert rows == []
+    with pytest.raises(PolicyViolationError, match="no single idempotency record"):
+        _register(env, cohort, exposure_ledger=env.ledger_a)
+    registration = _register(env, cohort)
+    assert registration.exposure_cohort_anchor is None
+    _assert_historical(_judge_exposure(env, cohort, env.ledger_a))
+
+
+@pytest.mark.parametrize(
+    ("scope", "seen", "classify"),
+    [
+        (  # names another instrument than the evaluated BTCUSDT
+            {"instruments": ["ETHUSDT"]},
+            {"start_utc": "2025-01-05T00:00:00Z", "end_utc": "2025-01-10T00:00:00Z"},
+            True,
+        ),
+        (  # ends before the evaluation window does
+            {"end_utc": "2025-01-31T23:59:59Z"},
+            {"start_utc": "2025-02-05T00:00:00Z", "end_utc": "2025-02-10T00:00:00Z"},
+            True,
+        ),
+        (  # starts after the evaluation window does (only a forged row can claim OOS)
+            {"start_utc": "2025-01-10T00:00:00Z"},
+            {"start_utc": "2025-01-03T00:00:00Z", "end_utc": "2025-01-05T00:00:00Z"},
+            False,
+        ),
+    ],
+)
+def test_exposure_scope_must_cover_the_evaluated_instrument_and_window(
+    env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: dict[str, Any],
+    seen: dict[str, Any],
+    classify: bool,
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope(**scope))
+    manager = _record_local_exposure(env, monkeypatch, cohort, classify=False)
+    # Real access to BTCUSDT inside the evaluated window, outside the claimed scope.
+    env.ledger_a.insert_record(
+        "exposures",
+        {
+            "exposure_id": "manifest:btcusdt-access",
+            "source": "MANIFEST",
+            "evidence_scope_json": {
+                "markets": ["binance_usdm_perp"],
+                "instruments": ["BTCUSDT"],
+                "data_accessed": True,
+                **seen,
+            },
+            "payload_json": {},
+        },
+    )
+    if classify:  # the local classifier compares only the claimed scope and is fooled
+        assert _classify_local(env, manager, cohort) is EvidenceClass.INDEPENDENT_OOS
+    else:
+        _forge_classification(env, cohort)
+    assert runner_module.exposure_scope_covers_run(runner_module.frozen_terms(cohort)) is False
+    assert runner_module.exposure_scope_covers_run(
+        runner_module.frozen_terms(_cohort(evidence_scope=_unexposed_scope()))
+    )
+    with pytest.raises(PolicyViolationError, match="span the whole"):
+        _register(env, cohort, exposure_ledger=env.ledger_a)
+    _register(env, cohort)
+    _assert_historical(_judge_exposure(env, cohort, env.ledger_a))
+
+
+def test_pinned_history_detects_a_same_path_ledger_replacement(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    _record_local_exposure(env, monkeypatch, cohort)
+    # Data access to the evaluation month is recorded before the cohort is registered.
+    ExposureGraph(env.ledger_a).record_manifest_exposure(
+        actor_node="researcher-local",
+        zone=ZoneId.ZONE_A,
+        dataset_version="binance_usdm_perp/2025-01",
+        instrument_set_hash="btcusdt-only",
+        month_bucket="2025-01",
+        source_kind="MANIFEST",
+        artifact_refs=["eda-notebook-1"],
+        parent_exposure_ids=[],
+    )
+    registration = _register(env, cohort, exposure_ledger=env.ledger_a)
+    result = _forged_result(env, cohort, "cand-1")
+    resolve = judge_module.resolve_exposure_binding
+    assert resolve(env.ledger_a, registration, "cand-1", result) is None
+    # A clean history with the same cohort rows replaces the database at the same path.
+    (clean_dir := env.root / "clean_copy").mkdir()
+    clean = AppendOnlyLedger(clean_dir / "ledger.sqlite", ZoneId.ZONE_A)
+    clean.initialize()
+    _record_local_exposure(env, monkeypatch, cohort, ledger=clean)
+    source = sqlite3.connect(clean.db_path)
+    target = sqlite3.connect(env.ledger_a.db_path)
+    try:
+        source.backup(target)
+    finally:
+        source.close()
+        target.close()
+    assert runner_module._norm(env.ledger_a.db_path) == registration.exposure_ledger_path
+    anchor = registration.exposure_cohort_anchor
+    assert anchor is not None
+    replaced = runner_module._exposure_cohort_anchor(env.ledger_a, registration.terms)
+    for key in ("cohort_seq_id", "cohort_created_at_utc", "idempotency_created_at_utc"):
+        assert replaced[key] == anchor[key]
+    assert replaced["cohort_row_sha256"] == anchor["cohort_row_sha256"]
+    assert replaced["history_sha256"] != anchor["history_sha256"]
+    # The path and cohort row alone would accept the replaced, now clean-looking history.
+    rows_only = dataclasses.replace(registration, exposure_cohort_anchor=None)
+    assert resolve(env.ledger_a, rows_only, "cand-1", result) is not None
+    assert resolve(env.ledger_a, registration, "cand-1", result) is None
+    verdict = _judge(env).evaluate_cohort(
+        cohort=cohort,
+        sim_results={"cand-1": result},
+        zone_b_ledger=env.ledger_b,
+        exposure_ledger=env.ledger_a,
+    )["cand-1"]
+    _assert_historical(verdict)
+
+
+def test_pinned_history_tolerates_later_appends(env: _Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    manager = _record_local_exposure(env, monkeypatch, cohort, classify=False)
+    registration = _register(env, cohort, exposure_ledger=env.ledger_a)
+    assert _classify_local(env, manager, cohort) is EvidenceClass.INDEPENDENT_OOS
+    assert _judge_exposure(env, cohort, env.ledger_a).evidence_class is (
+        EvidenceClass.INDEPENDENT_OOS
+    )
+    assert registration.exposure_cohort_anchor is not None
+
+
+def test_exposure_checks_share_one_read_snapshot(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cohort = _cohort(evidence_scope=_unexposed_scope())
+    _record_local_exposure(env, monkeypatch, cohort)
+    registration = _register(env, cohort, exposure_ledger=env.ledger_a)
+    result = _forged_result(env, cohort, "cand-1")
+    opened: list[sqlite3.Connection] = []
+    graph_reads: list[sqlite3.Connection] = []
+    reader = env.ledger_a._reader
+    scope_exposure = ExposureGraph.scope_exposure
+
+    @contextmanager
+    def counting_reader() -> Iterator[sqlite3.Connection]:
+        with reader() as connection:
+            opened.append(connection)
+            yield connection
+
+    def racing_scope_exposure(
+        graph: ExposureGraph, scope: dict[str, Any], candidate_ids: list[str]
+    ) -> tuple[bool, list[str]]:
+        # A concurrent researcher records overlapping data access mid-resolution.
+        env.ledger_a.insert_record(
+            "exposures",
+            {
+                "exposure_id": f"manifest:race-{len(graph_reads)}",
+                "source": "MANIFEST",
+                "evidence_scope_json": {"month_bucket": "2025-01", "data_accessed": True},
+                "payload_json": {},
+            },
+        )
+        with graph._ledger._reader() as connection:
+            graph_reads.append(connection)
+        return scope_exposure(graph, scope, candidate_ids)
+
+    resolve = judge_module.resolve_exposure_binding
+    with monkeypatch.context() as patch:
+        patch.setattr(env.ledger_a, "_reader", counting_reader)
+        patch.setattr(ExposureGraph, "scope_exposure", racing_scope_exposure)
+        binding = resolve(env.ledger_a, registration, "cand-1", result)
+    assert len(opened) == 1 and graph_reads == opened
+    # One snapshot: the append after it started is invisible to every check of this call.
+    assert binding is not None
+    assert resolve(env.ledger_a, registration, "cand-1", result) is None
 
 
 # --------------------------------------------------------------------------------------

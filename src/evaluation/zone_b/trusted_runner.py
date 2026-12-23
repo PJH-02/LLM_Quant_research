@@ -39,7 +39,9 @@ import math
 import os
 import platform
 import re
+import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -65,6 +67,7 @@ from core.exceptions import (
 )
 from core.schemas import CohortContract, LedgerEvent
 from core.zones import ZonePaths, assert_zone_boundary
+from evaluation.exposure import known_scope_terms, scope_time
 from evaluation.sandbox.docker_runner import (
     STDERR_SNIPPET_CHARS,
     DockerTierARunner,
@@ -85,6 +88,7 @@ __all__ = [
     "APPROVED_VIEW_COLUMNS",
     "ATTEMPT_EVENT_TYPE",
     "DECISION_STATISTICS",
+    "HISTORY_TABLES",
     "ISOLATION_DOCKER",
     "ISOLATION_SUBPROCESS",
     "LEAKAGE_COVERAGE_LIMITS",
@@ -107,6 +111,8 @@ __all__ = [
     "RestrictedSubprocessRunner",
     "ZoneBAuditSink",
     "ZoneBTrustedRunner",
+    "exposure_history_pin",
+    "exposure_scope_covers_run",
     "frozen_terms",
     "load_registration",
     "register_frozen_cohort",
@@ -186,6 +192,26 @@ _SIGNAL_ERRORS: Final[tuple[type[BaseException], ...]] = (
 
 Isolation = Literal["DOCKER_TIER_A", "RESTRICTED_SUBPROCESS"]
 Clock = Callable[[], datetime]
+CutSeedFactory = Callable[[], int]
+# Local ledger tables whose history decides exposure; each row carries a monotonic seq_id.
+HISTORY_TABLES: Final = (
+    "cohorts",
+    "record_idempotency",
+    "exposures",
+    "artifact_refs",
+    "cards",
+    "runs",
+    "verdicts",
+    "events",
+)
+_ANCHOR_TIMES: Final = ("cohort_created_at_utc", "idempotency_created_at_utc")
+_ANCHOR_DIGESTS: Final = ("cohort_row_sha256", "ledger_identity_sha256", "history_sha256")
+_ANCHOR_KEYS: Final = frozenset({"cohort_seq_id", "history_seq", *_ANCHOR_TIMES, *_ANCHOR_DIGESTS})
+
+
+def _os_cut_seed() -> int:
+    """A fresh secret seed from the OS CSPRNG for one run's randomized replay cuts."""
+    return secrets.randbits(64)
 
 
 class CodeHashMismatchError(PolicyViolationError):
@@ -581,6 +607,147 @@ class Registration:
     release_policy_sha256: str
     approved_by: str
     registered_at: datetime
+    # Zone A exposure ledger pinned at registration (absent for unpinned registrations).
+    exposure_ledger_path: str | None = None
+    exposure_cohort_anchor: dict[str, Any] | None = None
+
+
+def exposure_scope_covers_run(terms: FrozenTerms) -> bool:
+    """Whether the exposure scope names the evaluated instrument and spans the whole window.
+
+    Exposure checks compare the scope's ``instruments``/``markets`` and ``start_utc``/
+    ``end_utc``; the run evaluates ``symbols[0]`` over ``evaluation_window``. A scope naming
+    another instrument or a narrower interval would make those checks miss the evaluated
+    observations, so independence requires it to cover them.
+    """
+    scope = terms.cohort.evidence_scope
+    start = scope_time(scope.get("start_utc"))
+    end = scope_time(scope.get("end_utc"), end=True)
+    return (
+        terms.symbol.casefold() in known_scope_terms(scope.get("instruments"))
+        and bool(known_scope_terms(scope.get("markets")))
+        and start is not None
+        and end is not None
+        and start <= terms.window_start
+        and terms.window_end <= end
+    )
+
+
+def exposure_history_pin(
+    connection: sqlite3.Connection, high_water: Mapping[str, int] | None = None
+) -> dict[str, Any]:
+    """Digest of the ledger identity and of every history row up to the high-water marks.
+
+    Without ``high_water`` the current maxima are pinned. Later appends stay outside the
+    digest, but a different database at the same path (another identity row or any other
+    row up to the marks) yields a different digest.
+    """
+    identity = connection.execute("SELECT * FROM ledger_identity WHERE singleton = 1").fetchall()
+    if len(identity) != 1:
+        raise PolicyViolationError("the exposure ledger has no single identity row")
+    marks: dict[str, int] = {}
+    digest = hashlib.sha256()
+    for table in HISTORY_TABLES:
+        if high_water is None:
+            (mark,) = connection.execute(f"SELECT COALESCE(MAX(seq_id), 0) FROM {table}").fetchone()
+        else:
+            mark = high_water[table]
+        marks[table] = int(mark)
+        rows = connection.execute(
+            f"SELECT * FROM {table} WHERE seq_id <= ? ORDER BY seq_id", (marks[table],)
+        )
+        for row in rows:
+            digest.update(f"{table}:{canonical_json_hash(dict(row))}\n".encode())
+    return {
+        "ledger_identity_sha256": canonical_json_hash(dict(identity[0])),
+        "history_seq": marks,
+        "history_sha256": digest.hexdigest(),
+    }
+
+
+def _exposure_cohort_anchor(
+    exposure_ledger: AppendOnlyLedger, terms: FrozenTerms
+) -> dict[str, Any]:
+    """Anchor the local cohort pre-registration and the ledger history it relies on."""
+    if not isinstance(exposure_ledger, AppendOnlyLedger):
+        raise TypeError("exposure_ledger must be an AppendOnlyLedger")
+    if exposure_ledger.zone is not ZoneId.ZONE_A:
+        raise ZoneAccessDeniedError(
+            f"zone_mismatch: the exposure ledger must be a ZONE_A ledger, "
+            f"not {exposure_ledger.zone.value}"
+        )
+    if not exposure_scope_covers_run(terms):
+        raise PolicyViolationError(
+            "cohort evidence_scope must name the evaluated instrument and span the whole "
+            "evaluation_window to pin an exposure ledger"
+        )
+    cohort_id = terms.cohort.cohort_id
+    with exposure_ledger._reader() as connection:
+        cohorts = connection.execute(
+            "SELECT * FROM cohorts WHERE cohort_id = ?", (cohort_id,)
+        ).fetchall()
+        idempotency = connection.execute(
+            "SELECT * FROM record_idempotency WHERE table_name = ? AND idempotency_key = ?",
+            ("cohorts", cohort_id),
+        ).fetchall()
+        history = exposure_history_pin(connection)
+    if len(cohorts) != 1:
+        raise PolicyViolationError(
+            f"cohort {cohort_id!r} has no single local pre-registration in the exposure ledger"
+        )
+    cohort_row = dict(cohorts[0])
+    policy_hash = json.loads(cohort_row["payload_json"]).get("policy_hash")
+    local_scope = json.loads(cohort_row["evidence_scope_json"])
+    if policy_hash != terms.contract_sha256 or canonical_json_hash(
+        local_scope
+    ) != canonical_json_hash(terms.cohort.evidence_scope):
+        raise PolicyViolationError(
+            f"cohort {cohort_id!r} local pre-registration differs from the frozen contract"
+        )
+    if len(idempotency) != 1:
+        raise PolicyViolationError(
+            f"cohort {cohort_id!r} local pre-registration has no single idempotency record"
+        )
+    idem_row = dict(idempotency[0])
+    if idem_row["row_seq_id"] != cohort_row["seq_id"]:
+        raise PolicyViolationError(
+            f"cohort {cohort_id!r} idempotency record names another pre-registration row"
+        )
+    anchor = {
+        "cohort_seq_id": int(cohort_row["seq_id"]),
+        "cohort_created_at_utc": str(cohort_row["created_at_utc"]),
+        "idempotency_created_at_utc": str(idem_row["created_at_utc"]),
+        "cohort_row_sha256": canonical_json_hash(cohort_row),
+        **history,
+    }
+    return _restored_anchor(anchor, cohort_id)
+
+
+def _restored_anchor(value: object, cohort_id: str) -> dict[str, Any]:
+    """The anchor, only if every field has its exact format (fails closed otherwise)."""
+    malformed = PolicyViolationError(f"cohort {cohort_id!r} exposure anchor is malformed")
+    if not isinstance(value, dict) or set(value) != _ANCHOR_KEYS:
+        raise malformed
+    seq_id, marks = value["cohort_seq_id"], value["history_seq"]
+    if (
+        type(seq_id) is not int
+        or seq_id < 1
+        or not isinstance(marks, dict)
+        or set(marks) != set(HISTORY_TABLES)
+        or any(type(mark) is not int or mark < 0 for mark in marks.values())
+        or seq_id > marks["cohorts"]
+        or any(
+            type(value[key]) is not str or _SHA256.fullmatch(value[key]) is None
+            for key in _ANCHOR_DIGESTS
+        )
+    ):
+        raise malformed
+    for key in _ANCHOR_TIMES:
+        try:
+            parse_utc(value[key], key)
+        except PolicyViolationError:
+            raise malformed from None
+    return {**value, "history_seq": dict(marks)}
 
 
 def zone_b_event(
@@ -622,12 +789,15 @@ def register_frozen_cohort(
     approved_by: str,
     release_policy_path: Path = DEFAULT_RELEASE_POLICY,
     clock: Clock = system_clock,
+    exposure_ledger: AppendOnlyLedger | None = None,
 ) -> Registration:
     """Record the human-approved frozen contract, code digests and release policy digest.
 
     Registration must happen at or after ``frozen_at`` and strictly before
     ``evaluation_at``. A cohort id is registered once: the same terms are idempotent,
-    different terms are refused.
+    different terms are refused. With ``exposure_ledger`` (Zone A) the registration also
+    pins that ledger's file and the cohort's local pre-registration row, so the judge can
+    later refuse an exposure binding resolved from any other ledger or row.
     """
     ledger = require_zone_b_ledger(zone_b_ledger)
     terms = frozen_terms(cohort)
@@ -651,6 +821,9 @@ def register_frozen_cohort(
         "release_policy_sha256": policy_sha,
         "approved_by": approver,
     }
+    if exposure_ledger is not None:
+        payload["exposure_cohort_anchor"] = _exposure_cohort_anchor(exposure_ledger, terms)
+        payload["exposure_ledger_path"] = _norm(exposure_ledger.db_path)
     try:
         ledger.append_event(
             zone_b_event(
@@ -684,12 +857,29 @@ def load_registration(ledger: AppendOnlyLedger, cohort_id: str) -> Registration 
     terms = frozen_terms(CohortContract.model_validate(payload["contract"]))
     if terms.contract_sha256 != payload["contract_sha256"] or terms.cohort.cohort_id != cohort_id:
         raise PolicyViolationError(f"cohort {cohort_id!r} registration is inconsistent")
+    ledger_path: str | None = None
+    anchor: dict[str, Any] | None = None
+    pinned = "exposure_ledger_path" in payload
+    if pinned != ("exposure_cohort_anchor" in payload):
+        raise PolicyViolationError(f"cohort {cohort_id!r} exposure ledger pin is malformed")
+    if pinned:  # both keys present: neither may be null or malformed
+        ledger_path = payload["exposure_ledger_path"]
+        if (
+            not isinstance(ledger_path, str)
+            or not ledger_path.strip()
+            or ledger_path != ledger_path.strip()
+            or not os.path.isabs(ledger_path)
+        ):
+            raise PolicyViolationError(f"cohort {cohort_id!r} exposure ledger pin is malformed")
+        anchor = _restored_anchor(payload["exposure_cohort_anchor"], cohort_id)
     return Registration(
         terms=terms,
         code_sha256=dict(payload["code_sha256"]),
         release_policy_sha256=str(payload["release_policy_sha256"]),
         approved_by=str(payload["approved_by"]),
         registered_at=parse_utc(rows[0]["event_timestamp_utc"], "registration timestamp"),
+        exposure_ledger_path=ledger_path,
+        exposure_cohort_anchor=anchor,
     )
 
 
@@ -1037,8 +1227,23 @@ def _sandbox_perspective(zone_map: Mapping[ZoneId, ZonePaths]) -> dict[ZoneId, Z
 
 
 def _active_cut_coverage(
-    ts_ms: NDArray[np.int64], positions: NDArray[np.float64] | None, leakage_cuts: int
+    ts_ms: NDArray[np.int64],
+    positions: NDArray[np.float64] | None,
+    leakage_cuts: int,
+    *,
+    rng_seed: int | None = None,
 ) -> dict[str, Any]:
+    """Replay cuts: fixed default/active-quantile cuts plus, with ``rng_seed``, secret ones.
+
+    The fixed cuts are a public function of the bars and the positions, so a strategy could
+    behave causally exactly there. ``rng_seed`` (drawn from the OS CSPRNG per run and never
+    returned) adds ``max(2, leakage_cuts)`` unpredictable interior cuts, preferably at active
+    bars. The seed itself is not part of the returned coverage.
+    """
+    if rng_seed is not None and (
+        isinstance(rng_seed, bool) or not isinstance(rng_seed, int) or rng_seed < 0
+    ):
+        raise PolicyViolationError("rng_seed must be a non-negative integer")
     active = np.flatnonzero(positions != 0.0) if positions is not None else np.array([], dtype=int)
     cuts = set(_default_cuts(ts_ms, leakage_cuts))
     first = last = None
@@ -1053,6 +1258,10 @@ def _active_cut_coverage(
         )
         cuts.update(int(ts_ms[min(index, ts_ms.size - 2)]) for index in indices)
         active_cuts = sorted(cut for cut in cuts if first <= cut <= last)
+    if rng_seed is not None:
+        cuts.update(_random_cuts(ts_ms, active, cuts, max(2, leakage_cuts), rng_seed))
+        if first is not None and last is not None:
+            active_cuts = sorted(cut for cut in cuts if first <= cut <= last)
     return {
         "active_bar_count": int(active.size),
         "first_active_ts_ms": first,
@@ -1060,8 +1269,37 @@ def _active_cut_coverage(
         "cuts_ms": sorted(cuts),
         "active_cuts_ms": active_cuts,
         "covered": False,
+        "randomized": rng_seed is not None,
         "limits": LEAKAGE_COVERAGE_LIMITS,
     }
+
+
+def _random_cuts(
+    ts_ms: NDArray[np.int64],
+    active: NDArray[np.int64],
+    taken: set[int],
+    extra: int,
+    rng_seed: int,
+) -> list[int]:
+    """Up to ``extra`` new interior cut timestamps, active bars first, without replacement."""
+    rng = np.random.default_rng(rng_seed)
+    interior = ts_ms.size - 1  # a cut must leave at least one later bar
+    preferred = sorted(
+        {int(idx) for idx in active if 0 <= int(idx) < interior and int(ts_ms[idx]) not in taken}
+    )
+    drawn: list[int] = []
+    if preferred:
+        count = min(extra, len(preferred))
+        drawn = [int(i) for i in rng.choice(preferred, size=count, replace=False)]
+    if len(drawn) < extra:
+        chosen = set(drawn)
+        rest = [
+            idx for idx in range(interior) if idx not in chosen and int(ts_ms[idx]) not in taken
+        ]
+        if rest:
+            count = min(extra - len(drawn), len(rest))
+            drawn.extend(int(i) for i in rng.choice(rest, size=count, replace=False))
+    return [int(ts_ms[idx]) for idx in drawn]
 
 
 # --------------------------------------------------------------------------------------
@@ -1083,6 +1321,7 @@ class ZoneBTrustedRunner:
         factsheet_path: Path = _DEFAULT_FACTSHEET,
         clock: Clock = system_clock,
         leakage_cuts: int = DEFAULT_LEAKAGE_CUTS,
+        cut_seed_factory: CutSeedFactory | None = None,
     ) -> None:
         if not isinstance(zone_b_paths, ZonePaths) or zone_b_paths.zone is not ZoneId.ZONE_B:
             raise ZoneAccessDeniedError("the trusted runner operates only on ZONE_B paths")
@@ -1091,6 +1330,11 @@ class ZoneBTrustedRunner:
             raise ZoneAccessDeniedError("vault_root must be the Zone B sealed vault")
         if isinstance(leakage_cuts, bool) or not isinstance(leakage_cuts, int) or leakage_cuts < 1:
             raise PolicyViolationError("leakage_cuts must be a positive integer")
+        if cut_seed_factory is not None and not callable(cut_seed_factory):
+            raise TypeError("cut_seed_factory must be callable")
+        self._cut_seed_factory: CutSeedFactory = (
+            _os_cut_seed if cut_seed_factory is None else cut_seed_factory
+        )
         self._ledger = require_zone_b_ledger(zone_b_ledger, zone_b_paths)
         if isinstance(docker_runner, DockerTierARunner):
             if zone_map is None:
@@ -1205,6 +1449,14 @@ class ZoneBTrustedRunner:
                 "protected data may not be read before the cohort's evaluation_at"
             )
         run_id = f"zbrun_{uuid.uuid4().hex}"
+        # Secret per-run replay randomness, drawn before the attempt is claimed. Neither seed
+        # is ever placed in the result, the coverage, the ledger or the audit record.
+        raw_seed = self._cut_seed_factory()
+        if isinstance(raw_seed, bool) or not isinstance(raw_seed, int) or raw_seed < 0:
+            raise PolicyViolationError("cut_seed_factory must return a non-negative integer")
+        perturb_seed = int(
+            hashlib.sha256(f"{run_id}:{raw_seed}:perturb".encode()).hexdigest()[:16], 16
+        ) & ((1 << 63) - 1)
         _claim_attempt(self._ledger, registration, candidate, run_id, now)
 
         # The private stage is created and verified before any OOS byte is read; the bars are
@@ -1218,11 +1470,11 @@ class ZoneBTrustedRunner:
             positions, host_detail = self._read_signals(
                 sandbox, main / "out", frozen_sha, view_sha, ts_ms
             )
-            coverage = _active_cut_coverage(ts_ms, positions, self._cuts)
+            coverage = _active_cut_coverage(ts_ms, positions, self._cuts, rng_seed=raw_seed)
             causal: bool | None = None
             if positions is not None:
                 causal, replay_details = self._causality_replay(
-                    stage, view, positions, source, frozen_sha, coverage
+                    stage, view, positions, source, frozen_sha, coverage, perturb_seed=perturb_seed
                 )
         finally:
             shutil.rmtree(stage)
@@ -1351,6 +1603,8 @@ class ZoneBTrustedRunner:
         source: bytes,
         frozen_sha: str,
         coverage: dict[str, Any],
+        *,
+        perturb_seed: int,
     ) -> tuple[bool, list[str]]:
         """Re-run the strategy on prefixes and future-perturbed views in fresh sandboxes.
 
@@ -1383,12 +1637,12 @@ class ZoneBTrustedRunner:
             return pl.DataFrame({"ts": bars["ts"], SIGNAL_COLUMN: positions})
 
         try:
-            audit = audit_strategy_leakage(signal_fn, view, n_cuts=self._cuts)
+            audit = audit_strategy_leakage(signal_fn, view, n_cuts=self._cuts, seed=perturb_seed)
             prefix_ok, prefix_detail = run_prefix_truncation_test(
                 signal_fn, view, coverage["cuts_ms"]
             )
             future_ok, future_detail = run_future_perturbation_test(
-                signal_fn, view, coverage["cuts_ms"], seed=42
+                signal_fn, view, coverage["cuts_ms"], seed=perturb_seed
             )
         except (
             _ReplayFailedError,
