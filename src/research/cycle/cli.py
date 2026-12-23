@@ -14,6 +14,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import os
 import re
 import sys
 from collections.abc import Callable
@@ -53,6 +55,7 @@ from evaluation.freeze import (
     bundle_digest,
     bundle_plain,
     read_frozen,
+    require_zone_a,
 )
 from evaluation.freeze_trust import HANDOFF_PURPOSE, HANDOFF_RECIPIENT, load_trust_anchors
 from evaluation.own_judge import OwnStage0To3Judge
@@ -549,6 +552,68 @@ def _write_new(path: Path, data: bytes) -> None:
         raise _CommandError(f"refusing to overwrite existing output {path}") from exc
 
 
+def _require_inputs(*paths: Path | None) -> None:
+    """Every given input is an existing, readable regular file (checked before any write)."""
+    for path in paths:
+        if path is not None and (not path.is_file() or not os.access(path, os.R_OK)):
+            raise _CommandError(f"input file not found or unreadable: {path}")
+
+
+def _require_new_outputs(*paths: Path) -> None:
+    """No output exists yet: refuse before any ledger mutation, never overwrite after it."""
+    for path in paths:
+        if os.path.lexists(path):
+            raise _CommandError(f"refusing to overwrite existing output {path}")
+
+
+def _sha256_file(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise _CommandError(f"cannot read {path}: {exc}") from exc
+
+
+def _factor_betas(text: str) -> dict[str, float] | Literal["UNKNOWN"]:
+    """``UNKNOWN`` or a JSON object of factor name to finite beta."""
+    if text == "UNKNOWN":
+        return "UNKNOWN"
+    try:
+        raw = json.loads(text)
+    except ValueError as exc:
+        raise _CommandError(f"--factor-betas is neither UNKNOWN nor JSON: {exc}") from exc
+    if (
+        not isinstance(raw, dict)
+        or not raw
+        or any(
+            not isinstance(key, str)
+            or not key
+            or isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(value)
+            for key, value in raw.items()
+        )
+    ):
+        raise _CommandError("--factor-betas must map factor names to finite numbers")
+    return {key: float(value) for key, value in raw.items()}
+
+
+def _declared_factors(card: HypothesisCard) -> set[str]:
+    """Factors the card's estimand declares (``factors`` and ``benchmark``), as the report."""
+    factors: set[str] = set()
+    estimand = card.primary_estimand
+    for declaration in (estimand.get("factors"), estimand.get("benchmark")):
+        if isinstance(declaration, str):
+            factors.add(declaration)
+        elif isinstance(declaration, list):
+            factors.update(value for value in declaration if isinstance(value, str))
+        elif isinstance(declaration, dict):
+            factors.update(value for value in declaration if value != "factors")
+            names = declaration.get("factors")
+            if isinstance(names, list):
+                factors.update(value for value in names if isinstance(value, str))
+    return factors
+
+
 def _json_bytes(payload: object) -> bytes:
     return (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
         "utf-8"
@@ -654,6 +719,8 @@ def _cmd_retrospective(args: argparse.Namespace) -> dict[str, Any]:
     ledger_path = args.ledger_path or Path("local") / (
         "zone_a_evrl_fixture.sqlite" if offline else "zone_a_evrl_lite.sqlite"
     )
+    if not ledger_path.is_file():
+        raise _CommandError(f"ledger not found: {ledger_path}")
     parts = _parts(
         args.mandate,
         ledger_path,
@@ -701,8 +768,12 @@ def _cmd_freeze_request(args: argparse.Namespace) -> dict[str, Any]:
     cohort = _cohort(args.cohort_json)
     if card.card_id not in cohort.candidate_ids:
         raise _CommandError(f"card {card.card_id!r} is not a candidate of the cohort")
+    # Everything that can fail is checked before the first write or cohort lock.
+    require_zone_a(ledger, args.strategy_out, args.request_out)
+    _require_inputs(args.release_policy)
+    _require_new_outputs(args.strategy_out, args.request_out)
     _write_new(args.strategy_out, data)
-    if hashlib.sha256(args.strategy_out.read_bytes()).hexdigest() != digest:
+    if _sha256_file(args.strategy_out) != digest:
         raise _CommandError("the exported strategy file does not match runs.code_hash")
     lock = _lock_cohort(ledger, cohort)
     request = build_freeze_authorization_request(
@@ -737,13 +808,18 @@ def _cmd_freeze_approve(args: argparse.Namespace) -> dict[str, Any]:
         ("payload", "approver_id", "signature_b64"),
     )
     authorization = HumanFreezeAuthorization(**raw)
+    cohort = _cohort(args.cohort_json)
+    # FROZEN is irreversible: every input and the output are checked before it is recorded.
+    require_zone_a(ledger, args.bundle_out)
+    _require_inputs(args.strategy, args.trust_anchors, args.release_policy)
+    _require_new_outputs(args.bundle_out)
     workflow = FreezeWorkflow(
         ledger, _cohort_manager(ledger), trust_anchors_path=args.trust_anchors
     )
     bundle = workflow.approve_freeze(
         card=card,
         strategy_file=args.strategy,
-        cohort_contract=_cohort(args.cohort_json),
+        cohort_contract=cohort,
         authorization=authorization,
         release_policy_path=args.release_policy,
     )
@@ -765,15 +841,35 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
     if paths.sealed_vault is None:
         raise _CommandError("the Zone B layout has no sealed vault")
     zone_a = _existing_ledger(args.ledger_path)
-    paths.root.mkdir(parents=True, exist_ok=True)
-    zone_b = AppendOnlyLedger(paths.ledger_db, ZoneId.ZONE_B)
-    zone_b.initialize()
     cohort = _cohort(args.cohort_json)
     frozen = _frozen_record(zone_a, args.card_id, args.card_version)
-    code_sha = hashlib.sha256(args.strategy.read_bytes()).hexdigest()
+    # The single evaluation attempt is claimed only after every input and output is checked.
+    _require_inputs(
+        args.strategy,
+        args.release_policy,
+        args.trust_anchors,
+        args.bars_parquet,
+        args.funding_parquet,
+    )
+    code_sha = _sha256_file(args.strategy)
     bundle = frozen.get("bundle")
     if not isinstance(bundle, dict) or bundle.get("code_hash") != code_sha:
         raise _CommandError("the strategy file is not the frozen code")
+    if not args.register_only:
+        for path in (args.bars_parquet, args.funding_parquet):
+            if path is not None:
+                assert_zone_boundary(ZoneId.ZONE_B, path, zones)
+        handoff_out: Path = args.handoff_out
+        target = handoff_out.resolve()
+        if any(
+            protected is not None and target.is_relative_to(protected.resolve())
+            for protected in (paths.sealed_vault, paths.secrets_dir)
+        ):
+            raise _CommandError(f"the handoff may not be written into Zone B secrets: {target}")
+        _require_new_outputs(handoff_out)
+    paths.root.mkdir(parents=True, exist_ok=True)
+    zone_b = AppendOnlyLedger(paths.ledger_db, ZoneId.ZONE_B)
+    zone_b.initialize()
     registration = load_registration(zone_b, cohort.cohort_id)
     if registration is None:
         registration = register_frozen_cohort(
@@ -795,9 +891,6 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
     }
     if args.register_only:
         return {**summary, "status": "REGISTERED"}
-    for path in (args.bars_parquet, args.funding_parquet):
-        if path is not None:
-            assert_zone_boundary(ZoneId.ZONE_B, path, zones)
     sandbox: DockerTierARunner | RestrictedSubprocessRunner = (
         RestrictedSubprocessRunner()
         if args.isolation == "restricted-subprocess"
@@ -859,6 +952,27 @@ def _cmd_finalize_report(args: argparse.Namespace) -> dict[str, Any]:
     handoff = _read_json(args.handoff_json, "handoff")
     if not isinstance(handoff, dict):
         raise _CommandError("the handoff must be a JSON object")
+    # The outcome is recorded irreversibly: inputs, report fields and outputs are checked first.
+    try:
+        report_inputs = CandidateReportInputs(
+            hedge_leg_margin_constraints=[],
+            known_limitations=list(args.known_limitation or ["None recorded."]),
+            exposure_notes=args.exposure_notes,
+            factor_betas=_factor_betas(args.factor_betas),
+        )
+    except ValidationError as exc:
+        raise _CommandError(f"invalid report inputs: {exc.error_count()} error(s)") from exc
+    report_out: Path = args.report_out
+    require_zone_a(ledger, report_out, report_out.with_suffix(".json"))
+    _require_inputs(args.trust_anchors)
+    _require_new_outputs(report_out, report_out.with_suffix(".json"))
+    frozen = read_frozen(ledger, bundle, load_trust_anchors(args.trust_anchors))
+    betas = report_inputs.factor_betas
+    if isinstance(betas, dict) and not betas.keys() <= _declared_factors(frozen.card):
+        raise _CommandError(
+            "--factor-betas names factors the card does not declare: "
+            f"{sorted(betas.keys() - _declared_factors(frozen.card))}"
+        )
     workflow = FreezeWorkflow(
         ledger, _cohort_manager(ledger), trust_anchors_path=args.trust_anchors
     )
@@ -867,20 +981,14 @@ def _cmd_finalize_report(args: argparse.Namespace) -> dict[str, Any]:
     if state is not OwnLifecycleState.LIVE_PILOT_READY:
         # A Candidate Report exists only for LIVE_PILOT_READY (UD-03); the outcome is recorded.
         return {**summary, "report": None}
-    frozen = read_frozen(ledger, bundle, load_trust_anchors(args.trust_anchors))
     path = build_candidate_report(
         zone_a_ledger=ledger,
         card=frozen.card,
         frozen_bundle=bundle,
-        report_inputs=CandidateReportInputs(
-            hedge_leg_margin_constraints=[],
-            known_limitations=list(args.known_limitation or ["None recorded."]),
-            exposure_notes=args.exposure_notes,
-            factor_betas=args.factor_betas,
-        ),
+        report_inputs=report_inputs,
         parity_report=None,
         trust_anchors_path=args.trust_anchors,
-        out_md_path=args.report_out,
+        out_md_path=report_out,
     )
     grade = next(
         line.removeprefix(GRADE_PREFIX).strip()
@@ -1055,6 +1163,12 @@ def main(argv: list[str] | None = None) -> int:
     except (_CommandError, QuantOSException, ZoneAccessDeniedError) as exc:
         code = getattr(exc, "code", None)
         print(f"{args.command}: {type(exc).__name__}: {code or exc}", file=sys.stderr)
+        return 2
+    except ValidationError as exc:
+        print(f"{args.command}: invalid input: {exc.error_count()} error(s)", file=sys.stderr)
+        return 2
+    except (OSError, pl.exceptions.PolarsError) as exc:
+        print(f"{args.command}: cannot read input: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     _emit(payload, args.json)
     return 0

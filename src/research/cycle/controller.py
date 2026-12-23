@@ -72,7 +72,7 @@ from core.schemas import (
 from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
 from evaluation.sandbox.docker_runner import DockerTierARunner
 from evaluation.sandbox.leakage_checks import audit_strategy_leakage
-from evaluation.simulator import simulate_target_positions
+from evaluation.simulator import SimulationResult, simulate_target_positions
 from evaluation.statistics.bootstrap import BootstrapSummary, run_block_bootstrap
 from evaluation.statistics.cost_models import (
     CostFeasibilityResult,
@@ -172,6 +172,7 @@ _FORECAST_CONTRACT = "tier_a_forecast_v1"
 _ORDERS_CONTRACT = "tier_a_orders_v1"
 _SIGNAL_COLUMN = "target_position"
 _DAY_MINUTES = 1440.0
+_YEAR_DAYS = 365.0  # crypto trades every calendar day (as evaluation.simulator)
 # Purged walk-forward defaults for daily IS series (05 §4).
 _WF_FOLDS = 3
 _WF_PURGE = 1
@@ -239,6 +240,27 @@ def _entry_function(code: str) -> str | None:
     if FORECAST_ENTRY in names:
         return FORECAST_ENTRY
     return ORDERS_ENTRY if ORDERS_ENTRY in names else None
+
+
+def _daily_nav_returns(
+    nav: np.ndarray[Any, np.dtype[np.float64]],
+    stamps_ms: np.ndarray[Any, np.dtype[np.int64]],
+) -> tuple[list[date], tuple[float, ...]]:
+    """Compounded UTC-day NAV returns ``nav_end / nav_start - 1``.
+
+    Interval ``k-1 -> k`` belongs to the day of ``stamps_ms[k]`` (as the simulator's daily
+    bars). A day ending at a non-positive NAV (ruin stop) is ``-1.0``, never below.
+    """
+    ends: dict[date, int] = {}
+    for index in range(1, len(nav)):
+        ends[datetime.fromtimestamp(int(stamps_ms[index]) / 1000, UTC).date()] = index
+    returns: list[float] = []
+    previous = 0
+    for end in ends.values():
+        start_nav, end_nav = float(nav[previous]), float(nav[end])
+        returns.append(-1.0 if end_nav <= 0.0 else max(end_nav / start_nav - 1.0, -1.0))
+        previous = end
+    return list(ends), tuple(returns)
 
 
 def _keywords(*texts: object) -> list[str]:
@@ -417,6 +439,9 @@ class _Measured:
     bar_minutes: float
     calendar: tuple[date, date]
     metrics: dict[str, float | None] | None = None
+    # Compounded daily NAV returns (one per ``daily`` row) for the statistics; ``None`` on the
+    # legacy additive path, whose ``daily["net"]`` is then used as is.
+    nav_returns: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -1209,8 +1234,13 @@ class CycleController:
         seed: int,
         *,
         bar_ms: int = _MINUTE_MS,
+        price: Literal["open", "close"] = "open",
     ) -> PlaceboDiagnosticResult | None:
-        """Same-spec placebo; ``lookback_bars``/``horizon_bars`` count bars of ``bar_ms``."""
+        """Same-spec placebo; ``lookback_bars``/``horizon_bars`` count bars of ``bar_ms``.
+
+        ``price`` is the execution price of the contract: the next open for legacy orders, the
+        next close for a unified forecast.
+        """
         estimand = impl.card.primary_estimand
         lookback, horizon = estimand.get("lookback_bars"), estimand.get("horizon_bars")
         if (
@@ -1226,7 +1256,7 @@ class CycleController:
         bars = impl.bars.filter(pl.col("symbol") == orders["symbol"][0])
         available = bars.select(
             "ts",
-            (pl.col("open").shift(-1 - horizon) / pl.col("open").shift(-1) - 1).alias("forward"),
+            (pl.col(price).shift(-1 - horizon) / pl.col(price).shift(-1) - 1).alias("forward"),
         )
         aligned = orders.join(available, left_on="signal_ts", right_on="ts").sort("signal_ts")
         aligned = aligned.drop_nulls("forward")
@@ -1409,10 +1439,22 @@ class CycleController:
         )
         if daily.is_empty():
             raise _ExecutionError("Insufficient IS bars")
+        days, nav_returns = _daily_nav_returns(simulation.nav, simulation.bar_timestamps_ms)
+        if days != cast(list[date], daily["date"].to_list()):
+            raise _ExecutionError("Daily NAV returns do not align with the simulator's days")
         bar_minutes = self._bar_minutes(bars)
+        bar_ts = bars.schema["ts"]
+        signal_ts = pl.col("ts")
+        if signals.schema["ts"].is_integer():
+            # Integer epoch-ms timestamps (allowed by the contract) joined on the bars' clock.
+            signal_ts = pl.from_epoch(pl.col("ts").cast(pl.Int64), time_unit="ms")
+            zone = getattr(bar_ts, "time_zone", None)
+            if zone is not None:
+                signal_ts = signal_ts.dt.replace_time_zone(zone)
+            signal_ts = signal_ts.cast(bar_ts)
         orders = signals.select(
             "symbol",
-            pl.col("ts").alias("signal_ts"),
+            signal_ts.alias("signal_ts"),
             pl.col(_SIGNAL_COLUMN).cast(pl.Float64).alias("target"),
         )
         first, last = (
@@ -1426,8 +1468,11 @@ class CycleController:
         return _Measured(
             daily=daily,
             cost=simulation.cost_result,
-            nav=simulation.nav_metrics,
-            placebo=self._placebo(impl, orders, seed, bar_ms=round(bar_minutes * _MINUTE_MS)),
+            nav=self._judged_nav(simulation),
+            # A forecast executes at the close of bar t+1: its placebo uses close-to-close.
+            placebo=self._placebo(
+                impl, orders, seed, bar_ms=round(bar_minutes * _MINUTE_MS), price="close"
+            ),
             data_version=data_version,
             fill_times=[
                 datetime.fromtimestamp(int(ms) / 1000, UTC) for ms in fills["ts_ms"].to_list()
@@ -1437,24 +1482,64 @@ class CycleController:
             bar_minutes=bar_minutes,
             calendar=(first, last),
             metrics=dict(simulation.metrics),
+            nav_returns=nav_returns,
+        )
+
+    @staticmethod
+    def _judged_nav(simulation: SimulationResult) -> NAVMetrics:
+        """The simulator's NAV metrics; a ruin stop is scored as the total loss it is.
+
+        The simulator stops at the first non-positive NAV, which may overshoot below zero
+        (for example ``-0.5`` after a +150% move against a full short). The judge requires a
+        drawdown within ``[-1, 0]``: the ruined path is floored at zero NAV (-100%) so the
+        candidate is judged (and rejected) on its economics instead of being INVALID.
+        """
+        if not simulation.account_ruined:
+            return simulation.nav_metrics
+        nav = np.maximum(np.asarray(simulation.nav, dtype=np.float64), 0.0)
+        stamps = np.asarray(simulation.bar_timestamps_ms, dtype=np.int64)
+        return compute_nav_metrics(
+            nav,
+            np.zeros_like(nav),
+            periods_per_year=_YEAR_DAYS
+            * _DAY_MINUTES
+            * _MINUTE_MS
+            / float(np.median(np.diff(stamps))),
+            period_start=simulation.period_start,
+            period_end=simulation.period_end,
         )
 
     def _statistics(self, card: HypothesisCard, measured: _Measured, seed: int) -> _Statistics:
         """Purged walk-forward, effective sample sufficiency, HAC and block bootstrap."""
         daily = measured.daily
         dates = cast(list[date], daily["date"].to_list())
-        net = daily["net"].cast(pl.Float64).to_numpy()
-        trades = [int(value) for value in daily["trades"].to_list()]
-        walk_forward = run_purged_walk_forward(
-            dates,
-            net,
-            trades,
-            n_folds=_WF_FOLDS,
-            purge_bars=_WF_PURGE,
-            embargo_bars=_WF_EMBARGO,
-            min_fold_bars=_WF_MIN_FOLD,
-            periods_per_year=365.0,
+        net = (
+            np.asarray(measured.nav_returns, dtype=np.float64)
+            if measured.nav_returns is not None
+            else daily["net"].cast(pl.Float64).to_numpy()
         )
+        trades = [int(value) for value in daily["trades"].to_list()]
+        if bool(np.any(net < -1.0)):
+            # An additive daily loss beyond -100% is a ruined account, not a defect: it fails.
+            walk_forward = WalkForwardResult(
+                folds=(),
+                positive_fold_ratio=None,
+                worst_fold_return=None,
+                fold_count=0,
+                status="FAIL",
+                reason="a daily net return is below -100% (ruined account)",
+            )
+        else:
+            walk_forward = run_purged_walk_forward(
+                dates,
+                net,
+                trades,
+                n_folds=_WF_FOLDS,
+                purge_bars=_WF_PURGE,
+                embargo_bars=_WF_EMBARGO,
+                min_fold_bars=_WF_MIN_FOLD,
+                periods_per_year=365.0,
+            )
         folds = [
             (date.fromisoformat(fold.start_date), date.fromisoformat(fold.end_date))
             for fold in walk_forward.folds
@@ -1477,11 +1562,8 @@ class CycleController:
             else None
         )
         declared = estimand.get("overlapping_horizon")
-        overlapping = (
-            declared
-            if isinstance(declared, bool)
-            else holding is not None and holding > _DAY_MINUTES
-        )
+        # A card may declare overlap; it can never declare a multi-day holding away.
+        overlapping = declared is True or (holding is not None and holding > _DAY_MINUTES)
         hac = None
         if overlapping:
             # Daily observations: a multi-day holding sets the lag, otherwise the automatic one.
@@ -1747,6 +1829,9 @@ class CycleController:
         final = [assessment.verdicts[-1] for assessment in assessments]
         run_ids = {a.implementation.card.card_id: a.verdicts[-1].run_id for a in assessments}
         for card, decision in zip(cards, decisions, strict=True):
+            if card.card_id not in run_ids:
+                # Every trial must name a recorded run (freeze attributes the whole root family).
+                continue
             unique = int(
                 not decision.is_exact_duplicate
                 and decision.next_lifecycle_state is not OwnLifecycleState.INVALID
@@ -1755,7 +1840,7 @@ class CycleController:
                 "trials",
                 {
                     "trial_id": card.card_id,
-                    "run_id": run_ids.get(card.card_id),
+                    "run_id": run_ids[card.card_id],
                     "card_id": card.card_id,
                     "card_version": card.version,
                     "root_id": card.root_id,

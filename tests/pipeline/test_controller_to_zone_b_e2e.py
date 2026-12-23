@@ -243,6 +243,7 @@ def _card(sample: int, cycle_idx: int) -> dict[str, Any]:
             "symbols": [SYMBOL],
             "lookback_bars": 12,
             "horizon_bars": 12,
+            "benchmark": "BTC",
         }
     )
     card["minimal_trade_representation"] = "Hold +/-0.5 NAV of SYNTH-A by 12-bar momentum sign"
