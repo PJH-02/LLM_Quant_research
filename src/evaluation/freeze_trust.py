@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import yaml
 from cryptography.exceptions import InvalidSignature
@@ -441,6 +441,24 @@ def effective_disposition(
     if decision == "ADVANCE" and evidence_status == "SUPPORTED_IN_SCOPE":
         return OwnLifecycleState.LIVE_PILOT_READY, None
     return OwnLifecycleState.REJECTED, list(reason_codes) or "DECISION_NOT_ADVANCE"
+
+
+EVIDENCE_GRADES: Final[dict[str, Literal["H", "P"]]] = {
+    "HISTORICAL_PASS": "H",
+    "INDEPENDENT_OOS": "P",
+}
+
+
+def evidence_grade(evidence_class: str) -> Literal["H", "P"]:
+    """Report grade of a usable OOS evidence class: ``H`` historical, ``P`` prospective.
+
+    The grade is a label only; ``effective_disposition`` stays the sole lifecycle mapping
+    (UD-03). ``NOT_EVALUATED`` and unknown classes carry no grade.
+    """
+    grade = EVIDENCE_GRADES.get(evidence_class) if isinstance(evidence_class, str) else None
+    if grade is None:
+        raise ValueError(f"evidence class {evidence_class!r} has no evidence grade")
+    return grade
 
 
 def _same_if_released(projection: Mapping[str, Any], field: str, value: Any) -> bool:
