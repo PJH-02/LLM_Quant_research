@@ -1,37 +1,80 @@
-"""Command line for the Own Zone A EVRL-Lite controller."""
+"""Command line for the Own Zone A EVRL controller and its human-gated freeze/Zone B steps.
+
+``run`` executes EVRL cycles (``--mode lite|full``). The other subcommands chain one
+candidate from ``FREEZE_PENDING`` to a Candidate Report, each step a separate, explicit
+invocation: ``freeze-request`` (export the exact Stage 3 strategy bytes, lock the cohort,
+build the request a human signs offline), ``freeze-approve`` (verify the signature and record
+``FROZEN``), ``zone-b-eval`` (register the frozen cohort with the Zone A exposure ledger
+pinned, run it in the sandbox, judge, release and issue the signed handoff) and
+``finalize-report``. Nothing here submits anywhere or writes outside the given paths.
+"""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 import polars as pl
 import yaml
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge
 from core.budget import BudgetManager
 from core.cli_adapters import CliInvocationResult, CliRunner, SubprocessCliRunner, sha256_hex
 from core.clock import utc_now_iso
 from core.context_compiler import ContextCompiler
-from core.contracts import CliProvider, canonical_json_hash
+from core.contracts import CliProvider, OwnLifecycleState, ZoneId, canonical_json_hash
+from core.exceptions import QuantOSException, ZoneAccessDeniedError
 from core.model_gateway import ModelGateway
 from core.paths import REPO_ROOT as _ROOT
-from core.prompt_compiler import PromptCompiler
-from core.schemas import LedgerEvent
+from core.prompt_compiler import EvrlMode, PromptCompiler
+from core.schemas import CohortContract, HypothesisCard, LedgerEvent
+from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
+from evaluation.candidate_report import (
+    GRADE_PREFIX,
+    CandidateReportInputs,
+    build_candidate_report,
+)
+from evaluation.cohort import LocalCohortManager
+from evaluation.freeze import (
+    FreezeWorkflow,
+    FrozenBundle13,
+    HumanFreezeAuthorization,
+    build_freeze_authorization_request,
+    bundle_digest,
+    bundle_plain,
+    read_frozen,
+)
+from evaluation.freeze_trust import HANDOFF_PURPOSE, HANDOFF_RECIPIENT, load_trust_anchors
 from evaluation.own_judge import OwnStage0To3Judge
 from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
+from evaluation.zone_b.freeze_handoff import issue_freeze_handoff
+from evaluation.zone_b.release_filter import ReleaseFilter
+from evaluation.zone_b.trusted_judge import ZoneBTrustedJudge
+from evaluation.zone_b.trusted_runner import (
+    RestrictedSubprocessRunner,
+    ZoneBTrustedRunner,
+    load_registration,
+    register_frozen_cohort,
+    require_registration,
+)
 from registry.ledger import AppendOnlyLedger
-from research.hypothesis.registration import load_mandate_policy
+from research.diagnosis.retrospective import ProceduralRetrospectiveEngine
+from research.hypothesis.registration import MandatePolicy, load_mandate_policy
 from research.hypothesis.triage import DeterministicTriageEngine
 from research.knowledge.fts_store import FTSKnowledgeStore
 
 from .controller import _OFFLINE_SOURCE, CycleController
+from .reopen_audit import ReopenAuditor
 
 _DEFAULT_MANDATE = _ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
 _DEFAULT_LEGACY = Path.home() / "Desktop" / "crypto_research"
@@ -350,15 +393,27 @@ class _FixtureRunner:
         )
 
 
-def build_controller(
+@dataclass(frozen=True)
+class _Parts:
+    """The shared Zone A components one controller (or retrospective) is built from."""
+
+    policy: MandatePolicy
+    ledger: AppendOnlyLedger
+    budget: BudgetManager
+    store: FTSKnowledgeStore
+    gateway: ModelGateway
+    prompts: PromptCompiler
+    contexts: ContextCompiler
+
+
+def _parts(
     mandate_path: Path,
     ledger_path: Path,
     *,
-    offline_fixture: bool = False,
-    legacy_repo: Path = _DEFAULT_LEGACY,
-    data_root: Path | None = None,
-) -> CycleController:
-    """Construct the production controller or its explicitly synthetic fixture."""
+    offline_fixture: bool,
+    seed_knowledge: bool,
+    evrl_mode: EvrlMode,
+) -> _Parts:
     policy = load_mandate_policy(mandate_path)
     policies = _ROOT / "policies"
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -391,6 +446,9 @@ def build_controller(
         ledger_path.with_suffix(".knowledge.sqlite"), policies / "doc_manifest.yaml"
     )
     store.initialize()
+    if seed_knowledge:
+        # Idempotent: atoms already indexed are left untouched.
+        store.seed_default_atoms()
     runner: CliRunner = _FixtureRunner() if offline_fixture else SubprocessCliRunner()
     gateway = ModelGateway(
         policies / "model_routing.yaml",
@@ -400,38 +458,457 @@ def build_controller(
         transcript_dir=ledger_path.with_suffix(".transcripts"),
         silo=policy.mandate.silo,
     )
+    prompts = PromptCompiler(
+        _ROOT / "skills", policies / "skill_manifest.yaml", evrl_mode=evrl_mode
+    )
+    return _Parts(policy, ledger, budget, store, gateway, prompts, ContextCompiler())
+
+
+def build_controller(
+    mandate_path: Path,
+    ledger_path: Path,
+    *,
+    offline_fixture: bool = False,
+    legacy_repo: Path = _DEFAULT_LEGACY,
+    data_root: Path | None = None,
+    seed_knowledge: bool | None = None,
+    evrl_mode: EvrlMode = "LITE",
+) -> CycleController:
+    """Construct the production controller or its explicitly synthetic fixture.
+
+    ``seed_knowledge`` defaults to ``not offline_fixture``: a production controller always
+    indexes ``knowledge/atoms`` (idempotently), the synthetic fixture stays isolated unless
+    asked. ``evrl_mode="FULL"`` compiles Full EVRL prompts and syncs procedural lessons.
+    """
+    if evrl_mode not in ("LITE", "FULL"):
+        raise ValueError(f"unknown EVRL mode {evrl_mode!r}")
+    parts = _parts(
+        mandate_path,
+        ledger_path,
+        offline_fixture=offline_fixture,
+        seed_knowledge=not offline_fixture if seed_knowledge is None else seed_knowledge,
+        evrl_mode=evrl_mode,
+    )
+    policy = parts.policy
     factsheet = yaml.safe_load((_ROOT / policy.cost.factsheet).read_text(encoding="utf-8"))
-    skill_dir = _ROOT / "skills"
     return CycleController(
         mandate=policy.mandate,
-        ledger=ledger,
-        budget_mgr=budget,
-        prompt_compiler=PromptCompiler(skill_dir, policies / "skill_manifest.yaml"),
-        context_compiler=ContextCompiler(),
-        gateway=gateway,
+        ledger=parts.ledger,
+        budget_mgr=parts.budget,
+        prompt_compiler=parts.prompts,
+        context_compiler=parts.contexts,
+        gateway=parts.gateway,
         data_bridge=(
             _FixtureData(ledger_path.parent)
             if offline_fixture
             else CryptoLegacyDataBridge(legacy_repo, data_root=data_root)
         ),
-        knowledge_store=store,
-        triage_engine=DeterministicTriageEngine(factsheet, ledger),
+        knowledge_store=parts.store,
+        triage_engine=DeterministicTriageEngine(factsheet, parts.ledger),
         own_judge=OwnStage0To3Judge(),
         sandbox_runner=DockerTierARunner(),
         backtest=_fixture_backtest if offline_fixture else None,
         observation_bounds=_FIXTURE_DISCOVERY_BOUNDS if offline_fixture else None,
+        evrl_mode=evrl_mode,
+        sync_procedural_lessons=evrl_mode == "FULL",
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the Zone A EVRL-Lite research cycle.")
-    run = parser.add_subparsers(dest="command", required=True).add_parser("run")
+# --------------------------------------------------------------------------------------
+# integrated Full EVRL + Zone B subcommands
+# --------------------------------------------------------------------------------------
+
+
+class _CommandError(Exception):
+    """A subcommand precondition failed; reported to the user without a traceback."""
+
+
+def _emit(payload: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=True, sort_keys=True, default=str))
+        return
+    for key in sorted(payload):
+        print(f"{key}: {payload[key]}")
+
+
+def _existing_ledger(path: Path, zone: ZoneId = ZoneId.ZONE_A) -> AppendOnlyLedger:
+    if not path.is_file():
+        raise _CommandError(f"ledger not found: {path}")
+    ledger = AppendOnlyLedger(path, zone)
+    ledger.initialize()
+    return ledger
+
+
+def _write_new(path: Path, data: bytes) -> None:
+    """Write a new output file; never overwrite an existing one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("xb") as stream:
+            stream.write(data)
+    except FileExistsError as exc:
+        raise _CommandError(f"refusing to overwrite existing output {path}") from exc
+
+
+def _json_bytes(payload: object) -> bytes:
+    return (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
+
+
+def _read_json(path: Path, label: str) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise _CommandError(f"cannot read {label} {path}: {exc}") from exc
+
+
+def _cohort(path: Path) -> CohortContract:
+    try:
+        return CohortContract.model_validate(_read_json(path, "cohort contract"))
+    except ValidationError as exc:
+        raise _CommandError(
+            f"invalid cohort contract {path}: {exc.error_count()} error(s)"
+        ) from exc
+
+
+def _fields(raw: Any, label: str, names: tuple[str, ...]) -> dict[str, Any]:
+    """A JSON object with exactly the given keys (no silent drops or defaults)."""
+    if not isinstance(raw, dict) or set(raw) != set(names):
+        raise _CommandError(f"the {label} must be a JSON object with keys {sorted(names)}")
+    return raw
+
+
+def _card(ledger: AppendOnlyLedger, card_id: str, version: int) -> HypothesisCard:
+    rows = ledger.query_events(table="cards", filters={"card_id": card_id, "version": version})
+    if len(rows) != 1:
+        raise _CommandError(f"card {card_id!r} v{version} is not registered in this ledger")
+    return HypothesisCard.model_validate(json.loads(rows[0]["payload_json"])["card"])
+
+
+def _cohort_manager(ledger: AppendOnlyLedger) -> LocalCohortManager:
+    budget = BudgetManager(
+        ledger.db_path.with_suffix(".budget.sqlite"),
+        _ROOT / "policies" / "budget_defaults.yaml",
+        ledger,
+    )
+    return LocalCohortManager(ledger, budget)
+
+
+def _lock_cohort(ledger: AppendOnlyLedger, cohort: CohortContract) -> str:
+    """Lock the cohort locally, or verify the existing lock is exactly this contract."""
+    rows = ledger.query_events(table="cohorts", filters={"cohort_id": cohort.cohort_id}, limit=2)
+    if not rows:
+        _cohort_manager(ledger).preregister_cohort(cohort)
+        return "LOCKED"
+    if json.loads(rows[0]["payload_json"]).get("policy_hash") != canonical_json_hash(cohort):
+        raise _CommandError(f"cohort {cohort.cohort_id!r} is already locked with other terms")
+    return "ALREADY_LOCKED"
+
+
+def _pending_strategy(ledger: AppendOnlyLedger, card: HypothesisCard) -> tuple[bytes, str]:
+    """The exact strategy bytes of the card's FREEZE_PENDING Stage 3 run and its code hash."""
+    pending = [
+        row
+        for row in ledger.query_events(
+            filters={"event_type": "FREEZE_PENDING", "node_id": card.card_id}
+        )
+        if json.loads(row["payload_json"]).get("card_version") == card.version
+    ]
+    if len(pending) != 1:
+        raise _CommandError(f"card {card.card_id!r} v{card.version} is not FREEZE_PENDING")
+    verdict_id = json.loads(pending[0]["payload_json"]).get("verdict_id")
+    verdicts = ledger.query_events(table="verdicts", filters={"verdict_id": verdict_id})
+    if len(verdicts) != 1:
+        raise _CommandError("the FREEZE_PENDING verdict is missing")
+    runs = ledger.query_events(table="runs", filters={"run_id": verdicts[0]["run_id"]})
+    if len(runs) != 1:
+        raise _CommandError("the FREEZE_PENDING run is missing")
+    source = json.loads(runs[0]["payload_json"]).get("strategy_source")
+    if not isinstance(source, str) or not source:
+        raise _CommandError("the Stage 3 run recorded no strategy source")
+    data = source.encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != runs[0]["code_hash"]:
+        raise _CommandError("the recorded strategy source does not match runs.code_hash")
+    return data, digest
+
+
+def _frozen_record(ledger: AppendOnlyLedger, card_id: str, version: int) -> dict[str, Any]:
+    rows = [
+        row
+        for row in ledger.query_events(filters={"event_type": "FROZEN", "node_id": card_id})
+        if json.loads(row["payload_json"]).get("card_version") == version
+    ]
+    if len(rows) != 1:
+        raise _CommandError(f"card {card_id!r} v{version} has no single FROZEN record")
+    return cast(dict[str, Any], json.loads(rows[0]["payload_json"]))
+
+
+def _zones(root: Path) -> dict[ZoneId, ZonePaths]:
+    return load_zone_config(_ROOT / "policies" / "zones.yaml", override_root=root)
+
+
+def _cmd_retrospective(args: argparse.Namespace) -> dict[str, Any]:
+    policy = load_mandate_policy(args.mandate)
+    offline = bool(args.offline_fixture)
+    ledger_path = args.ledger_path or Path("local") / (
+        "zone_a_evrl_fixture.sqlite" if offline else "zone_a_evrl_lite.sqlite"
+    )
+    parts = _parts(
+        args.mandate,
+        ledger_path,
+        offline_fixture=offline,
+        seed_knowledge=False,
+        evrl_mode="FULL",
+    )
+    campaign = args.campaign_id or policy.mandate.campaign_id
+    engine = ProceduralRetrospectiveEngine(
+        parts.prompts, parts.contexts, parts.gateway, parts.ledger
+    )
+    synced = engine.sync_procedural_lessons(campaign)
+    inputs = engine.collect_procedural_inputs(campaign)
+    trigger = engine.should_trigger(campaign, campaign_ended=bool(args.campaign_ended))
+    proposal = engine.generate_skill_proposal(campaign) if args.generate and trigger else None
+    return {
+        "command": "retrospective",
+        "campaign_id": campaign,
+        "synced_lessons": list(synced),
+        "impl_defect_lessons": len(inputs["impl_defect_lessons"]),
+        "schema_errors": len(inputs["schema_errors"]),
+        "tool_misuse": len(inputs["tool_misuse"]),
+        "inputs_sha256": inputs["inputs_sha256"],
+        "should_trigger": trigger,
+        "proposal": proposal,
+    }
+
+
+def _cmd_reopen_audit(args: argparse.Namespace) -> dict[str, Any]:
+    ledger = _existing_ledger(args.ledger_path)
+    rows = ledger.query_events(table="scope_verdicts", limit=100_000)
+    target = ReopenAuditor().select_audit_target(rows, seed=args.seed)
+    return {
+        "command": "reopen-audit",
+        "scope_verdicts": len(rows),
+        "seed": args.seed,
+        "target": target,
+    }
+
+
+def _cmd_freeze_request(args: argparse.Namespace) -> dict[str, Any]:
+    ledger = _existing_ledger(args.ledger_path)
+    card = _card(ledger, args.card_id, args.card_version)
+    data, digest = _pending_strategy(ledger, card)
+    cohort = _cohort(args.cohort_json)
+    if card.card_id not in cohort.candidate_ids:
+        raise _CommandError(f"card {card.card_id!r} is not a candidate of the cohort")
+    _write_new(args.strategy_out, data)
+    if hashlib.sha256(args.strategy_out.read_bytes()).hexdigest() != digest:
+        raise _CommandError("the exported strategy file does not match runs.code_hash")
+    lock = _lock_cohort(ledger, cohort)
+    request = build_freeze_authorization_request(
+        zone_a_ledger=ledger,
+        card=card,
+        strategy_file=args.strategy_out,
+        cohort_contract=cohort,
+        release_policy_path=args.release_policy,
+        approver_id=args.approver_id,
+        signed_at_utc=args.signed_at,
+    )
+    _write_new(args.request_out, _json_bytes(request))
+    return {
+        "command": "freeze-request",
+        "card_id": card.card_id,
+        "card_version": card.version,
+        "cohort_id": cohort.cohort_id,
+        "cohort_lock": lock,
+        "code_hash": digest,
+        "strategy_out": str(args.strategy_out),
+        "request_out": str(args.request_out),
+        "next_step": "sign the request with the human approver key (evaluation.freeze sign)",
+    }
+
+
+def _cmd_freeze_approve(args: argparse.Namespace) -> dict[str, Any]:
+    ledger = _existing_ledger(args.ledger_path)
+    card = _card(ledger, args.card_id, args.card_version)
+    raw = _fields(
+        _read_json(args.authorization, "authorization"),
+        "authorization",
+        ("payload", "approver_id", "signature_b64"),
+    )
+    authorization = HumanFreezeAuthorization(**raw)
+    workflow = FreezeWorkflow(
+        ledger, _cohort_manager(ledger), trust_anchors_path=args.trust_anchors
+    )
+    bundle = workflow.approve_freeze(
+        card=card,
+        strategy_file=args.strategy,
+        cohort_contract=_cohort(args.cohort_json),
+        authorization=authorization,
+        release_policy_path=args.release_policy,
+    )
+    _write_new(args.bundle_out, _json_bytes(bundle_plain(bundle)))
+    return {
+        "command": "freeze-approve",
+        "card_id": card.card_id,
+        "card_version": card.version,
+        "state": OwnLifecycleState.FROZEN.value,
+        "bundle_digest": bundle_digest(bundle),
+        "code_hash": bundle.code_hash,
+        "bundle_out": str(args.bundle_out),
+    }
+
+
+def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
+    zones = _zones(args.zone_root)
+    paths = zones[ZoneId.ZONE_B]
+    if paths.sealed_vault is None:
+        raise _CommandError("the Zone B layout has no sealed vault")
+    zone_a = _existing_ledger(args.ledger_path)
+    paths.root.mkdir(parents=True, exist_ok=True)
+    zone_b = AppendOnlyLedger(paths.ledger_db, ZoneId.ZONE_B)
+    zone_b.initialize()
+    cohort = _cohort(args.cohort_json)
+    frozen = _frozen_record(zone_a, args.card_id, args.card_version)
+    code_sha = hashlib.sha256(args.strategy.read_bytes()).hexdigest()
+    bundle = frozen.get("bundle")
+    if not isinstance(bundle, dict) or bundle.get("code_hash") != code_sha:
+        raise _CommandError("the strategy file is not the frozen code")
+    registration = load_registration(zone_b, cohort.cohort_id)
+    if registration is None:
+        registration = register_frozen_cohort(
+            zone_b,
+            cohort,
+            code_sha256={args.card_id: code_sha},
+            approved_by=args.approved_by,
+            release_policy_path=args.release_policy,
+            exposure_ledger=zone_a,
+        )
+    else:
+        registration = require_registration(zone_b, cohort)
+    summary: dict[str, Any] = {
+        "command": "zone-b-eval",
+        "cohort_id": cohort.cohort_id,
+        "candidate_id": args.card_id,
+        "registered_at_utc": registration.registered_at.isoformat(),
+        "exposure_ledger_pinned": registration.exposure_ledger_path is not None,
+    }
+    if args.register_only:
+        return {**summary, "status": "REGISTERED"}
+    for path in (args.bars_parquet, args.funding_parquet):
+        if path is not None:
+            assert_zone_boundary(ZoneId.ZONE_B, path, zones)
+    sandbox: DockerTierARunner | RestrictedSubprocessRunner = (
+        RestrictedSubprocessRunner()
+        if args.isolation == "restricted-subprocess"
+        else DockerTierARunner(zone_map=zones)
+    )
+    runner = ZoneBTrustedRunner(paths, paths.sealed_vault, sandbox, zone_b, zone_map=zones)
+    bars_path: Path = args.bars_parquet
+    result = runner.run_isolated_strategy(
+        strategy_file=args.strategy,
+        expected_sha256=code_sha,
+        cohort_contract=cohort,
+        oos_bars_loader=lambda: pl.read_parquet(bars_path),
+        candidate_id=args.card_id,
+        funding=None if args.funding_parquet is None else pl.read_parquet(args.funding_parquet),
+        bar_interval_ms=args.bar_interval_ms,
+    )
+    verdicts = ZoneBTrustedJudge().evaluate_cohort(
+        cohort=cohort,
+        sim_results={args.card_id: result},
+        zone_b_ledger=zone_b,
+        exposure_ledger=zone_a,
+    )
+    verdict = verdicts[args.card_id]
+    released = ReleaseFilter(
+        args.release_policy, zone_b, zone_b_paths=paths, zone_map=zones
+    ).filter_and_record_release(
+        verdict_id=verdict.verdict_id or "",
+        recipient=HANDOFF_RECIPIENT,
+        purpose=HANDOFF_PURPOSE,
+    )
+    handoff = issue_freeze_handoff(
+        zone_b_ledger=zone_b,
+        zone_b_paths=paths,
+        zone_map=zones,
+        release_policy_path=args.release_policy,
+        trust_anchors_path=args.trust_anchors,
+        frozen_record=frozen,
+        cohort=cohort,
+        candidate_id=args.card_id,
+    )
+    _write_new(args.handoff_out, _json_bytes(handoff))
+    return {
+        **summary,
+        "status": "EVALUATED",
+        "isolation": result["isolation"],
+        "execution_status": verdict.execution_status.value,
+        "decision": None if verdict.decision is None else verdict.decision.value,
+        "evidence_class": verdict.evidence_class.value,
+        "released_fields": sorted(released),
+        "handoff_out": str(args.handoff_out),
+    }
+
+
+def _cmd_finalize_report(args: argparse.Namespace) -> dict[str, Any]:
+    ledger = _existing_ledger(args.ledger_path)
+    raw = _read_json(args.bundle_json, "frozen bundle")
+    names = tuple(field.name for field in fields(FrozenBundle13))
+    bundle = FrozenBundle13(**_fields(raw, "frozen bundle", names))
+    handoff = _read_json(args.handoff_json, "handoff")
+    if not isinstance(handoff, dict):
+        raise _CommandError("the handoff must be a JSON object")
+    workflow = FreezeWorkflow(
+        ledger, _cohort_manager(ledger), trust_anchors_path=args.trust_anchors
+    )
+    state = workflow.finalize_oos_and_mark_ready(frozen_bundle=bundle, handoff=handoff)
+    summary: dict[str, Any] = {"command": "finalize-report", "state": state.value}
+    if state is not OwnLifecycleState.LIVE_PILOT_READY:
+        # A Candidate Report exists only for LIVE_PILOT_READY (UD-03); the outcome is recorded.
+        return {**summary, "report": None}
+    frozen = read_frozen(ledger, bundle, load_trust_anchors(args.trust_anchors))
+    path = build_candidate_report(
+        zone_a_ledger=ledger,
+        card=frozen.card,
+        frozen_bundle=bundle,
+        report_inputs=CandidateReportInputs(
+            hedge_leg_margin_constraints=[],
+            known_limitations=list(args.known_limitation or ["None recorded."]),
+            exposure_notes=args.exposure_notes,
+            factor_betas=args.factor_betas,
+        ),
+        parity_report=None,
+        trust_anchors_path=args.trust_anchors,
+        out_md_path=args.report_out,
+    )
+    grade = next(
+        line.removeprefix(GRADE_PREFIX).strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.startswith(GRADE_PREFIX)
+    )
+    return {
+        **summary,
+        "report": str(path),
+        "report_json": str(path.with_suffix(".json")),
+        "evidence_grade": grade,
+    }
+
+
+def _add_run(commands: Any) -> None:
+    run = commands.add_parser("run", help="Run EVRL research cycles.")
     run.add_argument("--mandate", type=Path, default=_DEFAULT_MANDATE)
     run.add_argument("--cycles", type=int, default=2)
     run.add_argument("--seed", type=int, default=42)
     run.add_argument("--ledger-path", type=Path)
     run.add_argument("--legacy-repo", type=Path, default=_DEFAULT_LEGACY)
     run.add_argument("--data-root", type=Path)
+    run.add_argument("--mode", choices=("lite", "full"), default="lite", help="EVRL mode.")
+    run.add_argument(
+        "--seed-knowledge",
+        action="store_true",
+        help="Index knowledge/atoms even for the offline fixture (always on in production).",
+    )
     run.add_argument(
         "--no-sandbox", action="store_true", help="Run the trusted synthetic fixture locally."
     )
@@ -439,7 +916,95 @@ def main(argv: list[str] | None = None) -> int:
         "--offline-fixture", action="store_true", help="Use synthetic data and fixture responses."
     )
     run.add_argument("--json", action="store_true", help="Emit the campaign summaries as JSON.")
-    args = parser.parse_args(argv)
+
+
+def _add_subcommands(commands: Any) -> None:
+    anchors = _ROOT / "policies" / "trust_anchors.yaml"
+    release = _ROOT / "policies" / "release_policy.yaml"
+
+    retro = commands.add_parser("retrospective", help="Full EVRL procedural retrospective.")
+    retro.add_argument("--mandate", type=Path, default=_DEFAULT_MANDATE)
+    retro.add_argument("--ledger-path", type=Path)
+    retro.add_argument("--campaign-id")
+    retro.add_argument("--offline-fixture", action="store_true")
+    retro.add_argument("--campaign-ended", action="store_true")
+    retro.add_argument(
+        "--generate", action="store_true", help="Ask for one Skill proposal when triggered."
+    )
+    retro.add_argument("--json", action="store_true")
+
+    audit = commands.add_parser("reopen-audit", help="Pick a REFUTED scope for re-audit.")
+    audit.add_argument("--ledger-path", type=Path, required=True)
+    audit.add_argument("--seed", type=int, default=42)
+    audit.add_argument("--json", action="store_true")
+
+    request = commands.add_parser("freeze-request", help="Build a freeze authorization request.")
+    request.add_argument("--ledger-path", type=Path, required=True)
+    request.add_argument("--card-id", required=True)
+    request.add_argument("--card-version", type=int, default=1)
+    request.add_argument("--cohort-json", type=Path, required=True)
+    request.add_argument("--strategy-out", type=Path, required=True)
+    request.add_argument("--request-out", type=Path, required=True)
+    request.add_argument("--approver-id", required=True)
+    request.add_argument("--signed-at", required=True, help="UTC ISO 8601 signing time.")
+    request.add_argument("--release-policy", type=Path, default=release)
+    request.add_argument("--json", action="store_true")
+
+    approve = commands.add_parser("freeze-approve", help="Record a signed human freeze.")
+    approve.add_argument("--ledger-path", type=Path, required=True)
+    approve.add_argument("--card-id", required=True)
+    approve.add_argument("--card-version", type=int, default=1)
+    approve.add_argument("--cohort-json", type=Path, required=True)
+    approve.add_argument("--strategy", type=Path, required=True)
+    approve.add_argument("--authorization", type=Path, required=True)
+    approve.add_argument("--bundle-out", type=Path, required=True)
+    approve.add_argument("--trust-anchors", type=Path, default=anchors)
+    approve.add_argument("--release-policy", type=Path, default=release)
+    approve.add_argument("--json", action="store_true")
+
+    zone_b = commands.add_parser("zone-b-eval", help="Register, run and judge a frozen cohort.")
+    zone_b.add_argument("--zone-root", type=Path, required=True)
+    zone_b.add_argument("--ledger-path", type=Path, required=True, help="Zone A ledger.")
+    zone_b.add_argument("--card-id", required=True)
+    zone_b.add_argument("--card-version", type=int, default=1)
+    zone_b.add_argument("--cohort-json", type=Path, required=True)
+    zone_b.add_argument("--strategy", type=Path, required=True)
+    zone_b.add_argument("--approved-by", required=True)
+    zone_b.add_argument("--register-only", action="store_true")
+    zone_b.add_argument("--bars-parquet", type=Path)
+    zone_b.add_argument("--funding-parquet", type=Path)
+    zone_b.add_argument("--bar-interval-ms", type=int)
+    zone_b.add_argument(
+        "--isolation", choices=("docker", "restricted-subprocess"), default="docker"
+    )
+    zone_b.add_argument("--handoff-out", type=Path)
+    zone_b.add_argument("--trust-anchors", type=Path, default=anchors)
+    zone_b.add_argument("--release-policy", type=Path, default=release)
+    zone_b.add_argument("--json", action="store_true")
+
+    final = commands.add_parser("finalize-report", help="Finalize OOS and publish the report.")
+    final.add_argument("--ledger-path", type=Path, required=True)
+    final.add_argument("--bundle-json", type=Path, required=True)
+    final.add_argument("--handoff-json", type=Path, required=True)
+    final.add_argument("--report-out", type=Path, required=True)
+    final.add_argument("--trust-anchors", type=Path, default=anchors)
+    final.add_argument("--known-limitation", action="append")
+    final.add_argument("--exposure-notes", default="UNKNOWN")
+    final.add_argument("--factor-betas", default="UNKNOWN")
+    final.add_argument("--json", action="store_true")
+
+
+_COMMANDS: dict[str, Callable[[argparse.Namespace], dict[str, Any]]] = {
+    "retrospective": _cmd_retrospective,
+    "reopen-audit": _cmd_reopen_audit,
+    "freeze-request": _cmd_freeze_request,
+    "freeze-approve": _cmd_freeze_approve,
+    "zone-b-eval": _cmd_zone_b_eval,
+    "finalize-report": _cmd_finalize_report,
+}
+
+
+def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.cycles < 0 or args.seed < 0:
         parser.error("--cycles and --seed must be non-negative")
     offline = args.offline_fixture or args.no_sandbox
@@ -450,6 +1015,8 @@ def main(argv: list[str] | None = None) -> int:
         offline_fixture=offline,
         legacy_repo=args.legacy_repo,
         data_root=args.data_root,
+        seed_knowledge=True if args.seed_knowledge else None,
+        evrl_mode="FULL" if args.mode == "full" else "LITE",
     )
     if not offline and args.cycles:
         controller._sandbox.build_image_if_needed(SANDBOX_DIR)
@@ -459,6 +1026,37 @@ def main(argv: list[str] | None = None) -> int:
     else:
         for result in results:
             print(f"Cycle {result['cycle_idx']} {result['status']}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run the Zone A EVRL research cycle and the human-gated freeze/Zone B steps."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    _add_run(commands)
+    _add_subcommands(commands)
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        return _run(args, parser)
+    if args.command == "zone-b-eval" and not args.register_only:
+        missing = [
+            flag
+            for flag, value in (
+                ("--bars-parquet", args.bars_parquet),
+                ("--handoff-out", args.handoff_out),
+            )
+            if value is None
+        ]
+        if missing:
+            parser.error(f"zone-b-eval needs {', '.join(missing)} unless --register-only")
+    try:
+        payload = _COMMANDS[args.command](args)
+    except (_CommandError, QuantOSException, ZoneAccessDeniedError) as exc:
+        code = getattr(exc, "code", None)
+        print(f"{args.command}: {type(exc).__name__}: {code or exc}", file=sys.stderr)
+        return 2
+    _emit(payload, args.json)
     return 0
 
 
