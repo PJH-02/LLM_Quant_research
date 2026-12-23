@@ -1,17 +1,33 @@
-"""Run the ten Zone A EVRL-Lite research steps and publish one completed cycle."""
+"""Run the ten Zone A EVRL-Lite research steps and publish one completed cycle.
+
+In-sample accounting has two execution contracts:
+
+* ``compute_forecast(bars)`` returning ``ts``/``symbol``/``target_position`` (the unified
+  Tier A contract). Fills, the Stage 3 primary pessimistic cost, realized funding and NAV
+  come from ``evaluation.simulator.simulate_target_positions``, the very function the Zone B
+  Trusted Runner uses out of sample, so IS and OOS accounting are identical.
+* ``propose_orders(bars, params)`` returning next-bar orders (legacy). These go through the
+  injected ``backtest`` or the legacy bridge.
+
+Stage 2-3 evidence comes from a purged walk-forward, effective sample sufficiency, a HAC
+t-statistic for overlapping horizons and a descriptive block bootstrap of daily net returns.
+"""
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, Protocol, cast
@@ -44,7 +60,7 @@ from core.exceptions import (
 from core.file_lock import exclusive_file_lock
 from core.model_gateway import ModelGateway
 from core.paths import REPO_ROOT as _ROOT
-from core.prompt_compiler import PromptCompiler
+from core.prompt_compiler import EvrlMode, PromptCompiler
 from core.schemas import (
     EDARequest,
     HypothesisCard,
@@ -56,11 +72,23 @@ from core.schemas import (
 from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
 from evaluation.sandbox.docker_runner import DockerTierARunner
 from evaluation.sandbox.leakage_checks import audit_strategy_leakage
-from evaluation.statistics.cost_models import compute_pessimistic_cost_and_c_star
+from evaluation.simulator import SimulationResult, simulate_target_positions
+from evaluation.statistics.bootstrap import BootstrapSummary, run_block_bootstrap
+from evaluation.statistics.cost_models import (
+    CostFeasibilityResult,
+    compute_pessimistic_cost_and_c_star,
+)
+from evaluation.statistics.hac_ablation import HACResult, compute_hac_t_stat
 from evaluation.statistics.mvs import MVSBar, run_mvs_bundle
-from evaluation.statistics.nav_accounting import compute_nav_metrics
+from evaluation.statistics.nav_accounting import NAVMetrics, compute_nav_metrics
 from evaluation.statistics.same_spec_placebo import PlaceboDiagnosticResult, run_same_spec_placebo
+from evaluation.statistics.sample_sufficiency import (
+    SampleSufficiencyResult,
+    evaluate_sample_sufficiency,
+)
+from evaluation.statistics.walk_forward import WalkForwardResult, run_purged_walk_forward
 from registry.ledger import AppendOnlyLedger
+from research.diagnosis.procedural_handoff import derive_impl_defect_lessons
 from research.hypothesis.registration import (
     RefinementLimitExceededError,
     register_and_lock_spec,
@@ -102,23 +130,152 @@ def propose_orders(bars, params):
         (ms + 59999).alias("decision_ms"), (ms + 60000).alias("execution_ms"),
     )
 """
+# Trusted synthetic fixture of the unified target-position contract (offline runs only).
+_OFFLINE_FORECAST_SOURCE = """import polars as pl
+
+
+def compute_forecast(bars):
+    frame = bars.sort("symbol", "ts")
+    momentum = (pl.col("close") / pl.col("close").shift(60) - 1.0).over("symbol")
+    target = pl.when(momentum > 0).then(0.25).when(momentum < 0).then(-0.25).otherwise(0.0)
+    return frame.select("ts", "symbol", target.alias("target_position"))
+"""
+# Offline execution runs outside any sandbox, so it only ever runs these trusted constants.
+_TRUSTED_OFFLINE_SOURCES = frozenset({_OFFLINE_SOURCE, _OFFLINE_FORECAST_SOURCE})
 _OFFLINE_RUN = """\
+import json
 import runpy
 import sys
 from dataclasses import asdict
 from pathlib import Path
-import json
 import polars as pl
 from evaluation.sandbox.leakage_checks import audit_strategy_leakage
 
 directory = Path(sys.argv[1])
 bars = pl.read_parquet(directory / "bars.parquet")
-params = json.loads((directory / "spec.json").read_text(encoding="utf-8"))["params"]
-propose = runpy.run_path(str(directory / "strategy.py"))["propose_orders"]
-propose(bars, params).write_parquet(directory / "signals.parquet")
-audit = audit_strategy_leakage(lambda frame: propose(frame, params), bars, seed=int(sys.argv[2]))
+spec = json.loads((directory / "spec.json").read_text(encoding="utf-8"))
+entry = runpy.run_path(str(directory / "strategy.py"))[spec["entry_fn"]]
+params = spec.get("params") or {}
+
+
+def signal(frame):
+    return entry(frame, params) if params else entry(frame)
+
+
+signal(bars).write_parquet(directory / "signals.parquet")
+audit = audit_strategy_leakage(signal, bars, seed=int(sys.argv[2]))
 (directory / "audit.json").write_text(json.dumps(asdict(audit)), encoding="utf-8")
 """
+FORECAST_ENTRY = "compute_forecast"
+ORDERS_ENTRY = "propose_orders"
+_FORECAST_CONTRACT = "tier_a_forecast_v1"
+_ORDERS_CONTRACT = "tier_a_orders_v1"
+_SIGNAL_COLUMN = "target_position"
+_DAY_MINUTES = 1440.0
+_YEAR_DAYS = 365.0  # crypto trades every calendar day (as evaluation.simulator)
+# Purged walk-forward defaults for daily IS series (05 §4).
+_WF_FOLDS = 3
+_WF_PURGE = 1
+_WF_EMBARGO = 1
+_WF_MIN_FOLD = 10
+_BOOTSTRAP_RESAMPLES = 500
+_BOOTSTRAP_BLOCK = 5
+# Default knowledge queries when the cycle offers no observation, map or lesson terms.
+_DEFAULT_KNOWLEDGE_QUERIES = ("crypto", "funding", "momentum")
+_MAX_CYCLE_QUERIES = 8
+_MAX_KNOWLEDGE_QUERIES = 12
+_KEYWORD = re.compile(r"[A-Za-z][A-Za-z0-9]{3,}")
+_STOPWORDS = frozenset(
+    {
+        "about",
+        "after",
+        "against",
+        "also",
+        "and",
+        "between",
+        "campaign",
+        "card",
+        "cycle",
+        "does",
+        "evrl",
+        "false",
+        "from",
+        "have",
+        "hypotheses",
+        "hypothesis",
+        "into",
+        "judged",
+        "lesson",
+        "lite",
+        "none",
+        "null",
+        "only",
+        "over",
+        "primary",
+        "stage",
+        "than",
+        "that",
+        "their",
+        "there",
+        "this",
+        "true",
+        "under",
+        "versus",
+        "when",
+        "with",
+        "within",
+        "without",
+        "zone",
+    }
+)
+
+
+def _entry_function(code: str) -> str | None:
+    """The contract a source implements, read from its top-level functions (never executed)."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    names = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    if FORECAST_ENTRY in names:
+        return FORECAST_ENTRY
+    return ORDERS_ENTRY if ORDERS_ENTRY in names else None
+
+
+def _daily_nav_returns(
+    nav: np.ndarray[Any, np.dtype[np.float64]],
+    stamps_ms: np.ndarray[Any, np.dtype[np.int64]],
+) -> tuple[list[date], tuple[float, ...]]:
+    """Compounded UTC-day NAV returns ``nav_end / nav_start - 1``.
+
+    Interval ``k-1 -> k`` belongs to the day of ``stamps_ms[k]`` (as the simulator's daily
+    bars). A day ending at a non-positive NAV (ruin stop) is ``-1.0``, never below.
+    """
+    ends: dict[date, int] = {}
+    for index in range(1, len(nav)):
+        ends[datetime.fromtimestamp(int(stamps_ms[index]) / 1000, UTC).date()] = index
+    returns: list[float] = []
+    previous = 0
+    for end in ends.values():
+        start_nav, end_nav = float(nav[previous]), float(nav[end])
+        returns.append(-1.0 if end_nav <= 0.0 else max(end_nav / start_nav - 1.0, -1.0))
+        previous = end
+    return list(ends), tuple(returns)
+
+
+def _keywords(*texts: object) -> list[str]:
+    """Distinct lowercase content words, in order of first appearance."""
+    found: list[str] = []
+    for text in texts:
+        values = text if isinstance(text, (list, tuple)) else [text]
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            for word in _KEYWORD.findall(value.replace("_", " ")):
+                token = word.lower()
+                if token not in _STOPWORDS and token not in found:
+                    found.append(token)
+    return found
 
 
 def _item(identifier: str, kind: str, content: dict[str, Any]) -> ContextItem:
@@ -267,6 +424,36 @@ class _Assessment:
     backtest_summary: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class _Measured:
+    """IS accounting of one implementation, before any judgement."""
+
+    daily: pl.DataFrame  # date, net, trades, turnover (one row per UTC day)
+    cost: CostFeasibilityResult
+    nav: NAVMetrics
+    placebo: PlaceboDiagnosticResult | None
+    data_version: str
+    fill_times: list[datetime]
+    fill_symbols: list[str]
+    fill_count: int
+    bar_minutes: float
+    calendar: tuple[date, date]
+    metrics: dict[str, float | None] | None = None
+    # Compounded daily NAV returns (one per ``daily`` row) for the statistics; ``None`` on the
+    # legacy additive path, whose ``daily["net"]`` is then used as is.
+    nav_returns: tuple[float, ...] | None = None
+
+
+@dataclass(frozen=True)
+class _Statistics:
+    folds: list[tuple[date, date]]
+    walk_forward: WalkForwardResult
+    sufficiency: SampleSufficiencyResult
+    overlapping_horizon: bool
+    hac: HACResult | None
+    bootstrap: BootstrapSummary | None
+
+
 class _ExecutionError(ValueError):
     """An implementation did not produce data conforming to the execution contract."""
 
@@ -291,6 +478,8 @@ class CycleController:
         skill_dir: Path | None = None,
         backtest: _BACKTEST | None = None,
         observation_bounds: tuple[str, str] | None = None,
+        evrl_mode: EvrlMode = "LITE",
+        sync_procedural_lessons: bool = False,
     ) -> None:
         if (
             ledger.zone is not ZoneId.ZONE_A
@@ -298,6 +487,12 @@ class CycleController:
             or data_bridge._allow_zone_b_sealed
         ):
             raise ZoneAccessDeniedError("EVRL-Lite requires a Zone A mandate and ledger")
+        if evrl_mode not in ("LITE", "FULL"):
+            raise PolicyViolationError(f"unknown EVRL mode {evrl_mode!r}")
+        if not isinstance(sync_procedural_lessons, bool):
+            raise TypeError("sync_procedural_lessons must be a bool")
+        self.evrl_mode: EvrlMode = evrl_mode
+        self._sync_lessons = sync_procedural_lessons
         self._policy = resolve_mandate_policy(mandate)
         self.mandate = mandate
         self.ledger = ledger
@@ -323,6 +518,8 @@ class CycleController:
         self._eda = BoundedEDARunner(
             data_bridge, budget_mgr, ledger, max_eda_per_question=self._eda_cap
         )
+        # Production IS (no injected backtest) asks for the unified target-position contract.
+        self._unified_contract = backtest is None
         self._backtest = backtest if backtest is not None else self._legacy_backtest
         self._factsheet = yaml.safe_load(
             (_ROOT / self._policy.cost.factsheet).read_text(encoding="utf-8")
@@ -346,7 +543,14 @@ class CycleController:
         return matches[0]
 
     def _event(
-        self, ledger: AppendOnlyLedger, kind: str, key: str, payload: dict[str, Any]
+        self,
+        ledger: AppendOnlyLedger,
+        kind: str,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        node_id: str = "local",
+        spec_hash: str | None = None,
     ) -> None:
         event_id = f"evrl:{self.mandate.campaign_id}:{kind}:{key}"
         ledger.append_event(
@@ -355,10 +559,10 @@ class CycleController:
                 event_type=kind,
                 timestamp=utc_now_iso(),
                 actor="cycle_controller",
-                node_id="local",
+                node_id=node_id,
                 campaign_id=self.mandate.campaign_id,
                 silo=self.mandate.silo,
-                spec_hash=canonical_json_hash(payload),
+                spec_hash=spec_hash if spec_hash is not None else canonical_json_hash(payload),
                 policy_version=self.mandate.policy_version,
                 visibility="LOCAL",
                 idempotency_key=event_id,
@@ -374,6 +578,8 @@ class CycleController:
                 table="map_cells", filters={"silo": self.mandate.silo}
             )
         ]
+        map_cells = list(cells)
+        notable: list[dict[str, Any]] = []
         if cycle_idx > 0:
             observations = self.ledger.query_events(
                 table="observations",
@@ -382,6 +588,7 @@ class CycleController:
                     "cycle_id": f"{campaign}:{cycle_idx - 1}",
                 },
             )
+            notable = [_payload(row) for row in observations if _payload(row)["is_notable"]]
             cells.extend(
                 {"observation_refs": [row["observation_id"]], "panel": _payload(row)["panel_id"]}
                 for row in observations
@@ -394,7 +601,7 @@ class CycleController:
         ][-24:]
         atom_limit = 12
         atoms_by_id: dict[str, dict[str, Any]] = {}
-        for keyword in ("crypto", "funding", "momentum"):
+        for keyword in self._knowledge_queries(notable, map_cells, lessons):
             for atom in self._knowledge.search(keyword, limit=atom_limit):
                 atoms_by_id.setdefault(atom["atom_id"], atom)
         cells.extend(
@@ -451,6 +658,52 @@ class CycleController:
             },
             [factsheet],
         )
+
+    def _knowledge_queries(
+        self,
+        observations: Sequence[dict[str, Any]],
+        cells: Sequence[dict[str, Any]],
+        lessons: Sequence[dict[str, Any]],
+    ) -> tuple[str, ...]:
+        """Knowledge search terms, most specific first (§14).
+
+        Terms come from the previous cycle's notable observations, the silo's active map
+        cells and recent active lessons (newest first). Without any such term the default
+        queries apply. The mandate objective and focus profiles always follow. The result is
+        deduplicated and bounded.
+        """
+        cycle_terms: list[str] = []
+        for observation in observations:
+            inner = observation.get("payload")
+            details = inner if isinstance(inner, dict) else {}
+            cycle_terms.extend(
+                _keywords(
+                    observation.get("panel_id"),
+                    details.get("transform"),
+                    details.get("statistic"),
+                    details.get("panel"),
+                )
+            )
+        for cell in cells:
+            cycle_terms.extend(
+                _keywords(
+                    cell.get("label"), cell.get("mechanism_family"), cell.get("data_category")
+                )
+            )
+        for lesson in reversed(lessons):
+            cycle_terms.extend(_keywords(lesson.get("next_test")))
+        queries = list(dict.fromkeys(cycle_terms))[:_MAX_CYCLE_QUERIES]
+        if not queries:
+            queries = list(_DEFAULT_KNOWLEDGE_QUERIES)
+        profiles = [
+            profile.get("description")
+            for profile in self._policy.focus.profiles
+            if isinstance(profile, dict)
+        ]
+        for term in _keywords(self.mandate.objective, profiles):
+            if term not in queries:
+                queries.append(term)
+        return tuple(queries[:_MAX_KNOWLEDGE_QUERIES])
 
     def _observe(self) -> list[ContextItem]:
         window = self._observation_window
@@ -732,56 +985,88 @@ class CycleController:
         use_sandbox: bool,
     ) -> _Implementation:
         spec_item = _item(lock_id, "REGISTERED_SPEC", card.model_dump(mode="json"))
-        capabilities = {
-            "entry_fn": "propose_orders(bars, params)",
-            "signals": ["ts", "symbol", "target", *sorted(_CLOCK)],
-            "target": "finite signed quote notional in units of initial capital (1.0)",
-            "clock": "ts is the minute start; decision is before the next bar opens",
-            "data_columns": ["ts", "symbol", "open", "high", "low", "close", "volume"],
-            "taker_only": True,
-        }
+        if self._unified_contract:
+            contract = _FORECAST_CONTRACT
+            capabilities: dict[str, Any] = {
+                "entry_fn": "compute_forecast(bars)",
+                "signals": ["ts", "symbol", _SIGNAL_COLUMN],
+                _SIGNAL_COLUMN: (
+                    "finite signed fraction of NAV for every (ts, symbol) bar; the gross "
+                    "sum of |target_position| per bar must not exceed 1.0"
+                ),
+                "clock": (
+                    "target_position at bar t uses data up to the close of bar t and is "
+                    "executed by the host at the close of bar t+1"
+                ),
+                "data_columns": ["ts", "symbol", "open", "high", "low", "close", "volume"],
+                "accounting": "host simulator: perp:stress/robust_1 cost and realized funding",
+                "taker_only": True,
+            }
+        else:
+            contract = _ORDERS_CONTRACT
+            capabilities = {
+                "entry_fn": "propose_orders(bars, params)",
+                "signals": ["ts", "symbol", "target", *sorted(_CLOCK)],
+                "target": "finite signed quote notional in units of initial capital (1.0)",
+                "clock": "ts is the minute start; decision is before the next bar opens",
+                "data_columns": ["ts", "symbol", "open", "high", "low", "close", "volume"],
+                "taker_only": True,
+            }
         result = self._skills.run(
             skill="implement_and_debug",
             role="ENGINEER",
             mode="FRESH",
             cycle_id=card.cycle_id or "",
             card_id=card.card_id,
-            inputs={"spec_ref": lock_id, "capability_ref": "tier_a_orders_v1"},
-            items=[spec_item, _item("tier_a_orders_v1", "DATA_SCHEMA", capabilities)],
+            inputs={"spec_ref": lock_id, "capability_ref": contract},
+            items=[spec_item, _item(contract, "DATA_SCHEMA", capabilities)],
             artifact_schema=_object_schema(
                 {"python_source": {"type": "string", "minLength": 1}}, "python_source"
             ),
         )
         code = str(result.artifact["python_source"])
+        entry = _entry_function(code)
         metadata: dict[str, Any] = {
             "sandbox_mode": "DOCKER_TIER_A" if use_sandbox else "OFFLINE_ISOLATED",
             "spec_hash": spec_hash,
             "implementation_context_snapshot_id": result.snapshot_id,
             "implementation_model": result.model_id,
             "implementation_family": result.family,
-            "code_hash": canonical_json_hash({"python_source": code}),
+            # The raw UTF-8 bytes the sandbox runs and a freeze later hashes from a file.
+            "code_hash": hashlib.sha256(code.encode("utf-8")).hexdigest(),
+            "strategy_source": code,
+            "entry_fn": entry,
+            "execution_contract": (
+                _FORECAST_CONTRACT if entry == FORECAST_ENTRY else _ORDERS_CONTRACT
+            ),
+            "seed": seed,
         }
         bars = pl.DataFrame()
         signals = None
         passed = False
         try:
+            if entry is None:
+                raise _ExecutionError(
+                    f"The implementation defines neither {FORECAST_ENTRY} nor {ORDERS_ENTRY}"
+                )
             bars = self._bars(card)
             with TemporaryDirectory(prefix="evrl-strategy-") as directory:
                 work = Path(directory)
                 strategy, spec = work / "strategy.py", work / "spec.json"
-                strategy.write_text(code, encoding="utf-8")
-                spec.write_text(
-                    json.dumps(
-                        {
-                            "entry_fn": "propose_orders",
-                            "params": {
-                                "sample": int((card.sample_id or "0").rsplit(":", 1)[-1]),
-                                "decision_minute": card.primary_estimand.get("decision_minute", 0),
-                            },
-                        }
-                    ),
-                    encoding="utf-8",
+                strategy.write_bytes(code.encode("utf-8"))
+                # A forecast gets no params: the Zone B runner calls compute_forecast(bars).
+                spec_payload: dict[str, Any] = (
+                    {"entry_fn": FORECAST_ENTRY}
+                    if entry == FORECAST_ENTRY
+                    else {
+                        "entry_fn": ORDERS_ENTRY,
+                        "params": {
+                            "sample": int((card.sample_id or "0").rsplit(":", 1)[-1]),
+                            "decision_minute": card.primary_estimand.get("decision_minute", 0),
+                        },
+                    }
                 )
+                spec.write_text(json.dumps(spec_payload), encoding="utf-8")
                 if use_sandbox:
 
                     def invoke(frame: pl.DataFrame) -> pl.DataFrame:
@@ -790,7 +1075,7 @@ class CycleController:
                     signals = invoke(bars)
                     audit = asdict(audit_strategy_leakage(invoke, bars, n_cuts=3, seed=seed))
                 else:
-                    if code != _OFFLINE_SOURCE:
+                    if code not in _TRUSTED_OFFLINE_SOURCES:
                         raise _ExecutionError(
                             "Offline execution requires the trusted fixture strategy"
                         )
@@ -947,7 +1232,15 @@ class CycleController:
         impl: _Implementation,
         orders: pl.DataFrame,
         seed: int,
+        *,
+        bar_ms: int = _MINUTE_MS,
+        price: Literal["open", "close"] = "open",
     ) -> PlaceboDiagnosticResult | None:
+        """Same-spec placebo; ``lookback_bars``/``horizon_bars`` count bars of ``bar_ms``.
+
+        ``price`` is the execution price of the contract: the next open for legacy orders, the
+        next close for a unified forecast.
+        """
         estimand = impl.card.primary_estimand
         lookback, horizon = estimand.get("lookback_bars"), estimand.get("horizon_bars")
         if (
@@ -963,7 +1256,7 @@ class CycleController:
         bars = impl.bars.filter(pl.col("symbol") == orders["symbol"][0])
         available = bars.select(
             "ts",
-            (pl.col("open").shift(-1 - horizon) / pl.col("open").shift(-1) - 1).alias("forward"),
+            (pl.col(price).shift(-1 - horizon) / pl.col(price).shift(-1) - 1).alias("forward"),
         )
         aligned = orders.join(available, left_on="signal_ts", right_on="ts").sort("signal_ts")
         aligned = aligned.drop_nulls("forward")
@@ -977,10 +1270,320 @@ class CycleController:
             aligned["forward"].to_numpy(),
             endogenous_position=False,
             unsynced_multileg=False,
-            lookback_bars=math.ceil(lookback * _MINUTE_MS / step),
-            horizon_bars=math.ceil(horizon * _MINUTE_MS / step),
+            lookback_bars=math.ceil(lookback * bar_ms / step),
+            horizon_bars=math.ceil(horizon * bar_ms / step),
             seed=seed,
         )
+
+    def _measure_legacy(self, impl: _Implementation, seed: int) -> _Measured:
+        """Legacy ``propose_orders`` accounting through the injected or legacy backtest."""
+        card = impl.card
+        orders = self._orders(impl)
+        window = self._window("is")
+        _, data_version = self._bridge._data_root()
+        funding = self._bridge.load_bars_window(
+            "funding",
+            "perp",
+            logical_window="is",
+            start_utc=window["start_utc"],
+            end_utc=window["end_utc"],
+            symbols=orders["symbol"].unique().to_list(),
+        )
+        ticks = self._bridge.load_tick_bp_table()
+        backtest = self._backtest(impl.bars, orders, funding, ticks)
+        daily_result = cast(pl.DataFrame, backtest["daily_nav"])
+        fills = cast(pl.DataFrame, backtest["fills"])
+        days = impl.bars.select(pl.col("ts").dt.date().alias("date")).unique().sort("date")
+        daily = days.join(daily_result, on="date", how="left").fill_null(0)
+        turnover = fills.group_by(
+            pl.from_epoch("t_ms", time_unit="ms").dt.date().alias("date")
+        ).agg(
+            pl.col("notional").abs().sum().alias("turnover"),
+            pl.len().alias("trades"),
+        )
+        daily = daily.join(turnover, on="date", how="left").fill_null(0)
+        gross = daily["price"] + daily["funding"]
+        weights = fills["notional"].abs() if fills.height else pl.Series([], dtype=pl.Float64)
+        weighted_tick = 0.0
+        if float(weights.sum()) > 0:
+            weighted_tick = sum(
+                abs(notional) * ticks[symbol]
+                for symbol, notional in fills.select("symbol", "notional").iter_rows()
+            ) / float(weights.sum())
+        order_type = str(card.cost_feasibility.basis["order_type"])
+        cost = compute_pessimistic_cost_and_c_star(
+            gross.to_numpy(),
+            daily["turnover"].to_numpy(),
+            order_type=order_type,
+            factsheet=self._factsheet,
+            tick_bp=weighted_tick,
+        )
+        if order_type == "MULTI_LEG":
+            ticks_used = fills["symbol"].replace_strict(ticks, return_dtype=pl.Float64)
+            extra = (
+                weights
+                * ticks_used
+                * float(self._factsheet["cost_models"]["multi_leg"]["legging_slippage_ticks"])
+                / 10_000
+            )
+            charges = (
+                fills.with_columns(extra.alias("legging"))
+                .group_by(
+                    pl.from_epoch("t_ms", time_unit="ms").dt.date().alias("date"),
+                )
+                .agg(pl.col("legging").sum())
+            )
+            daily = (
+                daily.join(charges, on="date", how="left")
+                .fill_null(0)
+                .with_columns(
+                    (pl.col("net") - pl.col("legging")).alias("net"),
+                )
+            )
+        measured_cost = float(gross.sum()) - float(daily["net"].sum())
+        if cost.pessimistic_cost_ratio is None or not math.isclose(
+            measured_cost,
+            cost.pessimistic_cost_ratio,
+            abs_tol=1e-9,
+        ):
+            raise _ExecutionError("Measured fills do not reconcile with pessimistic cost")
+        dates = cast(list[date], daily["date"].to_list())
+        net = daily["net"].to_numpy()
+        nav_series = np.r_[1.0, 1.0 + np.cumsum(net)]
+        nav = compute_nav_metrics(
+            nav_series,
+            np.zeros(nav_series.size),
+            periods_per_year=365,
+            period_start=str(dates[0]),
+            period_end=str(dates[-1]),
+        )
+        stamps = fills["t_ms"].to_list() if fills.height else []
+        return _Measured(
+            daily=daily.select("date", "net", "trades", "turnover"),
+            cost=cost,
+            nav=nav,
+            placebo=self._placebo(impl, orders, seed),
+            data_version=data_version,
+            fill_times=[datetime.fromtimestamp(int(ms) / 1000, UTC) for ms in stamps],
+            fill_symbols=[str(symbol) for symbol in fills["symbol"].to_list()]
+            if fills.height
+            else [],
+            fill_count=fills.height,
+            bar_minutes=self._bar_minutes(impl.bars),
+            calendar=(dates[0], dates[-1]),
+        )
+
+    @staticmethod
+    def _bar_minutes(bars: pl.DataFrame) -> float:
+        """The median bar interval in minutes (shared grid of every symbol)."""
+        stamps = np.unique(bars["ts"].dt.epoch("ms").to_numpy().astype(np.int64))
+        if stamps.size < 2:
+            raise _ExecutionError("Insufficient IS bars")
+        return float(np.median(np.diff(stamps))) / _MINUTE_MS
+
+    def _measure_unified(self, impl: _Implementation, seed: int) -> _Measured:
+        """Unified ``compute_forecast`` accounting through ``evaluation.simulator``.
+
+        This is the same simulator, cost model, funding convention and NAV rule the Zone B
+        Trusted Runner applies out of sample.
+        """
+        signals = impl.signals
+        bars = impl.bars
+        if (
+            signals is None
+            or signals.is_empty()
+            or not {"ts", _SIGNAL_COLUMN}.issubset(signals.columns)
+        ):
+            raise _ExecutionError("Missing target positions")
+        symbols = sorted(str(symbol) for symbol in bars["symbol"].unique().to_list())
+        if "symbol" not in signals.columns:
+            if len(symbols) != 1:
+                raise _ExecutionError("A cross-sectional forecast must name each symbol")
+            signals = signals.with_columns(pl.lit(symbols[0]).alias("symbol"))
+        signals = signals.select("ts", "symbol", _SIGNAL_COLUMN)
+        window = self._window("is")
+        _, data_version = self._bridge._data_root()
+        funding = self._bridge.load_bars_window(
+            "funding",
+            "perp",
+            logical_window="is",
+            start_utc=window["start_utc"],
+            end_utc=window["end_utc"],
+            symbols=symbols,
+        )
+        table = self._bridge.load_tick_bp_table()
+        ticks = {symbol: float(table[symbol]) for symbol in symbols}
+        order_type = str(impl.card.cost_feasibility.basis["order_type"])
+        simulation = simulate_target_positions(
+            bars.select("ts", "symbol", "close"),
+            signals,
+            factsheet=self._factsheet,
+            tick_bp_by_symbol=ticks,
+            funding=funding.select("ts", "symbol", "funding_rate") if funding.height else None,
+            max_gross_leverage=1.0,
+            order_type=order_type,
+        )
+        daily = pl.DataFrame(
+            {
+                "date": [bar.date_utc for bar in simulation.daily_bars],
+                "net": [float(bar.pnl_ratio or 0.0) for bar in simulation.daily_bars],
+                "trades": [int(bar.trade_count or 0) for bar in simulation.daily_bars],
+                "turnover": [float(bar.turnover_one_way or 0.0) for bar in simulation.daily_bars],
+            },
+            schema={
+                "date": pl.Date,
+                "net": pl.Float64,
+                "trades": pl.Int64,
+                "turnover": pl.Float64,
+            },
+        )
+        if daily.is_empty():
+            raise _ExecutionError("Insufficient IS bars")
+        days, nav_returns = _daily_nav_returns(simulation.nav, simulation.bar_timestamps_ms)
+        if days != cast(list[date], daily["date"].to_list()):
+            raise _ExecutionError("Daily NAV returns do not align with the simulator's days")
+        bar_minutes = self._bar_minutes(bars)
+        bar_ts = bars.schema["ts"]
+        signal_ts = pl.col("ts")
+        if signals.schema["ts"].is_integer():
+            # Integer epoch-ms timestamps (allowed by the contract) joined on the bars' clock.
+            signal_ts = pl.from_epoch(pl.col("ts").cast(pl.Int64), time_unit="ms")
+            zone = getattr(bar_ts, "time_zone", None)
+            if zone is not None:
+                signal_ts = signal_ts.dt.replace_time_zone(zone)
+            signal_ts = signal_ts.cast(bar_ts)
+        orders = signals.select(
+            "symbol",
+            signal_ts.alias("signal_ts"),
+            pl.col(_SIGNAL_COLUMN).cast(pl.Float64).alias("target"),
+        )
+        first, last = (
+            cast(date, value)
+            for value in bars.select(
+                pl.col("ts").min().dt.date().alias("first"),
+                pl.col("ts").max().dt.date().alias("last"),
+            ).row(0)
+        )
+        fills = simulation.fills
+        return _Measured(
+            daily=daily,
+            cost=simulation.cost_result,
+            nav=self._judged_nav(simulation),
+            # A forecast executes at the close of bar t+1: its placebo uses close-to-close.
+            placebo=self._placebo(
+                impl, orders, seed, bar_ms=round(bar_minutes * _MINUTE_MS), price="close"
+            ),
+            data_version=data_version,
+            fill_times=[
+                datetime.fromtimestamp(int(ms) / 1000, UTC) for ms in fills["ts_ms"].to_list()
+            ],
+            fill_symbols=[str(symbol) for symbol in fills["symbol"].to_list()],
+            fill_count=simulation.trade_count,
+            bar_minutes=bar_minutes,
+            calendar=(first, last),
+            metrics=dict(simulation.metrics),
+            nav_returns=nav_returns,
+        )
+
+    @staticmethod
+    def _judged_nav(simulation: SimulationResult) -> NAVMetrics:
+        """The simulator's NAV metrics; a ruin stop is scored as the total loss it is.
+
+        The simulator stops at the first non-positive NAV, which may overshoot below zero
+        (for example ``-0.5`` after a +150% move against a full short). The judge requires a
+        drawdown within ``[-1, 0]``: the ruined path is floored at zero NAV (-100%) so the
+        candidate is judged (and rejected) on its economics instead of being INVALID.
+        """
+        if not simulation.account_ruined:
+            return simulation.nav_metrics
+        nav = np.maximum(np.asarray(simulation.nav, dtype=np.float64), 0.0)
+        stamps = np.asarray(simulation.bar_timestamps_ms, dtype=np.int64)
+        return compute_nav_metrics(
+            nav,
+            np.zeros_like(nav),
+            periods_per_year=_YEAR_DAYS
+            * _DAY_MINUTES
+            * _MINUTE_MS
+            / float(np.median(np.diff(stamps))),
+            period_start=simulation.period_start,
+            period_end=simulation.period_end,
+        )
+
+    def _statistics(self, card: HypothesisCard, measured: _Measured, seed: int) -> _Statistics:
+        """Purged walk-forward, effective sample sufficiency, HAC and block bootstrap."""
+        daily = measured.daily
+        dates = cast(list[date], daily["date"].to_list())
+        net = (
+            np.asarray(measured.nav_returns, dtype=np.float64)
+            if measured.nav_returns is not None
+            else daily["net"].cast(pl.Float64).to_numpy()
+        )
+        trades = [int(value) for value in daily["trades"].to_list()]
+        if bool(np.any(net < -1.0)):
+            # An additive daily loss beyond -100% is a ruined account, not a defect: it fails.
+            walk_forward = WalkForwardResult(
+                folds=(),
+                positive_fold_ratio=None,
+                worst_fold_return=None,
+                fold_count=0,
+                status="FAIL",
+                reason="a daily net return is below -100% (ruined account)",
+            )
+        else:
+            walk_forward = run_purged_walk_forward(
+                dates,
+                net,
+                trades,
+                n_folds=_WF_FOLDS,
+                purge_bars=_WF_PURGE,
+                embargo_bars=_WF_EMBARGO,
+                min_fold_bars=_WF_MIN_FOLD,
+                periods_per_year=365.0,
+            )
+        folds = [
+            (date.fromisoformat(fold.start_date), date.fromisoformat(fold.end_date))
+            for fold in walk_forward.folds
+        ]
+        if not folds:
+            # Too short for walk-forward folds (INCONCLUSIVE): keep the plain chronology record.
+            split = len(dates) // 2
+            folds = [(dates[0], dates[split - 1]), (dates[split], dates[-1])] if split else []
+        sufficiency = evaluate_sample_sufficiency(
+            measured.fill_times,
+            measured.calendar[0],
+            measured.calendar[1],
+            symbols=measured.fill_symbols,
+        )
+        estimand = card.primary_estimand
+        horizon = estimand.get("horizon_bars")
+        holding = (
+            horizon * measured.bar_minutes
+            if type(horizon) is int and horizon >= 1 and measured.bar_minutes > 0
+            else None
+        )
+        declared = estimand.get("overlapping_horizon")
+        # A card may declare overlap; it can never declare a multi-day holding away.
+        overlapping = declared is True or (holding is not None and holding > _DAY_MINUTES)
+        hac = None
+        if overlapping:
+            # Daily observations: a multi-day holding sets the lag, otherwise the automatic one.
+            hac = (
+                compute_hac_t_stat(
+                    net, holding_period_minutes=holding, obs_freq_minutes=_DAY_MINUTES
+                )
+                if holding is not None and holding > _DAY_MINUTES
+                else compute_hac_t_stat(net)
+            )
+        bootstrap = None
+        if net.size >= 2 and bool(np.all(net >= -1.0)):
+            bootstrap = run_block_bootstrap(
+                net,
+                n_resamples=_BOOTSTRAP_RESAMPLES,
+                block_length=min(_BOOTSTRAP_BLOCK, int(net.size)),
+                periods_per_year=365.0,
+                seed=seed,
+            )
+        return _Statistics(folds, walk_forward, sufficiency, overlapping, hac, bootstrap)
 
     def _test(self, impl: _Implementation, seed: int) -> _Assessment:
         card = impl.card
@@ -991,92 +1594,16 @@ class CycleController:
                 tag=impl.metadata.get("failure_tag", "IMPL_DEFECT"),
             )
         try:
-            orders = self._orders(impl)
-            window = self._window("is")
-            _, data_version = self._bridge._data_root()
-            funding = self._bridge.load_bars_window(
-                "funding",
-                "perp",
-                logical_window="is",
-                start_utc=window["start_utc"],
-                end_utc=window["end_utc"],
-                symbols=orders["symbol"].unique().to_list(),
-            )
-            ticks = self._bridge.load_tick_bp_table()
-            backtest = self._backtest(impl.bars, orders, funding, ticks)
-            daily_result = cast(pl.DataFrame, backtest["daily_nav"])
-            fills = cast(pl.DataFrame, backtest["fills"])
-            days = impl.bars.select(pl.col("ts").dt.date().alias("date")).unique().sort("date")
-            daily = days.join(daily_result, on="date", how="left").fill_null(0)
-            turnover = fills.group_by(
-                pl.from_epoch("t_ms", time_unit="ms").dt.date().alias("date")
-            ).agg(
-                pl.col("notional").abs().sum().alias("turnover"),
-                pl.len().alias("trades"),
-            )
-            daily = daily.join(turnover, on="date", how="left").fill_null(0)
-            gross = daily["price"] + daily["funding"]
-            weights = fills["notional"].abs() if fills.height else pl.Series([], dtype=pl.Float64)
-            weighted_tick = 0.0
-            if float(weights.sum()) > 0:
-                weighted_tick = sum(
-                    abs(notional) * ticks[symbol]
-                    for symbol, notional in fills.select("symbol", "notional").iter_rows()
-                ) / float(weights.sum())
-            order_type = str(card.cost_feasibility.basis["order_type"])
-            cost = compute_pessimistic_cost_and_c_star(
-                gross.to_numpy(),
-                daily["turnover"].to_numpy(),
-                order_type=order_type,
-                factsheet=self._factsheet,
-                tick_bp=weighted_tick,
-            )
-            if order_type == "MULTI_LEG":
-                ticks_used = fills["symbol"].replace_strict(ticks, return_dtype=pl.Float64)
-                extra = (
-                    weights
-                    * ticks_used
-                    * float(self._factsheet["cost_models"]["multi_leg"]["legging_slippage_ticks"])
-                    / 10_000
-                )
-                charges = (
-                    fills.with_columns(extra.alias("legging"))
-                    .group_by(
-                        pl.from_epoch("t_ms", time_unit="ms").dt.date().alias("date"),
-                    )
-                    .agg(pl.col("legging").sum())
-                )
-                daily = (
-                    daily.join(charges, on="date", how="left")
-                    .fill_null(0)
-                    .with_columns(
-                        (pl.col("net") - pl.col("legging")).alias("net"),
-                    )
-                )
-            measured_cost = float(gross.sum()) - float(daily["net"].sum())
-            if cost.pessimistic_cost_ratio is None or not math.isclose(
-                measured_cost,
-                cost.pessimistic_cost_ratio,
-                abs_tol=1e-9,
-            ):
-                raise _ExecutionError("Measured fills do not reconcile with pessimistic cost")
-            dates = cast(list[date], daily["date"].to_list())
-            net = daily["net"].to_numpy()
-            nav_series = np.r_[1.0, 1.0 + np.cumsum(net)]
-            nav = compute_nav_metrics(
-                nav_series,
-                np.zeros(nav_series.size),
-                periods_per_year=365,
-                period_start=str(dates[0]),
-                period_end=str(dates[-1]),
-            )
-            split = len(dates) // 2
-            folds = [(dates[0], dates[split - 1]), (dates[split], dates[-1])] if split else []
-            placebo = self._placebo(impl, orders, seed)
+            if impl.metadata.get("entry_fn") == FORECAST_ENTRY:
+                measured = self._measure_unified(impl, seed)
+            else:
+                measured = self._measure_legacy(impl, seed)
+            stats = self._statistics(card, measured, seed)
         except FileNotFoundError as exc:
             return self._failed(impl, str(exc), tag="DATA_GAP")
         except (ValueError, KeyError, pl.exceptions.PolarsError) as exc:
             return self._failed(impl, str(exc))
+        cost, nav, placebo, daily = measured.cost, measured.nav, measured.placebo, measured.daily
         audit = self._skills.run(
             skill="falsification_audit",
             role="REVIEWER",
@@ -1100,7 +1627,7 @@ class CycleController:
             audit_model=audit.model_id,
             audit_family=audit.family,
             falsification=audit.artifact,
-            data_version=data_version,
+            data_version=measured.data_version,
         )
         verified = audit.artifact["confirmed_defect"] is False
         mvs_bars = [
@@ -1112,6 +1639,7 @@ class CycleController:
                 "turnover",
             ).iter_rows()
         ]
+        sufficiency = stats.sufficiency
         verifications: list[VerdictRecord] = []
         for stage in (0, 1, 2, 3):
             mvs = run_mvs_bundle(
@@ -1123,13 +1651,24 @@ class CycleController:
                 nav_metrics=nav,
                 bars=mvs_bars,
                 factsheet=self._factsheet,
-                folds=folds,
+                folds=stats.folds,
                 a2_regime="A2" in card.profiles,
                 a3_panel="A3" in card.profiles,
+                overlapping_horizon=stats.overlapping_horizon,
+                walk_forward_result=stats.walk_forward,
+                sample_sufficiency_result=sufficiency,
+                hac_result=stats.hac,
+                bootstrap_result=stats.bootstrap,
+                require_walk_forward=stage == 3,
             )
             mvs.update(run_id=self._run_id(impl, stage), nav_cost_model=cost.method)
             if stage >= 2:
-                mvs["evidence"] = {"sufficient": bool(fills.height)}
+                mvs["evidence"] = {
+                    "sufficient": sufficiency.sufficient,
+                    "effective_trades": sufficiency.effective_trades,
+                    "active_days": sufficiency.active_days,
+                    "calendar_days": sufficiency.calendar_days,
+                }
             verdict = self._judge.evaluate(
                 card=card,
                 stage=stage,
@@ -1142,7 +1681,7 @@ class CycleController:
             scope = {
                 **(verdict.evidence_scope or {}),
                 **self._scope(card, stage),
-                "data_version": data_version,
+                "data_version": measured.data_version,
             }
             verdict = verdict.model_copy(
                 update={
@@ -1156,12 +1695,20 @@ class CycleController:
             verifications.append(verdict)
             if verdict.decision is not VerdictDecision.ADVANCE:
                 break
+        backtest_summary: dict[str, Any] = {
+            "nav": asdict(nav),
+            "cost": asdict(cost),
+            "placebo": asdict(placebo) if placebo else None,
+        }
+        if measured.metrics is not None:
+            backtest_summary["metrics"] = measured.metrics
+            backtest_summary["accounting"] = "evaluation.simulator"
         return _Assessment(
             impl,
             verifications,
             placebo,
             {
-                "fills": fills.height,
+                "fills": measured.fill_count,
                 "one_way_turnover": float(daily["turnover"].sum()),
                 "daily": daily.select("date", "net", "trades", "turnover")
                 .filter(
@@ -1171,11 +1718,7 @@ class CycleController:
                 .tail(10)
                 .to_dicts(),
             },
-            {
-                "nav": asdict(nav),
-                "cost": asdict(cost),
-                "placebo": asdict(placebo) if placebo else None,
-            },
+            backtest_summary,
         )
 
     def _record_assessments(
@@ -1203,6 +1746,8 @@ class CycleController:
                         "execution_status": verdict.execution_status,
                         "policy_version": self.mandate.policy_version,
                         "code_hash": impl.metadata["code_hash"],
+                        "data_manifest_id": impl.metadata.get("data_version"),
+                        "seed": impl.metadata.get("seed"),
                         "payload_json": impl.metadata,
                     },
                     idempotency_key=verdict.run_id,
@@ -1214,15 +1759,19 @@ class CycleController:
             if state is OwnLifecycleState.IS_EVALUATED:
                 state = OwnLifecycleState.FREEZE_PENDING
                 freeze_pending.append(card.card_id)
+            # The freeze workflow resolves this event by card id, version and spec hash.
             self._event(
                 staged,
                 state.value,
                 card.card_id,
                 {
                     "card_id": card.card_id,
+                    "card_version": card.version,
                     "verdict_id": final.verdict_id,
                     "cycle_id": cycle_id,
                 },
+                node_id=card.card_id,
+                spec_hash=impl.spec_hash,
             )
         return freeze_pending
 
@@ -1280,6 +1829,9 @@ class CycleController:
         final = [assessment.verdicts[-1] for assessment in assessments]
         run_ids = {a.implementation.card.card_id: a.verdicts[-1].run_id for a in assessments}
         for card, decision in zip(cards, decisions, strict=True):
+            if card.card_id not in run_ids:
+                # Every trial must name a recorded run (freeze attributes the whole root family).
+                continue
             unique = int(
                 not decision.is_exact_duplicate
                 and decision.next_lifecycle_state is not OwnLifecycleState.INVALID
@@ -1288,7 +1840,7 @@ class CycleController:
                 "trials",
                 {
                     "trial_id": card.card_id,
-                    "run_id": run_ids.get(card.card_id),
+                    "run_id": run_ids[card.card_id],
                     "card_id": card.card_id,
                     "card_version": card.version,
                     "root_id": card.root_id,
@@ -1332,6 +1884,13 @@ class CycleController:
                 idempotency_key=lesson.lesson_id,
             )
             lessons.append(lesson)
+        # Full EVRL: backfill procedural IMPL_DEFECT lessons for any INVALID/BLOCKED Stage 0-3
+        # verdict of the campaign still lacking one (after autopsy, which shares the ids).
+        procedural = (
+            list(derive_impl_defect_lessons(staged, self.mandate.campaign_id))
+            if self._sync_lessons
+            else []
+        )
         map_summary = self._map.update_from_verdicts(final, lessons, staged)
         qualified = [
             assessment.placebo
@@ -1363,6 +1922,8 @@ class CycleController:
             "placebo_indistinguishable": diagnostic,
             "freeze_pending": freeze,
             "lessons": len(lessons),
+            "procedural_lessons": procedural,
+            "evrl_mode": self.evrl_mode,
             "map_update": map_summary,
         }
 
