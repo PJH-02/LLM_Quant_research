@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from evaluation.freeze_trust import (
     finite_number,
 )
 from evaluation.own_judge import CHECK_STATUSES, lifecycle_after_verdict
+from evaluation.statistics.mvs import run_mvs_bundle
 from evaluation.statistics.nav_accounting import NAVMetrics
 from research.hypothesis import load_mandate_policy
 from tests.unit.test_freeze_and_report import METRICS, make_case
@@ -409,8 +411,13 @@ def _judge(
 def test_absent_required_checks_keeps_legacy_verdict(
     factsheet: dict[str, Any], mandate: ResearchMandate, strong_nav: NAVMetrics
 ) -> None:
-    legacy = _judge(factsheet, mandate, strong_nav)
+    card = make_card("gated")
+    cost = _cost(factsheet, 0.002, 0.1)
+    absent_mvs = _mvs(3, cost, strong_nav)
+    absent_mvs.pop("required_checks", None)
+    legacy = _evaluate(card, mandate, stage=3, cost=cost, nav=strong_nav, mvs=absent_mvs)
     explicit_none = _judge(factsheet, mandate, strong_nav, required_checks=None)
+    default_bundle = _judge(factsheet, mandate, strong_nav)
     assert (legacy.execution_status, legacy.evidence_status, legacy.decision) == (
         ExecutionStatus.VALID,
         EvidenceStatus.SUPPORTED_IN_SCOPE,
@@ -419,8 +426,46 @@ def test_absent_required_checks_keeps_legacy_verdict(
     assert legacy.failure_tags == []
     assert "required_checks" not in legacy.uncertainty
     assert explicit_none.verdict_id == legacy.verdict_id
+    assert (
+        default_bundle.execution_status,
+        default_bundle.evidence_status,
+        default_bundle.decision,
+    ) == (
+        ExecutionStatus.VALID,
+        EvidenceStatus.SUPPORTED_IN_SCOPE,
+        VerdictDecision.ADVANCE,
+    )
+    assert default_bundle.failure_tags == []
+    assert set(default_bundle.uncertainty["required_checks"].values()) == {"NOT_APPLICABLE"}
     assert legacy.metrics["es_95"] == strong_nav.es_95
     assert legacy.metrics["max_recovery_bars"] == strong_nav.max_recovery_bars
+
+
+def test_mvs_triggered_unrun_check_blocks_own_judge_advance(
+    factsheet: dict[str, Any], mandate: ResearchMandate, strong_nav: NAVMetrics
+) -> None:
+    card = make_card("gated")
+    cost = _cost(factsheet, 0.002, 0.1)
+    mvs = run_mvs_bundle(
+        stage=3,
+        pit_clock_verified=True,
+        next_bar_execution_verified=True,
+        cost_result=cost,
+        nav_metrics=strong_nav,
+        factsheet=factsheet,
+        folds=[(date(2022, 1, 1), date(2022, 12, 31)), (date(2023, 1, 1), date(2023, 12, 31))],
+        overlapping_horizon=True,
+    )
+    mvs["nav_cost_model"] = cost.method
+    assert mvs["required_checks"]["hac"] == "REQUIRED"
+    verdict = _evaluate(card, mandate, stage=3, cost=cost, nav=strong_nav, mvs=mvs)
+    assert (verdict.execution_status, verdict.evidence_status, verdict.decision) == (
+        ExecutionStatus.VALID,
+        EvidenceStatus.INCONCLUSIVE,
+        VerdictDecision.REJECT,
+    )
+    assert "REQUIRED_CHECK_NOT_PASSED" in verdict.failure_tags
+    assert "CHECK_HAC_REQUIRED" in verdict.failure_tags
 
 
 def test_own_judge_metrics_satisfy_freeze_contract(
