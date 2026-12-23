@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -519,16 +520,12 @@ def _row_key(row: dict[str, Any]) -> tuple[str, str]:
 
 
 def _sign_consistency(values: pl.Series) -> float | None:
-    """Share of non-zero observations whose sign matches the sign of their mean."""
+    """Share of all finite observations (zeros included) with the sign of their non-zero mean."""
     clean = values.drop_nulls().filter(values.drop_nulls().is_finite())
     center = _number(clean.mean()) if len(clean) else None
     if not center:
         return None
-    signs = clean.sign()
-    nonzero = signs.filter(signs != 0)
-    if not len(nonzero):
-        return None
-    return _number((nonzero == (1 if center > 0 else -1)).mean())
+    return _number((clean.sign() == (1 if center > 0 else -1)).mean())
 
 
 def _persistence(values: pl.Series) -> dict[str, Any]:
@@ -563,17 +560,41 @@ def _has_persistence(metrics: dict[str, Any]) -> bool:
     ) is True
 
 
+def _unique_cells(cells: list[_Cell], window: str | int) -> list[_Cell]:
+    """Finite cells of one window, one per symbol, chosen independently of input order."""
+    chosen: dict[str, tuple[Any, _Cell]] = {}
+    for cell in cells:
+        value = _finite(cell.value)
+        if cell.window != window or value is None:
+            continue
+        tie = (-abs(value), value, json.dumps(cell.metrics, sort_keys=True, default=str))
+        if cell.symbol not in chosen or tie < chosen[cell.symbol][0]:
+            chosen[cell.symbol] = (tie, cell)
+    return [chosen[symbol][1] for symbol in sorted(chosen)]
+
+
+def _z_score(value: float, center: float, scale: float) -> float | None:
+    try:
+        z = (value - center) / scale
+    except (OverflowError, ZeroDivisionError):
+        return None
+    return z if isfinite(z) else None
+
+
 def _scored_rows(cells: list[_Cell], *, residuals: bool) -> list[dict[str, Any]]:
-    """Z-score every finite cell per window; one row per (symbol, window), largest |z| kept."""
+    """Z-score every finite cell per window (one cell per symbol); never emit a non-finite z."""
     scored: list[dict[str, Any]] = []
     for window in dict.fromkeys(cell.window for cell in cells):
-        group = [
-            cell for cell in cells if cell.window == window and _finite(cell.value) is not None
-        ]
+        group = _unique_cells(cells, window)
         values = [cast(float, _finite(cell.value)) for cell in group]
         if not values:
             continue
-        center, scale = mean(values), pstdev(values)
+        try:
+            center, scale = mean(values), pstdev(values)
+        except (OverflowError, ValueError):
+            continue
+        if not (isfinite(center) and isfinite(scale) and scale > 0):
+            continue
         current = {
             cell.symbol: rank
             for rank, cell in enumerate(
@@ -596,21 +617,23 @@ def _scored_rows(cells: list[_Cell], *, residuals: bool) -> list[dict[str, Any]]
             )
         }
         for cell, value in zip(group, values, strict=True):
+            z = _z_score(value, center, scale)
+            if z is None:
+                continue
             metrics = dict(cell.metrics)
             if residuals:
                 metrics["cross_sectional_dispersion"] = scale
                 if len(previous) == len(current):
                     metrics["rank_change"] = previous[cell.symbol] - current[cell.symbol]
-            if scale:
-                scored.append(
-                    {
-                        "symbol": cell.symbol,
-                        "window": window,
-                        "value": value,
-                        "z_score": (value - center) / scale,
-                        "metrics": metrics,
-                    }
-                )
+            scored.append(
+                {
+                    "symbol": cell.symbol,
+                    "window": window,
+                    "value": value,
+                    "z_score": z,
+                    "metrics": metrics,
+                }
+            )
     best: dict[tuple[str, str], dict[str, Any]] = {}
     for row in sorted(scored, key=lambda row: (-abs(row["z_score"]), *_row_key(row), row["value"])):
         best.setdefault(_row_key(row), row)
@@ -649,7 +672,13 @@ def _regime_shift(pool: list[dict[str, Any]]) -> dict[str, Any] | None:
 
     def residual_delta(row: dict[str, Any]) -> float:
         prior = _finite(row["metrics"].get("prior_residual"))
-        return 0.0 if prior is None else abs(row["value"] - prior)
+        if prior is None:
+            return 0.0
+        try:
+            delta = abs(row["value"] - prior)
+        except OverflowError:
+            return 0.0
+        return delta if isfinite(delta) else 0.0
 
     for magnitude in (rank_change, residual_delta):
         movers = [row for row in pool if magnitude(row) > 0]

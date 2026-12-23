@@ -27,7 +27,9 @@ from research.knowledge.fts_store import ArchiveIndexingForbiddenError, FTSKnowl
 from research.observation.fixed_panels import (
     _Cell,
     _cost_to_move,
+    _persistence,
     _rank_cells,
+    _regime_shift,
     _relationship_metrics,
     _secondary_cells,
     _session,
@@ -341,6 +343,56 @@ def test_nonfinite_cell_values_are_ignored_not_fatal() -> None:
         _rank_cells([_Cell("X", "w", math.nan, {}), _Cell("Y", "w", math.inf, {})], residuals=False)
         == []
     )
+
+
+def test_sparse_event_effect_counts_zero_outcomes_against_consistency() -> None:
+    events = pl.Series([0.0] * 19 + [1.0])
+    evidence = _persistence(events)
+    assert evidence["n_obs"] == 20
+    assert evidence["sign_consistency"] == pytest.approx(0.05)
+    cells = _cells(evidence)
+    assert _secondary_cells(cells, _rank_cells(cells, residuals=False), residuals=False) == []
+
+
+def test_duplicates_do_not_distort_ranking_or_depend_on_input_order() -> None:
+    base = [
+        _Cell("AAA", "w1", 9.0, {"prior_residual": 9.0}),
+        _Cell("BBB", "w1", -8.0, {"prior_residual": -8.0}),
+        _Cell("CCC", "w1", 7.0, {"prior_residual": 7.0}),
+        _Cell("DDD", "w1", 0.1, {"prior_residual": 0.1}),
+        _Cell("EEE", "w1", -0.1, {"prior_residual": -0.1}),
+    ]
+    clean = _rank_cells(base, residuals=True)
+    dupes = [*base, _Cell("DDD", "w1", 0.1, {"prior_residual": 0.1})]
+    dupes += [_Cell("DDD", "w1", 0.1, {"prior_residual": 5.0})]
+    for ordering in (dupes, dupes[::-1]):
+        rows = _rank_cells(ordering, residuals=True)
+        assert [(r["symbol"], r["z_score"]) for r in rows] == [
+            (r["symbol"], r["z_score"]) for r in _rank_cells(dupes, residuals=True)
+        ]
+        secondary = _secondary_cells(ordering, rows, residuals=True)
+        assert secondary == _secondary_cells(
+            dupes, _rank_cells(dupes, residuals=True), residuals=True
+        )
+        assert all(row["observation_kind"] != "REGIME_SHIFT" for row in secondary)
+    unchanged = _rank_cells(base, residuals=True)
+    assert [r["symbol"] for r in unchanged] == [r["symbol"] for r in clean]
+
+
+def test_overflowing_float_arithmetic_never_emits_infinite_scores() -> None:
+    big = 1.7e308
+    cells = [_Cell(name, "w1", -big, {}) for name in ("AAA", "BBB", "CCC")]
+    cells.append(_Cell("POS", "w1", big, {}))
+    rows = _rank_cells(cells, residuals=False)
+    assert all(math.isfinite(row["z_score"]) for row in rows)
+    assert "POS" not in {row["symbol"] for row in rows}
+    assert all(math.isfinite(r["z_score"]) for r in _secondary_cells(cells, rows, residuals=False))
+
+    huge = 1.3e308
+    row = {"symbol": "A", "window": "w1", "value": huge, "metrics": {"prior_residual": -huge}}
+    assert _regime_shift([row]) is None
+    ok = {"symbol": "B", "window": "w1", "value": 2.0, "metrics": {"prior_residual": 1.0}}
+    assert _regime_shift([row, ok]) == ok
 
 
 def _bars(hours: int, seed: int) -> pl.DataFrame:
