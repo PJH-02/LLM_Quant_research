@@ -1,6 +1,6 @@
 # 01. 최신 설계 (Architecture — V4.3.1-E1)
 
-> 기준일: 2026-12-22 (`main` 전체 32/32 태스크 구현·교차 계열 검증 완료)  
+> 기준일: 2026-12-24 (`main` 32/32 태스크 완료 + Astra 적대적 리뷰 P0/P1 하드닝 및 Full EVRL/Zone B 통합 완료)  
 > 이전 상세 설계 정본(`00`~`11`), Phase/Task 계획(`plans/`), 리뷰 이력(`reviews/`)은 모두 Git 이력(`b0e3cf0`)에 보존되어 있습니다.
 
 ---
@@ -127,8 +127,8 @@ flowchart LR
 | `src/core/` | 공통 계약(`contracts.py`), 스키마(`schemas.py`), 예외(`exceptions.py`), 예산(`budget.py`), 구독 CLI 어댑터(`cli_adapters.py`), 모델 게이트웨이(`model_gateway.py`), 6계층 프롬프트·컨텍스트 컴파일러(`prompt_compiler.py`, `context_compiler.py`), 파일 락(`file_lock.py`), Zone 경계(`zones.py`) |
 | `src/registry/` | Append-only SQLite 원장(`ledger.py`) 및 스키마 마이그레이션(`migrations/001_init.sql`, `002_skill_proposals_append_only.sql`) |
 | `src/adapters/` | `crypto_legacy/` (읽기 전용 데이터 브리지, O0 인벤토리, 기존 노출 임포터), `genomic_wqb/` (no-submit 가드, 모듈 허용목록, Fernet 볼트, headless runner) |
-| `src/research/` | `knowledge/` (FTS5 + 원자 로더), `observation/` (고정 패널, Bounded EDA), `hypothesis/` (카드 검증, triage, spec lock), `map/` (Research Map), `cycle/` (Controller, Autopsy, CLI), `diagnosis/` (절차 회고, 스킬 패치/서명/라이프사이클) |
-| `src/evaluation/` | `sandbox/` (Docker Tier A 이미지·러너·누수 점검), `statistics.py`, `own_judge.py`, `cohort.py`, `exposure.py`, `freeze.py`, `freeze_trust.py`, `candidate_report.py`, `zone_b/`, `prospective/`, `synthetic/` |
+| `src/research/` | `knowledge/` (FTS5 + 원자 로더 + 자동 시딩 `seed_default_atoms()`), `observation/` (고정 패널 `observation_kind`/`secondary_cells`, Bounded EDA), `hypothesis/` (카드 검증, triage 우선순위 완화, 행동 중복 `behavioral_overlap.py`, spec lock), `map/` (Research Map), `cycle/` (Controller, Autopsy, Full EVRL + Zone B 통합 CLI), `diagnosis/` (절차 회고, 스킬 패치/서명/라이프사이클) |
+| `src/evaluation/` | `sandbox/` (Docker Tier A 이미지·러너·누수 점검), `simulator.py` (IS/OOS 통합 `A1`/`A3` + funding 시뮬레이터), `statistics/` (`mvs.py` `CheckStatus`, `walk_forward.py`, `sample_sufficiency.py`, `bootstrap.py`, `hac_ablation.py`, `cost_models.py` 1.5x/2.0x·`cost_margin`, `nav_accounting.py`, `same_spec_placebo.py`), `own_judge.py` (`required_checks` 게이팅), `cohort.py`, `exposure.py`, `freeze.py`, `freeze_trust.py` (`evidence_grade` H/P), `candidate_report.py`, `zone_b/` (CSPRNG 컷 무작위화·노출 원장 고정·`A1`/`A3` 실행), `prospective/`, `synthetic/` |
 | `src/silos/` | `crypto/factsheet.yaml`, `worldquant/` (2계층 Judge·라우터·W0.5/W1/W2·수동 제출 CLI), `korea/` (PIT 감사·활성화 대기) |
 | `src/collaboration/` | `schema/` (Export/Import 스키마), `export/` (commit-reveal), `ingest/` (검증·격리·매처), `storage/` (Windows rclone Drive 클라이언트·SSD 캐시·G: 볼트 오프로드 — 실연동 보류) |
 | `skills/` | 런타임 프롬프트 템플릿(20개 `.md`, `policies/skill_manifest.yaml`로 SHA-256 고정 — 위치 변경 금지) |
@@ -136,7 +136,7 @@ flowchart LR
 | `knowledge/` | Pool A/B/C 지식 원자(`knowledge/atoms/*.yaml`) 및 코퍼스 매니페스트(`knowledge/corpus/`) |
 | `scripts/` | Windows 부트스트랩/운영 스크립트 (`bootstrap_zones_windows.ps1`, `verify_zone_acl.ps1`, `register_prospective_task.ps1`, `setup_rclone_zones.ps1`) |
 | `tools/` | 개발 품질 게이트 (`dev_gate.py`, `review_attest.py`, `validate_dag.py`) |
-| `tests/` | `unit/`, `invariants/`, `security/`, `pipeline/`, `prompt_fixtures/` (46개 테스트 파일) |
+| `tests/` | `unit/`, `invariants/`, `security/`, `pipeline/`, `prompt_fixtures/` (`test_*.py` 45개 테스트 파일) |
 
 ---
 
@@ -146,7 +146,7 @@ flowchart LR
 
 | 모듈 | 실행 방식 | 용도 |
 |---|---|---|
-| `research.cycle.cli` | `uv run python -m research.cycle.cli run [...]` | Own Zone A EVRL-Lite 사이클 실행 (`--offline-fixture` / `--no-sandbox` / 실데이터) |
+| `research.cycle.cli` | `uv run python -m research.cycle.cli {run --mode lite\|full, retrospective, reopen-audit, freeze-request, freeze-approve, zone-b-eval, finalize-report} [...]` | Own Zone A EVRL-Lite/Full 실행(시작 시 `knowledge/atoms/*.yaml` 자동 시딩), 동결 요청/승인, Zone B 보호 평가(`exposure_ledger` 고정·`funding` 지원), `Candidate Report`(`Evidence grade: H\|P`) 발행 |
 | `evaluation.freeze` | `uv run python -m evaluation.freeze sign --request ... --key ... --out ...` | 인간 오프라인 Ed25519 동결 요청 서명(TTY + 암호화된 개인키 필수) |
 | `evaluation.prospective.binance_ingestor` | `uv run python -m evaluation.prospective.binance_ingestor ...` | Zone B Prospective Vault 일일 수집 |
 | `evaluation.sandbox.entrypoint` | Docker Tier A 컨테이너 `ENTRYPOINT` | 샌드박스 내부 전략 격리 실행 |

@@ -1,17 +1,16 @@
 # 03. 잔여 작업 및 실운영 Blocker (Remaining Work)
 
-> 기준일: 2026-12-22  
-> 본 저장소는 **32/32 태스크가 라이브러리·하네스 레벨에서 구현 및 오프라인 검증 완료**된 상태입니다.  
-> 하지만 **지금 즉시 "버튼 한 번으로 실제 AI 전략 리서치 + WQ BRAIN 운영"을 돌릴 수는 없습니다.** 아래 P0(코드·배선 Blocker)와 P1(사용자 1회 인프라·인증 부트스트랩)을 먼저 해결해야 합니다.
+> 기준일: 2026-12-24  
+> 본 저장소는 **32/32 태스크 및 Astra 적대적 리뷰(`7ca0c90`) 수용 P0/P1 하드닝이 구현·교차 계열 검증 완료**된 상태입니다.  
+> 실제 라이브 운영 전 남은 핵심 항목은 **P0 #2(WorldQuant BRAIN Zone C 실행 CLI)**, **실데이터 `G:\ALPHA_DATA` 1회성 인벤토리·노출 이관**, 그리고 **P1(사용자 1회 인프라·인증 부트스트랩)**입니다.
 
 ---
 
 ## P0. 라이브 실행 전 필수 코드·배선 Blocker
 
-### 1. 구독 CLI 게이트웨이 모델 ID 및 바이너리 불일치 (`CRITICAL`)
-- **증상 1 (`claude` PATH 미등록)**: 현재 호스트 PowerShell PATH에 `claude` 바이너리가 없습니다. `src/core/cli_adapters.py`는 `CLAUDE_CLI_BIN` 환경변수 또는 PATH의 `claude`만 찾습니다.
-- **증상 2 (논리 표시명 → `--model` 직통 전달)**: `policies/model_routing.yaml`에 `"Opus 5.5 medium"`, `"Hydrogen"`, `"6.2 Sol"`, `"6.3 Sol"`, `"GPT Luna"`, `"Gemini Neon"` 같은 표시명이 들어 있으며, `src/core/cli_adapters.py:_cli_args`가 이 문자열을 그대로 `--model <value>`에 넘깁니다. 실제 CLI가 요구하는 모델 ID(`claude-opus-5-5`, `gpt-6.2-sol`, `gemini-4-hydrogen` 등)로 매핑해야 합니다.
-- **증상 3 (실제 CLI 스모크 미검증)**: `codex.ps1`/`gemini.ps1` PowerShell 래퍼 호출 및 `agy.exe` vs `gemini.ps1`의 `--model ... -p` + stdin 조합은 실제 구독 계정 상대로 스모크 테스트되지 않았습니다.
+### 1. [RESOLVED] 구독 CLI 게이트웨이 모델 ID 및 바이너리 불일치 (`832f81a`)
+- `policies/model_routing.yaml`을 실제 CLI 모델 ID(`claude-opus-5-5`, `claude-sonnet-5-5`, `gemini-4-neon-high`, `gpt-6.2-sol` 등)로 갱신하고 `src/core/cli_adapters.py`에 `CLAUDE` 인자 및 Windows 사용자 설치 경로 폴백 탐색(Orca 런타임 최신 버전 포함)을 추가했습니다.
+- 교차 리뷰 PASS(`gemini-4-neon high`). 실제 구독 계정 대상 라이브 스모크 호출 검증만 P1에서 확인합니다.
 
 ### 2. WorldQuant BRAIN (Zone C) 실행 CLI 누락 (`CRITICAL`)
 - 구현된 `src/silos/worldquant/w05_baseline.py`, `w1_seeder.py`, `w2_benchmark.py`, `src/adapters/genomic_wqb/headless_runner.py`는 **모두 Python 라이브러리 클래스뿐이며 `__main__` / `argparse` 실행 CLI가 없습니다.**
@@ -19,14 +18,26 @@
 - 현재 Zone C에서 CLI로 바로 실행 가능한 모듈은 `src/silos/worldquant/manual_submit_cli.py`(수동 제출 결과 원장 기록 전용)뿐입니다.
 - 모든 WQ 테스트는 mock HTTP/세션 기반이며, 실제 BRAIN API 응답 스키마와 `GenomicWQB` `wqb_api.py` + `NoSubmitWqbClient` 호환성은 실연동 스모크가 아직 수행되지 않았습니다.
 
-### 3. Own Crypto Full EVRL + Zone B 통합 실행 CLI 부재
-- `src/research/cycle/cli.py`는 **EVRL-Lite만** 실행합니다. Full EVRL(`T3_01` 적응형 슬롯/재개방), 절차 회고(`T3_02`), Zone B(`T2_01`)를 한 흐름으로 구동하는 통합 CLI가 아직 없습니다.
-- `src/research/cycle/cli.py`는 `FTSKnowledgeStore`를 빈 상태로 초기화하며 `knowledge/atoms/*.yaml`을 자동 인덱싱하지 않습니다.
-- 실데이터 `G:\ALPHA_DATA`에 대한 1회성 `o0_inventory` 및 기존 `crypto_research_ag` 노출 이력(`src/adapters/crypto_legacy/exposure_importer.py`) 이관이 실행되지 않았습니다.
+### 3. [PARTIALLY RESOLVED] Own Crypto Full EVRL + Zone B 통합 실행 CLI & 지식 자동 시딩 (`12f88da`, `aa2853b`)
+- [x] `FTSKnowledgeStore.seed_default_atoms()`(manifest 게이트·`BEGIN IMMEDIATE` 멱등) 및 실운영 `build_controller()` 자동 시딩 완료.
+- [x] `src/research/cycle/cli.py`: `--mode {lite,full}`, `retrospective`, `reopen-audit`, `freeze-request`, `freeze-approve`, `zone-b-eval`(P0-1B 노출 원장 고정·`funding`/`--bar-interval-ms`), `finalize-report`(`Evidence grade: H|P`) 통합 완료.
+- [ ] 실데이터 `G:\ALPHA_DATA`에 대한 1회성 `o0_inventory` 및 기존 `crypto_research_ag` 노출 이력(`src/adapters/crypto_legacy/exposure_importer.py`) 이관은 데이터 수집 완료 이후 수행(사용자 명시 보류).
 
-### 4. Zone B `ADVANCE` 판정 신뢰 전 필수 보안 하드닝 (`T2_01`)
-- **`T2_01 MINOR-1`**: 룩어헤드 검사 지점(cut set)이 결정론적으로 고정되어 있어, 이를 의도적으로 회피하는 전략이 Docker에서 `VALID/ADVANCE`를 받을 수 있습니다. **무작위/비밀 시드화 전까지 라이브 Zone B `ADVANCE` 판정에 의존하면 안 됩니다.**
-- **`T2_01 MINOR-2`**: 무관한 새 노출 원장이나 위조 분류 행으로 `INDEPENDENT_OOS` 판정이 세탁될 수 있는 경로를 막아야 합니다.
+### 4. [RESOLVED] Zone B `ADVANCE` 판정 신뢰 전 필수 보안 하드닝 (`f73a930`, `4607098`)
+- [x] **`T2_01 MINOR-1`**: `secrets.randbits(64)` 기반 런타임 컷 무작위화 및 `perturb_seed` 파생(시드 비노출), `_claim_attempt` 이전 사전 검증 완료.
+- [x] **`T2_01 MINOR-2`**: `exposure_ledger` 경로·앵커·원장 이력 다이제스트 고정, `record_idempotency` 필수, `exposure_scope_covers_run` 검증, 단일 스냅샷 `ExposureGraph` 재검증 및 Windows `Path.is_absolute()` 경로 차단 완료.
+
+---
+
+## Astra 적대적 리뷰(`7ca0c90`) 조치 요약
+
+- **수용 및 병합 완료**:
+  - **P0-01** (`5848201`, `aa2853b`): `FREEZE_PENDING`(`node_id=card_id`, `spec_hash`, `card_version`), UTF-8 SHA-256 `code_hash`, `runs`(`data_manifest_id`, `seed`, `strategy_source`), 실행된 카드 한정 `trials` 연결, Freeze 지표 키 호환(`net_sharpe`/`net_calmar` ↔ `sharpe`/`calmar`) 및 실제 `Controller → Freeze → Zone B → Candidate Report` E2E 테스트 추가.
+  - **P0-02 / P0-03 / P1-01** (`4607098`, `aa2853b`): IS/OOS 통합 시뮬레이터(`src/evaluation/simulator.py`) 및 `compute_forecast` 실운영 `CycleController` 연동, `A1`+`A3` 다중 종목·실현 `funding`·엄격한 `math.fsum` 레버리지 검증·무손실 epoch-ms 변환 및 `1e-12` parity 테스트 추가.
+  - **P0-04 / P1-03** (`684a64e`, `5848201`, `aa2853b`): `CheckStatus` + Stage 3 `required_checks` 차단, Purged Walk-Forward(일별 복리 NAV 수익률), 동시거래 클러스터링 표본 충분성, Block Bootstrap(파산 경로 `-1.0` 보수 반영), Newey-West HAC(`min_t_stat=1.96`, 다일 보유 우회 차단), `cost_margin` + 1.5x/2.0x 리베이트 안전 스트레스 연동.
+  - **§10.1 / §13 / §14 (P1-07) / §20** (`12f88da`, `684a64e`, `5848201`, `aa2853b`): `fixed_panels.py` `observation_kind`/`secondary_cells` 다양화(반복 관측 근거·비영 변화·오버플로 방어), `triage.py` 우선순위 재배치(`score`/`sum` 금지 유지), `behavioral_overlap.py`, 동적 `_knowledge_queries`, `evidence_grade`(`H`/`P`) 명시.
+- **거부(미구현)**: 개별 전략 `Calmar >= 5` 하드 게이트(리워드 해킹·비상관 포트폴리오 기회 손실), 고정 DSL 강제(자유 Python 유지), 전 전략 일괄 고전 검정(ADF/KPSS/Ljung-Box/QQ/DSR) 강제, V4.3.1 불변 가드 약화.
+- **보류(Phase 2)**: 아래 P2 항목 참조.
 
 ---
 
@@ -61,6 +72,9 @@
 - [ ] `T3_05`: `oos` 디렉토리 가드 직접 테스트 및 Excel/TOSS/datetime 경계 NIT 정리
 - [ ] `T3_06`: decode-round/depth 상한 테스트, legacy-row 분기 테스트, `test_quarantine_file_names_are_bounded[155]` 긴 `basetemp` MAX_PATH 회피
 - [ ] `T3_07`: same-path different-SHA-256 manifest dedup 단위 테스트(`A4-n1`) 추가
+- [ ] `fixed_panels.py`: 정수/문자열 혼합 `window` 별칭 정규화(W1-ATTACK Attempt 3 비차단 minor)
+- [ ] **Astra Phase-2 보류 과제**: 실데이터 `G:\ALPHA_DATA` PIT 상장폐지/Funding/OI/Basis/Aggressor/Spread 피드 연결(`P1-02`, `P2-01`), 라이브 LLM 5환경 Null/Positive 및 6-arm `A..F` 비교 벤치마크(`P1-05`, `P1-06`), 최소 판별 실험 스크리너(`P1-04`), Feature 캐시/스트리밍/원장 델타 최적화(`P1-08`, §22), `A2` 멀티레그 마진/헤지 회계.
+- [ ] `W1-STATS` 비차단 NIT(`n-2`~`n-7`): `effective_primary_rate_bp` 명명 정비, `symbols` 요소 검증, 공용 `_validation` 모듈 추출, Walk-Forward 파산 폴드 `calmar` 일관성(`None` vs `-1.0`).
 - [ ] `tools/review_attest.py`: `core.autocrlf=true` 환경에서 병합 후 줄바꿈 차이로 `--verify`가 실패하는 문제 정리 (`.gitattributes` `eol=lf` 등)
 - [ ] `tests/unit/test_model_gateway.py`: 부하 시 타임아웃 단언(`1.875s` vs `1.8s`) 간헐 플레이크 확인
 
