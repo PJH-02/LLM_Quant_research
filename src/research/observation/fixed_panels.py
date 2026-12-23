@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -233,6 +234,36 @@ def _paired_returns(bars: pl.DataFrame, reference: pl.DataFrame) -> pl.DataFrame
     )
 
 
+def _same_sign_recently(residual: pl.Series, window: int, latest: float) -> dict[str, Any]:
+    """Persistence of the latest residual: share of the trailing window sharing its sign."""
+    recent = residual.tail(window).drop_nulls()
+    recent = recent.filter(recent.is_finite())
+    evidence: dict[str, Any] = {"n_obs": len(recent)}
+    if latest and len(recent):
+        evidence["sign_consistency"] = cast(
+            float, (recent.sign() == (1 if latest > 0 else -1)).mean()
+        )
+    return evidence
+
+
+def _correlation_persistence(paired: pl.DataFrame, window: int, overall: float) -> dict[str, Any]:
+    """Sample size and whether both halves of the history agree with the correlation sign."""
+    lagged = paired.select(
+        pl.col("_return"), pl.col("_major").shift(window).alias("_lagged")
+    ).drop_nulls()
+    evidence: dict[str, Any] = {"n_obs": lagged.height}
+    half = lagged.height // 2
+    if overall and half >= 2:
+        halves = [
+            _number(part.select(pl.corr("_return", "_lagged")).item())
+            for part in (lagged.head(half), lagged.tail(half))
+        ]
+        evidence["subperiod_consistent"] = all(
+            part is not None and part * overall > 0 for part in halves
+        )
+    return evidence
+
+
 def _relationship_metrics(
     bars: pl.DataFrame,
     references: dict[str, pl.DataFrame],
@@ -240,6 +271,7 @@ def _relationship_metrics(
     window: int,
 ) -> tuple[float | None, dict[str, Any]]:
     measurements: dict[str, float] = {}
+    evidence: list[dict[str, Any]] = []
     for symbol, reference in references.items():
         paired = _paired_returns(bars, reference)
         response, major = pl.col("_return"), pl.col("_major")
@@ -247,6 +279,7 @@ def _relationship_metrics(
             value = _number(paired.select(pl.corr(response, major.shift(window))).item())
             if value is not None:
                 measurements[f"{symbol}_correlation"] = value
+                evidence.append(_correlation_persistence(paired, window, value))
             continue
         if transform == "large_btc_moves" and not symbol.upper().startswith("BTC"):
             continue
@@ -260,6 +293,7 @@ def _relationship_metrics(
             measurements[f"{symbol}_events"] = float(paired.select(event.sum()).item())
             if value is not None:
                 measurements[f"{symbol}_shortfall"] = value
+                evidence.append(_persistence(paired.select(shortfall.filter(event)).to_series()))
             continue
         if transform == "rolling_relationship_break":
             correlation = pl.rolling_corr(response, major, window_size=window)
@@ -273,6 +307,7 @@ def _relationship_metrics(
         prior = _tail(residual.shift(window))
         if value is not None:
             measurements[f"{symbol}_residual"] = value
+            evidence.append(_same_sign_recently(residual, window, value))
         if prior is not None:
             measurements[f"{symbol}_prior_residual"] = prior
     if transform == "large_btc_moves":
@@ -293,7 +328,7 @@ def _relationship_metrics(
     score = mean(scores) if scores else None
     if scores and transform == "rolling_relationship_break":
         score = sqrt(mean(value**2 for value in scores))
-    return score, measurements
+    return score, {**measurements, **_combined_persistence(evidence)}
 
 
 def _session(bars: pl.DataFrame, symbol: str, window: str) -> list[_Cell]:
@@ -318,23 +353,32 @@ def _session(bars: pl.DataFrame, symbol: str, window: str) -> list[_Cell]:
         .agg(
             pl.col("_return").mean().alias("mean_return"),
             pl.col("_return").std().alias("volatility"),
+            pl.col("_return").count().alias("n_obs"),
+            (pl.col("_return").sign() == pl.col("_return").mean().sign())
+            .mean()
+            .alias("sign_consistency"),
         )
         .filter(pl.col("bucket").is_not_null())
         .sort("bucket")
         .to_dicts()
     )
     return [
-        _Cell(
-            symbol,
-            f"{window}:{group['bucket']}",
-            _number(group["mean_return"]),
-            {
-                "mean_return": _number(group["mean_return"]),
-                "volatility": _number(group["volatility"]),
-            },
-        )
+        _Cell(symbol, f"{window}:{group['bucket']}", _number(group["mean_return"]), _bucket(group))
         for group in groups
     ]
+
+
+def _bucket(group: dict[str, Any]) -> dict[str, Any]:
+    mean_return = _number(group["mean_return"])
+    metrics: dict[str, Any] = {
+        "mean_return": mean_return,
+        "volatility": _number(group["volatility"]),
+        "n_obs": int(group["n_obs"]),
+    }
+    consistency = _number(group["sign_consistency"])
+    if mean_return and consistency is not None:
+        metrics["sign_consistency"] = consistency
+    return metrics
 
 
 def _cost_to_move(
@@ -355,11 +399,18 @@ def _cost_to_move(
     cost = (10 + 2 * tick_bp) / 10_000
     median = _number(movement.median())
     p75 = _number(movement.quantile(0.75, interpolation="linear"))
-    return median / cost if median is not None else None, {
+    moves = movement.drop_nulls()
+    metrics: dict[str, Any] = {
         "round_trip_cost": cost,
         "median_over_cost": median / cost if median is not None else None,
         "p75_over_cost": p75 / cost if p75 is not None else None,
+        "n_obs": len(moves),
     }
+    if median is not None and len(moves):
+        # Share of moves on the same side of the round-trip cost as the median move.
+        same_side = (moves > cost) if median > cost else (moves <= cost)
+        metrics["sign_consistency"] = cast(float, same_side.mean())
+    return median / cost if median is not None else None, metrics
 
 
 def _measured_panel(
@@ -376,6 +427,13 @@ def _measured_panel(
                 z = _rolling_z(value, window)
                 metrics[field] = _number(bars.select(z.filter(z.is_finite()).abs().max()).item())
         peak = max((value for value in metrics.values() if value is not None), default=None)
+        counts = [
+            bars.select(_rolling_z(pl.col(field).cast(pl.Float64), window).is_finite().sum()).item()
+            for field in fields
+            if field in bars.columns
+        ]
+        if counts:
+            metrics["n_obs"] = int(min(counts))
         return peak, metrics
     if transform == "range_volume_reversal":
         range_z = _rolling_z((pl.col("high") - pl.col("low")) / pl.col("close"), window)
@@ -383,7 +441,8 @@ def _measured_panel(
         spike = range_z.is_finite() & volume_z.is_finite() & (range_z >= 2) & (volume_z >= 2)
         reversal = -pl.col("_return").sign() * pl.col("_return").shift(-1)
         effect = _number(bars.select(reversal.filter(spike).mean()).item())
-        return effect, {"mean_reversal": effect}
+        events = bars.select(reversal.filter(spike)).to_series()
+        return effect, {"mean_reversal": effect, **_persistence(events)}
     if transform == "realized_volatility":
         volatility = pl.col("_return").rolling_std(window)
         low = volatility.rolling_quantile(0.25, window_size=window).shift(1)
@@ -392,7 +451,8 @@ def _measured_panel(
             pl.when(volatility > high).then(2).when(volatility < low).then(0).otherwise(1)
         )
         fraction = _number(bars.select((regime != regime.shift(1)).mean()).item())
-        return fraction, {"transition_rate": fraction}
+        compared = int(bars.select((regime != regime.shift(1)).is_not_null().sum()).item())
+        return fraction, {"transition_rate": fraction, "n_obs": compared}
     raise ValueError(f"Unknown panel transform: {transform}")
 
 
@@ -443,14 +503,98 @@ def _cell(
     return _Cell(symbol, window, *result)
 
 
-def _rank_cells(cells: list[_Cell], *, residuals: bool) -> list[dict[str, Any]]:
+_VISIBLE_CAP = 3
+_WEAK_Z_RANGE = (0.5, 2.0)
+_MIN_PERSISTENT_OBS = 20
+_MIN_SIGN_CONSISTENCY = 0.55
+
+
+def _finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if isfinite(value) else None
+
+
+def _row_key(row: dict[str, Any]) -> tuple[str, str]:
+    return row["symbol"], str(row["window"])
+
+
+def _sign_consistency(values: pl.Series) -> float | None:
+    """Share of all finite observations (zeros included) with the sign of their non-zero mean."""
+    clean = values.drop_nulls().filter(values.drop_nulls().is_finite())
+    center = _number(clean.mean()) if len(clean) else None
+    if not center:
+        return None
+    return _number((clean.sign() == (1 if center > 0 else -1)).mean())
+
+
+def _persistence(values: pl.Series) -> dict[str, Any]:
+    """Repeat-observation evidence for a mean effect: sample size and sign consistency."""
+    clean = values.drop_nulls().filter(values.drop_nulls().is_finite())
+    evidence: dict[str, Any] = {"n_obs": len(clean)}
+    consistency = _sign_consistency(clean)
+    if consistency is not None:
+        evidence["sign_consistency"] = consistency
+    return evidence
+
+
+def _combined_persistence(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Conservative merge across references: smallest sample, weakest consistency."""
+    if not parts:
+        return {}
+    merged: dict[str, Any] = {"n_obs": min(int(part["n_obs"]) for part in parts)}
+    if all("sign_consistency" in part for part in parts):
+        merged["sign_consistency"] = min(float(part["sign_consistency"]) for part in parts)
+    if all("subperiod_consistent" in part for part in parts):
+        merged["subperiod_consistent"] = all(part["subperiod_consistent"] is True for part in parts)
+    return merged
+
+
+def _has_persistence(metrics: dict[str, Any]) -> bool:
+    count = _finite(metrics.get("n_obs"))
+    if count is None or count < _MIN_PERSISTENT_OBS:
+        return False
+    consistency = _finite(metrics.get("sign_consistency"))
+    return (consistency is not None and consistency >= _MIN_SIGN_CONSISTENCY) or metrics.get(
+        "subperiod_consistent"
+    ) is True
+
+
+def _unique_cells(cells: list[_Cell], window: str | int) -> list[_Cell]:
+    """Finite cells of one window, one per symbol, chosen independently of input order."""
+    chosen: dict[str, tuple[Any, _Cell]] = {}
+    for cell in cells:
+        value = _finite(cell.value)
+        if cell.window != window or value is None:
+            continue
+        tie = (-abs(value), value, json.dumps(cell.metrics, sort_keys=True, default=str))
+        if cell.symbol not in chosen or tie < chosen[cell.symbol][0]:
+            chosen[cell.symbol] = (tie, cell)
+    return [chosen[symbol][1] for symbol in sorted(chosen)]
+
+
+def _z_score(value: float, center: float, scale: float) -> float | None:
+    try:
+        z = (value - center) / scale
+    except (OverflowError, ZeroDivisionError):
+        return None
+    return z if isfinite(z) else None
+
+
+def _scored_rows(cells: list[_Cell], *, residuals: bool) -> list[dict[str, Any]]:
+    """Z-score every finite cell per window (one cell per symbol); never emit a non-finite z."""
     scored: list[dict[str, Any]] = []
     for window in dict.fromkeys(cell.window for cell in cells):
-        group = [cell for cell in cells if cell.window == window and cell.value is not None]
-        values = [cast(float, cell.value) for cell in group]
+        group = _unique_cells(cells, window)
+        values = [cast(float, _finite(cell.value)) for cell in group]
         if not values:
             continue
-        center, scale = mean(values), pstdev(values)
+        try:
+            center, scale = mean(values), pstdev(values)
+        except (OverflowError, ValueError):
+            continue
+        if not (isfinite(center) and isfinite(scale) and scale > 0):
+            continue
         current = {
             cell.symbol: rank
             for rank, cell in enumerate(
@@ -462,32 +606,101 @@ def _rank_cells(cells: list[_Cell], *, residuals: bool) -> list[dict[str, Any]]:
             cell.symbol: rank
             for rank, cell in enumerate(
                 sorted(
-                    (cell for cell in group if "prior_residual" in cell.metrics),
+                    (
+                        cell
+                        for cell in group
+                        if _finite(cell.metrics.get("prior_residual")) is not None
+                    ),
                     key=lambda cell: (cell.metrics["prior_residual"], cell.symbol),
                 ),
                 1,
             )
         }
         for cell, value in zip(group, values, strict=True):
+            z = _z_score(value, center, scale)
+            if z is None:
+                continue
             metrics = dict(cell.metrics)
             if residuals:
                 metrics["cross_sectional_dispersion"] = scale
                 if len(previous) == len(current):
                     metrics["rank_change"] = previous[cell.symbol] - current[cell.symbol]
-            if scale:
-                scored.append(
-                    {
-                        "symbol": cell.symbol,
-                        "window": window,
-                        "value": value,
-                        "z_score": (value - center) / scale,
-                        "metrics": metrics,
-                    }
-                )
-    return sorted(
-        scored,
-        key=lambda row: (-abs(row["z_score"]), row["symbol"], str(row["window"])),
-    )[:3]
+            scored.append(
+                {
+                    "symbol": cell.symbol,
+                    "window": window,
+                    "value": value,
+                    "z_score": z,
+                    "metrics": metrics,
+                }
+            )
+    best: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in sorted(scored, key=lambda row: (-abs(row["z_score"]), *_row_key(row), row["value"])):
+        best.setdefault(_row_key(row), row)
+    return sorted(best.values(), key=lambda row: (-abs(row["z_score"]), *_row_key(row)))
+
+
+def _rank_cells(cells: list[_Cell], *, residuals: bool) -> list[dict[str, Any]]:
+    """Exact top-``_VISIBLE_CAP`` rows by ``abs(z_score)`` (the declared ``top_k_abs_z(3)``)."""
+    ranked = _scored_rows(cells, residuals=residuals)[:_VISIBLE_CAP]
+    return [{**row, "observation_kind": "EXTREME_ANOMALY"} for row in ranked]
+
+
+def _persistent_weak(pool: list[dict[str, Any]]) -> dict[str, Any] | None:
+    low, high = _WEAK_Z_RANGE
+    weak = [
+        row
+        for row in pool
+        if low <= abs(row["z_score"]) < high and _has_persistence(row["metrics"])
+    ]
+    return min(
+        weak,
+        key=lambda row: (
+            -cast(float, _finite(row["metrics"]["n_obs"])),
+            abs(abs(row["z_score"]) - 1.0),
+            *_row_key(row),
+        ),
+        default=None,
+    )
+
+
+def _regime_shift(pool: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Largest verified change: a rank change, else a current-vs-prior residual change."""
+
+    def rank_change(row: dict[str, Any]) -> float:
+        return abs(_finite(row["metrics"].get("rank_change")) or 0.0)
+
+    def residual_delta(row: dict[str, Any]) -> float:
+        prior = _finite(row["metrics"].get("prior_residual"))
+        if prior is None:
+            return 0.0
+        try:
+            delta = abs(row["value"] - prior)
+        except OverflowError:
+            return 0.0
+        return delta if isfinite(delta) else 0.0
+
+    for magnitude in (rank_change, residual_delta):
+        movers = [row for row in pool if magnitude(row) > 0]
+        if movers:
+            return min(movers, key=lambda row: (-magnitude(row), *_row_key(row)))
+    return None
+
+
+def _secondary_cells(
+    cells: list[_Cell], visible: list[dict[str, Any]], *, residuals: bool
+) -> list[dict[str, Any]]:
+    """Verified PERSISTENT_WEAK / REGIME_SHIFT findings outside the visible top-k rows."""
+    shown = {_row_key(row) for row in visible}
+    pool = [row for row in _scored_rows(cells, residuals=residuals) if _row_key(row) not in shown]
+    secondary: list[dict[str, Any]] = []
+    weak = _persistent_weak(pool)
+    if weak is not None:
+        secondary.append({**weak, "observation_kind": "PERSISTENT_WEAK"})
+    regime = _regime_shift([row for row in pool if row is not weak])
+    if regime is not None:
+        secondary.append({**regime, "observation_kind": "REGIME_SHIFT"})
+    return secondary
 
 
 def _panel_rows(
@@ -495,7 +708,7 @@ def _panel_rows(
     bars: pl.DataFrame,
     by_symbol: dict[str, pl.DataFrame],
     ticks: dict[str, float],
-) -> tuple[int, str, list[dict[str, Any]]]:
+) -> tuple[int, str, list[dict[str, Any]], list[dict[str, Any]]]:
     majors = {key: value for key, value in by_symbol.items() if key.upper() in _MAJORS}
     if isinstance(panel.instruments, list):
         symbols = sorted(set(panel.instruments))
@@ -519,7 +732,8 @@ def _panel_rows(
             for cell in _session(by_symbol[symbol], symbol, str(window))
         ]
         status = "OK" if any(cell.value is not None for cell in cells) else "INSUFFICIENT_DATA"
-        return evaluated, status, _rank_cells(cells, residuals=False)
+        visible = _rank_cells(cells, residuals=False)
+        return evaluated, status, visible, _secondary_cells(cells, visible, residuals=False)
     required_fields = {
         "funding_basis_and_oi": ("funding_rate", "open_interest"),
         "range_volume_reversal": ("high", "low", "volume"),
@@ -528,17 +742,18 @@ def _panel_rows(
         _available(bars, field)
         for field in ("listing_event", "delisting_event", "is_listed", "is_delisted")
     ):
-        return evaluated, "DATA_UNAVAILABLE_IN_PERIOD", []
+        return evaluated, "DATA_UNAVAILABLE_IN_PERIOD", [], []
     if any(not _available(bars, field) for field in required_fields.get(transform, ())):
-        return evaluated, "DATA_UNAVAILABLE_IN_PERIOD", []
+        return evaluated, "DATA_UNAVAILABLE_IN_PERIOD", [], []
     cells = [
         _cell(by_symbol.get(symbol, bars.clear()), panel, symbol, window, majors, ticks)
         for symbol in symbols
         for window in panel.window
     ]
-    visible = _rank_cells(cells, residuals=transform == "major_beta_residual")
+    residuals = transform == "major_beta_residual"
+    visible = _rank_cells(cells, residuals=residuals)
     status = "OK" if any(cell.value is not None for cell in cells) else "INSUFFICIENT_DATA"
-    return evaluated, status, visible
+    return evaluated, status, visible, _secondary_cells(cells, visible, residuals=residuals)
 
 
 def run_fixed_monitoring(
@@ -590,11 +805,12 @@ def run_fixed_monitoring(
 
     records = []
     for panel in panels:
-        evaluated, status, visible = _panel_rows(panel, bars, by_symbol, ticks)
+        evaluated, status, visible, secondary = _panel_rows(panel, bars, by_symbol, ticks)
         payload = {
             "status": status,
             "statistic": panel.statistic,
             "notable_cells": visible,
+            "secondary_cells": secondary,
             "transform": panel.transform,
             "requested_dimensions": {
                 "panel": panel.name,

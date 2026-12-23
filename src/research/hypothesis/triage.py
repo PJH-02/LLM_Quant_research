@@ -508,6 +508,8 @@ class DeterministicTriageEngine:
     # ------------------------------------------------------------------ steps 6-7
     @staticmethod
     def _select(items: Sequence[_Assessment], m_limit: int) -> None:
+        # Readiness, then uncrowded cells and unseen mechanism families, outrank raw cost;
+        # cost only breaks ties among equally ready, equally novel Cards (lexicographic).
         remaining = [a for a in items if a.triage_class in _EXECUTION_CANDIDATES]
         routes: set[str] = set()
         families: set[str] = set()
@@ -516,11 +518,11 @@ class DeterministicTriageEngine:
             best = min(
                 remaining,
                 key=lambda a: (
-                    a.cost_key,
                     -a.readiness,
-                    a.family in families,
-                    a.route in routes,
                     a.crowded,
+                    a.family in families,
+                    a.cost_key,
+                    a.route in routes,
                     a.index,
                 ),
             )
