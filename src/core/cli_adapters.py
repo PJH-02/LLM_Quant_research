@@ -49,6 +49,18 @@ _DEFAULT_BINARIES: dict[CliProvider, tuple[str, ...]] = {
     CliProvider.CODEX: ("codex",),
     CliProvider.AGY: ("agy", "gemini"),
 }
+_WINDOWS_USER_BINARIES = {
+    CliProvider.CLAUDE: (
+        ("USERPROFILE", ".local/bin/claude.exe"),
+        ("APPDATA", "npm/claude.cmd"),
+        ("APPDATA", "npm/claude.ps1"),
+    ),
+    CliProvider.CODEX: (
+        ("APPDATA", "npm/codex.cmd"),
+        ("APPDATA", "npm/codex.ps1"),
+    ),
+    CliProvider.AGY: (("LOCALAPPDATA", "agy/bin/agy.exe"),),
+}
 # Paid API keys are removed so a CLI can never silently fall back to metered billing.
 _PAID_KEY_VARS = (
     "ANTHROPIC_API_KEY",
@@ -167,7 +179,7 @@ def build_command(
 def _cli_args(provider: CliProvider, model_name: str, effort: str) -> list[str]:
     # Prompt text always travels on stdin, never in argv (no shell interpolation).
     if provider is CliProvider.CLAUDE:
-        return ["-p", "--model", model_name]
+        return ["-p", "--model", model_name, "--effort", effort, "--no-session-persistence"]
     if provider is CliProvider.CODEX:
         return ["exec", "--model", model_name, "-c", f'model_reasoning_effort="{effort}"', "-"]
     return ["--model", model_name, "-p", "Follow the instructions provided on stdin."]
@@ -178,6 +190,30 @@ def _env_get(env: Mapping[str, str], key: str) -> str | None:
         return env[key]
     lowered = key.lower()
     return next((value for name, value in env.items() if name.lower() == lowered), None)
+
+
+def _latest_orca_claude(appdata: Path) -> str | None:
+    runtimes = appdata / "orca" / "agent-runtimes" / "claude"
+    versions: dict[tuple[int, ...], Path] = {}
+    for candidate in runtimes.glob("*/claude.exe"):
+        version = candidate.parent.name
+        if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) and candidate.is_file():
+            versions[tuple(int(part) for part in version.split("."))] = candidate
+    return str(versions[max(versions)]) if versions else None
+
+
+def _resolve_windows_user_binary(provider: CliProvider, env: Mapping[str, str]) -> str | None:
+    for variable, relative_path in _WINDOWS_USER_BINARIES[provider]:
+        root = _env_get(env, variable)
+        if root:
+            candidate = Path(root) / relative_path
+            if candidate.is_file():
+                return str(candidate)
+    if provider is CliProvider.CLAUDE:
+        appdata = _env_get(env, "APPDATA")
+        if appdata:
+            return _latest_orca_claude(Path(appdata))
+    return None
 
 
 def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
@@ -217,6 +253,8 @@ class SubprocessCliRunner:
     def resolve_binary(self, provider: CliProvider) -> str | None:
         env = os.environ if self._env is None else self._env
         search_path = _env_get(env, "PATH")
+        if search_path is None and self._env is not None:
+            search_path = ""
         override = _env_get(env, _ENV_BIN[provider])
         if override:
             if Path(override).is_file():
@@ -226,6 +264,8 @@ class SubprocessCliRunner:
             found = shutil.which(name, path=search_path)
             if found:
                 return found
+        if sys.platform == "win32":
+            return _resolve_windows_user_binary(provider, env)
         return None
 
     def _child_env(self) -> dict[str, str]:

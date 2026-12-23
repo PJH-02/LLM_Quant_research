@@ -3,23 +3,23 @@ schema_version: "1.0"
 allowed_clis: [agy, claude, codex]
 static_routing:
   DIRECTOR:
-    primary: { cli: claude, model: "Opus 5.5 medium", effort: medium }
-    fallback: { cli: agy, model: "Gemini Neon", effort: high }
+    primary: { cli: claude, model: "claude-opus-5-5", effort: medium }
+    fallback: { cli: agy, model: "gemini-4-neon-high", effort: high }
   RESEARCHER:
-    primary: { cli: agy, model: "Hydrogen", effort: medium }
-    fallback: { cli: claude, model: "Sonnet", effort: medium }
+    primary: { cli: agy, model: "gemini-4-hydrogen-medium", effort: medium }
+    fallback: { cli: claude, model: "claude-sonnet-5-5", effort: medium }
   ENGINEER:
-    primary: { cli: codex, model: "6.2 Sol", effort: high }
-    fallback: { cli: claude, model: "Opus 5.5", effort: high }
+    primary: { cli: codex, model: "gpt-6.2-sol", effort: high }
+    fallback: { cli: claude, model: "claude-opus-5-5", effort: high }
   REVIEWER:
     cross_family_required: true
     candidates:
-      - { cli: codex, model: "6.3 Sol", effort: high, family: openai }
-      - { cli: claude, model: "Opus 5.5", effort: high, family: anthropic }
-      - { cli: agy, model: "Gemini Neon", effort: high, family: google }
+      - { cli: codex, model: "gpt-6.3-astra", effort: high, family: openai }
+      - { cli: claude, model: "claude-opus-5-5", effort: high, family: anthropic }
+      - { cli: agy, model: "gemini-4-neon-high", effort: high, family: google }
   TRIAGE_COMMENT:
-    primary: { cli: codex, model: "GPT Luna", effort: low }
-    fallback: { cli: agy, model: "Hydrogen", effort: low }
+    primary: { cli: codex, model: "gpt-6-luna", effort: low }
+    fallback: { cli: agy, model: "gemini-4-hydrogen-low", effort: low }
 retry_policy:
   max_schema_repairs: 1
   max_impl_failures_before_escalate: 2

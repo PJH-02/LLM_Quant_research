@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -10,9 +11,11 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 
 from core import cli_adapters
 from core.budget import BudgetManager
@@ -294,6 +297,23 @@ def test_routing_policy_has_no_opencode_or_usd() -> None:
     assert "opencode" not in text and "usd" not in text and "api_key" not in text
 
 
+def test_routing_policy_uses_cli_model_ids() -> None:
+    model_ids = {
+        "agy": {"gemini-4-neon-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low"},
+        "claude": {"claude-opus-5-5", "claude-sonnet-5-5"},
+        "codex": {"gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"},
+    }
+    policy = yaml.safe_load(ROUTING.read_text(encoding="utf-8"))
+    for role, routes in policy["static_routing"].items():
+        entries = (
+            routes["candidates"] if role == "REVIEWER" else [routes["primary"], routes["fallback"]]
+        )
+        for route in entries:
+            model = route["model"]
+            assert re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model), (role, model)
+            assert model in model_ids[route["cli"]], (role, route)
+
+
 def test_missing_binary_returns_127_without_crash(tmp_path: Path) -> None:
     runner = SubprocessCliRunner(env={"PATH": str(tmp_path)})
     result = runner.invoke(CliProvider.CODEX, "m", "hi", timeout_sec=5, work_dir=tmp_path)
@@ -360,6 +380,32 @@ def test_subprocess_runner_pipes_utf8_stdin_and_sets_pythonutf8(tmp_path: Path) 
     assert payload["stdin"] == "안녕 prompt" and payload["utf8"] == "1" and not payload["key"]
     assert result.output_sha256 == sha256_hex(result.raw_stdout)
     assert not result.quota_exhausted
+
+
+def test_subprocess_runner_passes_claude_effort_and_disables_session_persistence(
+    tmp_path: Path,
+) -> None:
+    wrapper = make_cli(tmp_path / "claude bin", ECHO_SCRIPT)
+    runner = SubprocessCliRunner(env=cli_env(CLAUDE_CLI_BIN=str(wrapper)))
+    result = runner.invoke(
+        CliProvider.CLAUDE,
+        "claude-opus-5-5",
+        "prompt",
+        timeout_sec=30,
+        work_dir=tmp_path,
+        effort="high",
+    )
+    assert result.exit_code == 0, result.raw_stderr
+    payload = json.loads(result.raw_stdout)
+    assert payload["argv"] == [
+        "-p",
+        "--model",
+        "claude-opus-5-5",
+        "--effort",
+        "high",
+        "--no-session-persistence",
+    ]
+    assert payload["stdin"] == "prompt"
 
 
 def test_spaced_launcher_path_with_quoted_args_for_codex_and_agy(tmp_path: Path) -> None:
@@ -429,6 +475,68 @@ def test_path_lookup_is_case_insensitive_for_plain_env_dict(tmp_path: Path) -> N
     make_cli(tmp_path / "bin", ECHO_SCRIPT, "codex")
     runner = SubprocessCliRunner(env={"Path": str(tmp_path / "bin"), "PATHEXT": ".CMD;.EXE"})
     assert runner.resolve_binary(CliProvider.CODEX) is not None
+
+
+def test_windows_claude_uses_highest_orca_version_unless_overridden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli_adapters, "sys", SimpleNamespace(platform="win32"))
+    runtimes = tmp_path / "orca" / "agent-runtimes" / "claude"
+    for version in ("2.1.1000", "2.1.357", "tmp", "99.0.0-tmp"):
+        launcher = runtimes / version / "claude.exe"
+        launcher.parent.mkdir(parents=True)
+        launcher.touch()
+    (runtimes / "99.0.0").mkdir()
+    env = {"Path": str(tmp_path / "empty"), "AppData": str(tmp_path)}
+    runner = SubprocessCliRunner(env=env)
+    assert runner.resolve_binary(CliProvider.CLAUDE) == str(runtimes / "2.1.1000" / "claude.exe")
+    override = tmp_path / "custom-claude.exe"
+    override.touch()
+    env["Claude_Cli_Bin"] = str(override)
+    assert runner.resolve_binary(CliProvider.CLAUDE) == str(override)
+
+
+def test_windows_binary_lookup_ignores_ambient_paths_with_explicit_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_cli(tmp_path / "bin", ECHO_SCRIPT, "claude")
+    launcher = tmp_path / "npm" / "claude.cmd"
+    launcher.parent.mkdir()
+    launcher.touch()
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(cli_adapters, "sys", SimpleNamespace(platform="win32"))
+    for env in ({"PATH": str(tmp_path)}, {}):
+        runner = SubprocessCliRunner(env=env)
+        assert runner.resolve_binary(CliProvider.CLAUDE) is None
+        result = runner.invoke(CliProvider.CLAUDE, "m", "p", timeout_sec=5, work_dir=tmp_path)
+        assert result.exit_code == 127
+
+
+@pytest.mark.parametrize(
+    ("provider", "variable", "relative_path"),
+    [
+        (CliProvider.CLAUDE, "UserProfile", ".local/bin/claude.exe"),
+        (CliProvider.CLAUDE, "AppData", "npm/claude.cmd"),
+        (CliProvider.CLAUDE, "AppData", "npm/claude.ps1"),
+        (CliProvider.AGY, "LocalAppData", "agy/bin/agy.exe"),
+        (CliProvider.CODEX, "AppData", "npm/codex.cmd"),
+        (CliProvider.CODEX, "AppData", "npm/codex.ps1"),
+    ],
+)
+def test_windows_user_install_fallbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: CliProvider,
+    variable: str,
+    relative_path: str,
+) -> None:
+    monkeypatch.setattr(cli_adapters, "sys", SimpleNamespace(platform="win32"))
+    launcher = tmp_path / relative_path
+    launcher.parent.mkdir(parents=True)
+    launcher.touch()
+    runner = SubprocessCliRunner(env={"PATH": str(tmp_path / "empty"), variable: str(tmp_path)})
+    assert runner.resolve_binary(provider) == str(launcher)
 
 
 def test_extract_json_text_handles_multi_fence_and_scalars() -> None:
