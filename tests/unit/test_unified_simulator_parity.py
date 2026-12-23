@@ -1212,3 +1212,86 @@ def test_zone_b_leverage_decision_never_splits_between_reader_and_simulator(
     else:
         assert result["execution_status"] == "VALID", result["error"]
         assert result["leakage_audit_passed"] is True
+
+
+# --------------------------------------------------------------------------------------
+# attempt-4 repair (re-review of 3174746: overflowing finite targets)
+# --------------------------------------------------------------------------------------
+
+_OVERFLOWING = (
+    pytest.param((1e308, 1e308), id="1e308x2"),
+    pytest.param((1.5e308, 1.5e308), id="1.5e308x2"),
+)
+
+
+@pytest.mark.parametrize("weights", _OVERFLOWING)
+def test_overflowing_finite_gross_exceeds_every_cap(weights: tuple[float, float]) -> None:
+    with pytest.raises(OverflowError):
+        math.fsum(weights)  # the premise: a plain exact sum overflows
+    assert gross_leverage_exceeds(np.array([weights]), 1.0) is True
+    assert gross_leverage_exceeds(np.array([weights]), float(np.finfo(np.float64).max)) is True
+    # an overflowing bar after an in-cap bar is still found
+    assert gross_leverage_exceeds(np.array([(0.25, 0.25), weights]), 1.0) is True
+
+    bars, signals = _frames(
+        {"AAA": [100.0, 101.0, 102.0], "BBB": [50.0, 49.0, 51.0]},
+        {"AAA": [weights[0], 0.0, 0.0], "BBB": [-weights[1], 0.0, 0.0]},
+    )
+    with pytest.raises(ValueError, match="gross leverage"):
+        _simulate(bars, signals)
+    with pytest.raises(ValueError, match="gross leverage"):
+        _simulate(bars, signals, max_gross_leverage=float(np.finfo(np.float64).max))
+
+
+@pytest.mark.parametrize("weights", _OVERFLOWING)
+def test_reader_refuses_overflowing_targets(tmp_path: Path, weights: tuple[float, float]) -> None:
+    """The A3 signal reader (shared by the main run and every replay) refuses, never raises."""
+    ts = _ts_ms(3)
+    rows_ts = np.repeat(ts, 2)
+    names = ("AAA", "BBB") * 3
+    path = tmp_path / "signals.parquet"
+    pl.DataFrame(
+        {"ts": rows_ts, "symbol": list(names), "target_position": list(weights) * 3}
+    ).write_parquet(path)
+    positions, detail = runner_module._cross_section_signals(path, rows_ts, names)
+    assert positions is None and "exceeds" in detail
+
+
+def _overflow_strategy(weights: tuple[float, float], *, replay_only: bool) -> str:
+    """Overflowing targets on every view, or only on views shorter than the full window."""
+    condition = f"bars['ts'].n_unique() < {_N_BARS}" if replay_only else "True"
+    return (
+        "import polars as pl\n\n\n"
+        "def compute_forecast(bars: pl.DataFrame) -> pl.DataFrame:\n"
+        f"    big = {condition}\n"
+        f"    first, second = ({weights[0]!r}, {weights[1]!r}) if big else (0.25, 0.25)\n"
+        "    weight = pl.when(pl.col('symbol') == 'BTCUSDT').then(first).otherwise(second)\n"
+        "    return bars.select('ts', 'symbol', weight.cast(pl.Float64).alias('target_position'))\n"
+    )
+
+
+@pytest.mark.parametrize("replay_only", [False, True], ids=["main", "replay"])
+@pytest.mark.parametrize("weights", _OVERFLOWING)
+def test_zone_b_records_overflowing_targets_as_invalid(
+    env: _Env, weights: tuple[float, float], replay_only: bool
+) -> None:
+    symbols = ("BTCUSDT", "ETHUSDT")
+    cohort, path, sha = _registered_strategy(
+        env, _overflow_strategy(weights, replay_only=replay_only), symbols
+    )
+    result = _runner(env).run_isolated_strategy(
+        strategy_file=path,
+        expected_sha256=sha,
+        cohort_contract=cohort,
+        oos_bars_loader=lambda: _panel_bars(symbols),
+    )
+    runs = env.ledger_b.query_events(
+        table="events", filters={"event_type": runner_module.RUN_EVENT_TYPE}
+    )
+    assert len(_attempt_events(env)) == 1 and len(runs) == 1  # recorded, not crashed
+    assert result["execution_status"] == "INVALID" and result["metrics"] == {}
+    if replay_only:  # the main run was usable; a replay's output was refused
+        assert result["leakage_audit_passed"] is False
+    else:
+        assert result["error"] == runner_module.REDACTED_STRATEGY_ERROR
+        assert result["leakage_audit_passed"] is None

@@ -318,12 +318,21 @@ def gross_leverage_exceeds(positions: NDArray[np.float64], max_gross_leverage: f
     numpy reduction strategy. The comparison is strict and has no tolerance, and every
     caller (the simulator and the Zone B signal readers) uses this one function, so they
     always accept and refuse the same bars.
+
+    Any single magnitude above the cap exceeds it outright. ``math.fsum`` raises
+    ``OverflowError`` only when the exact sum of finite non-negative magnitudes exceeds the
+    largest finite float, hence every finite cap, so an overflowing bar exceeds the cap.
     """
     table = np.abs(np.asarray(positions, dtype=np.float64))
     if table.ndim != 2:
         raise ValueError("positions must be a (n_bars, n_symbols) array")
     cap = float(max_gross_leverage)
-    return any(math.fsum(row) > cap for row in table.tolist())
+    if bool(np.any(table > cap)):
+        return True
+    try:
+        return any(math.fsum(row) > cap for row in table.tolist())
+    except OverflowError:
+        return True
 
 
 def _utc_date(moment_ms: int) -> date:
