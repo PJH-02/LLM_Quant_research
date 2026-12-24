@@ -614,7 +614,7 @@ def _measuring_controller(
     case = e2e.make_zones(tmp_path_factory.mktemp("regw2"))
     zone_a = case.zones[ZoneId.ZONE_A]
     controller = e2e.build_hourly_controller(zone_a.ledger_db)
-    controller._bridge = e2e._ParityData(zone_a.root, bars)
+    e2e.measure_on(controller, zone_a.root, bars)
     return e2e, controller
 
 

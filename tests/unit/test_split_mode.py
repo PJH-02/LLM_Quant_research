@@ -1021,7 +1021,8 @@ def test_bars_read_before_a_failed_read_are_recorded(
     monkeypatch.setattr(controller._bridge, "load_bars_window", missing)
     result = _one_card_cycle(controller, monkeypatch)
     [outcome] = result["card_outcomes"]
-    assert (outcome["state"], outcome["reason"]) == ("DATA_GAP", "partition") and not heights
+    assert (outcome["state"], outcome["reason"]) == ("DATA_GAP", "A, B, C: partition")
+    assert not heights
     for table in ("cards", "runs", "trials", "verdicts", "lessons"):
         assert controller.ledger.query_events(table=table) == [], table
     [exposure] = controller.ledger.query_events(table="exposures")

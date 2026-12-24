@@ -734,6 +734,18 @@ def _parity_cohort(symbols: Sequence[str], cohort_id: str) -> CohortContract:
     )
 
 
+def measure_on(controller: CycleController, root: Path, bars: pl.DataFrame) -> None:
+    """Measure on these hourly bars, whose days become the in-sample window."""
+    window_of = controller._window
+    first, last = bars["ts"].min(), bars["ts"].max()
+    days = {
+        "start_utc": first.isoformat(),
+        "end_utc": (last + timedelta(hours=1, milliseconds=-1)).isoformat(),
+    }
+    controller._window = lambda name: {**window_of(name), **(days if name == "is" else {})}
+    controller._bridge = _ParityData(root, bars)
+
+
 @pytest.mark.parametrize(
     ("profile", "strategy", "symbols"),
     [
@@ -761,7 +773,7 @@ def test_controller_is_and_zone_b_oos_metrics_agree(
     controller = build_hourly_controller(
         zones[ZoneId.ZONE_A].ledger_db, strategy=strategy, symbols=symbols
     )
-    controller._bridge = _ParityData(zones[ZoneId.ZONE_A].root, bars)
+    measure_on(controller, zones[ZoneId.ZONE_A].root, bars)
     card_payload = _card(1, 1)
     card_payload.update(card_id="card-parity", root_id="root-parity", profiles=[profile])
     card_payload["primary_estimand"]["symbols"] = list(symbols)
