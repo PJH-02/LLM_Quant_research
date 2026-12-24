@@ -10,9 +10,9 @@ compute:
   # 1.58M rows a symbol), by memory mode and installed RAM; a larger Card stops as HOST_CAPACITY.
   # measured: 2026-12-25 on a 16 GB PC with 3.4-4.0 GB free, a cross-sectional strategy through
   #   the sandbox, the checks and the simulator (symbols: seconds, lowest free memory). parallel
-  #   4: 109 s, 1.04 GB. split, with its check on 4 symbols over the whole window, 4: 225 s, 1.92;
-  #   8: 266 s, 2.06; 16: 243 s, 1.87. Other work ran on the PC, so the times are rough.
-  # A split run checks the look-back on as many symbols as the parallel limit of the same row.
+  #   4: 109 s, 1.04 GB. split 4: 225 s, 1.92; 8: 266 s, 2.06; 16: 243 s, 1.87. Other work ran on the
+  #   PC, so the times are rough. The split figures predate the check of every symbol over the
+  #   whole window, in groups of the parallel limit of the same row: not measured again yet.
   # estimate: measured limit x RAM / 16, at most the largest Card that has run at all: 16 symbols
   #   split, 8 parallel (one sandbox run; its container has 3 GB whatever the RAM).
   # Every run also needs about 4 GB for the monitoring panels, in both modes.
