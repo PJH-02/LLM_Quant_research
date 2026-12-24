@@ -26,6 +26,7 @@ from core.cli_adapters import (
     detect_quota_exhaustion,
     extract_json_text,
     sha256_hex,
+    unwrap_agy_stream_json,
 )
 from core.contracts import CliProvider, JobStatus, ZoneId
 from core.exceptions import BudgetExceededError, CliQuotaExhaustedError, PolicyViolationError
@@ -417,6 +418,8 @@ def test_spaced_launcher_path_with_quoted_args_for_codex_and_agy(tmp_path: Path)
     assert codex.exit_code == 0, codex.raw_stderr
     assert json.loads(codex.raw_stdout)["argv"] == [
         "exec",
+        "--skip-git-repo-check",
+        "--ephemeral",
         "--model",
         "Opus 5.5",
         "-c",
@@ -425,12 +428,76 @@ def test_spaced_launcher_path_with_quoted_args_for_codex_and_agy(tmp_path: Path)
     ]
     agy = runner.invoke(CliProvider.AGY, "Gemini Neon", "p", timeout_sec=30, work_dir=tmp_path)
     assert agy.exit_code == 0, agy.raw_stderr
-    assert json.loads(agy.raw_stdout)["argv"] == [
+    agy_payload = json.loads(agy.raw_stdout)
+    assert agy_payload["argv"] == [
         "--model",
         "Gemini Neon",
-        "-p",
-        "Follow the instructions provided on stdin.",
+        "--effort",
+        "medium",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
     ]
+    assert json.loads(agy_payload["stdin"]) == {"event": "user", "message": {"content": "p"}}
+
+
+AGY_STREAM_SCRIPT = (
+    "import json,sys\n"
+    "env=json.loads(sys.stdin.buffer.read().decode('utf-8'))\n"
+    "prompt=env['message']['content']\n"
+    "mode=sys.argv[sys.argv.index('--model')+1]\n"
+    "def emit(o):\n"
+    "    sys.stdout.buffer.write((json.dumps(o,ensure_ascii=False)+'\\n').encode('utf-8'))\n"
+    "emit({'event':'progress','text':'thinking'})\n"
+    "if mode=='ok':\n"
+    "    body=json.dumps({'status':'OK','echo':prompt},ensure_ascii=False)\n"
+    "    emit({'event':'result','result':{'status':'SUCCESS','response':'```json\\n'+body+'\\n```'}})\n"
+    "else:\n"
+    "    emit({'event':'result','result':{'status':'ERROR','response':'','error':'429 quota exceeded'}})\n"
+)
+
+
+def test_agy_stream_json_success_unwraps_response_and_hashes_original_prompt(
+    tmp_path: Path,
+) -> None:
+    wrapper = make_cli(tmp_path / "bin", AGY_STREAM_SCRIPT, "agy")
+    runner = SubprocessCliRunner(env=cli_env(AGY_CLI_BIN=str(wrapper)))
+    prompt = "한글 프롬프트 ✓"
+    result = runner.invoke(CliProvider.AGY, "ok", prompt, timeout_sec=30, work_dir=tmp_path)
+    assert result.exit_code == 0, result.raw_stderr
+    assert result.raw_stdout.lstrip().startswith("```json")
+    assert '"event"' not in result.raw_stdout
+    assert json.loads(extract_json_text(result.raw_stdout)) == {"status": "OK", "echo": prompt}
+    assert result.output_sha256 == sha256_hex(result.raw_stdout)
+    assert result.prompt_sha256 == sha256_hex(prompt)
+    assert not result.quota_exhausted
+
+
+def test_agy_stream_json_error_status_forces_nonzero_exit_and_quota(tmp_path: Path) -> None:
+    wrapper = make_cli(tmp_path / "bin", AGY_STREAM_SCRIPT, "agy")
+    runner = SubprocessCliRunner(env=cli_env(AGY_CLI_BIN=str(wrapper)))
+    result = runner.invoke(CliProvider.AGY, "bad", "p", timeout_sec=30, work_dir=tmp_path)
+    assert result.exit_code == 1
+    assert "429 quota exceeded" in result.raw_stderr
+    assert result.quota_exhausted is True
+
+
+def test_unwrap_agy_stream_json_edge_cases() -> None:
+    assert unwrap_agy_stream_json("plain text") == ("plain text", None)
+    assert unwrap_agy_stream_json("") == ("", None)
+    noisy = 'noise\n\n{"event":"result","result":"not-a-dict"}\n'
+    assert unwrap_agy_stream_json(noisy) == (noisy, None)
+    no_error = '{"event":"result","result":{"status":"CANCELLED","response":"part"}}'
+    assert unwrap_agy_stream_json(no_error) == ("part", "AGY_STREAM_STATUS: CANCELLED")
+    no_status = '{"event":"result","result":{"response":5}}'
+    assert unwrap_agy_stream_json(no_status) == ("", "AGY_STREAM_STATUS: UNKNOWN")
+    last_wins = (
+        '{"event":"result","result":{"status":"ERROR","error":"x"}}\n'
+        '{"event":"result","result":{"status":"SUCCESS","response":"final"}}\n'
+    )
+    assert unwrap_agy_stream_json(last_wins) == ("final", None)
 
 
 def test_metacharacters_in_model_or_effort_are_rejected_before_spawn(tmp_path: Path) -> None:
