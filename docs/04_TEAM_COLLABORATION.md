@@ -43,10 +43,11 @@ uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-ro
 ```
 
 - 옵션을 생략하면 터미널에서는 RAM·여유 메모리·모드별 종목 한도를 보여주고 묻습니다. 터미널이 아니면 오류로 멈춥니다.
-- `--offline-fixture` 실행에도 `--memory-mode parallel`을 직접 적어야 합니다. 합성 데이터는 3일치라 나눌 것이 없으므로 `split`은 거부됩니다.
+- `--offline-fixture` 실행에도 `--memory-mode parallel`을 직접 적어야 합니다. 합성 데이터는 작아서 나눌 필요가 없으므로 `split`은 거부됩니다.
 - **`parallel`**: IS 구간 전체를 한 번에 메모리에 올립니다. 빠르지만 종목 수가 적습니다.
 - **`split`**: IS 구간을 최대 90일 조각으로 나누고, 조각마다 카드의 모든 종목을 함께 처리합니다. 느리지만 메모리를 훨씬 적게 씁니다. **16GB PC에서는 `split`을 권장합니다.**
 - 고른 모드·RAM·한도는 실행 요약의 `memory`와 각 run 기록에 남습니다.
+- `agy`가 없으면 `--routing-config policies/model_routing_gpt_claude.yaml`을 붙입니다. Claude가 연구·구현을, GPT(`codex`)가 리뷰를 맡습니다.
 - 이미 끝난 사이클은 같은 원장에서 다른 모드로 다시 실행할 수 없고 오류로 멈춥니다. 두 모드를 비교하려면 `--ledger-path`로 **별도 원장**을 지정하세요.
 
 **RAM별 카드 1개당 최대 종목 수** (`policies/budget_defaults.yaml`의 `compute.memory_modes`)

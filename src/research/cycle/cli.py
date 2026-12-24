@@ -88,6 +88,7 @@ from .controller import _OFFLINE_SOURCE, CycleController
 from .reopen_audit import ReopenAuditor
 
 _DEFAULT_MANDATE = _ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
+_DEFAULT_ROUTING = _ROOT / "policies/model_routing.yaml"
 _DEFAULT_LEGACY = Path.home() / "Desktop" / "crypto_research"
 _SYMBOLS = ["SYNTH-A", "SYNTH-B", "SYNTH-C"]
 _TICK_BP = 1.0
@@ -434,6 +435,7 @@ def _parts(
     offline_fixture: bool,
     seed_knowledge: bool,
     evrl_mode: EvrlMode,
+    routing_config: Path = _DEFAULT_ROUTING,
 ) -> _Parts:
     policy = load_mandate_policy(mandate_path)
     policies = _ROOT / "policies"
@@ -472,7 +474,7 @@ def _parts(
         store.seed_default_atoms()
     runner: CliRunner = _FixtureRunner() if offline_fixture else SubprocessCliRunner()
     gateway = ModelGateway(
-        policies / "model_routing.yaml",
+        routing_config,
         runner,
         budget,
         ledger,
@@ -495,6 +497,7 @@ def build_controller(
     data_root: Path | None = None,
     seed_knowledge: bool | None = None,
     evrl_mode: EvrlMode = "LITE",
+    routing_config: Path = _DEFAULT_ROUTING,
 ) -> CycleController:
     """Construct the production controller or its explicitly synthetic fixture.
 
@@ -510,6 +513,7 @@ def build_controller(
         offline_fixture=offline_fixture,
         seed_knowledge=not offline_fixture if seed_knowledge is None else seed_knowledge,
         evrl_mode=evrl_mode,
+        routing_config=routing_config,
     )
     policy = parts.policy
     factsheet = yaml.safe_load((_ROOT / policy.cost.factsheet).read_text(encoding="utf-8"))
@@ -1086,6 +1090,12 @@ def _add_run(commands: Any) -> None:
     run.add_argument("--ledger-path", type=Path)
     run.add_argument("--legacy-repo", type=Path, default=_DEFAULT_LEGACY)
     run.add_argument("--data-root", type=Path)
+    run.add_argument(
+        "--routing-config",
+        type=Path,
+        default=_DEFAULT_ROUTING,
+        help="Which CLI and model serves each role.",
+    )
     run.add_argument("--mode", choices=("lite", "full"), default="lite", help="EVRL mode.")
     run.add_argument(
         "--seed-knowledge",
@@ -1230,6 +1240,8 @@ def _choose_memory(mode: MemoryMode | None, *, offline: bool) -> MemoryPlan:
 def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.cycles < 0 or args.seed < 0:
         parser.error("--cycles and --seed must be non-negative")
+    if not args.routing_config.is_file():
+        parser.error(f"routing config not found: {args.routing_config}")
     offline = args.offline_fixture or args.no_sandbox
     try:
         memory = _choose_memory(args.memory_mode, offline=offline)
@@ -1245,6 +1257,7 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         data_root=args.data_root,
         seed_knowledge=True if args.seed_knowledge else None,
         evrl_mode="FULL" if args.mode == "full" else "LITE",
+        routing_config=args.routing_config,
     )
     if not offline and args.cycles:
         controller._sandbox.build_image_if_needed(SANDBOX_DIR)

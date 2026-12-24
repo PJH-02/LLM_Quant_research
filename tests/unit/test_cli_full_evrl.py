@@ -23,6 +23,7 @@ from typing import Any, cast
 
 import polars as pl
 import pytest
+import yaml
 
 import core.clock
 from core.budget import BudgetManager
@@ -942,3 +943,37 @@ def test_subcommands_fail_explicitly(tmp_path: Path, capsys: pytest.CaptureFixtu
     with pytest.raises(SystemExit) as exit_info:
         cli.main(["run", "--mode", "medium", "--offline-fixture"])
     assert exit_info.value.code == 2
+
+
+def test_run_uses_the_chosen_routing_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    used: list[CliProvider] = []
+    invoke = cli._FixtureRunner.invoke
+
+    def spy(self: Any, provider: CliProvider, *args: Any, **kwargs: Any) -> CliInvocationResult:
+        used.append(provider)
+        return invoke(self, provider, *args, **kwargs)
+
+    monkeypatch.setattr(cli._FixtureRunner, "invoke", spy)
+    routing = ROOT / "policies" / "model_routing_gpt_claude.yaml"
+    run = ["run", "--offline-fixture", "--memory-mode", "parallel", "--cycles", "1", "--json"]
+    run += ["--ledger-path", str(tmp_path / "zone_a.sqlite"), "--routing-config"]
+    code, [result], err = _run_cli(capsys, *run, str(routing))
+    assert code == 0, err
+    assert result["status"] == "COMPLETED"
+    assert set(used) == {CliProvider.CLAUDE, CliProvider.CODEX}
+    with pytest.raises(SystemExit):
+        cli.main([*run, str(tmp_path / "absent.yaml")])
+    assert "routing config not found" in capsys.readouterr().err
+
+
+def test_the_gpt_claude_routing_differs_from_the_default_only_in_its_routes() -> None:
+    default, chosen = (
+        yaml.safe_load((ROOT / "policies" / name).read_text(encoding="utf-8"))
+        for name in ("model_routing.yaml", "model_routing_gpt_claude.yaml")
+    )
+    assert chosen["allowed_clis"] == ["claude", "codex"]
+    assert chosen["static_routing"].keys() == default["static_routing"].keys()
+    for key in default.keys() - {"allowed_clis", "static_routing"}:
+        assert chosen[key] == default[key], key
