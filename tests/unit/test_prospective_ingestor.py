@@ -573,7 +573,7 @@ def test_register_task_refuses_a_second_writer(name: str, arguments: str, accept
 @pytest.mark.parametrize("previous", ["<Task/>", ""])
 def test_register_task_restores_the_previous_daily_task(previous: str) -> None:
     proc = _run_script_functions(
-        "$TaskName = 'x'; function Stop-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }; "
+        "$TaskName = 'x'; function Stop-ScheduledTask { Write-Host 'stopped a writer' }; "
         "function Register-ScheduledTask { param($TaskName, $Xml, [switch]$Force) "
         'Write-Host "put $TaskName $Xml $Force" }; '
         "function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] "
@@ -581,10 +581,10 @@ def test_register_task_restores_the_previous_daily_task(previous: str) -> None:
         f"Restore-PreviousTask -Xml '{previous}'"
     )
     assert proc.stdout.splitlines()[0] == ("put x <Task/> True" if previous else "removed x")
-    # The rollback is armed before the replacement and covers every later failure.
+    # The rollback is armed by the replacement itself and covers every later failure.
     script = Path("scripts/register_prospective_task.ps1").read_text(encoding="ascii")
     main_block = script[script.index('$previousTask = ""') :]
-    order = ["Export-ScheduledTask", "$replaced = $true", "Register-ScheduledTask `"]
+    order = ["Export-ScheduledTask", "Register-ScheduledTask `", "$replaced = $true"]
     order += ["Wait-TaskSuccess -Name $TaskName", "} catch {", "Restore-PreviousTask"]
     assert [main_block.index(s) for s in order] == sorted(main_block.index(s) for s in order)
 

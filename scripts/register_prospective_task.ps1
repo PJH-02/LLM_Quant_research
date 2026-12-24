@@ -252,7 +252,7 @@ function Invoke-FirstRun {
 
 function Restore-PreviousTask {
     param([string]$Xml)
-    Stop-ScheduledTask -TaskName $TaskName -TaskPath "\" -ErrorAction SilentlyContinue
+    # An active run is left to finish: stopping it could separate a partition from its receipt.
     if ($Xml) {
         Register-ScheduledTask -TaskName $TaskName -Xml $Xml -Force | Out-Null
         Write-Host "The previous daily task was restored."
@@ -310,10 +310,10 @@ try {
     # Runs of tasks that no longer exist must end before the new trigger becomes active. The
     # daily task's own earlier run cannot overlap: the scheduler allows one instance of it.
     Wait-NoIngestor
-    if (Get-ScheduledTask -TaskName $TaskName -TaskPath "\" -ErrorAction SilentlyContinue) {
+    # The full list, so that a failed query is an error and never looks like a missing task.
+    if (@(Get-ScheduledTask | Where-Object { $_.TaskPath -eq "\" -and $_.TaskName -eq $TaskName }).Count -gt 0) {
         $previousTask = [string](Export-ScheduledTask -TaskName $TaskName -TaskPath "\")
     }
-    $replaced = $true
     Register-ScheduledTask `
         -TaskName $TaskName `
         -Action $Action `
@@ -322,6 +322,7 @@ try {
         -Settings $Settings `
         -Description "Daily Day-1 Prospective Vault Ingestor (00:15 UTC / 09:15 KST) writing to Zone B G: vault." `
         -Force | Out-Null
+    $replaced = $true  # Only now: a rejected registration leaves the previous task as it was.
     # Every run that starts from now on uses the new deployment. Once the earlier ones are gone,
     # a start with another timestamp is one of those. Timestamps have whole seconds.
     Wait-NoIngestor
