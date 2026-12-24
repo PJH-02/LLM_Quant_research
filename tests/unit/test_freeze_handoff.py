@@ -632,6 +632,7 @@ GUARD_TESTS: dict[str, str] = {
     "F_PENDING": "test_freeze_requires_single_pending_record",
     "F_TRIALS_MISSING": "test_freeze_rejects_missing_trials",
     "F_TRIALS_UNATTRIBUTABLE": "test_freeze_rejects_unattributable_trial_row",
+    "F_WINDOW_NOT_OOS": "test_freeze_rejects_window_before_the_oos_start",
     "F_ZONE": "test_wrong_ledger_role_refused",
     "H_AUTH": "test_producer_rejects_bundle_not_matching_authorization",
     "H_CHRONO": "test_producer_rejects_registration_before_signature",

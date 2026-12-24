@@ -26,6 +26,7 @@ from core.paths import REPO_ROOT, SRC_ROOT
 from core.schemas import CohortContract, HypothesisCard, LedgerEvent
 from core.zones import load_zone_config
 from evaluation.cohort import LocalCohortManager
+from evaluation.exposure import scope_time
 from evaluation.freeze_trust import (
     APPROVER_ID,
     AUTHORIZATION_SCHEMA,
@@ -50,7 +51,11 @@ from evaluation.freeze_trust import (
     verify_freeze_handoff,
 )
 from registry.ledger import AppendOnlyLedger
-from research.hypothesis.registration import compute_spec_hash
+from research.hypothesis.registration import (
+    DEFAULT_MANDATE_DIR,
+    compute_spec_hash,
+    load_mandate_policy,
+)
 
 __all__ = [
     "FREEZE_ACTOR",
@@ -111,6 +116,7 @@ GUARD_CODES: Final[frozenset[str]] = frozenset(
         "F_COST_ZERO_PRIMARY",
         "F_COST_CAPABILITY",
         "F_COHORT_CARD",
+        "F_WINDOW_NOT_OOS",
         "F_ZONE",
         "F_CLI_TTY",
         "F_CLI_KEY_PATH",
@@ -576,6 +582,13 @@ def _bundle(
     )
 
 
+def _oos_start(campaign_id: str | None) -> datetime:
+    """OOS start of the campaign's policy; the latest of all policies if it has none on file."""
+    policies = [load_mandate_policy(path) for path in sorted(DEFAULT_MANDATE_DIR.glob("*.yaml"))]
+    own = [policy for policy in policies if policy.mandate.campaign_id == campaign_id]
+    return max(utc_time(policy.oos.start_utc) for policy in own or policies)
+
+
 def require_oos_cohort(card: HypothesisCard, cohort: CohortContract) -> None:
     """Refuse a cohort whose single evaluation could not end in a handoff for this Card."""
     version = cohort.evidence_scope.get("card_version")
@@ -585,6 +598,11 @@ def require_oos_cohort(card: HypothesisCard, cohort: CohortContract) -> None:
         or version != card.version
     ):
         raise FreezeApprovalError(code="F_COHORT_CARD")
+    oos_start = _oos_start(card.campaign_id)
+    for bounds in (cohort.evaluation_window, cohort.evidence_scope):
+        start = scope_time(bounds.get("start_utc"))
+        if start is None or start < oos_start:
+            raise FreezeApprovalError(code="F_WINDOW_NOT_OOS")
 
 
 def _request(

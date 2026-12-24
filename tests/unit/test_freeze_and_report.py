@@ -43,6 +43,7 @@ from evaluation.freeze import (
     bundle_plain,
     ledger_payload,
     outcome_key,
+    require_oos_cohort,
     validate_cost_policy,
 )
 from evaluation.freeze_trust import (
@@ -839,6 +840,18 @@ def test_freeze_rejects_cohort_of_another_card_version(
         case.request()
     assert exc.value.code == "F_COHORT_CARD"
     assert case.state() == before
+
+
+@pytest.mark.parametrize("campaign", ["crypto_c1", "CR_EVRL_LITE_C1"])
+@pytest.mark.parametrize("bounds", ["evaluation_window", "evidence_scope"])
+def test_freeze_rejects_window_before_the_oos_start(case: Case, bounds: str, campaign: str) -> None:
+    card = case.card.model_copy(update={"campaign_id": campaign})
+    changed = {**getattr(case.cohort, bounds), "start_utc": "2024-12-31T23:59:59Z"}
+    with pytest.raises(FreezeApprovalError) as exc:
+        require_oos_cohort(card, case.cohort.model_copy(update={bounds: changed}))
+    assert exc.value.code == "F_WINDOW_NOT_OOS"
+    opening = {**changed, "start_utc": "2025-01-01T00:00:00Z"}
+    require_oos_cohort(card, case.cohort.model_copy(update={bounds: opening}))
 
 
 def test_freeze_rejects_missing_trials(tmp_path: Path) -> None:

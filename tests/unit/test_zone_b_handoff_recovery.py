@@ -361,6 +361,8 @@ def _other_cohort(case: Case, defect: str) -> CohortContract:
 
 
 DEFECTS = {
+    "window": "F_WINDOW_NOT_OOS",
+    "scope": "F_WINDOW_NOT_OOS",
     "version": "F_COHORT_CARD",
     "candidates": "F_COHORT_CARD",
 }
@@ -407,7 +409,7 @@ def test_freeze_request_refuses_the_cohort_before_locking_it(
     assert request(case.cohort, "good") == 0
 
 
-@pytest.mark.parametrize("defect", ["version"])
+@pytest.mark.parametrize("defect", ["window", "version"])
 def test_zone_b_refuses_a_cohort_frozen_before_these_checks(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
