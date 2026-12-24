@@ -1,0 +1,682 @@
+"""Zone C WorldQuant status, research execution and comparison CLI."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sqlite3
+import sys
+from collections import Counter, deque
+from collections.abc import Callable, Sequence
+from copy import deepcopy
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import requests
+import yaml
+from requests.adapters import BaseAdapter
+
+from adapters.genomic_wqb import module_guard
+from adapters.genomic_wqb.headless_runner import (
+    HeadlessGenomicRunner,
+    WQCandidateSpec,
+    WQSimOutcome,
+)
+from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
+from adapters.genomic_wqb.vault import WqbCredentialVault
+from core.budget import BudgetManager
+from core.cli_adapters import CliInvocationResult, CliRunner, SubprocessCliRunner, sha256_hex
+from core.contracts import CliProvider, SiloId, WQLifecycleState, ZoneId
+from core.exceptions import PolicyViolationError, QuantOSException, ZoneAccessDeniedError
+from core.model_gateway import ModelGateway
+from core.paths import REPO_ROOT
+from core.schemas import WQCheckSnapshot
+from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
+from registry.ledger import AppendOnlyLedger
+from silos.worldquant.account_router import AccountRoleError, WQAccountRouter, _parse_accounts
+from silos.worldquant.judge import WQEvaluationResult
+from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
+from silos.worldquant.w05_baseline import _SAFE_NAME, W05BaselineEngine
+from silos.worldquant.w1_seeder import (
+    W1KnowledgeSeeder,
+    ZoneIsolationFilterError,
+    filter_public_atoms_for_wq,
+)
+from silos.worldquant.w2_benchmark import (
+    EVIDENCE_LABEL,
+    W2ArmConfig,
+    W2ArmMetrics,
+    W2BenchmarkRunner,
+    parse_confounding_notes,
+    validate_arm_metrics,
+    validate_report_evidence,
+)
+from silos.worldquant.w2_report import render_w2_comparison_report
+
+__all__ = ["build_parser", "main"]
+
+_POLICIES = REPO_ROOT / "policies"
+_PURE_MODULES = (
+    "alpha_lint",
+    "research_v2",
+    "genome_models",
+    "bandit",
+    "directed_mutation",
+    "wqb_api",
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m silos.worldquant.cli")
+    config = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    config.add_argument("--zones-config", type=Path, default=_POLICIES / "zones.yaml")
+    config.add_argument("--override-root", type=Path)
+    config.add_argument("--accounts-config", type=Path, default=_POLICIES / "wq_accounts.yaml")
+    config.add_argument("--budget-defaults", type=Path, default=_POLICIES / "budget_defaults.yaml")
+    config.add_argument("--routing-config", type=Path, default=_POLICIES / "model_routing.yaml")
+    config.add_argument("--wqb-root", type=Path)
+    config.add_argument("--ledger-db", type=Path)
+    config.add_argument("--budget-db", type=Path)
+    subcommands = parser.add_subparsers(dest="command", required=True)
+
+    subcommands.add_parser(
+        "status", parents=[config], allow_abbrev=False, help="Inspect Zone C configuration."
+    )
+    w05 = subcommands.add_parser(
+        "w05", parents=[config], allow_abbrev=False, help="Run baseline rounds."
+    )
+    w05_mode = w05.add_mutually_exclusive_group(required=True)
+    w05_mode.add_argument("--offline-fixture", type=Path)
+    w05_mode.add_argument("--live", action="store_true")
+    w05.add_argument("--campaign-id", required=True)
+    w05.add_argument("--rounds", type=int, default=1)
+    w05.add_argument("--start-round", type=int, default=1)
+    w05.add_argument("--seeds-file", type=Path)
+    w05.add_argument("--reports-dir", type=Path)
+
+    w1 = subcommands.add_parser(
+        "w1", parents=[config], allow_abbrev=False, help="Propose candidates from public atoms."
+    )
+    w1_mode = w1.add_mutually_exclusive_group(required=True)
+    w1_mode.add_argument("--offline-response-file", type=Path)
+    w1_mode.add_argument("--live", action="store_true")
+    w1.add_argument("--campaign-id", required=True)
+    w1.add_argument("--atoms-file", type=Path, required=True)
+    w1.add_argument("--catalog-file", type=Path, required=True)
+    w1.add_argument("--region", default="USA")
+    w1.add_argument("--universe", default="TOP3000")
+    w1.add_argument("--delay", type=int, default=1)
+    w1.add_argument("--recent-families", action="append", default=[])
+    w1.add_argument("--out", type=Path)
+
+    w2 = subcommands.add_parser(
+        "w2", parents=[config], allow_abbrev=False, help="Score a benchmark comparison."
+    )
+    w2.add_argument("--spec-file", type=Path, required=True)
+    w2.add_argument("--out-report", type=Path, required=True)
+    return parser
+
+
+@dataclass(frozen=True)
+class _ZoneC:
+    zone_map: dict[ZoneId, ZonePaths]
+    paths: ZonePaths
+    ledger_db: Path
+    budget_db: Path
+    wqb_root: Path
+
+    def check(self, *paths: Path) -> None:
+        for path in paths:
+            assert_zone_boundary(ZoneId.ZONE_C, path, self.zone_map)
+            if path.resolve().is_relative_to(self.wqb_root):
+                raise PolicyViolationError(
+                    f"Zone C output is inside the GenomicWQB checkout: {path}"
+                )
+
+    def check_db_paths(self, *, budget: bool, outputs: Sequence[Path]) -> None:
+        ledger = self.ledger_db.resolve()
+        databases = [ledger, self.budget_db.resolve()] if budget else [ledger]
+        generated = [
+            Path(f"{db}{suffix}") for db in databases for suffix in ("", "-journal", "-wal", "-shm")
+        ] + [ledger.with_suffix(".lock")]
+        self.check(*generated, *outputs)
+        destinations = [path.resolve() for path in (*generated, *outputs)]
+        if len(set(destinations)) != len(destinations):
+            raise PolicyViolationError(
+                "Zone C database, auxiliary and output paths must be distinct"
+            )
+        for path in (*generated, *outputs):
+            if path.exists() and not path.is_file():
+                raise PolicyViolationError(f"Zone C output requires a regular file: {path}")
+
+
+def _zone_context(args: argparse.Namespace) -> _ZoneC:
+    zone_map = load_zone_config(args.zones_config, override_root=args.override_root)
+    zone_c = zone_map[ZoneId.ZONE_C]
+    wqb_root = (args.wqb_root or module_guard.default_wqb_root()).resolve()
+    if wqb_root.exists() and not wqb_root.is_dir():
+        raise PolicyViolationError(f"GenomicWQB root must be a directory: {wqb_root}")
+    if not (wqb_root / "server").resolve().is_relative_to(wqb_root):
+        raise PolicyViolationError("GenomicWQB server directory escapes its checkout")
+    context = _ZoneC(
+        zone_map,
+        zone_c,
+        args.ledger_db or zone_c.ledger_db,
+        args.budget_db or zone_c.root / "zone_c_budget.sqlite",
+        wqb_root,
+    )
+    context.check(context.ledger_db, context.budget_db)
+    return context
+
+
+def _read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _mapping(value: object, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+        raise ValueError(f"{label} must be a mapping with string keys")
+    return value
+
+
+def _list(value: object, label: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise TypeError(f"{label} must be a list")
+    return value
+
+
+def _text(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-blank string")
+    return value
+
+
+def _candidate(value: object) -> WQCandidateSpec:
+    spec = _mapping(value, "candidate")
+    extra = spec.keys() - {"expression", "settings", "genome", "family", "source_tag"}
+    if extra:
+        raise ValueError(f"unexpected candidate fields: {sorted(extra)}")
+    genome = spec.get("genome")
+    return WQCandidateSpec(
+        expression=_text(spec["expression"], "expression"),
+        settings=_mapping(spec["settings"], "settings"),
+        genome=None if genome is None else _mapping(genome, "genome"),
+        family=_text(spec.get("family", "unknown"), "family"),
+        source_tag=_text(spec.get("source_tag", "w1_knowledge"), "source_tag"),
+    )
+
+
+def _status(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
+    accounts = _parse_accounts(args.accounts_config)
+    for path in (args.budget_defaults, args.routing_config):
+        _mapping(yaml.safe_load(path.read_text(encoding="utf-8")), str(path))
+    vault = WqbCredentialVault(ZoneId.ZONE_C, zone_map=zone.zone_map)
+    aliases = vault.list_aliases()
+    vault_exists = vault.vault_dir.is_dir()
+    assert_zone_boundary(ZoneId.ZONE_C, vault.key_path, zone.zone_map)
+    server_dir = zone.wqb_root / "server"
+    return {
+        "status": "OK",
+        "zone_c_root": str(zone.paths.root),
+        "ledger_db": str(zone.ledger_db),
+        "ledger_exists": zone.ledger_db.is_file(),
+        "wqb_root": str(zone.wqb_root),
+        "wqb_server_exists": server_dir.is_dir(),
+        "pure_modules": {name: (server_dir / f"{name}.py").is_file() for name in _PURE_MODULES},
+        "accounts": [asdict(account) for account in accounts.values()],
+        "tier1_aliases": sorted(a.alias for a in accounts.values() if a.tier1_sim_enabled),
+        "tier2_rc_aliases": sorted(a.alias for a in accounts.values() if a.tier2_check_enabled),
+        "vault": {
+            "vault_dir_exists": vault_exists,
+            "key_initialized": vault_exists and vault.key_path.is_file(),
+            "stored_aliases": aliases,
+        },
+        "budget_defaults_ok": True,
+        "routing_config_ok": True,
+    }
+
+
+class _BlockedTransport(BaseAdapter):
+    def send(
+        self, request: requests.PreparedRequest, *args: Any, **kwargs: Any
+    ) -> requests.Response:
+        raise PolicyViolationError("HTTP is disabled in offline fixture mode")
+
+    def close(self) -> None:
+        pass
+
+
+class _SimulationFixture:
+    """JSON fixture shared by all routed accounts in invocation order.
+
+    Each section is a mapping keyed by lookup key, with optional "default", or
+    a list of response objects consumed in call order across accounts.
+    "simulations" uses expressions and returns {"progress_url": "..."}.
+    "polls" uses progress URLs and returns {"status": "COMPLETE", "alpha": {"id": "..."}}.
+    "harvests" and "checks" use alpha IDs and return the respective API response
+    objects. Optional "self_correlations", "prod_correlations" and "json" sections
+    use alpha IDs or request paths. A requested missing response fails closed.
+    """
+
+    def __init__(self, path: Path) -> None:
+        raw = _mapping(_read_json(path), "offline fixture")
+        self._responses: dict[str, dict[str, Any] | deque[Any]] = {}
+        for section, responses in raw.items():
+            if isinstance(responses, list):
+                self._responses[section] = deque(_mapping(row, section) for row in responses)
+            else:
+                keyed = _mapping(responses, section)
+                self._responses[section] = {
+                    key: _mapping(row, section) for key, row in keyed.items()
+                }
+
+    def read(self, section: str, key: str) -> dict[str, Any]:
+        responses = self._responses.get(section)
+        if isinstance(responses, dict):
+            result = responses.get(key, responses.get("default"))
+        else:
+            result = responses.popleft() if responses else None
+        if result is None:
+            raise ValueError(f"offline fixture has no {section} response for {key!r}")
+        return deepcopy(_mapping(result, section))
+
+
+def _offline_client_type(fixture: _SimulationFixture) -> type:
+    class FixtureClient:
+        def __init__(self, email: str, password: str, session: Any, session_file: bool) -> None:
+            self.session = requests.Session()
+            self.session.trust_env = False
+            self.session.mount("http://", _BlockedTransport())
+            self.session.mount("https://", _BlockedTransport())
+
+        def authenticate(self) -> bool:
+            return True
+
+        def refresh_token(self) -> str:
+            return "skipped"
+
+        def seconds_to_expiry(self) -> None:
+            return None
+
+        def sim_quota(self) -> dict[str, Any]:
+            return fixture.read("quota", "default")
+
+        def accessible_operators(self) -> dict[str, Any]:
+            return fixture.read("operators", "default")
+
+        def accessible_datasets(self) -> dict[str, Any]:
+            return fixture.read("datasets", "default")
+
+        def submit_simulation(self, expression: str, settings: dict[str, Any]) -> str:
+            response = fixture.read("simulations", expression)
+            return _text(response["progress_url"], "progress_url")
+
+        def poll(self, progress_url: str) -> dict[str, Any]:
+            return fixture.read("polls", progress_url)
+
+        def cancel(self, progress_url: str) -> dict[str, Any]:
+            return fixture.read("cancellations", progress_url)
+
+        def harvest_alpha(self, alpha_id: str) -> dict[str, Any]:
+            return fixture.read("harvests", alpha_id)
+
+        def check_alpha(self, alpha_id: str) -> dict[str, Any]:
+            return fixture.read("checks", alpha_id)
+
+        def read_self_correlation(self, alpha_id: str) -> dict[str, Any]:
+            return fixture.read("self_correlations", alpha_id)
+
+        def read_prod_correlation(self, alpha_id: str) -> dict[str, Any]:
+            return fixture.read("prod_correlations", alpha_id)
+
+        def get_json(self, path: str) -> dict[str, Any]:
+            return fixture.read("json", path)
+
+    stub = ModuleType("offline_wqb_api")
+    stub.WqbApiClient = FixtureClient  # type: ignore[attr-defined]
+    return make_nosubmit_client_class(stub)
+
+
+def _live_client_factory(args: argparse.Namespace, zone: _ZoneC) -> Callable[[str], Any]:
+    sessions = zone.paths.sessions_dir
+    if sessions is None:
+        raise PolicyViolationError("ZONE_C.sessions_dir is not configured")
+    vault = WqbCredentialVault(ZoneId.ZONE_C, zone_map=zone.zone_map)
+    session_paths = {}
+    for alias in _parse_accounts(args.accounts_config):
+        # The vault validates the alias before it can become a filename.
+        vault.credential_path(alias)
+        session_paths[alias] = sessions / f"{alias}.pkl"
+    zone.check(sessions)
+    for session in session_paths.values():
+        zone.check(
+            *(
+                Path(f"{session}{suffix}")
+                for suffix in ("", ".tmp", ".meta", ".meta.tmp", ".pending", ".pending.tmp")
+            )
+        )
+
+    module = module_guard.load_pure_module("wqb_api", wqb_root=zone.wqb_root)
+    client_type = make_nosubmit_client_class(module)
+
+    def connect(alias: str) -> Any:
+        credential = vault.load_credentials(alias)
+        sessions.mkdir(parents=True, exist_ok=True)
+        client = client_type(
+            credential.email, credential.password, session_file=session_paths[alias]
+        )
+        # Upstream authentication may log a private challenge URL.
+        logger = logging.getLogger("genomicwqb.wqb_api")
+        was_disabled = logger.disabled
+        logger.disabled = True
+        try:
+            authenticated = client.authenticate()
+        finally:
+            logger.disabled = was_disabled
+        if not authenticated:
+            raise PolicyViolationError(f"BRAIN authentication failed for account {alias!r}")
+        return client
+
+    return connect
+
+
+def _ledger_and_budget(
+    args: argparse.Namespace, zone: _ZoneC
+) -> tuple[AppendOnlyLedger, BudgetManager]:
+    ledger = AppendOnlyLedger(zone.ledger_db, ZoneId.ZONE_C)
+    ledger.db_path.parent.mkdir(parents=True, exist_ok=True)
+    zone.budget_db.parent.mkdir(parents=True, exist_ok=True)
+    ledger.initialize()
+    return ledger, BudgetManager(zone.budget_db, args.budget_defaults, ledger=ledger)
+
+
+def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
+    campaign = _text(args.campaign_id, "campaign-id")
+    if args.rounds < 1 or args.start_round < 1:
+        raise ValueError("rounds and start-round must both be positive")
+    reports = args.reports_dir or zone.paths.root / "reports"
+    zone.check(reports)
+    stem = f"wq_submittable_{_SAFE_NAME.sub('_', campaign)}"
+    zone.check_db_paths(budget=True, outputs=[reports / f"{stem}.{ext}" for ext in ("json", "md")])
+    seeds = (
+        [_candidate(row) for row in _list(_read_json(args.seeds_file), "seeds")]
+        if args.seeds_file is not None
+        else None
+    )
+    if args.live:
+        connect = _live_client_factory(args, zone)
+    else:
+        client_type = _offline_client_type(_SimulationFixture(args.offline_fixture))
+
+        def connect(alias: str) -> Any:
+            return client_type(f"{alias}@example.invalid", "offline", session_file=False)
+
+    ledger, budget = _ledger_and_budget(args, zone)
+    router = WQAccountRouter(args.accounts_config, budget)
+
+    def client_factory(alias: str) -> SafeWqbSessionFacade:
+        return SafeWqbSessionFacade(connect(alias), alias, router.get_account(alias).role)
+
+    mirror = WQZoneCLedgerMirror(ledger)
+    runner = HeadlessGenomicRunner(router, client_factory, budget, mirror, wqb_root=zone.wqb_root)
+    engine = W05BaselineEngine(runner, wqb_root=zone.wqb_root, reports_dir=reports)
+    rounds = [
+        engine.run_round(
+            campaign_id=campaign,
+            round_num=num,
+            extra_seeds=seeds if num == args.start_round else None,
+        )
+        for num in range(args.start_round, args.start_round + args.rounds)
+    ]
+    states: Counter[str] = Counter()
+    for result in rounds:
+        states.update(result["state_counts"])
+    return {
+        "mode": "live" if args.live else "offline",
+        "campaign_id": campaign,
+        "rounds": rounds,
+        "total_candidates": sum(result["candidates"] for result in rounds),
+        "total_sim_slots": sum(result["sim_slots_consumed"] for result in rounds),
+        "state_counts": dict(states),
+        "submittable_reports": list(
+            dict.fromkeys(path for result in rounds for path in result["submittable_reports"])
+        ),
+        "ledger_db": str(zone.ledger_db),
+    }
+
+
+@dataclass(frozen=True)
+class _FixtureCliRunner:
+    stdout: str
+
+    def invoke(
+        self,
+        provider: CliProvider,
+        model_name: str,
+        prompt_text: str,
+        *,
+        timeout_sec: float,
+        work_dir: Path,
+        effort: str = "medium",
+    ) -> CliInvocationResult:
+        return CliInvocationResult(
+            cli_provider=provider,
+            model_name=model_name,
+            raw_stdout=self.stdout,
+            raw_stderr="",
+            exit_code=0,
+            wall_time_sec=0.0,
+            prompt_sha256=sha256_hex(prompt_text),
+            output_sha256=sha256_hex(self.stdout),
+            quota_exhausted=False,
+        )
+
+
+def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
+    campaign = _text(args.campaign_id, "campaign-id")
+    if args.delay < 0:
+        raise ValueError("delay must be non-negative")
+    transcript_dir = zone.paths.root / "transcripts"
+    zone.check(transcript_dir)
+    out: Path | None = args.out
+    zone.check_db_paths(budget=True, outputs=[] if out is None else [out])
+
+    raw_atoms = yaml.safe_load(args.atoms_file.read_text(encoding="utf-8"))
+    atoms = raw_atoms["atoms"] if isinstance(raw_atoms, dict) else raw_atoms
+    public_atoms = [_mapping(atom, "atom") for atom in _list(atoms, "atoms")]
+    # Validate the input before any transcript or SQLite creation.
+    filter_public_atoms_for_wq(public_atoms)
+
+    catalog = _mapping(_read_json(args.catalog_file), "catalog")
+    fields = {
+        _text(field, "allowed field")
+        for field in _list(catalog["allowed_fields"], "allowed_fields")
+    }
+    operators = {
+        _text(op, "allowed operator") for op in _list(catalog["allowed_ops"], "allowed_ops")
+    }
+    categories = {
+        field: _text(category, "field category")
+        for field, category in _mapping(
+            catalog.get("field_categories", {}), "field_categories"
+        ).items()
+    }
+    runner: CliRunner
+    if args.live:
+        runner = SubprocessCliRunner()
+    else:
+        runner = _FixtureCliRunner(args.offline_response_file.read_text(encoding="utf-8"))
+    ledger, budget = _ledger_and_budget(args, zone)
+    gateway = ModelGateway(
+        args.routing_config, runner, budget, ledger, transcript_dir=transcript_dir, silo=SiloId.WQ
+    )
+    seeder = W1KnowledgeSeeder(gateway, WQZoneCLedgerMirror(ledger))
+    candidates = seeder.propose_templates(
+        region=_text(args.region, "region"),
+        universe=_text(args.universe, "universe"),
+        delay=args.delay,
+        public_atoms=public_atoms,
+        allowed_fields=fields,
+        allowed_ops=operators,
+        recent_families=[
+            family.strip()
+            for value in args.recent_families
+            for family in value.split(",")
+            if family.strip()
+        ],
+        campaign_id=campaign,
+        field_categories=categories,
+    )
+    records = [asdict(candidate) for candidate in candidates]
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {
+        "mode": "live" if args.live else "offline",
+        "campaign_id": campaign,
+        "candidate_count": len(candidates),
+        "candidates": records,
+        "out_path": str(out) if out is not None else None,
+        "ledger_db": str(zone.ledger_db),
+    }
+
+
+def _outcome(value: object) -> WQSimOutcome:
+    raw = _mapping(value, "outcome")
+    snapshot = raw.get("tier2_result")
+    tier2 = None
+    if snapshot is not None:
+        data = _mapping(snapshot, "tier2_result")
+        tier2 = WQEvaluationResult(
+            alpha_id=_text(data["alpha_id"], "alpha_id"),
+            account_alias=_text(data["account_alias"], "account_alias"),
+            account_role=_text(data["account_role"], "account_role"),
+            lifecycle_state=WQLifecycleState(data["lifecycle_state"]),
+            check_snapshot=WQCheckSnapshot.model_validate(data["check_snapshot"]),
+            report_summary=_mapping(data["report_summary"], "report_summary"),
+            checked_at_utc=_text(data["checked_at_utc"], "checked_at_utc"),
+            corr_blocked_ids=tuple(
+                _text(alpha, "corr_blocked_id")
+                for alpha in _list(data.get("corr_blocked_ids", []), "corr_blocked_ids")
+            ),
+        )
+    if type(raw["cache_hit"]) is not bool:
+        raise ValueError("cache_hit must be boolean")
+    alpha = raw["tier1_alpha_id"]
+    return WQSimOutcome(
+        candidate=_candidate(raw["candidate"]),
+        tier1_account=_text(raw["tier1_account"], "tier1_account"),
+        tier1_alpha_id=None if alpha is None else _text(alpha, "tier1_alpha_id"),
+        tier1_state=WQLifecycleState(raw["tier1_state"]),
+        tier1_metrics=_mapping(raw["tier1_metrics"], "tier1_metrics"),
+        tier2_result=tier2,
+        cache_hit=raw["cache_hit"],
+        sim_slots_consumed=raw["sim_slots_consumed"],
+    )
+
+
+def _w2(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
+    """Score a JSON spec with arms, outcomes_by_arm and manual_submit_phases.
+
+    "arms" is a list of W2ArmConfig objects. "outcomes_by_arm" maps each arm
+    name to WQSimOutcome objects, including a candidate and optional
+    tier2_result with WQCheckSnapshot in "check_snapshot". "manual_submit_phases"
+    maps each arm to BEFORE_MANUAL_SUBMIT or AFTER_MANUAL_SUBMIT. Optional keys
+    are "allow_cross_block" (boolean), "cli_calls_used_by_arm" (integer counts)
+    and "realized_reward_usd_by_arm" (numbers or null).
+    """
+    out: Path = args.out_report
+    zone.check_db_paths(budget=False, outputs=[out])
+    raw = _mapping(_read_json(args.spec_file), "spec")
+    arms = [W2ArmConfig(**_mapping(arm, "arm")) for arm in _list(raw["arms"], "arms")]
+    names: list[str] = [arm.arm_name for arm in arms]
+    names_set = set(names)
+    if not arms or len(names_set) != len(arms):
+        raise ValueError("arms must be non-empty and have distinct names")
+    outcomes = _mapping(raw["outcomes_by_arm"], "outcomes_by_arm")
+    if outcomes.keys() != names_set:
+        raise ValueError("outcomes_by_arm must cover exactly the arms")
+    phases = _mapping(raw["manual_submit_phases"], "manual_submit_phases")
+    calls = _mapping(raw.get("cli_calls_used_by_arm", {}), "cli_calls_used_by_arm")
+    rewards = _mapping(raw.get("realized_reward_usd_by_arm", {}), "realized_reward_usd_by_arm")
+    if calls.keys() - names_set or rewards.keys() - names_set:
+        raise ValueError("CLI calls and realized rewards must reference configured arms")
+    cross_block = raw.get("allow_cross_block", False)
+    if type(cross_block) is not bool:
+        raise ValueError("allow_cross_block must be boolean")
+
+    ledger = AppendOnlyLedger(zone.ledger_db, ZoneId.ZONE_C)
+    runner = W2BenchmarkRunner(ledger)
+    main_arms = [arm for arm in arms if arm.arm_name != "RANDOM_GRAMMAR_DIAG"]
+    if not main_arms:
+        raise ValueError("W2 comparison requires at least one non-diagnostic arm")
+    for other in main_arms[1:]:
+        runner.validate_fair_block(main_arms[0], other, allow_cross_block=cross_block)
+
+    metrics: list[W2ArmMetrics] = []
+    attempts: list[dict[str, dict[str, int]]] = []
+    for arm in arms:
+        rows = [_outcome(row) for row in _list(outcomes[arm.arm_name], arm.arm_name)]
+        score = runner.compute_arm_metrics(
+            arm,
+            rows,
+            cli_calls_used=calls.get(arm.arm_name, 0),
+            realized_reward_usd=rewards.get(arm.arm_name),
+        )
+        validate_arm_metrics(score)
+        metrics.append(score)
+        attempts.append(runner.family_attempts(arm, rows))
+    notes = runner.build_confounding_notes(arms, manual_submit_phases=phases)
+    validate_report_evidence(metrics, parse_confounding_notes(notes, names))
+
+    ledger.db_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger.initialize()
+    ids = [
+        runner.record_arm_metrics(arm, score, family_attempts=families)
+        for arm, score, families in zip(arms, metrics, attempts, strict=True)
+    ]
+    render_w2_comparison_report(metrics, confounding_notes=notes, out_path=out)
+    return {
+        "evidence_label": EVIDENCE_LABEL,
+        "recorded_event_ids": ids,
+        "report_path": str(out),
+        "arms": names,
+        "ledger_db": str(zone.ledger_db),
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        module_guard.install_import_guard()
+        zone = _zone_context(args)
+        commands = {"status": _status, "w05": _w05, "w1": _w1, "w2": _w2}
+        output = commands[args.command](args, zone)
+        sys.stdout.buffer.write((json.dumps(output, ensure_ascii=False) + "\n").encode("utf-8"))
+        sys.stdout.flush()
+    except (
+        QuantOSException,
+        ZoneAccessDeniedError,
+        AccountRoleError,
+        ZoneIsolationFilterError,
+        ValueError,
+        TypeError,
+        KeyError,
+        OSError,
+        ImportError,
+        sqlite3.Error,
+        yaml.YAMLError,
+    ) as exc:
+        sys.stderr.buffer.write(
+            f"{type(exc).__name__}: {exc}\n".encode("utf-8", errors="backslashreplace")
+        )
+        sys.stderr.flush()
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
