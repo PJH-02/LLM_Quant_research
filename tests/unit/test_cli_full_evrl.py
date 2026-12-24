@@ -3,8 +3,8 @@
 Covers knowledge seeding (default on outside the synthetic fixture, idempotent), dynamic
 knowledge queries, the ``run --mode full`` path, procedural lesson sync, and every new
 subcommand (``retrospective``, ``reopen-audit``, ``freeze-request``, ``freeze-approve``,
-``zone-b-eval``, ``finalize-report``) including their explicit error exits. The real-clock
-freeze chain reuses the synthetic hourly controller of
+``zone-b-eval``, ``finalize-report``) including their explicit error exits. The freeze
+chain reuses the synthetic hourly controller of
 ``tests/pipeline/test_controller_to_zone_b_e2e.py`` (loaded by path: ``tests/pipeline`` is
 not a package).
 """
@@ -15,9 +15,8 @@ import importlib.util
 import json
 import re
 import sys
-import time
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
@@ -25,16 +24,19 @@ from typing import Any, cast
 import polars as pl
 import pytest
 
+import core.clock
 from core.budget import BudgetManager
 from core.cli_adapters import CliInvocationResult, sha256_hex
 from core.contracts import CliProvider, ZoneId
 from core.schemas import HypothesisCard
+from evaluation import freeze_trust
 from evaluation.cohort import LocalCohortManager
 from evaluation.freeze import build_freeze_authorization_request
 from evaluation.freeze_trust import (
     HumanFreezeAuthorization,
     sign_freeze_authorization,
 )
+from evaluation.zone_b import trusted_runner
 from evaluation.zone_b.trusted_runner import ATTEMPT_EVENT_TYPE
 from registry.ledger import AppendOnlyLedger
 from research.cycle import cli
@@ -287,6 +289,25 @@ def _frozen_events(ledger: AppendOnlyLedger) -> list[dict[str, Any]]:
     return ledger.query_events(filters={"event_type": "FROZEN"})
 
 
+class _AnyDatetime(type):
+    def __instancecheck__(cls, value: object) -> bool:
+        return isinstance(value, datetime)
+
+
+class _SteppedClock(datetime, metaclass=_AnyDatetime):
+    """``datetime`` whose ``now`` moves 1 ms a reading and otherwise only when told to.
+
+    The chronology of the chain is then the same on any machine, however slow.
+    """
+
+    current: datetime
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> Any:
+        cls.current += timedelta(milliseconds=1)
+        return cls.current.astimezone(tz)
+
+
 def test_cli_freeze_zone_b_and_report_chain(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
@@ -303,9 +324,13 @@ def test_cli_freeze_zone_b_and_report_chain(
     rows = controller.ledger.query_events(table="cards", filters={"card_id": card_id})
     card = HypothesisCard.model_validate(json.loads(rows[0]["payload_json"])["card"])
 
-    # Real-clock chronology: cohort lock (now) <= signed_at <= frozen_at <= approval <=
+    # Every timestamp of the chain comes from one of these three modules.
+    now = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=1)
+    _SteppedClock.current = now
+    for module in (core.clock, freeze_trust, trusted_runner):
+        monkeypatch.setattr(module, "datetime", _SteppedClock)
+    # Chronology: cohort lock (now) <= signed_at <= frozen_at <= approval <=
     # registration < evaluation_at <= evaluation. The OOS window is historical (exposed, H).
-    now = datetime.now(UTC).replace(microsecond=0)
     signed = now + timedelta(seconds=2)
     frozen_at = signed + timedelta(seconds=1)
     evaluation_at = frozen_at + timedelta(seconds=25)
@@ -377,8 +402,7 @@ def test_cli_freeze_zone_b_and_report_chain(
     assert HumanFreezeAuthorization(**json.loads(auth_json.read_text(encoding="utf-8")))
     bad_auth = export / "bad-authorization.json"
     bad_auth.write_text(json.dumps({"payload": request}), encoding="utf-8")
-    while datetime.now(UTC) <= frozen_at + timedelta(seconds=1):
-        time.sleep(0.25)
+    _SteppedClock.current = frozen_at + timedelta(seconds=1)
     approve = [
         "freeze-approve",
         *common,
@@ -492,8 +516,7 @@ def test_cli_freeze_zone_b_and_report_chain(
         cli.main([*zone_b_args, "--strategy", str(strategy)])
     assert exit_info.value.code == 2
 
-    while datetime.now(UTC) <= evaluation_at:
-        time.sleep(0.25)
+    _SteppedClock.current = evaluation_at
     code, evaluated, err = _run_cli(
         capsys, *zone_b_args, *evaluate, "--handoff-out", str(handoff_json), "--json"
     )
