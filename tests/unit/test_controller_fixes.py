@@ -13,14 +13,16 @@ import polars as pl
 import pytest
 
 from core.model_gateway import ModelGateway
-from core.schemas import PromptJob
+from core.schemas import HypothesisCard, PromptJob
 from research.cycle.controller import CycleController
 
 from .test_freeze_and_report import Case, case  # noqa: F401 - ``case`` is a fixture
 from .test_split_mode import (
     RANKING_SOURCE,
     START,
+    SYMBOLS,
     _controller,
+    _hypothesis,
     _one_card_cycle,
 )
 
@@ -105,3 +107,84 @@ def test_a_complete_feed_of_zero_rates_is_no_gap(
     )
     result = _one_card_cycle(controller, monkeypatch)
     assert result["registered"] == 1 and result["card_outcomes"][0]["state"] != "DATA_GAP"
+
+
+# --------------------------------------------------------------------------------------
+# AR-03: profiles whose required statistic has no producer
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("profiles", "statistic"),
+    [(["A3"], "date_cluster_ic"), (["A1", "A2"], "half_life_and_cusum")],
+)
+def test_a_card_whose_statistic_does_not_exist_never_reaches_the_engineer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    jobs: list[str],
+    profiles: list[str],
+    statistic: str,
+) -> None:
+    controller, heights = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    result = _cards_cycle(controller, monkeypatch, [profiles])
+    [outcome] = result["card_outcomes"]
+    assert outcome["state"] == "STATISTIC_NOT_IMPLEMENTED"
+    assert "required statistic not implemented" in outcome["reason"]
+    assert statistic in outcome["reason"]
+    assert "implement_and_debug" not in jobs and not heights
+    for table in ("cards", "runs", "trials", "verdicts", "lessons", "exposures"):
+        assert controller.ledger.query_events(table=table) == [], table
+
+
+def test_refused_cards_take_no_place_from_runnable_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: list[str]
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    limit = controller._policy.budgets.ready_execute_m
+    result = _cards_cycle(controller, monkeypatch, [["A3"]] * limit + [["A1"]])
+    states = [outcome["state"] for outcome in result["card_outcomes"]]
+    assert states.count("STATISTIC_NOT_IMPLEMENTED") == limit
+    assert result["registered"] == 1 and jobs.count("implement_and_debug") == 1
+    assert result["generated"] == result["candidates"] == limit + 1
+
+
+def test_the_model_is_told_which_profiles_cannot_be_evaluated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    rules = " ".join(controller._card_requirements("R01"))
+    assert "profiles must not contain A2 or A3" in rules
+    _, base = controller._orient(1, 42)
+    [focus] = [item for item in base if item.item_id == "factsheet"]
+    offered = [profile["profile"] for profile in focus.content["profiles"]]
+    assert offered == ["A1"]  # the mandate itself still names A3 and A2
+
+
+def _cards_cycle(
+    controller: CycleController, monkeypatch: pytest.MonkeyPatch, profiles: list[list[str]]
+) -> dict[str, Any]:
+    monkeypatch.setattr(controller, "_observe", list)
+    monkeypatch.setattr(controller, "_explore", lambda *_: ([], "NOT_ASKED"))
+
+    def generate(plan: dict[str, Any], *_: Any) -> tuple[list[HypothesisCard], list[Any]]:
+        cards = []
+        for number, names in enumerate(profiles):
+            card = _hypothesis(SYMBOLS)
+            identity = f"card-{number}"
+            estimand = {**card.primary_estimand, "lookback_bars": 12 + number}
+            cards.append(
+                card.model_copy(
+                    update={
+                        "card_id": identity,
+                        "root_id": identity,
+                        "campaign_id": controller.mandate.campaign_id,
+                        "cycle_id": plan["cycle_id"],
+                        "profiles": names,
+                        "primary_estimand": estimand,
+                    }
+                )
+            )
+        return cards, []
+
+    monkeypatch.setattr(controller, "_generate", generate)
+    return controller.run_cycle(1)

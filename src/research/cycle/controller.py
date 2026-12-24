@@ -216,6 +216,9 @@ _MAX_GROSS_LEVERAGE = 1.0
 HOST_CAPACITY = "HOST_CAPACITY"  # a Card this machine cannot backtest; not a verdict on it
 DATA_GAP = "DATA_GAP"  # the archive lacks bars the Card needs; not a verdict on it
 SPLIT_MODE_STOP = "SPLIT_MODE_STOP"  # a strategy only split mode refuses; not a verdict either
+STATISTIC_NOT_IMPLEMENTED = "STATISTIC_NOT_IMPLEMENTED"  # nothing computes it yet; no verdict
+# Statistics that ``run_mvs_bundle`` requires of a profile and that no code computes.
+_MISSING_STATISTICS = {"A2": "half_life_and_cusum", "A3": "date_cluster_ic"}
 _PROPOSED_NEW = "PROPOSED_NEW"
 # The bar columns a strategy may rely on.
 _BAR_COLUMNS = ("ts", "symbol", "open", "high", "low", "close", "volume")
@@ -729,7 +732,7 @@ class CycleController:
             "POLICY",
             {
                 "cost_basis": self._policy.cost.stage_3_primary_cost_model,
-                "profiles": self._policy.focus.profiles,
+                "profiles": self._evaluable_profiles(),
                 "dataset_ids": self.mandate.allowed_dataset_ids,
             },
         )
@@ -805,7 +808,7 @@ class CycleController:
             queries = list(_DEFAULT_KNOWLEDGE_QUERIES)
         profiles = [
             profile.get("description")
-            for profile in self._policy.focus.profiles
+            for profile in self._evaluable_profiles()
             if isinstance(profile, dict)
         ]
         for term in _keywords(self.mandate.objective, profiles):
@@ -945,6 +948,14 @@ class CycleController:
                 return results, action
         return results, "EDA_CAP_REACHED"
 
+    def _evaluable_profiles(self) -> list[dict[str, str]]:
+        """The focus of the mandate without the profiles no Card can be judged on yet."""
+        return [
+            profile
+            for profile in self._policy.focus.profiles
+            if profile.get("profile") not in _MISSING_STATISTICS
+        ]
+
     def _card_requirements(self, route: str) -> list[str]:
         """Everything a Card must satisfy to be registered and then backtested in-sample."""
         window = self._window("is")
@@ -984,6 +995,11 @@ class CycleController:
                 ]
                 if self._splits
                 else []
+            ),
+            (
+                f"profiles must not contain {' or '.join(_MISSING_STATISTICS)}: the statistics "
+                "they require are not implemented yet, so such a Card is not run "
+                f"({STATISTIC_NOT_IMPLEMENTED})."
             ),
             (
                 f"Only cost_feasibility.basis.order_type {listed(SUPPORTED_ORDER_TYPES)} can be "
@@ -1204,6 +1220,18 @@ class CycleController:
                 f"order_type {order_type!r} cannot be backtested; "
                 f"supported: {listed(SUPPORTED_ORDER_TYPES)}"
             )
+
+    @staticmethod
+    def _missing_statistic(card: HypothesisCard) -> str | None:
+        """Why nothing could judge this Card however it performs, else ``None``."""
+        missing = [
+            f"{statistic} (profile {profile})"
+            for profile, statistic in _MISSING_STATISTICS.items()
+            if profile in card.profiles
+        ]
+        if not missing:
+            return None
+        return f"required statistic not implemented: {', '.join(missing)}; not run"
 
     def _above_capacity(self, card: HypothesisCard) -> str | None:
         """Why this host cannot backtest an otherwise runnable Card, else ``None``."""
@@ -2431,9 +2459,25 @@ class CycleController:
                 idempotency_key=f"{cycle_id}:{observation.item_id}",
             )
         explored, eda_status = self._explore(cycle_id, fixed)
-        cards, rejected = self._generate(plan, base, [*fixed, *explored])
+        generated, rejected = self._generate(plan, base, [*fixed, *explored])
         for rejection in rejected:
             self._event(staged, "CARD_REJECTED", rejection["card_id"], rejection)
+        # Before triage, so that these Cards take no execution place from the others.
+        cards, refused = [], []
+        for card in generated:
+            reason = self._missing_statistic(card)
+            if reason is None:
+                cards.append(card)
+                continue
+            self._event(staged, STATISTIC_NOT_IMPLEMENTED, card.card_id, {"reason": reason})
+            refused.append(
+                {
+                    "card_id": card.card_id,
+                    "slot": card.slot,
+                    "state": STATISTIC_NOT_IMPLEMENTED,
+                    "reason": reason,
+                }
+            )
         decisions = self._triage.triage_batch(
             cards,
             mandate=self.mandate,
@@ -2567,8 +2611,8 @@ class CycleController:
             "cycle_plan": plan,
             "steps": _STEPS,
             "memory": self._memory.record(),
-            "generated": len(cards) + len(rejected),
-            "candidates": len(cards),
+            "generated": len(generated) + len(rejected),
+            "candidates": len(generated),
             "valid": sum(
                 d.next_lifecycle_state is not OwnLifecycleState.INVALID for d in decisions
             ),
@@ -2576,6 +2620,7 @@ class CycleController:
             "backtests": sum(bool(assessment.backtest_summary) for assessment in assessments),
             "card_outcomes": [
                 *rejected,
+                *refused,
                 *(
                     {
                         "card_id": card.card_id,
