@@ -560,6 +560,44 @@ def test_register_task_cleanup_is_limited_to_its_own_idle_task(tmp_path: Path, s
         assert (tmp_path / name).is_dir()
 
 
+@pytest.mark.parametrize(
+    ("daily", "accepted"),
+    [
+        ("$null", True),
+        ("'Ready', (Get-Date).AddHours(5)", True),
+        ("'Disabled', $null", True),
+        ("'Running', (Get-Date).AddHours(5)", False),
+        ("'Ready', (Get-Date).AddMinutes(10)", False),
+    ],
+)
+def test_register_task_never_overlaps_the_daily_run(daily: str, accepted: bool) -> None:
+    proc = _run_script_functions(
+        f"$TaskName = 'x'; $FirstRunTimeoutSec = 900; $fake = {daily}; "
+        "function Get-ScheduledTask { if ($fake) { [pscustomobject]@{ State = $fake[0] } } }; "
+        "function Get-ScheduledTaskInfo { [pscustomobject]@{ NextRunTime = $fake[1] } }; "
+        "try { Assert-DailyTaskIdle; Write-Output 'accepted' } catch { Write-Output 'refused' }"
+    )
+    assert proc.stdout.split() == ["accepted" if accepted else "refused"], proc.stderr
+
+
+def test_register_task_removes_one_off_tasks_of_a_killed_registration() -> None:
+    proc = _run_script_functions(
+        "$TaskName = 'x'; "
+        "function Get-ScheduledTask { [CmdletBinding()] param($TaskName) "
+        "Write-Host $TaskName; [pscustomobject]@{ TaskName = 'x_FirstRun_1' } }; "
+        'function Stop-ScheduledTask { [CmdletBinding()] param($TaskName) Write-Host "stop:$TaskName" }; '
+        "function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName) "
+        'Write-Host "remove:$TaskName" }; Remove-StaleFirstRuns'
+    )
+    assert proc.stdout.split() == ["x_FirstRun_*", "stop:x_FirstRun_1", "remove:x_FirstRun_1"]
+
+
+def test_manifest_cannot_be_the_lock_file(tmp_path: Path) -> None:
+    for name in ("ingest.lock", "INGEST.LOCK", "ingest.lock."):
+        with pytest.raises(ValueError, match="Unsafe manifest_file"):
+            ProspectiveIngestor(vault_root=tmp_path, fetcher=_StubFetcher(), manifest_file=name)
+
+
 def test_register_task_allows_one_registration_at_a_time(tmp_path: Path) -> None:
     proc = _run_script_functions(
         f"$TaskName = 'x'; $TaskRoot = '{tmp_path}'; $first = Enter-Registration; "
@@ -569,7 +607,8 @@ def test_register_task_allows_one_registration_at_a_time(tmp_path: Path) -> None
     assert proc.stdout.split() == ["refused", "free"], proc.stdout + proc.stderr
     script = Path("scripts/register_prospective_task.ps1").read_text(encoding="ascii")
     main_block = script[script.index("$lock = $null") :]
-    order = ["Enter-Registration", "Install-Runtime", "Remove-OldRuntimes", "$lock.Dispose()"]
+    order = ["Enter-Registration", "Remove-StaleFirstRuns", "$staged = $true"]
+    order += ["Install-Runtime", "Remove-OldRuntimes", "} elseif ($staged)", "$lock.Dispose()"]
     assert [main_block.index(s) for s in order] == sorted(main_block.index(s) for s in order)
 
 

@@ -1179,7 +1179,7 @@ def test_bootstrap_rerun_strips_stale_grants_and_protected_children(tmp_path: Pa
     aces = _acl_lines(out)
     assert not any("Everyone" in line or "Users" in line for line in aces), aces
     calls = [line for line in out if line.startswith("CALL|")]
-    assert any("/reset" in c and "/T" in c for c in calls), calls
+    assert any("/reset" in c and "/T" in c and "/L" in c for c in calls), calls
     assert "/setowner" in calls[0] and "/T" in calls[0], calls
     assert any("/inheritance:r" in c for c in calls), calls
     assert any("/grant:r" in c and "quant_dev:(OI)(CI)M" in c for c in calls), calls
@@ -1234,6 +1234,7 @@ def test_bootstrap_requires_vault_and_directories(tmp_path: Path) -> None:
         ("zones/zone_d", "unexpected content"),
         ("link:zones", "junction"),
         ("link:zones/zone_b", "junction"),
+        ("link:zones/zone_a/cache/deep", "junction"),
     ],
 )
 def test_bootstrap_touches_only_dedicated_directories(

@@ -103,7 +103,7 @@ function Set-ZoneAcl {
     # inheritance cut and the exclusive allowlist written.
     # An owner can always rewrite the ACL, so ownership is taken first.
     Invoke-Icacls @($Dir, "/setowner", "*S-1-5-32-544", "/T", "/L", "/Q")
-    Invoke-Icacls @($Dir, "/reset", "/T", "/C", "/Q")
+    Invoke-Icacls @($Dir, "/reset", "/T", "/C", "/L", "/Q")
     Invoke-Icacls @($Dir, "/inheritance:r")
     $owner = "$env:COMPUTERNAME\$Account"
     Invoke-Icacls @($Dir, "/grant:r", "NT AUTHORITY\SYSTEM:(OI)(CI)F", "BUILTIN\Administrators:(OI)(CI)F", "${owner}:(OI)(CI)M")
@@ -119,10 +119,19 @@ function Assert-DedicatedTree {
     param([string]$Vault)
     # Nothing is changed unless every existing directory is a real one and holds only zones.
     $parent = Split-Path -Parent $BaseRoot
-    foreach ($dir in @($parent, $BaseRoot, $Vault) + @($zones | ForEach-Object { Join-Path $BaseRoot $_.Name })) {
+    # Walked by hand: a link is reported before anything below it is listed.
+    $pending = New-Object System.Collections.Generic.Stack[object]
+    foreach ($dir in @($parent, $Vault)) {
         $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
-        if ($null -ne $item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-            throw "zone path is a junction or symbolic link: $dir"
+        if ($null -ne $item) { $pending.Push($item) }
+    }
+    while ($pending.Count -gt 0) {
+        $item = $pending.Pop()
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "zone path is a junction or symbolic link: $($item.FullName)"
+        }
+        if ($item.PSIsContainer) {
+            foreach ($child in @(Get-ChildItem -LiteralPath $item.FullName -Force)) { $pending.Push($child) }
         }
     }
     $allowed = @{ $parent = @(Split-Path -Leaf $BaseRoot); $BaseRoot = @($zones | ForEach-Object { $_.Name }) }

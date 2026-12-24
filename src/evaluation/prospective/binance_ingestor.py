@@ -93,6 +93,7 @@ def _validate_manifest_file(manifest_file: str) -> str:
         or "\\" in manifest_file
         or ":" in manifest_file
         or "\x00" in manifest_file
+        or not manifest_file.lower().endswith(".jsonl")  # Never the lock file.
     ):
         raise ValueError(f"Unsafe manifest_file: {manifest_file!r}")
     return manifest_file
@@ -434,19 +435,20 @@ class ProspectiveIngestor:
                 raw_rows = self._fetch_endpoint(endpoint, symbol, start_ms, end_ms)
                 rows = _validate_and_dedupe_rows(raw_rows, endpoint, start_ms, end_ms)
                 if not rows:
-                    append_manifest_entry(
-                        self.vault_root,
-                        {
-                            "status": "MISSING_REMOTE_DATA",
-                            "reason": "MISSING_REMOTE_DATA",
-                            "symbol": symbol,
-                            "endpoint": endpoint,
-                            "date_utc": date_utc,
-                            "row_count": 0,
-                            "captured_at_utc": utc_now_iso(),
-                        },
-                        manifest_file=self.manifest_file,
-                    )
+                    with exclusive_file_lock(self.vault_root / _LOCK_FILENAME, _LOCK_TIMEOUT_SEC):
+                        append_manifest_entry(
+                            self.vault_root,
+                            {
+                                "status": "MISSING_REMOTE_DATA",
+                                "reason": "MISSING_REMOTE_DATA",
+                                "symbol": symbol,
+                                "endpoint": endpoint,
+                                "date_utc": date_utc,
+                                "row_count": 0,
+                                "captured_at_utc": utc_now_iso(),
+                            },
+                            manifest_file=self.manifest_file,
+                        )
                     missing_remote_data += 1
                     continue
 

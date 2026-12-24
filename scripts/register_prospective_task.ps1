@@ -40,7 +40,7 @@ $ProgramFiles = [Environment]::GetFolderPath("ProgramFiles")
 $DeployRoot = Join-Path $ProgramFiles "QuantResearchOS"
 # One directory per task: cleanup never touches a deployment another task uses.
 $TaskRoot = Join-Path $DeployRoot $TaskName
-$RuntimeRoot = Join-Path $TaskRoot ("runtime-" + [DateTime]::UtcNow.ToString("yyyyMMddHHmmssfff"))
+$RuntimeRoot = Join-Path $TaskRoot ("runtime-" + [DateTime]::UtcNow.ToString("yyyyMMddHHmmss") + "-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 $AppRoot = Join-Path $RuntimeRoot "app"
 $PythonExe = Join-Path $RuntimeRoot "venv\Scripts\python.exe"
 
@@ -121,8 +121,6 @@ function Enter-Registration {
 
 function Install-Runtime {
     param([string]$Uv)
-    # Always a new directory: a failed deployment never touches the one in use.
-    New-Item -ItemType Directory -Path $RuntimeRoot | Out-Null
     New-Item -ItemType Directory -Path $AppRoot | Out-Null
     foreach ($tree in @("src", "policies")) {
         # robocopy exit codes below 8 mean success.
@@ -227,6 +225,25 @@ function Invoke-FirstRun {
     }
 }
 
+function Remove-StaleFirstRuns {
+    # Left behind only if an earlier registration was killed; they still refer to its deployment.
+    foreach ($task in @(Get-ScheduledTask -TaskName "${TaskName}_FirstRun_*" -ErrorAction SilentlyContinue)) {
+        Stop-ScheduledTask -TaskName $task.TaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $task.TaskName -Confirm:$false
+    }
+}
+
+function Assert-DailyTaskIdle {
+    # The installed version may not take the vault lock: never let its run overlap the first run.
+    $daily = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($null -eq $daily) { return }
+    if ([string]$daily.State -in @("Running", "Queued")) { throw "$TaskName is running now; try again when it has finished" }
+    $next = (Get-ScheduledTaskInfo -TaskName $TaskName).NextRunTime
+    if ($null -ne $next -and $next -lt (Get-Date).AddSeconds($FirstRunTimeoutSec + 300)) {
+        throw "$TaskName is due at $next; try again after that run"
+    }
+}
+
 function Remove-OldRuntimes {
     # An instance of the replaced definition may still be running from its deployment.
     if ([string](Get-ScheduledTask -TaskName $TaskName).State -eq "Running") {
@@ -250,6 +267,7 @@ if (-not $identity.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Admi
     exit 1
 }
 
+$staged = $false
 $replaced = $false
 $lock = $null
 try {
@@ -259,6 +277,11 @@ try {
 
     Initialize-DeployRoot
     $lock = Enter-Registration
+    Remove-StaleFirstRuns
+    Assert-DailyTaskIdle
+    # Always a new directory: a failed deployment never touches the one in use.
+    New-Item -ItemType Directory -Path $RuntimeRoot | Out-Null
+    $staged = $true
     Install-Runtime -Uv $uv
     Assert-AdminOnly -Path $RuntimeRoot -Recurse
     Grant-BatchLogonRight -Sid $user.SID.Value
@@ -273,6 +296,7 @@ try {
         -StartWhenAvailable `
         -DontStopOnIdleEnd `
         -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+    Assert-DailyTaskIdle
     Write-Host "running the deployment once as $Account"
     Invoke-FirstRun -Action $Action -Principal $Principal -Settings $Settings
     Register-ScheduledTask `
@@ -289,7 +313,7 @@ try {
     Write-Host "FAIL: $($_.Exception.Message)"
     if ($replaced) {
         Write-Host "The daily task was replaced and verified; only the cleanup of older deployments failed."
-    } elseif (Test-Path -LiteralPath $RuntimeRoot) {
+    } elseif ($staged) {
         try { Remove-Item -LiteralPath $RuntimeRoot -Recurse -Force } catch {
             Write-Host "FAIL: could not remove ${RuntimeRoot}: $($_.Exception.Message)"
         }
