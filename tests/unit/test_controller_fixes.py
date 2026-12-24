@@ -5,6 +5,7 @@ Offline: synthetic hourly bars over the whole window and the fake CLI of ``test_
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from typing import Any
 import polars as pl
 import pytest
 
+from adapters.crypto_legacy.data_bridge import MissingPartitionError
 from core.model_gateway import ModelGateway
 from core.schemas import HypothesisCard, PromptJob
 from research.cycle.controller import CycleController
@@ -246,3 +248,48 @@ def _implement(controller: CycleController, tmp_path: Path) -> Any:
     return controller._implement(
         _hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True, store=store
     )
+
+
+# --------------------------------------------------------------------------------------
+# AR-08: what a DATA_GAP says, and the survivorship limit of a report
+# --------------------------------------------------------------------------------------
+
+
+@BOTH
+def test_a_bar_gap_names_symbol_first_gap_and_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    listed = datetime(2022, 1, 3, tzinfo=UTC)
+    kept = (pl.col("symbol") != "B") | (pl.col("ts") >= listed)
+    _change(controller, monkeypatch, "bars_1m", lambda frame: frame.filter(kept))
+    reason = _gap_reason(controller, _one_card_cycle(controller, monkeypatch))
+    lacking = 1096 * 1440 - 1094 * 24  # hourly bars
+    assert (
+        f"B lacks {lacking} minutes, first gap 2022-01-01T00:00:00+00:00 to 2022-01-02T23:59"
+        in reason
+    )
+
+
+def test_a_report_states_that_the_universe_is_made_of_survivors(case: Case) -> None:  # noqa: F811
+    path = case.report(case.ready())
+    items = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))["sections"][
+        "known_limitations"
+    ]["items"]
+    assert items[0] == "The selected sample is short."
+    assert "survived" in items[-1] and "whole in-sample window" in items[-1]
+
+
+@BOTH
+@pytest.mark.parametrize("dataset", ["bars_1m", "funding"])
+def test_a_missing_partition_names_the_symbols_it_concerns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, dataset: str
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+
+    def missing(frame: pl.DataFrame) -> pl.DataFrame:
+        raise MissingPartitionError("no partition for 2 of 36 months, first month=2022-02")
+
+    _change(controller, monkeypatch, dataset, missing)
+    reason = _gap_reason(controller, _one_card_cycle(controller, monkeypatch))
+    assert reason == "A, B, C: no partition for 2 of 36 months, first month=2022-02"

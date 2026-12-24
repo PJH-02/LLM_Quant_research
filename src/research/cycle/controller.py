@@ -1360,15 +1360,18 @@ class CycleController:
         }
         window = self._window("is")
         start, end = (datetime.fromisoformat(window[key]) for key in ("start_utc", "end_utc"))
+        minutes = (end - start) // timedelta(minutes=1) + 1
         problems = []
         for symbol in self._universe(card):
             span = spans.get(symbol)
-            if span is None:
-                problems.append(f"{symbol} has no bar")
-            elif (span["first"].date(), span["last"].date()) != (start.date(), end.date()):
+            if span is None or (span["first"].date(), span["last"].date()) != (
+                start.date(),
+                end.date(),
+            ):
+                first, last = self._first_gap(stored, symbol)
                 problems.append(
-                    f"{symbol} has bars only from {span['first'].isoformat()} "
-                    f"to {span['last'].isoformat()}"
+                    f"{symbol} lacks {minutes - (span['bars'] if span else 0)} minutes, "
+                    f"first gap {first} to {last}"
                 )
         if problems:
             raise _DataGapError(
@@ -1384,8 +1387,30 @@ class CycleController:
                     "Bars of every symbol must share one timestamp grid: "
                     f"{absent} do not cover the whole window"
                 )
-        minutes = (end - start) // timedelta(minutes=1) + 1
         return {symbol: minutes - span["bars"] for symbol, span in sorted(spans.items())}
+
+    def _first_gap(self, stored: list[pl.LazyFrame], symbol: str) -> tuple[str, str]:
+        """The first and the last minute of the first gap in the bars of one symbol."""
+        stamps = pl.concat(
+            [
+                piece.filter(pl.col("symbol") == symbol)
+                .select(pl.col("ts").dt.epoch("ms"))
+                .collect()
+                for piece in stored
+            ]
+        )["ts"].unique()
+        start, end = self._pieces()[0][0], self._pieces()[-1][1]
+        edges = np.r_[
+            start - _MINUTE_MS, np.sort(stamps.to_numpy()), end - end % _MINUTE_MS + _MINUTE_MS
+        ]
+        gap = int(np.argmax(np.diff(edges) > _MINUTE_MS))
+        return _iso_ms(int(edges[gap]) + _MINUTE_MS), _iso_ms(int(edges[gap + 1]) - _MINUTE_MS)
+
+    def _partition_gap(self, card: HypothesisCard, exc: Exception) -> str:
+        """The reason of a gap; a missing partition file concerns every symbol of the Card."""
+        if isinstance(exc, MissingPartitionError):
+            return f"{', '.join(self._universe(card))}: {exc}"
+        return str(exc)
 
     def _require_funding(self, funding: pl.DataFrame, symbols: list[str]) -> None:
         """Refuse a feed that lacks settlements of the window: each would count as zero.
@@ -1726,7 +1751,7 @@ class CycleController:
         except SplitModeError as exc:
             metadata.update(not_run=SPLIT_MODE_STOP, not_run_reason=str(exc))
         except (_DataGapError, MissingPartitionError) as exc:
-            metadata.update(not_run=DATA_GAP, not_run_reason=str(exc))
+            metadata.update(not_run=DATA_GAP, not_run_reason=self._partition_gap(card, exc))
         except (
             _ExecutionError,
             ValueError,
@@ -2278,7 +2303,8 @@ class CycleController:
                 measured = self._measure_legacy(impl, seed)
             stats = self._statistics(card, measured, seed)
         except (_DataGapError, MissingPartitionError) as exc:
-            gap = {**impl.metadata, "not_run": DATA_GAP, "not_run_reason": str(exc)}
+            reason = self._partition_gap(card, exc)
+            gap = {**impl.metadata, "not_run": DATA_GAP, "not_run_reason": reason}
             return _Assessment(replace(impl, metadata=gap), [], None, {}, {})
         except (ValueError, KeyError, pl.exceptions.PolarsError) as exc:
             return self._failed(impl, str(exc))

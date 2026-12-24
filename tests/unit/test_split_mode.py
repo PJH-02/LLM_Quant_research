@@ -906,13 +906,16 @@ def _of_c(kept: pl.Expr) -> pl.Expr:
 @pytest.mark.parametrize(
     ("kept", "reason"),
     [
-        (_of_c(pl.lit(False)), "C has no bar"),
+        (_of_c(pl.lit(False)), "C lacks 1578240 minutes, first gap 2022-01-01T00:00"),
         (
             _of_c(pl.col("ts") >= datetime(2022, 1, 2, tzinfo=UTC)),
-            "C has bars only from 2022-01-02",
+            "minutes, first gap 2022-01-01T00:00:00+00:00 to 2022-01-01T23:59",
         ),
-        (_of_c(pl.col("ts") < datetime(2024, 12, 31, tzinfo=UTC)), "to 2024-12-30T23"),
-        (pl.lit(False), "A has no bar; B has no bar; C has no bar"),
+        (
+            _of_c(pl.col("ts") < datetime(2024, 12, 31, tzinfo=UTC)),
+            "C lacks 1551960 minutes, first gap 2022-01-01T00:01",
+        ),
+        (pl.lit(False), "B lacks 1578240 minutes"),
     ],
 )
 def test_bars_the_archive_lacks_are_not_a_result_of_the_card(
@@ -993,7 +996,7 @@ def test_exposure_survives_what_goes_wrong_after_the_read(
     if breaks == "columns":
         assert "volume" in impl.metadata["failure"]
     else:
-        assert impl.metadata["not_run_reason"] == "partition"
+        assert impl.metadata["not_run_reason"] == "A, B, C: partition"
     [exposure] = controller.ledger.query_events(table="exposures")
     scope = json.loads(exposure["evidence_scope_json"])
     assert scope["bars_observed"] == read[0] and scope["data_version"]

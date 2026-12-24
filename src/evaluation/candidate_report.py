@@ -88,6 +88,10 @@ PERFORMANCE_ALIASES: Final = (
     ("expected_shortfall", ("es_95",)),
     ("recovery_period", ("max_recovery_bars",)),
 )
+SURVIVOR_LIMITATION: Final = (
+    "The instruments were chosen among those that survived the whole in-sample window with bars "
+    "throughout. Delisted or later listed instruments are left out, which can flatter the results."
+)
 REPORT_ACTOR: Final = "own.candidate_report"
 
 GUARD_CODES: Final[frozenset[str]] = frozenset(
@@ -282,7 +286,7 @@ class _Reproduction(_Strict):
 
 
 class _Limitations(_Strict):
-    items: Annotated[list[Text], Field(min_length=1, max_length=50)]
+    items: Annotated[list[Text], Field(min_length=1, max_length=51)]  # the annotations and one
 
 
 class _Sections(_Strict):
@@ -486,7 +490,9 @@ def _document(
                     ),
                     "parity": parity if parity is not None else "NONE (parity not run)",
                 },
-                "known_limitations": {"items": annotations.known_limitations},
+                "known_limitations": {
+                    "items": [*annotations.known_limitations, SURVIVOR_LIMITATION]
+                },
             },
             "manifest": manifest,
         }
