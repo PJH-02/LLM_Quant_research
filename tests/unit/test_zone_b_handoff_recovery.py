@@ -214,6 +214,7 @@ def test_incomplete_funding_is_refused_and_a_complete_feed_still_runs(bench: Ben
         range(0): "must not be empty",
         range(1): "DATA_GAP",
         range(0, HOURS, 16): "DATA_GAP",
+        range(0, HOURS - 1, 8): "DATA_GAP",  # only the settlement on the last bar is lost
     }
     for hours, reason in refusals.items():
         bench.write_funding(hours)

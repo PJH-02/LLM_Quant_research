@@ -82,6 +82,35 @@ def test_interval_column_replaces_the_8_hour_rule_row_by_row() -> None:
         assert len(gaps["AAA"]) == 45
 
 
+def tail(hours: list[float], end_hour: float, intervals: list[float] | None = None) -> bool:
+    """Whether the feed is refused for a window that ends exactly at ``end_hour``, inclusive."""
+    frame = feed(hours, intervals=None if intervals is None else [*intervals])
+    return bool(missing_funding(frame, ["AAA"], START, START + round(end_hour * HOUR)))
+
+
+def test_a_settlement_due_on_the_last_bar_is_required() -> None:
+    hourly = [float(hour) for hour in range(720)]
+    # The last bar carries the lost settlement; one step earlier nothing is due yet.
+    assert tail(EVERY_8H, 720) and not tail(EVERY_8H, 719)
+    assert not tail([*EVERY_8H, 720.0], 720)
+    late = 47 / HOUR
+    assert tail([hour + late for hour in EVERY_8H], 720)
+    assert not tail([*EVERY_8H, 720 + late], 720)
+    assert tail(hourly, 720) and not tail(hourly, 719 + 59 / 60)
+    assert tail(hourly, 720, [1.0] * 720) and not tail(hourly, 719 + 59 / 60, [1.0] * 720)
+    # The start stays free: the first settlement may come a full interval in.
+    assert not tail(EVERY_8H[1:], 719)
+
+
+def test_no_shorter_interval_is_assumed_where_it_changes() -> None:
+    change = [*EVERY_8H[:50], 393.0]  # 8-hourly up to hour 392, then one hourly settlement
+    assert not tail(change, 400) and tail(change, 401)
+    stated = [8.0] * 50 + [1.0]
+    assert not tail(change, 400, stated) and tail(change, 401, stated)
+    # Two equal hourly steps, or two rows that state one hour, establish the new interval.
+    assert tail([*change, 394.0], 395) and tail([*change, 394.0], 395, [*stated, 1.0])
+
+
 @pytest.mark.parametrize("piece_hours", [5, 24, 37])
 def test_pieces_report_the_gaps_of_the_whole_window(piece_hours: int) -> None:
     lost = feed([hour for hour in EVERY_8H if hour not in (24.0, 72.0, 80.0, 400.0)])
