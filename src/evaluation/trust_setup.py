@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from functools import partial
 from getpass import getpass
 from pathlib import Path
 from uuid import uuid4
@@ -66,10 +67,13 @@ def _write_anchors(
         ],
     }
     draft = path.with_name(f"{path.name}.{uuid4().hex}.new")
-    with draft.open("x", encoding="utf-8", newline="\n") as stream:
-        yaml.safe_dump(document, stream, sort_keys=False, allow_unicode=True)
+    stream = draft.open("x", encoding="utf-8", newline="\n")
     try:
+        with stream:
+            yaml.safe_dump(document, stream, sort_keys=False, allow_unicode=True)
         load_trust_anchors(draft)  # The production loader decides whether it is valid.
+        # Two registrations cannot meet here: the handoff key file is created exclusively first
+        # and exists until its owner has finished. This catches a manual edit of the file.
         if path.read_bytes() != expected:
             raise TrustSetupError(f"{path} changed during registration; nothing was replaced")
         os.replace(draft, path)
@@ -85,9 +89,13 @@ def register_trust_anchors(
     approver_id: str,
     display_name: str,
     password: bytes,
+    verify_acls: Callable[[], None],
     repo_root: Path = REPO_ROOT,
 ) -> None:
-    """Create both key pairs and pin their public halves, or leave nothing behind."""
+    """Create both key pairs and pin their public halves, or leave nothing behind.
+
+    ``verify_acls`` runs before any write and again on the finished handoff key.
+    """
     if not password:
         raise TrustSetupError("the approver key password must not be empty")
     before = anchors_path.read_bytes()
@@ -100,10 +108,13 @@ def register_trust_anchors(
             "the Zone B secrets directory is missing or not accessible: run "
             "bootstrap_zones_windows.ps1 first and use an elevated shell"
         )
+    if os.path.normcase(os.path.realpath(secrets)) != os.path.normcase(os.path.abspath(secrets)):
+        raise TrustSetupError(f"the Zone B secrets directory is redirected: {secrets}")
     handoff_path = secrets / _HANDOFF_KEY
     if os.path.lexists(handoff_path):
         raise TrustSetupError(f"an unpinned handoff key already exists: {handoff_path}")
     key_path = _check_key_path(key_out, zones, repo_root)
+    verify_acls()
     private = Ed25519PrivateKey.generate()
     encrypted = private.private_bytes(
         serialization.Encoding.PEM,
@@ -118,6 +129,7 @@ def register_trust_anchors(
             stream.write(encrypted)
         handoff_b64 = provision_handoff_key(zones[ZoneId.ZONE_B])
         created.append(handoff_path)
+        verify_acls()  # The key is unencrypted: check the owner and ACL it really received.
         _write_anchors(
             anchors_path, before, handoff_b64, private.public_key(), approver_id, display_name
         )
@@ -128,8 +140,10 @@ def register_trust_anchors(
         raise
 
 
-def _verify_zone_acls() -> None:
-    """The handoff key is stored unencrypted: refuse unless the zone ACLs are exactly right."""
+def _verify_zone_acls(zone_b: ZonePaths) -> None:
+    """Refuse unless owners and ACLs of the configured zones are exactly right."""
+    if zone_b.sealed_vault is None:
+        raise TrustSetupError("Zone B has no sealed vault configured")
     script = REPO_ROOT / "scripts" / "verify_zone_acl.ps1"
     result = subprocess.run(
         [
@@ -139,6 +153,10 @@ def _verify_zone_acls() -> None:
             "Bypass",
             "-File",
             str(script),
+            "-BaseRoot",
+            str(zone_b.root.parent),
+            "-VaultRoot",
+            str(zone_b.sealed_vault),
             "-Recurse",
         ],
         capture_output=True,
@@ -173,14 +191,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.exit(2, "an interactive terminal is required\n")
     anchors = REPO_ROOT / "policies" / "trust_anchors.yaml"
     try:
-        _verify_zone_acls()
+        zones = load_zone_config(REPO_ROOT / "policies" / "zones.yaml")
+        verify = partial(_verify_zone_acls, zones[ZoneId.ZONE_B])
+        verify()  # Before asking for a password.
         register_trust_anchors(
-            zones=load_zone_config(REPO_ROOT / "policies" / "zones.yaml"),
+            zones=zones,
             anchors_path=anchors,
             key_out=args.key_out,
             approver_id=args.approver_id,
             display_name=args.display_name,
             password=_new_password(getpass),
+            verify_acls=verify,
         )
     except (PolicyViolationError, OSError) as exc:
         parser.exit(1, f"FAIL: {exc}\n")

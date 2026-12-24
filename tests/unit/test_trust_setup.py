@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
+from typing import IO
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -44,6 +46,7 @@ def _register(zones: dict[ZoneId, ZonePaths], anchors: Path, key: Path, **change
         "approver_id": "human:tester",
         "display_name": "Tester",
         "password": b"secret",
+        "verify_acls": lambda: None,
     }
     register_trust_anchors(
         zones=zones,
@@ -151,11 +154,95 @@ def test_concurrent_anchor_edit_is_not_overwritten(
     assert not (tmp_path / "human.pem").exists() and _leftovers(zones) == []
 
 
-def test_unverified_zone_acls_stop_the_command(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        trust_setup.subprocess,
-        "run",
-        lambda *_, **__: subprocess.CompletedProcess([], 1, "FAIL: broad grant", ""),
-    )
+def test_failed_draft_write_leaves_nothing(
+    zones: dict[ZoneId, ZonePaths],
+    anchors: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def disk_full(_document: object, stream: IO[str], **_: object) -> None:
+        stream.write("schema_version")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(trust_setup.yaml, "safe_dump", disk_full)
+    with pytest.raises(OSError, match="disk full"):
+        _register(zones, anchors, tmp_path / "human.pem")
+    assert list(anchors.parent.glob("trust_anchors.yaml*")) == [anchors]
+    assert not (tmp_path / "human.pem").exists() and _leftovers(zones) == []
+
+
+def test_second_registration_during_the_first_changes_nothing(
+    zones: dict[ZoneId, ZonePaths],
+    anchors: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exclusive handoff key file serialises registrations up to the final replacement."""
+    replace = trust_setup.os.replace
+
+    def second_at_commit(source: Path, target: Path) -> None:
+        with pytest.raises(TrustSetupError, match="unpinned handoff key"):
+            _register(zones, anchors, tmp_path / "second.pem", approver_id="human:second")
+        replace(source, target)
+
+    monkeypatch.setattr(trust_setup.os, "replace", second_at_commit)
+    _register(zones, anchors, tmp_path / "human.pem")
+    assert list(load_trust_anchors(anchors).human_approvers) == ["human:tester"]
+    assert not (tmp_path / "second.pem").exists()
+
+
+@pytest.mark.parametrize("failing_call", [1, 2])
+def test_unverified_acls_leave_nothing_behind(
+    zones: dict[ZoneId, ZonePaths], anchors: Path, tmp_path: Path, failing_call: int
+) -> None:
+    """Checked before any write, and again on the key file that was really created."""
+    keys_seen: list[list[str]] = []
+
+    def verify() -> None:
+        keys_seen.append(_leftovers(zones))
+        if len(keys_seen) == failing_call:
+            raise TrustSetupError("broad grant")
+
     with pytest.raises(TrustSetupError, match="broad grant"):
-        trust_setup._verify_zone_acls()
+        _register(zones, anchors, tmp_path / "human.pem", verify_acls=verify)
+    assert keys_seen == [[], ["freeze_handoff_ed25519.pem"]][:failing_call]
+    assert anchors.read_text(encoding="utf-8") == EMPTY
+    assert not (tmp_path / "human.pem").exists() and _leftovers(zones) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are a Windows feature")
+def test_redirected_secrets_directory_is_refused(
+    zones: dict[ZoneId, ZonePaths], anchors: Path, tmp_path: Path
+) -> None:
+    secrets = zones[ZoneId.ZONE_B].secrets_dir
+    assert secrets is not None
+    secrets.rmdir()
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(secrets), str(target)], check=True)
+    with pytest.raises(TrustSetupError, match="redirected"):
+        _register(zones, anchors, tmp_path / "human.pem")
+    assert list(target.iterdir()) == []
+
+
+def test_unverified_zone_acls_stop_the_command(
+    zones: dict[ZoneId, ZonePaths], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 1, "FAIL: broad grant", "")
+
+    monkeypatch.setattr(trust_setup.subprocess, "run", run)
+    zone_b = zones[ZoneId.ZONE_B]
+    with pytest.raises(TrustSetupError, match="broad grant"):
+        trust_setup._verify_zone_acls(zone_b)
+    # The configured directories are checked, not the script's defaults.
+    assert commands[0][-5:] == [
+        "-BaseRoot",
+        str(zone_b.root.parent),
+        "-VaultRoot",
+        str(zone_b.sealed_vault),
+        "-Recurse",
+    ]

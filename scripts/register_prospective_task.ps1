@@ -5,10 +5,11 @@
   The task runs as the Zone B account, which cannot read the developer's profile: neither the
   repository, nor uv, nor the per-user Python. The script therefore
     1. deploys src, policies, a private Python and the locked dependencies to a new directory
-       below Program Files, which only administrators can create, write or replace,
+       below Program Files, and verifies that only administrators can write or replace it,
     2. grants the account the "Log on as a batch job" right,
-    3. registers the task, runs it once and requires that run to exit 0,
-    4. on success removes older deployments; on failure restores the previous task.
+    3. runs the deployment once through a separate one-off task and requires exit code 0,
+    4. only then replaces the daily task and removes this task's older deployments.
+  A failure before step 4 leaves the existing daily task and its deployment untouched.
   Rerun it after every change to the ingestor: the task never reads the repository.
   -DryRun prints the task definition and changes nothing.
 #>
@@ -17,7 +18,6 @@ param(
     [string]$TaskName = "QuantResearchOS_ProspectiveVault_Daily",
     [string]$Account = "quant_eval",
     [string]$RepoRoot = "",
-    [string]$DeployRoot = (Join-Path $env:ProgramFiles "QuantResearchOS"),
     [string]$UvPath = "uv",
     [int]$FirstRunTimeoutSec = 900,
     [switch]$DryRun
@@ -31,8 +31,16 @@ if (-not $RepoRoot) {
     $RepoRoot = Split-Path -Parent $ScriptDir
 }
 
+# The name becomes a directory below Program Files and a task in the root folder.
+if ($TaskName -notmatch '^[A-Za-z0-9_-]{1,80}$') { throw "TaskName may contain only letters, digits, _ and -: $TaskName" }
+
 $PythonVersion = "3.12"
-$RuntimeRoot = Join-Path $DeployRoot ("runtime-" + [DateTime]::UtcNow.ToString("yyyyMMddHHmmssfff"))
+# Not a parameter, and asked from Windows rather than from the environment.
+$ProgramFiles = [Environment]::GetFolderPath("ProgramFiles")
+$DeployRoot = Join-Path $ProgramFiles "QuantResearchOS"
+# One directory per task: cleanup never touches a deployment another task uses.
+$TaskRoot = Join-Path $DeployRoot $TaskName
+$RuntimeRoot = Join-Path $TaskRoot ("runtime-" + [DateTime]::UtcNow.ToString("yyyyMMddHHmmssfff"))
 $AppRoot = Join-Path $RuntimeRoot "app"
 $PythonExe = Join-Path $RuntimeRoot "venv\Scripts\python.exe"
 
@@ -51,18 +59,61 @@ function Invoke-Native {
     if ($LASTEXITCODE -lt 0 -or $LASTEXITCODE -gt $MaxOkExit) { throw "$Exe $($NativeArgs -join ' ') failed with exit code $LASTEXITCODE" }
 }
 
-function Assert-PlainDirectory {
-    param([string]$Dir)
-    $item = Get-Item -LiteralPath $Dir -Force
-    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "refusing to deploy through a file, junction or symbolic link: $Dir"
+function Assert-PlainPath {
+    param([string]$Path)
+    # Every existing component, from the drive down, before anything is created below it.
+    $current = [IO.Path]::GetFullPath($Path)
+    while ($current) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        if ($null -ne $item -and (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            throw "refusing to deploy through a file, junction or symbolic link: $current"
+        }
+        $current = [IO.Path]::GetDirectoryName($current)
     }
+}
+
+function Assert-AdminOnly {
+    param([string]$Path, [switch]$Recurse)
+    # SYSTEM, Administrators, TrustedInstaller
+    $trusted = @("S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+    # Write, append, delete, change permissions, take ownership, GENERIC_WRITE and GENERIC_ALL.
+    $writeMask = 0x500D0156
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    $items = @(Get-Item -LiteralPath $Path -Force)
+    if ($Recurse) { $items += @(Get-ChildItem -LiteralPath $Path -Recurse -Force) }
+    foreach ($item in $items) {
+        $acl = $item.GetAccessControl()
+        $owner = $acl.GetOwner($sidType).Value
+        if ($owner -notin $trusted) { throw "$($item.FullName) is owned by $owner, not by an administrator" }
+        foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
+            if ($rule.AccessControlType -eq "Allow" -and
+                -not ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                ([int]$rule.FileSystemRights -band $writeMask) -and
+                $rule.IdentityReference.Value -notin $trusted) {
+                throw "$($item.FullName) is writable by $($rule.IdentityReference.Value)"
+            }
+        }
+    }
+}
+
+function Initialize-DeployRoot {
+    Assert-PlainPath -Path $TaskRoot
+    Assert-AdminOnly -Path $ProgramFiles
+    if (-not (Test-Path -LiteralPath $DeployRoot)) { New-Item -ItemType Directory -Path $DeployRoot | Out-Null }
+    # Owner Administrators; full control for SYSTEM and Administrators; read for Users. Not
+    # inherited, so Program Files' CREATOR OWNER entry gives nobody rights to what they copy in.
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm("O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)")
+    [IO.Directory]::SetAccessControl($DeployRoot, $acl)
+    if (-not (Test-Path -LiteralPath $TaskRoot)) { New-Item -ItemType Directory -Path $TaskRoot | Out-Null }
+    Invoke-Native "icacls" @($TaskRoot, "/setowner", "*S-1-5-32-544", "/L", "/Q")
+    Assert-PlainPath -Path $TaskRoot
+    Assert-AdminOnly -Path $DeployRoot
+    Assert-AdminOnly -Path $TaskRoot
 }
 
 function Install-Runtime {
     param([string]$Uv)
-    if (-not (Test-Path -LiteralPath $DeployRoot)) { New-Item -ItemType Directory -Path $DeployRoot | Out-Null }
-    Assert-PlainDirectory -Dir $DeployRoot
     # Always a new directory: a failed deployment never touches the one in use.
     New-Item -ItemType Directory -Path $RuntimeRoot | Out-Null
     New-Item -ItemType Directory -Path $AppRoot | Out-Null
@@ -96,9 +147,9 @@ function Install-Runtime {
     if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) { throw "runtime Python is missing: $PythonExe" }
     $sitePackages = Join-Path $RuntimeRoot "venv\Lib\site-packages"
     [IO.File]::WriteAllText((Join-Path $sitePackages "quant_research_os.pth"), "$AppRoot\src`n")
-    # Drop any ACL or owner that came along with a file; only the inherited ones remain.
-    Invoke-Native "icacls" @($RuntimeRoot, "/reset", "/T", "/L", "/Q")
+    # Drop any owner or ACL that came along with a file; only the inherited ACL remains.
     Invoke-Native "icacls" @($RuntimeRoot, "/setowner", "*S-1-5-32-544", "/T", "/L", "/Q")
+    Invoke-Native "icacls" @($RuntimeRoot, "/reset", "/T", "/L", "/Q")
 }
 
 function Grant-BatchLogonRight {
@@ -147,33 +198,37 @@ namespace QuantResearchOS {
 }
 
 function Invoke-FirstRun {
-    # The scheduler keeps whole seconds: wait until a new run must carry a later timestamp.
-    $previousRun = (Get-ScheduledTaskInfo -TaskName $TaskName).LastRunTime
-    while ($null -ne $previousRun -and (Get-Date) -lt $previousRun.AddSeconds(2)) { Start-Sleep -Milliseconds 200 }
-    Start-ScheduledTask -TaskName $TaskName
-    $deadline = (Get-Date).AddSeconds($FirstRunTimeoutSec)
-    do {
-        Start-Sleep -Seconds 2
-        $info = Get-ScheduledTaskInfo -TaskName $TaskName
-        $state = [string](Get-ScheduledTask -TaskName $TaskName).State
-        $launched = $null -ne $info.LastRunTime -and $info.LastRunTime -ne $previousRun
-        # 0x41303: has not run yet, 0x41301: still running.
-        $finished = $launched -and $info.LastTaskResult -notin @(0x41301, 0x41303) -and $state -ne "Running" -and $state -ne "Queued"
-    } while (-not $finished -and (Get-Date) -lt $deadline)
-    if (-not $finished) { throw "the first task run did not finish within $FirstRunTimeoutSec s" }
-    if ($info.LastTaskResult -ne 0) {
-        throw ("the first task run failed with result 0x{0:X}" -f $info.LastTaskResult)
+    param($Action, $Principal, $Settings)
+    # A one-off name without a trigger: no other launch can be mistaken for this one.
+    $name = "${TaskName}_FirstRun_" + [Guid]::NewGuid().ToString("N")
+    Register-ScheduledTask -TaskName $name -Action $Action -Principal $Principal -Settings $Settings | Out-Null
+    try {
+        Start-ScheduledTask -TaskName $name
+        $deadline = (Get-Date).AddSeconds($FirstRunTimeoutSec)
+        do {
+            Start-Sleep -Seconds 2
+            $result = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
+            $state = [string](Get-ScheduledTask -TaskName $name).State
+            # 0x41303: has not run yet, 0x41301: still running.
+            $finished = $result -notin @(0x41301, 0x41303) -and $state -notin @("Running", "Queued")
+        } while (-not $finished -and (Get-Date) -lt $deadline)
+        if (-not $finished) { throw "the first run did not finish within $FirstRunTimeoutSec s" }
+        if ($result -ne 0) { throw ("the first run failed with result 0x{0:X}" -f $result) }
+    } finally {
+        Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $name -Confirm:$false
     }
 }
 
-function Restore-PreviousTask {
-    param([string]$Xml)
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($Xml) {
-        Register-ScheduledTask -TaskName $TaskName -Xml $Xml -Force | Out-Null
-    } else {
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+function Remove-OldRuntimes {
+    # An instance of the replaced definition may still be running from its deployment.
+    if ([string](Get-ScheduledTask -TaskName $TaskName).State -eq "Running") {
+        Write-Host "older deployments kept: a previous run is still active. The next registration removes them."
+        return
     }
+    Get-ChildItem -LiteralPath $TaskRoot -Directory -Filter "runtime-*" |
+        Where-Object { $_.FullName -ne $RuntimeRoot } |
+        Remove-Item -Recurse -Force -ErrorAction Continue
 }
 
 if ($DryRun) {
@@ -188,19 +243,17 @@ if (-not $identity.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Admi
     exit 1
 }
 
-$previousTask = $null
-$registered = $false
+$replaced = $false
 try {
     $user = Get-LocalUser -Name $Account -ErrorAction SilentlyContinue
     if ($null -eq $user) { throw "local account $Account does not exist; run bootstrap_zones_windows.ps1 first" }
     $uv = (Get-Command $UvPath -CommandType Application | Select-Object -First 1).Source
 
+    Initialize-DeployRoot
     Install-Runtime -Uv $uv
+    Assert-AdminOnly -Path $RuntimeRoot -Recurse
     Grant-BatchLogonRight -Sid $user.SID.Value
 
-    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-        $previousTask = Export-ScheduledTask -TaskName $TaskName
-    }
     $Action = New-ScheduledTaskAction -Execute $PythonExe -Argument $CommandArgs -WorkingDirectory $AppRoot
     $Trigger = New-ScheduledTaskTrigger -Daily -At $TriggerTimeLocal
     $Principal = New-ScheduledTaskPrincipal `
@@ -211,7 +264,8 @@ try {
         -StartWhenAvailable `
         -DontStopOnIdleEnd `
         -ExecutionTimeLimit (New-TimeSpan -Hours 2)
-    $registered = $true
+    Write-Host "running the deployment once as $Account"
+    Invoke-FirstRun -Action $Action -Principal $Principal -Settings $Settings
     Register-ScheduledTask `
         -TaskName $TaskName `
         -Action $Action `
@@ -220,22 +274,19 @@ try {
         -Settings $Settings `
         -Description "Daily Day-1 Prospective Vault Ingestor (00:15 UTC / 09:15 KST) writing to Zone B G: vault." `
         -Force | Out-Null
-    Write-Host "task registered: $TaskName; running it once as $Account"
-    Invoke-FirstRun
+    $replaced = $true
+    Remove-OldRuntimes
 } catch {
     Write-Host "FAIL: $($_.Exception.Message)"
-    try {
-        if ($registered) { Restore-PreviousTask -Xml $previousTask }
-        if (Test-Path -LiteralPath $RuntimeRoot) { Remove-Item -LiteralPath $RuntimeRoot -Recurse -Force }
-    } catch {
-        Write-Host "FAIL: rollback was incomplete: $($_.Exception.Message)"
+    if ($replaced) {
+        Write-Host "The daily task was replaced and verified; only the cleanup of older deployments failed."
+    } elseif (Test-Path -LiteralPath $RuntimeRoot) {
+        try { Remove-Item -LiteralPath $RuntimeRoot -Recurse -Force } catch {
+            Write-Host "FAIL: could not remove ${RuntimeRoot}: $($_.Exception.Message)"
+        }
     }
     exit 1
 }
-
-Get-ChildItem -LiteralPath $DeployRoot -Directory -Filter "runtime-*" |
-    Where-Object { $_.FullName -ne $RuntimeRoot } |
-    Remove-Item -Recurse -Force -ErrorAction Continue
 
 Write-Host "Prospective Vault task registered and verified."
 exit 0

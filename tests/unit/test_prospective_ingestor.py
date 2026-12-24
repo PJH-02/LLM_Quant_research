@@ -409,8 +409,7 @@ def test_register_prospective_task_ps1_parses_cleanly_in_powershell_5_1() -> Non
 
 def test_register_prospective_task_ps1_file_dryrun_and_action() -> None:
     """-File DryRun works on PS 5.1, computes 00:15 UTC, and its action arguments run."""
-    # ASCII like the production default: PS 5.1 prints other paths in the OEM code page.
-    root = Path("C:/") / f"qros %TEMP% {uuid4().hex}"
+    task = f"qros_{uuid4().hex}"
     proc = subprocess.run(
         [
             "powershell",
@@ -419,8 +418,8 @@ def test_register_prospective_task_ps1_file_dryrun_and_action() -> None:
             "Bypass",
             "-File",
             str(Path("scripts/register_prospective_task.ps1").resolve()),
-            "-DeployRoot",
-            str(root),
+            "-TaskName",
+            task,
             "-DryRun",
         ],
         capture_output=True,
@@ -432,13 +431,14 @@ def test_register_prospective_task_ps1_file_dryrun_and_action() -> None:
     stdout = proc.stdout.strip()
     utc_0015 = datetime.now(UTC).replace(hour=0, minute=15, second=0, microsecond=0)
     assert f"Time={utc_0015.astimezone().strftime('%H:%M')} (00:15 UTC)" in stdout
-    assert not root.exists(), "DryRun must not deploy anything"
 
     match = re.search(r"Dir=(.+) Execute=(.+) Arguments=(.+)$", stdout)
     assert match is not None, stdout
     app, python, arguments = Path(match[1]), Path(match[2]), match[3].strip()
     # Zone B cannot read the developer profile: only the versioned deployment is referenced.
+    root = Path(os.environ["ProgramFiles"]) / "QuantResearchOS" / task
     assert app.parent.parent == root and app.parent.name.startswith("runtime-")
+    assert not root.exists(), "DryRun must not deploy anything"
     assert python == app.parent / "venv/Scripts/python.exe"
     run = subprocess.run(
         [sys.executable, *arguments.replace("--date yesterday", "--help").split()],
@@ -491,45 +491,86 @@ def test_register_task_grants_the_right_without_rewriting_other_holders() -> Non
     assert proc.stdout.split() == ["ArgumentException"], proc.stdout + proc.stderr
 
 
+@pytest.mark.parametrize("name", ["a%TEMP%", "..\\other", "folder\\task", ""])
+def test_register_task_rejects_names_that_change_the_path(name: str) -> None:
+    script = Path("scripts/register_prospective_task.ps1").resolve()
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+        + ["-DryRun", "-TaskName", name],
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode != 0 and b"DryRun:" not in proc.stdout
+
+
 @pytest.mark.parametrize(
-    ("launched", "result", "accepted"),
-    [(True, 0, True), (True, 1, False), (False, 0, False), (True, 0x41301, False)],
+    ("result", "accepted"), [(0, True), (1, False), (0x41301, False), (0x41303, False)]
 )
-def test_register_task_requires_its_own_first_run_to_succeed(
-    launched: bool, result: int, accepted: bool
-) -> None:
-    """A previous successful run must not be mistaken for the requested one."""
+def test_register_task_first_run_uses_its_own_task(result: int, accepted: bool) -> None:
+    """The daily task is neither started nor read, and the one-off task never survives."""
     proc = _run_script_functions(
-        "$TaskName = 'x'; $FirstRunTimeoutSec = 3; $last = (Get-Date).AddSeconds(-1); "
-        f"function Start-ScheduledTask {{ if (${launched}) {{ $script:last = Get-Date }} }}; "
-        "function Get-ScheduledTask { [pscustomobject]@{ State = 'Ready' } }; "
-        "function Get-ScheduledTaskInfo { [pscustomobject]@{ "
-        f"LastRunTime = $script:last; LastTaskResult = {result} }} }}; "
-        "try { Invoke-FirstRun; Write-Output 'accepted' } catch { Write-Output 'refused' }"
-    )
-    assert proc.stdout.split() == ["accepted" if accepted else "refused"], proc.stderr
-
-
-@pytest.mark.parametrize("previous", ["'<Task/>'", "''"])
-def test_register_task_restores_the_previous_definition(previous: str) -> None:
-    proc = _run_script_functions(
-        "$TaskName = 'x'; function Stop-ScheduledTask {}; "
-        'function Register-ScheduledTask { param($TaskName, $Xml, [switch]$Force) Write-Host "put $Xml" }; '
+        "$TaskName = 'x'; $FirstRunTimeoutSec = 3; $script:used = @(); "
+        "function Register-ScheduledTask { param($TaskName, $Action, $Principal, $Settings) "
+        "$script:used += $TaskName }; "
+        "function Start-ScheduledTask { param($TaskName) $script:used += $TaskName }; "
+        "function Stop-ScheduledTask { [CmdletBinding()] param($TaskName) }; "
+        "function Get-ScheduledTask { param($TaskName) $script:used += $TaskName; "
+        "[pscustomobject]@{ State = 'Ready' } }; "
+        "function Get-ScheduledTaskInfo { param($TaskName) $script:used += $TaskName; "
+        f"[pscustomobject]@{{ LastTaskResult = {result} }} }}; "
         "function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName) "
-        f"Write-Host 'removed' }}; Restore-PreviousTask -Xml {previous}"
+        "$script:used += $TaskName; Write-Host 'removed' }; "
+        "try { Invoke-FirstRun; Write-Host 'accepted' } catch { Write-Host 'refused' }; "
+        "$names = @($script:used | Select-Object -Unique); "
+        "Write-Host $names.Count ($names[0] -like 'x_FirstRun_*')"
     )
-    assert proc.stdout.strip() == ("put <Task/>" if "Task" in previous else "removed"), proc.stderr
+    verdict = "accepted" if accepted else "refused"
+    assert proc.stdout.split() == ["removed", verdict, "1", "True"], proc.stdout + proc.stderr
 
 
-def test_register_task_refuses_a_redirected_deploy_root(tmp_path: Path) -> None:
+def test_register_task_replaces_the_daily_task_only_after_the_first_run() -> None:
+    script = Path("scripts/register_prospective_task.ps1").read_text(encoding="ascii")
+    main = script[script.index("$replaced = $false") :]
+    steps = [
+        "Initialize-DeployRoot",
+        "Install-Runtime",
+        "Assert-AdminOnly -Path $RuntimeRoot -Recurse",
+        "Invoke-FirstRun",
+        "Register-ScheduledTask",
+        "Remove-OldRuntimes",
+    ]
+    assert [main.index(step) for step in steps] == sorted(main.index(step) for step in steps)
+
+
+@pytest.mark.parametrize("state", ["Ready", "Running"])
+def test_register_task_cleanup_is_limited_to_its_own_idle_task(tmp_path: Path, state: str) -> None:
+    for name in ("mine/runtime-1", "mine/runtime-2", "mine/notes", "other/runtime-1"):
+        (tmp_path / name).mkdir(parents=True)
+    proc = _run_script_functions(
+        f"$TaskName = 'mine'; $TaskRoot = '{tmp_path}\\mine'; "
+        "$RuntimeRoot = Join-Path $TaskRoot 'runtime-2'; "
+        f"function Get-ScheduledTask {{ [pscustomobject]@{{ State = '{state}' }} }}; "
+        "Remove-OldRuntimes"
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "mine/runtime-1").exists() == (state == "Running")
+    for name in ("mine/runtime-2", "mine/notes", "other/runtime-1"):
+        assert (tmp_path / name).is_dir()
+
+
+def test_register_task_refuses_redirected_or_foreign_directories(tmp_path: Path) -> None:
     target, link = tmp_path / "target", tmp_path / "link"
     target.mkdir()
     subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target)], check=True)
+    # The junction counts wherever it is, also above directories that do not exist yet.
     proc = _run_script_functions(
-        f"foreach ($d in @('{target}', '{link}')) {{ "
-        "try { Assert-PlainDirectory -Dir $d; Write-Output 'plain' } catch { Write-Output 'refused' } }"
+        f"foreach ($d in @('{target}\\new\\deep', '{link}', '{link}\\new\\deep')) {{ "
+        "try { Assert-PlainPath -Path $d; Write-Output 'plain' } catch { Write-Output 'refused' } }; "
+        f"foreach ($d in @([Environment]::GetFolderPath('ProgramFiles'), '{target}')) {{ "
+        "try { Assert-AdminOnly -Path $d -ErrorAction Stop; Write-Output 'protected' } "
+        "catch { Write-Output 'open' } }"
     )
-    assert proc.stdout.split() == ["plain", "refused"], proc.stderr
+    assert proc.stdout.split() == ["plain", "refused", "refused", "protected", "open"], proc.stderr
 
 
 def test_http_fetcher_rejects_non_finite_timeout_and_disables_netrc_auth() -> None:

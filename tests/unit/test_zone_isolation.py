@@ -644,6 +644,9 @@ function icacls {
         return
     }
     $op = [string]$args[1]
+    if ($op -eq "/setowner") {
+        return
+    }
     if ($op -eq "/reset") {
         $targets = @($dir)
         if ($args -contains "/T") { $targets += @(Get-FxDescendants -Dir $dir) }
@@ -669,6 +672,15 @@ function icacls {
     } else {
         $global:LASTEXITCODE = 87
     }
+}
+
+function Get-Acl {
+    param([string]$LiteralPath)
+    $owner = "BUILTIN\Administrators"
+    if ($sc.owners -and $sc.owners.$LiteralPath) { $owner = $sc.owners.$LiteralPath }
+    $access = @()
+    if ($sc.base_access) { $access = @($sc.base_access) }
+    [pscustomobject]@{ Owner = $owner; Access = $access }
 }
 
 function Write-FxState {
@@ -1058,6 +1070,54 @@ def test_verify_recurse_checks_complete_acls_for_dirs_and_files(tmp_path: Path, 
         assert f"CALL|icacls {ledger}" in out
 
 
+@needs_ps
+@pytest.mark.parametrize(
+    ("key", "owner", "accepted"),
+    [
+        ("zone_b", r"HOST\quant_eval", True),
+        ("zone_b", r"NT AUTHORITY\SYSTEM", True),
+        ("zone_b", r"HOST\quant_dev", False),
+        ("zone_b", "O:S-1-5-21-1-2-3-1001", False),
+        ("base", r"HOST\quant_dev", False),
+    ],
+)
+def test_verify_rejects_foreign_owners(
+    tmp_path: Path, key: str, owner: str, accepted: bool
+) -> None:
+    """An owner can rewrite the ACL, whatever the ACL currently says."""
+    scenario = _verify_scenario()
+    scenario["owners"] = {{**_fx_dirs(), "base": FX_BASE}[key]: owner}
+    code, out = _run_ps(tmp_path, "verify", VERIFY, scenario)
+    assert code == (0 if accepted else 1), out
+    assert accepted or any("unexpected owner" in line for line in out), out
+
+
+@needs_ps
+@pytest.mark.parametrize(
+    ("identity", "rights", "propagation", "accepted"),
+    [
+        (r"BUILTIN\Users", 0x1200A9, 0, True),
+        (r"NT AUTHORITY\Authenticated Users", 0x1301BF, 0, False),
+        (r"NT AUTHORITY\Authenticated Users", 0x10000000, 2, True),
+        (r"BUILTIN\Administrators", 0x1F01FF, 0, True),
+    ],
+)
+def test_verify_rejects_a_replaceable_zone_parent(
+    tmp_path: Path, identity: str, rights: int, propagation: int, accepted: bool
+) -> None:
+    scenario = _verify_scenario()
+    scenario["base_access"] = [
+        {
+            "IdentityReference": identity,
+            "FileSystemRights": rights,
+            "PropagationFlags": propagation,
+            "AccessControlType": "Allow",
+        }
+    ]
+    code, out = _run_ps(tmp_path, "verify", VERIFY, scenario)
+    assert code == (0 if accepted else 1), out
+
+
 def _bootstrap_state() -> dict[str, Any]:
     a = f"{FX_BASE}\\zone_a"
     child = f"{a}\\cache"
@@ -1120,6 +1180,7 @@ def test_bootstrap_rerun_strips_stale_grants_and_protected_children(tmp_path: Pa
     assert not any("Everyone" in line or "Users" in line for line in aces), aces
     calls = [line for line in out if line.startswith("CALL|")]
     assert any("/reset" in c and "/T" in c for c in calls), calls
+    assert "/setowner" in calls[0] and "/T" in calls[0], calls
     assert any("/inheritance:r" in c for c in calls), calls
     assert any("/grant:r" in c and "quant_dev:(OI)(CI)M" in c for c in calls), calls
 
@@ -1165,6 +1226,8 @@ def test_bootstrap_requires_vault_and_directories(tmp_path: Path) -> None:
 
 def test_scripts_make_vault_required_and_reset_children() -> None:
     boot = BOOTSTRAP.read_text(encoding="utf-8")
+    flow = boot[boot.index("function Invoke-ZoneBootstrap") :]
+    assert flow.index("Protect-ZoneBase") < flow.index("Set-ZoneAcl")
     assert "/reset" in boot and "-PathType Container" in boot
     assert "Write-Warning" not in boot
     verify = VERIFY.read_text(encoding="utf-8")

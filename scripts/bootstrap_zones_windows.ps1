@@ -99,6 +99,8 @@ function Set-ZoneAcl {
     # /reset /T drops every explicit ACE (for example a pre-existing Everyone grant) on the
     # directory and on all descendants, including children with protected ACLs; only then is
     # inheritance cut and the exclusive allowlist written.
+    # An owner can always rewrite the ACL, so ownership is taken first.
+    Invoke-Icacls @($Dir, "/setowner", "*S-1-5-32-544", "/T", "/L", "/Q")
     Invoke-Icacls @($Dir, "/reset", "/T", "/C", "/Q")
     Invoke-Icacls @($Dir, "/inheritance:r")
     $owner = "$env:COMPUTERNAME\$Account"
@@ -111,11 +113,23 @@ function Set-ZoneAcl {
     Write-Host "acl applied: $Dir -> $Account"
 }
 
+function Protect-ZoneBase {
+    # Below C:\ every user inherits Modify, which would allow renaming or replacing whole zones.
+    # The zone directories have their own protected ACLs and are not affected.
+    foreach ($dir in @((Split-Path -Parent $BaseRoot), $BaseRoot)) {
+        if ($dir -eq [System.IO.Path]::GetPathRoot($dir)) { continue }
+        Assert-ZoneDirectory -Dir $dir
+        Invoke-Icacls @($dir, "/setowner", "*S-1-5-32-544", "/Q")
+        Invoke-Icacls @($dir, "/reset", "/Q")
+        Invoke-Icacls @($dir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX")
+    }
+}
+
 function Invoke-ZoneBootstrap {
     Assert-RequiredVault -Vault $VaultRoot
     foreach ($z in $zones) { Ensure-ZoneAccount -Account $z.Account }
 
-    Assert-ZoneDirectory -Dir $BaseRoot
+    Protect-ZoneBase
 
     foreach ($z in $zones) {
         $others = @($zones | Where-Object { $_.Account -ne $z.Account } | ForEach-Object { $_.Account })

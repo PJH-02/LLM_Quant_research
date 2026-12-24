@@ -4,7 +4,9 @@
 .DESCRIPTION
   Each root requires inheritable full control for SYSTEM and Administrators and
   inheritable modify access for its local owner. The two other local zone accounts
-  may have deny entries. All other entries are rejected.
+  may have deny entries. All other entries are rejected. Every object must be owned by
+  SYSTEM, Administrators or that zone's account, because an owner can rewrite the ACL.
+  The directories above the zones must not be writable by anyone but administrators.
   With -Recurse, verify the required rights on every child directory and file.
   Inherited entries are accepted on descendants only.
 #>
@@ -39,6 +41,8 @@ function Test-ZoneAcl {
         "Administrators" = "ADMIN"
         "$ComputerName\$Owner" = "OWNER"
     }
+    $holder = (Get-Acl -LiteralPath $Path).Owner
+    if (-not $principalNames[[string]$holder]) { $Failures.Add("$Path has an unexpected owner: $holder") }
     $otherAccounts = @(foreach ($account in @("quant_dev", "quant_eval", "wq_user")) {
         if ($account -ine $Owner) { "$ComputerName\$account" }
     })
@@ -99,6 +103,21 @@ function Test-ZoneAcl {
     }
 }
 
+function Test-BaseAcl {
+    param([string]$Path, [System.Collections.Generic.List[string]]$Failures)
+    $trusted = @("NT AUTHORITY\SYSTEM", "BUILTIN\Administrators")
+    $acl = Get-Acl -LiteralPath $Path
+    if ($acl.Owner -notin $trusted) { $Failures.Add("$Path has an unexpected owner: $($acl.Owner)") }
+    foreach ($rule in $acl.Access) {
+        # Write, append, delete, change permissions, take ownership, GENERIC_WRITE and GENERIC_ALL.
+        # Inherit-only entries do not apply to the directory itself.
+        if ($rule.AccessControlType -eq "Allow" -and ([int]$rule.FileSystemRights -band 0x500D0156) -and
+            -not ([int]$rule.PropagationFlags -band 2) -and [string]$rule.IdentityReference -notin $trusted) {
+            $Failures.Add("$Path can be changed by $($rule.IdentityReference)")
+        }
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($ComputerName) -or $ComputerName -match '[\\/:]') {
     Write-Host "FAIL: a valid local computer name is required."
     exit 1
@@ -111,6 +130,13 @@ $targets = @(
     @{ Path = $VaultRoot; Owner = "quant_eval" }
 )
 $failures = New-Object System.Collections.Generic.List[string]
+
+foreach ($dir in @((Split-Path -Parent $BaseRoot), $BaseRoot)) {
+    if ($dir -eq [System.IO.Path]::GetPathRoot($dir)) { continue }
+    try { Test-BaseAcl -Path $dir -Failures $failures } catch {
+        $failures.Add("unable to verify ${dir}: $($_.Exception.Message)")
+    }
+}
 
 foreach ($target in $targets) {
     $dir = $target.Path
