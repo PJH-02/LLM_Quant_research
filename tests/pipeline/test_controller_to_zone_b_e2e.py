@@ -101,7 +101,7 @@ SEED = 7
 HOUR_MS = 3_600_000
 SYMBOL = "SYNTH-A"
 IS_START = datetime(2022, 1, 1, tzinfo=UTC)
-IS_HOURS = 24 * 120
+IS_HOURS = 24 * 1096  # the whole window
 # Zone B chronology (as in tests/security/test_canary_leakage.py): every Zone A row is
 # written at the real clock, the human freeze and the OOS window follow it.
 OOS_START = "2035-01-01T00:00:00Z"
@@ -543,7 +543,7 @@ def test_controller_stage3_to_zone_b_candidate_report(
     mvs = json.loads(verdict["payload_json"])["uncertainty"]["mvs"]
     assert mvs["evidence"]["sufficient"] is True
     assert mvs["evidence"]["effective_trades"] > 0
-    assert mvs["evidence"]["calendar_days"] == 120
+    assert mvs["evidence"]["calendar_days"] == IS_HOURS // 24
     [run] = ledger.query_events(table="runs", filters={"run_id": verdict["run_id"]})
     run_payload = json.loads(run["payload_json"])
     assert run["stage"] == 3

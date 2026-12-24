@@ -124,7 +124,7 @@ from .autopsy import (
 from .pieces import (
     LOOKBACK_NAME,
     SplitModeError,
-    check_groups,
+    check_group,
     day_pieces,
     declared_lookback,
     epoch_grid,
@@ -213,6 +213,7 @@ _EDA_DEFINITION = {
 }
 _MAX_GROSS_LEVERAGE = 1.0
 HOST_CAPACITY = "HOST_CAPACITY"  # a Card this machine cannot backtest; not a verdict on it
+DATA_GAP = "DATA_GAP"  # the archive lacks bars the Card needs; not a verdict on it
 SPLIT_MODE_STOP = "SPLIT_MODE_STOP"  # a strategy only split mode refuses; not a verdict either
 _PROPOSED_NEW = "PROPOSED_NEW"
 # The bar columns a strategy may rely on.
@@ -530,6 +531,10 @@ class _Statistics:
     overlapping_horizon: bool
     hac: HACResult | None
     bootstrap: BootstrapSummary | None
+
+
+class _DataGapError(ValueError):
+    """The archive does not hold the bars a Card needs; nothing about the Card itself."""
 
 
 class _ExecutionError(ValueError):
@@ -1232,15 +1237,12 @@ class CycleController:
                     # checks their clock against the bars' own ``available_ms``.
                     part = part.select(_BAR_COLUMNS)
                 parts.append(part.sort("ts"))
-        if sum(read) < 2:
-            raise _ExecutionError("Insufficient IS bars")
         return pl.concat(parts, rechunk=False)
 
     def _stored_bars(self, card: HypothesisCard, store: Path) -> list[pl.LazyFrame]:
         """The window as one parquet file per piece, for a forecast; only one is in memory."""
         universe = self._universe(card)
         stored: list[pl.LazyFrame] = []
-        listed_symbols: list[str] | None = None
         with self._exposing(card) as read:
             for number, bounds in enumerate(self._pieces()):
                 start, end = (datetime.fromtimestamp(ms / 1000, UTC).isoformat() for ms in bounds)
@@ -1251,36 +1253,77 @@ class CycleController:
                     start_utc=start,
                     end_utc=end,
                     symbols=universe,
-                ).select(_BAR_COLUMNS)
+                )
                 read.append(piece.height)
-                if piece.is_empty():
-                    raise SplitModeError(f"No bar from {start} to {end}: nothing to compare")
-                symbols = piece["symbol"].unique().sort().to_list()
-                if listed_symbols is not None and symbols != listed_symbols:
-                    raise _ExecutionError(
-                        "Bars of every symbol must share one timestamp grid: "
-                        f"{sorted(set(symbols) ^ set(listed_symbols))} do not cover the whole window"
-                    )
-                listed_symbols = symbols
                 path = store / f"bars-{number:03d}.parquet"
-                piece.sort("symbol", "ts").write_parquet(path)
+                piece.select(_BAR_COLUMNS).sort("symbol", "ts").write_parquet(path)
                 stored.append(pl.scan_parquet(path))
-        if sum(read) < 2:
-            raise _ExecutionError("Insufficient IS bars")
         return stored
+
+    def _missing_minutes(self, card: HypothesisCard, stored: list[pl.LazyFrame]) -> dict[str, int]:
+        """Minutes without a bar for each symbol of the Card, once all of them span the window.
+
+        A declared symbol that is absent, or has no bar on the first or the last day of the
+        window, raises ``_DataGapError``. A gap in between is only counted.
+        """
+        by_piece = [
+            piece.group_by("symbol")
+            .agg(
+                pl.col("ts").min().alias("first"),
+                pl.col("ts").max().alias("last"),
+                pl.col("ts").n_unique().alias("bars"),
+            )
+            .collect()
+            for piece in stored
+        ]
+        spans = {
+            row["symbol"]: row
+            for row in pl.concat(by_piece)
+            .group_by("symbol")
+            .agg(pl.col("first").min(), pl.col("last").max(), pl.col("bars").sum())
+            .iter_rows(named=True)
+        }
+        window = self._window("is")
+        start, end = (datetime.fromisoformat(window[key]) for key in ("start_utc", "end_utc"))
+        problems = []
+        for symbol in self._universe(card):
+            span = spans.get(symbol)
+            if span is None:
+                problems.append(f"{symbol} has no bar")
+            elif (span["first"].date(), span["last"].date()) != (start.date(), end.date()):
+                problems.append(
+                    f"{symbol} has bars only from {span['first'].isoformat()} "
+                    f"to {span['last'].isoformat()}"
+                )
+        if problems:
+            raise _DataGapError(
+                f"The archive does not cover {start.isoformat()} to {end.isoformat()}: "
+                f"{'; '.join(problems)}"
+            )
+        for bounds, piece in zip(self._pieces(), by_piece, strict=True):
+            if piece.is_empty():
+                first, last = (datetime.fromtimestamp(ms / 1000, UTC).isoformat() for ms in bounds)
+                raise SplitModeError(f"No bar from {first} to {last}: nothing to compare")
+            if absent := sorted(spans.keys() - set(piece["symbol"])):
+                raise _ExecutionError(
+                    "Bars of every symbol must share one timestamp grid: "
+                    f"{absent} do not cover the whole window"
+                )
+        minutes = (end - start) // timedelta(minutes=1) + 1
+        return {symbol: minutes - span["bars"] for symbol, span in sorted(spans.items())}
 
     @contextmanager
     def _exposing(self, card: HypothesisCard) -> Iterator[list[int]]:
         """Record the bars whose counts the caller appends, also when reading then fails."""
+        _, data_version = self._bridge._data_root()  # of what is read, and known to be readable
         read: list[int] = []
         try:
             yield read
         finally:
             if sum(read):
-                self._expose(card, sum(read))
+                self._expose(card, sum(read), data_version)
 
-    def _expose(self, card: HypothesisCard, bars_observed: int) -> None:
-        _, data_version = self._bridge._data_root()
+    def _expose(self, card: HypothesisCard, bars_observed: int, data_version: str) -> None:
         scope = {
             **self._scope(card, 0),
             "data_version": data_version,
@@ -1500,6 +1543,7 @@ class CycleController:
             else:
                 bars = self._bars(card, entry)
                 stored = [bars.lazy()]
+            metadata["missing_minutes"] = self._missing_minutes(card, stored)
             with process_work_dir("evrl-strategy-") as directory:
                 work = directory
                 strategy, spec = work / "strategy.py", work / "spec.json"
@@ -1538,12 +1582,17 @@ class CycleController:
                     kept: list[pl.LazyFrame] = []
                     checked = None
                     if self._splits:
-                        names = stored[0].select(pl.col("symbol").unique().sort()).collect()
-                        groups = symbol_groups(
-                            names["symbol"].to_list(), self._memory.group_symbols
-                        )
-                        metadata["split_check_groups"] = groups
-                        checked = check_groups(invoke, stored, groups, **checks)
+                        groups = symbol_groups(self._universe(card), self._memory.group_symbols)
+                        metadata["split_groups_passed"] = []
+                        for group in groups:
+                            metadata["split_group_failed"] = group  # until it has passed
+                            checked = check_group(
+                                invoke, stored, group, whole_card=len(groups) == 1, **checks
+                            )
+                            if checked is not None:
+                                break
+                            metadata["split_groups_passed"].append(group)
+                            del metadata["split_group_failed"]
                     if checked is None:
                         kept, checked = run_pieces(invoke, stored, keep=keep, **checks)
                     audit = asdict(checked)
@@ -1586,7 +1635,9 @@ class CycleController:
         except FileNotFoundError as exc:
             metadata.update(failure_tag="DATA_GAP", failure=str(exc))
         except SplitModeError as exc:
-            metadata["split_mode_stop"] = str(exc)
+            metadata.update(not_run=SPLIT_MODE_STOP, not_run_reason=str(exc))
+        except _DataGapError as exc:
+            metadata.update(not_run=DATA_GAP, not_run_reason=str(exc))
         except (
             _ExecutionError,
             ValueError,
@@ -1618,13 +1669,13 @@ class CycleController:
     ) -> _Assessment:
         """Implement and test one Card, then release its bars and signals (GBs per Card).
 
-        An assessment without a verdict is a stop that only split mode caused.
+        An assessment without a verdict is a stop that says nothing about the Card.
         """
         with process_work_dir("evrl-bars-") as store:
             impl = self._implement(
                 card, spec_hash, lock_id, seed=seed, use_sandbox=use_sandbox, store=store
             )
-            if "split_mode_stop" in impl.metadata:
+            if "not_run" in impl.metadata:
                 return _Assessment(impl, [], None, {}, {})
             assessment = self._test(impl, seed)
         tested = replace(assessment.implementation, bars=pl.DataFrame(), signals=None, pieces=())
@@ -2398,10 +2449,10 @@ class CycleController:
             # keeps what was tried, and bars that were read are already recorded as exposure.
             staged.withdraw()
             tried = assessment.implementation.metadata
-            reason = tried["split_mode_stop"]
+            state, reason = tried["not_run"], tried["not_run_reason"]
             self._event(
                 staged,
-                SPLIT_MODE_STOP,
+                state,
                 card.card_id,
                 {
                     "reason": reason,
@@ -2410,7 +2461,7 @@ class CycleController:
                     "implementation": tried,
                 },
             )
-            unregistered[card.card_id] = (SPLIT_MODE_STOP, reason)
+            unregistered[card.card_id] = (state, reason)
         freeze = self._record_assessments(staged, assessments, cycle_id)
         final = [assessment.verdicts[-1] for assessment in assessments]
         run_ids = {a.implementation.card.card_id: a.verdicts[-1].run_id for a in assessments}

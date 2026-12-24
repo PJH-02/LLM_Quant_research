@@ -34,7 +34,7 @@ from research.cycle.autopsy import ArtifactRejectedError, SkillRunner
 from research.cycle.controller import CycleController, _Implementation, _Measured
 from research.cycle.pieces import (
     SplitModeError,
-    check_groups,
+    check_group,
     day_pieces,
     declared_lookback,
     run_pieces,
@@ -380,16 +380,21 @@ def _in_groups(
     edges: list[int],
     groups: list[list[str]],
 ) -> Any:
-    bounds = zip([0, *edges], [*edges, 100_000], strict=True)
-    return check_groups(
-        strategy,
-        [_between(bars, *bound).lazy() for bound in bounds],
-        groups,
-        signal="target_position",
-        lookback_bars=lookback,
-        overlap_ms=48 * HOUR,
-        seed=3,
-    )
+    bounds = list(zip([0, *edges], [*edges, 100_000], strict=True))
+    for group in groups:
+        audit = check_group(
+            strategy,
+            [_between(bars, *bound).lazy() for bound in bounds],
+            group,
+            whole_card=len(groups) == 1,
+            signal="target_position",
+            lookback_bars=lookback,
+            overlap_ms=48 * HOUR,
+            seed=3,
+        )
+        if audit is not None:
+            return audit
+    return None
 
 
 def test_the_group_check_compares_with_the_whole_history() -> None:
@@ -500,29 +505,36 @@ def test_the_group_check_separates_split_stops_from_defects() -> None:
     with pytest.raises(SplitModeError, match="runs on the whole window only: too short"):
         _in_groups(needs_the_window, 12, bars=LONG, edges=[1050], groups=PAIRS)
 
-    def broken(frame: pl.DataFrame) -> pl.DataFrame:
-        raise ValueError("broken")
+    def few_symbols(frame: pl.DataFrame) -> pl.DataFrame:
+        """Runs on the first piece with three symbols, and never on the whole window."""
+        if frame.height > 2000:
+            raise ValueError("too large")
+        return _momentum(frame)
 
+    def fragile(frame: pl.DataFrame) -> pl.DataFrame:
+        """Fails only on the prices that the audit makes up after a cut."""
+        if not set(frame["close"]) <= set(LONG["close"]):
+            raise ValueError("implausible price")
+        return _momentum(frame)
+
+    # Review of 8d78d9c: an exception of a group is about the Card only if it is the whole Card.
     for defect, message in (
-        (broken, "broken"),
+        (few_symbols, "too large"),
+        (fragile, "implausible price"),
         (lambda f: _momentum(f).head(5), "must return one"),
     ):
-        with pytest.raises(ValueError, match=message) as raised:
+        with pytest.raises(SplitModeError, match=f"does not run on A, B alone: .*{message}"):
             _in_groups(defect, 12, **kwargs)
+    for defect in (few_symbols, lambda f: _momentum(f).head(5)):
+        with pytest.raises(ValueError) as raised:
+            _in_groups(defect, 12, bars=LONG, edges=edges, groups=[SYMBOLS])
         assert not isinstance(raised.value, SplitModeError)
+    audit = _in_groups(fragile, 12, bars=LONG, edges=edges, groups=[SYMBOLS])
+    assert audit is not None and not audit.passed  # as in a parallel run
+
     # A leak differs at the end of a piece too, but it is a leak in either mode.
     audit = _in_groups(_peeking, 12, **kwargs)
     assert audit is not None and not audit.passed
-
-    def window_breaks_it(frame: pl.DataFrame) -> pl.DataFrame:
-        if frame["ts"].n_unique() > 1000:
-            raise ValueError("too long")
-        return _momentum(frame)
-
-    # One group is the whole Card: what fails there fails in parallel mode as well.
-    with pytest.raises(ValueError, match="^too long$") as raised:
-        _in_groups(window_breaks_it, 12, bars=LONG, edges=edges, groups=[SYMBOLS])
-    assert not isinstance(raised.value, SplitModeError)
 
 
 def test_the_leakage_audit_covers_every_piece_near_its_end_and_the_window_cuts() -> None:
@@ -697,7 +709,12 @@ def test_split_and_parallel_runs_measure_the_same(
     assert whole is not None and split is not None, split_impl.metadata.get("failure")
     assert len(split_impl.pieces) == 13 and not whole_impl.pieces
     assert split_impl.bars.is_empty() and split_impl.signals is None
-    groups = split_impl.metadata["split_check_groups"]
+    groups = split_impl.metadata["split_groups_passed"]
+    assert "split_group_failed" not in split_impl.metadata
+    # The bars are hourly: 59 of 60 minutes are missing, which is recorded and not refused.
+    missing = dict.fromkeys(symbols, 1096 * 24 * 59)
+    assert split_impl.metadata["missing_minutes"] == missing
+    assert whole_impl.metadata["missing_minutes"] == missing
     assert groups == ([["A", "B"], ["B", "C"]] if len(symbols) > 1 else [["B"]])
     # Only a group of the split check ever sees the whole window.
     assert max(split_heights) == len(groups[0]) * YEARS.height // 3
@@ -765,6 +782,12 @@ def test_what_only_split_refuses_is_not_run_and_never_counted(
     assert payload["implementation"]["strategy_source"] == source
     assert payload["implementation"]["memory"]["mode"] == "split"
     assert payload["card"]["card_id"] == outcome["card_id"]
+    if source == OLD_HISTORY_SOURCE:
+        assert payload["implementation"]["split_groups_passed"] == []
+        assert payload["implementation"]["split_group_failed"] == ["A", "B"]
+    elif bars_read:  # found at a boundary, after every group had passed
+        assert payload["implementation"]["split_groups_passed"] == [["A", "B"], ["B", "C"]]
+        assert "split_group_failed" not in payload["implementation"]
     for table in ("cards", "runs", "trials", "verdicts", "lessons"):
         assert controller.ledger.query_events(table=table) == [], table
     assert not controller.ledger.query_events(filters={"event_type": "SPEC_LOCKED"})
@@ -792,10 +815,6 @@ def compute_forecast(bars):
         (
             LEAKING_SOURCE,
             "Leakage checks failed",
-        ),
-        (
-            "LOOKBACK_BARS = 0\n\n\ndef compute_forecast(bars):\n    raise ValueError('bug')\n",
-            "bug",
         ),
         ("LOOKBACK_BARS = 0\n", "defines neither"),
     ],
@@ -853,24 +872,127 @@ def test_the_memory_mode_is_recorded_when_no_code_was_written(
     assert impl.metadata["memory"]["mode"] == "split" and impl.metadata["failure"] == "no code"
 
 
-def test_a_symbol_listed_mid_window_stops_a_split_run_before_the_strategy(
+BROKEN_SOURCE = "LOOKBACK_BARS = 0\n\n\ndef compute_forecast(bars):\n    raise ValueError('bug')\n"
+
+
+@pytest.mark.parametrize(
+    ("mode", "group_symbols", "state"),
+    [("parallel", 2, None), ("split", 3, None), ("split", 2, "SPLIT_MODE_STOP")],
+)
+def test_an_exception_counts_only_when_all_symbols_were_present(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    group_symbols: int,
+    state: str | None,
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, BROKEN_SOURCE)
+    controller._memory = replace(controller._memory, group_symbols=group_symbols)
+    result = _one_card_cycle(controller, monkeypatch)
+    if state is None:
+        [outcome] = result["run_outcomes"]
+        assert outcome["execution_status"] == "INVALID" and "bug" in outcome["failure"]
+    else:
+        assert result["card_outcomes"][0]["state"] == state and not result["run_outcomes"]
+    assert len(controller.ledger.query_events(table="trials")) == int(state is None)
+
+
+def _of_c(kept: pl.Expr) -> pl.Expr:
+    return (pl.col("symbol") != "C") | kept
+
+
+@pytest.mark.parametrize("mode", ["split", "parallel"])
+@pytest.mark.parametrize(
+    ("kept", "reason"),
+    [
+        (_of_c(pl.lit(False)), "C has no bar"),
+        (
+            _of_c(pl.col("ts") >= datetime(2022, 1, 2, tzinfo=UTC)),
+            "C has bars only from 2022-01-02",
+        ),
+        (_of_c(pl.col("ts") < datetime(2024, 12, 31, tzinfo=UTC)), "to 2024-12-30T23"),
+        (pl.lit(False), "A has no bar; B has no bar; C has no bar"),
+    ],
+)
+def test_bars_the_archive_lacks_are_not_a_result_of_the_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, kept: pl.Expr, reason: str
+) -> None:
+    """Review of 8d78d9c: a Card on A/B/C was tested on A/B when the archive lacks C."""
+    controller, heights = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    _keep_bars(controller, monkeypatch, kept)
+    result = _one_card_cycle(controller, monkeypatch)
+    [outcome] = result["card_outcomes"]
+    assert outcome["state"] == "DATA_GAP" and reason in outcome["reason"] and not heights
+    for table in ("cards", "runs", "trials", "verdicts", "lessons"):
+        assert controller.ledger.query_events(table=table) == [], table
+    assert len(controller.ledger.query_events(filters={"event_type": "DATA_GAP"})) == 1
+    exposures = controller.ledger.query_events(table="exposures")
+    assert [json.loads(e["evidence_scope_json"])["bars_observed"] for e in exposures] == (
+        [n] if (n := YEARS.filter(kept).height) else []
+    )
+
+
+@pytest.mark.parametrize("mode", ["split", "parallel"])
+def test_minutes_missing_inside_the_window_are_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    outage = pl.col("ts").is_between(
+        START + timedelta(days=30), START + timedelta(days=30, hours=4)
+    )
+    _keep_bars(controller, monkeypatch, ~outage)
+    store = tmp_path / "store"
+    store.mkdir()
+    impl = controller._implement(
+        _hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True, store=store
+    )
+    assert impl.leakage_passed
+    assert impl.metadata["missing_minutes"] == dict.fromkeys(SYMBOLS, 1096 * 24 * 59 + 5)
+
+
+def test_a_symbol_absent_from_an_inner_piece_stops_before_the_strategy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     controller, heights = _controller(tmp_path / "split", monkeypatch, "split", RANKING_SOURCE)
-    load = controller._bridge.load_bars_window
-
-    def listed_late(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
-        listing = datetime(2023, 6, 1, tzinfo=UTC)
-        return load(dataset, venue, **kwargs).filter(
-            (pl.col("symbol") != "C") | (pl.col("ts") >= listing)
-        )
-
-    monkeypatch.setattr(controller._bridge, "load_bars_window", listed_late)
+    _keep_bars(controller, monkeypatch, _of_c(pl.col("ts").dt.year() != 2023))
     assessment = controller._assess(_hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True)
     failure = assessment.verdicts[0].uncertainty["failure"]
     assert "['C'] do not cover the whole window" in failure and not heights
-    [exposure] = controller.ledger.query_events(table="exposures")  # the bars that were read
-    assert json.loads(exposure["evidence_scope_json"])["bars_observed"] > 24 * 500
+
+
+@pytest.mark.parametrize("mode", ["split", "parallel"])
+@pytest.mark.parametrize("breaks", ["columns", "root"])
+def test_exposure_survives_what_goes_wrong_after_the_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, breaks: str
+) -> None:
+    """Review of 8d78d9c: a missing column or an unreadable data root lost the exposure."""
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    load = controller._bridge.load_bars_window
+    read: list[int] = []
+
+    def loading(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
+        if read:
+            raise FileNotFoundError("partition")
+        frame = load(dataset, venue, **kwargs)
+        read.append(frame.height)
+        if breaks == "root":
+            monkeypatch.setattr(controller._bridge, "_data_root", unreadable)
+            return frame
+        return frame.drop("volume")
+
+    def unreadable() -> Any:
+        raise OSError("data root gone")
+
+    monkeypatch.setattr(controller._bridge, "load_bars_window", loading)
+    store = tmp_path / "store"
+    store.mkdir()
+    impl = controller._implement(
+        _hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True, store=store
+    )
+    assert ("volume" if breaks == "columns" else "partition") in impl.metadata["failure"]
+    [exposure] = controller.ledger.query_events(table="exposures")
+    scope = json.loads(exposure["evidence_scope_json"])
+    assert scope["bars_observed"] == read[0] and scope["data_version"]
 
 
 @pytest.mark.parametrize("mode", ["split", "parallel"])
@@ -903,42 +1025,25 @@ def _keep_bars(controller: CycleController, monkeypatch: pytest.MonkeyPatch, kep
     )
 
 
-@pytest.mark.parametrize("bars_read", [0, 1])
-def test_a_piece_without_bars_is_a_split_stop_and_keeps_the_exposure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bars_read: int
+@pytest.mark.parametrize(
+    ("piece", "reason"), [(0, "first piece has a single bar"), (6, "nothing to compare")]
+)
+def test_a_piece_too_empty_to_check_is_a_split_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, piece: int, reason: str
 ) -> None:
-    controller, _ = _controller(tmp_path / "c", monkeypatch, "split", RANKING_SOURCE)
-    one = (pl.col("ts") == START) & (pl.col("symbol") == "A")
-    _keep_bars(controller, monkeypatch, one if bars_read else pl.lit(False))
-    result = _one_card_cycle(controller, monkeypatch)
-    assert result["card_outcomes"][0]["state"] == "SPLIT_MODE_STOP"
-    assert controller.ledger.query_events(table="trials") == []
-    exposures = controller.ledger.query_events(table="exposures")
-    assert [json.loads(e["evidence_scope_json"])["bars_observed"] for e in exposures] == (
-        [1] * bars_read
-    )
-
-
-@pytest.mark.parametrize("piece", [0, 12])
-def test_a_piece_of_a_single_bar_is_never_an_invalid_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, piece: int
-) -> None:
-    """Review of d7d5df3: the first or last piece gave INVALID, a verdict and a trial."""
+    """Review of d7d5df3: such a piece gave INVALID, a verdict and a trial."""
     controller, _ = _controller(tmp_path / "c", monkeypatch, "split", RANKING_SOURCE)
     first, last = controller._pieces()[piece]
     stamp = pl.col("ts").dt.epoch("ms")
-    _keep_bars(controller, monkeypatch, ~stamp.is_between(first + 1, last))
-    store = tmp_path / "store"
-    store.mkdir()
-    impl = controller._implement(
-        _hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True, store=store
-    )
-    assert "failure" not in impl.metadata
-    if piece == 0:  # nothing before it to cut
-        assert "single bar" in impl.metadata["split_mode_stop"]
-    else:
-        assert impl.leakage_passed and len(impl.pieces) == 13
-        assert controller._measure_unified(impl, 1).fill_count > 1000
+    kept = ~stamp.is_between(first + (piece == 0), last)
+    _keep_bars(controller, monkeypatch, kept)
+    result = _one_card_cycle(controller, monkeypatch)
+    [outcome] = result["card_outcomes"]
+    assert outcome["state"] == "SPLIT_MODE_STOP" and reason in outcome["reason"]
+    assert controller.ledger.query_events(table="trials") == []
+    [exposure] = controller.ledger.query_events(table="exposures")
+    observed = json.loads(exposure["evidence_scope_json"])["bars_observed"]
+    assert observed == YEARS.filter(kept).height
 
 
 def test_the_prompts_state_the_split_contract_only_in_split_mode(

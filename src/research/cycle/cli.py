@@ -122,6 +122,10 @@ class _FixtureData(CryptoLegacyDataBridge):
         # Keep the final minute available for an order placed during the preceding hour.
         if dataset == "bars_1m":
             timestamps.append(start + timedelta(minutes=count - 1))
+            # The in-sample window has a bar on its last day too, as a real run requires.
+            closing = end.replace(second=0, microsecond=0)
+            if logical_window == "is" and closing > timestamps[-1]:
+                timestamps.append(closing)
         rows = []
         for index, symbol in enumerate(_SYMBOLS):
             if symbols is not None and symbol not in symbols:

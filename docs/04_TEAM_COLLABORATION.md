@@ -61,6 +61,7 @@ uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-ro
 - RAM은 **설치 용량** 기준이며 올림하지 않습니다. 15GB는 8GB 행, 29GB는 16GB 행을 씁니다. Windows가 15.7GB로 표시하는 16GB PC는 16GB 행입니다. Windows가 아니면 커널이 보고한 용량이 행 크기의 95% 이상이어야 합니다.
 - 추정식: `16GB 실측 한도 × RAM / 16`. 단, 실제로 실행해 본 최대 크기(`split` 16종목, `parallel` 8종목)를 넘기지 않습니다. 샌드박스 컨테이너는 RAM과 관계없이 3GB입니다.
 - 한도를 넘는 카드는 데이터를 읽기 전에 `HOST_CAPACITY`로 멈추며, 가설 기각으로 기록되지 않습니다.
+- 카드가 선언한 종목이 데이터에 없거나, 구간의 첫날과 마지막 날에 봉이 없는 종목이 있으면 두 모드 모두 `DATA_GAP`으로 멈춥니다. 역시 실행하지 않은 것으로 처리하며, 읽은 봉은 노출로 남습니다. 구간 중간에 빠진 분은 막지 않고 종목별 개수를 `missing_minutes`에 기록합니다.
 - 모드와 관계없이 사이클 시작 시 고정 모니터링 패널이 약 4GB를 사용합니다. 8GB PC에서 전체 사이클이 도는지는 확인되지 않았습니다.
 
 **16GB PC 실측** (2026-12-25, 카드 1개의 샌드박스·검증·시뮬레이션, LLM 시간 제외)
@@ -79,7 +80,7 @@ uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-ro
 
 **`split`에서 실행할 수 없는 전략**
 
-아래 경우는 `SPLIT_MODE_STOP`으로 멈춥니다. `HOST_CAPACITY`처럼 **실행하지 않은 것**으로 처리하므로 판정(verdict)도, 시도 횟수(`N_raw`·`N_unique`·`N_hypothesis`)도 남지 않습니다. 이유와 작성된 코드는 이벤트에, 실제로 읽은 봉은 노출(exposure)에 기록됩니다. 코드 오류나 미래 정보 누수 같은 일반적인 실패는 두 모드에서 똑같이 `INVALID`로 집계됩니다.
+아래 경우는 `SPLIT_MODE_STOP`으로 멈춥니다. `HOST_CAPACITY`처럼 **실행하지 않은 것**으로 처리하므로 판정(verdict)도, 시도 횟수(`N_raw`·`N_unique`·`N_hypothesis`)도 남지 않습니다. 이유와 작성된 코드는 이벤트에, 실제로 읽은 봉은 노출(exposure)에 기록됩니다. 미래 정보 누수와, 카드의 모든 종목으로 실행했을 때의 코드 오류는 두 모드에서 똑같이 `INVALID`로 집계됩니다. 일부 종목만 있는 묶음에서 난 오류는 카드 자체에 대해 아무것도 증명하지 못하므로 `SPLIT_MODE_STOP`입니다. 통과한 묶음과 멈춘 묶음은 기록에 남습니다(`split_groups_passed`, `split_group_failed`).
 
 - 과거를 무한히 참조하는 전략: 누적·확장 통계, 데이터 시작 이후의 상태, 진입 시점이 얼마든지 오래될 수 있는 포지션.
 - look-back이 110,880분봉(77일)을 넘거나, `LOOKBACK_BARS`를 정수로 선언하지 않은 전략.

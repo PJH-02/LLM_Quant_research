@@ -3,7 +3,7 @@
 Each run gets one piece, all symbols together, preceded by the strategy's declared look-back
 and an overlap. Two checks test the declaration:
 
-* ``check_groups``: a few symbols at a time, until every symbol of the Card was covered. Each
+* ``check_group``: a few symbols at a time, until every symbol of the Card was covered. Each
   group runs over the whole undivided window, with the leakage audit of a whole-window run, and
   in pieces; every bar must agree. This is the independent evidence: one side has the full
   history.
@@ -43,7 +43,7 @@ from evaluation.sandbox.leakage_checks import (
 __all__ = [
     "LOOKBACK_NAME",
     "SplitModeError",
-    "check_groups",
+    "check_group",
     "day_pieces",
     "declared_lookback",
     "epoch_grid",
@@ -155,42 +155,50 @@ def symbol_groups(symbols: Sequence[str], size: int) -> list[list[str]]:
     return groups
 
 
-def check_groups(
+def check_group(
     invoke: SignalFn,
     pieces: Sequence[pl.LazyFrame],
-    groups: Sequence[Sequence[str]],
+    group: Sequence[str],
     *,
+    whole_card: bool,
     signal: str,
     lookback_bars: int,
     overlap_ms: int,
     seed: int,
 ) -> LeakageAuditResult | None:
-    """Whether the strategy, one group of symbols at a time, is the same in pieces as whole.
+    """Whether the strategy, with the symbols of ``group`` (sorted), is the same in pieces.
 
-    ``groups`` (each sorted) cover every symbol. ``None`` means that each group passed the
-    leakage audit over its whole window, holds a position and gives the same signals in pieces,
-    on every bar. A strategy that is simply defective is not a matter of split mode: its error
-    is raised as it is, or the failed audit is returned. Anything else raises
-    ``SplitModeError``.
+    ``None`` means that the group passed the leakage audit over its whole window, holds a
+    position and gives the same signals in pieces, on every bar. A failed audit is returned: a
+    leak is a defect in either mode. An exception says something about the Card only when the
+    group is the ``whole_card``, as in a parallel run; it is then raised as it is. Everything
+    else raises ``SplitModeError``.
     """
-    for group in groups:
-        small = [piece.filter(pl.col("symbol").is_in(list(group))) for piece in pieces]
-        try:
-            whole, audit = _audited_whole(invoke, small, group, signal=signal, seed=seed)
-        except _RUN_ERRORS as exc:
-            if len(groups) == 1:
-                raise  # the whole Card over the whole window: what parallel mode runs
-            full = _Timeline(pieces, lookback_bars=lookback_bars, overlap_ms=overlap_ms)
-            _signals(invoke, full.frame(0), signal)  # a defect shows here too and is raised
-            raise SplitModeError(
-                f"The strategy does not run on {', '.join(group)} alone: {exc}"
-            ) from exc
-        if not audit.passed:
-            return audit
-        timeline = _Timeline(small, lookback_bars=lookback_bars, overlap_ms=overlap_ms)
-        _compare_with_whole(invoke, timeline, whole, group, signal)
-        del whole  # before the next group is loaded
+    small = [piece.filter(pl.col("symbol").is_in(list(group))) for piece in pieces]
+    alone = f"The strategy does not run on {', '.join(group)} alone"
+    try:
+        whole, audit = _audited_whole(invoke, small, group, signal=signal, seed=seed)
+    except _RUN_ERRORS as exc:
+        if whole_card:
+            raise
+        raise SplitModeError(f"{alone}: {exc}") from exc
+    if not audit.passed:
+        if not whole_card and (crash := _only_crashed(audit)):
+            raise SplitModeError(f"{alone}: {crash}")
+        return audit
+    timeline = _Timeline(small, lookback_bars=lookback_bars, overlap_ms=overlap_ms)
+    _compare_with_whole(invoke, timeline, whole, group, signal)
     return None
+
+
+def _only_crashed(audit: LeakageAuditResult) -> str | None:
+    """The exception of the perturbed run, when no check found an actual leak."""
+    if not (audit.prefix_truncation_passed and audit.entry_exit_clock_passed):
+        return None
+    if "determinism: OK" not in audit.details:
+        return None
+    crashes = (d for d in audit.details if d.startswith("future_perturbation: INCOMPLETE"))
+    return next(crashes, None)
 
 
 def _audited_whole(
