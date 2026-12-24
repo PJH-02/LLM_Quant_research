@@ -11,6 +11,7 @@ import pytest
 
 from core.clock import utc_iso
 from core.contracts import CliProvider
+from core.host_memory import plan_memory
 from core.model_gateway import ModelGateway
 from core.schemas import JobResult, LessonRecord, PromptJob
 from research.cycle.autopsy import AutopsyAndLessonExtractor
@@ -23,7 +24,12 @@ MANDATE = ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
 
 @pytest.fixture
 def controller(tmp_path: Path) -> CycleController:
-    return build_controller(MANDATE, tmp_path / "zone_a.sqlite", offline_fixture=True)
+    return build_controller(
+        MANDATE,
+        tmp_path / "zone_a.sqlite",
+        offline_fixture=True,
+        memory=plan_memory("parallel", 16.0),
+    )
 
 
 @pytest.fixture
