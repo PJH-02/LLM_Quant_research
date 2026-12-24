@@ -201,6 +201,7 @@ _EDA_DEFINITION = {
     "statistic",
 }
 _MAX_GROSS_LEVERAGE = 1.0
+HOST_CAPACITY = "HOST_CAPACITY"  # a Card this machine cannot backtest; not a verdict on it
 _PROPOSED_NEW = "PROPOSED_NEW"
 # The bar columns a strategy may rely on.
 _BAR_COLUMNS = ("ts", "symbol", "open", "high", "low", "close", "volume")
@@ -587,6 +588,12 @@ class CycleController:
         # Production IS (no injected backtest) asks for the unified target-position contract.
         self._unified_contract = backtest is None
         self._backtest = backtest if backtest is not None else self._legacy_backtest
+        compute = yaml.safe_load(
+            (_ROOT / "policies/budget_defaults.yaml").read_text(encoding="utf-8")
+        )["compute"]
+        self._max_symbols = compute["max_full_is_backtest_symbols"]
+        if type(self._max_symbols) is not int or self._max_symbols < 1:
+            raise ValueError("max_full_is_backtest_symbols requires a positive integer")
         self._factsheet = yaml.safe_load(
             (_ROOT / self._policy.cost.factsheet).read_text(encoding="utf-8")
         )
@@ -917,6 +924,11 @@ class CycleController:
                 "the bars (Binance USDT-M perpetual names such as BTCUSDT). Every one must have "
                 f"a bar for every minute from {window['start_utc']} to {window['end_utc']}, so it "
                 "was listed before that window began and traded throughout."
+            ),
+            (
+                f"primary_estimand.symbols names at most {self._max_symbols} different symbols: "
+                "the memory of this host cannot hold a larger one-minute backtest of the whole "
+                f"window. A larger Card is not run ({HOST_CAPACITY})."
             ),
             (
                 f"Only cost_feasibility.basis.order_type {listed(SUPPORTED_ORDER_TYPES)} can be "
@@ -2094,9 +2106,20 @@ class CycleController:
             seed=seed,
         )
         registered: list[tuple[HypothesisCard, str, str]] = []
-        unregistered: dict[str, str] = {}
+        unregistered: dict[str, tuple[str, str]] = {}
         for card, decision in zip(cards, decisions, strict=True):
             if decision.next_lifecycle_state is not OwnLifecycleState.TRIAGED:
+                continue
+            symbols = card.primary_estimand.get("symbols")
+            size = len({str(symbol) for symbol in symbols}) if isinstance(symbols, list) else 0
+            if size > self._max_symbols:
+                # Not registered, so the same Card stays new for a machine with more memory.
+                reason = (
+                    f"{size} symbols exceed the {self._max_symbols} this host can backtest "
+                    "(policies/budget_defaults.yaml compute.max_full_is_backtest_symbols); not run"
+                )
+                self._event(staged, HOST_CAPACITY, card.card_id, {"reason": reason})
+                unregistered[card.card_id] = (HOST_CAPACITY, reason)
                 continue
             try:
                 spec_hash, lock_id = register_and_lock_spec(
@@ -2104,7 +2127,7 @@ class CycleController:
                 )
             except RefinementLimitExceededError as exc:
                 self._event(staged, "REFINEMENT_LIMIT", card.card_id, {"reason": str(exc)})
-                unregistered[card.card_id] = str(exc)
+                unregistered[card.card_id] = ("REFINEMENT_LIMIT", str(exc))
                 continue
             registered.append((card, spec_hash, lock_id))
         assessments = [
@@ -2207,14 +2230,15 @@ class CycleController:
                     {
                         "card_id": card.card_id,
                         "slot": card.slot,
-                        "state": (
-                            "REFINEMENT_LIMIT"
-                            if card.card_id in unregistered
-                            else decision.next_lifecycle_state.value
-                        ),
-                        "reason": unregistered.get(card.card_id, decision.reason),
+                        "state": state,
+                        "reason": reason,
                     }
                     for card, decision in zip(cards, decisions, strict=True)
+                    for state, reason in (
+                        unregistered.get(
+                            card.card_id, (decision.next_lifecycle_state.value, decision.reason)
+                        ),
+                    )
                 ),
             ],
             "run_outcomes": [

@@ -16,6 +16,7 @@ from typing import Any
 
 import polars as pl
 import pytest
+import yaml
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 
 from core.cli_adapters import CliInvocationResult, sha256_hex
@@ -543,6 +544,68 @@ def test_cycle_summary_and_ledger_give_every_rejection_reason(
     assert (rejection["skill"], rejection["reason"]) == ("hypothesis_card", first["reason"])
     [event] = controller.ledger.query_events(filters={"event_type": "CARD_REJECTED"})
     assert json.loads(event["payload_json"]) == first
+
+
+def test_card_above_the_host_capacity_is_not_run_and_leaves_no_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = yaml.safe_load((ROOT / "policies/budget_defaults.yaml").read_text(encoding="utf-8"))
+    limit = policy["compute"]["max_full_is_backtest_symbols"]
+    controller = _controller(tmp_path)
+    loaded: list[Any] = []
+    load = controller._bridge.load_bars_window
+
+    def loading(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
+        loaded.extend(kwargs.get("symbols") or [])
+        return load(dataset, venue, **kwargs)
+
+    monkeypatch.setattr(controller._bridge, "load_bars_window", loading)
+    sizes: list[int] = []
+
+    def card(prompt: str) -> dict[str, Any]:
+        sizes.append(limit if len(sizes) == 0 else limit + 1)
+        # A repeated name is one symbol, so the first Card is exactly at the limit.
+        names = [f"BIG{i}" for i in range(sizes[-1])] + ["BIG0"]
+        estimand = {**_card()["primary_estimand"], "symbols": names}
+        return _card(
+            primary_estimand=estimand, minimal_trade_representation=_job(prompt)["card_id"]
+        )
+
+    prompts = _script(
+        monkeypatch,
+        {
+            "eda_plan": _eda,
+            "eda_interpret": {"finding": "x", "next_action": "PROPOSE_CARD"},
+            "open_discovery": {"question": "q"},
+            "hypothesis_card": card,
+            "implement_and_debug": {"python_source": _OFFLINE_FORECAST_SOURCE},
+        },
+    )
+    # Only the ready slots are executed; put every Card among them.
+    controller._policy = controller._policy.model_copy(
+        update={"budgets": controller._policy.budgets.model_copy(update={"ready_execute_m": 12})}
+    )
+    result = controller.run_cycle(1, use_sandbox=False)
+    rules = _rules(next(p for p in prompts if _job(p)["task_id"] == "hypothesis_card"))
+    assert f"names at most {limit} different symbols: the memory of this host" in rules
+
+    stopped = [o for o in result["card_outcomes"] if o["state"] == "HOST_CAPACITY"]
+    assert (len(stopped), result["registered"], len(result["run_outcomes"])) == (11, 1, 1)
+    assert all(o["reason"].startswith(f"{limit + 1} symbols exceed the {limit}") for o in stopped)
+    ids = {o["card_id"] for o in stopped}
+    events = controller.ledger.query_events(filters={"event_type": "HOST_CAPACITY"}, limit=100)
+    assert len(events) == 11
+    assert f"BIG{limit}" not in loaded  # no bar of a larger Card was read
+    for table in ("cards", "runs", "trials", "verdicts", "lessons", "exposures"):
+        rows = json.dumps(controller.ledger.query_events(table=table, limit=10_000), default=str)
+        assert not [card_id for card_id in ids if card_id in rows], table
+    named = {
+        row["event_type"]
+        for row in controller.ledger.query_events(limit=10_000)
+        if any(card_id in row["payload_json"] for card_id in ids)
+    }
+    # Drafted, triaged and stopped: no spec lock and no verdict event.
+    assert named - {"HOST_CAPACITY", "TRIAGE_BATCH", "MODEL_CLI_INVOCATION"} == set()
 
 
 def test_summary_reports_the_refinement_limit_of_an_unregistered_card(
