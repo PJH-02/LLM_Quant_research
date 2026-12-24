@@ -3,15 +3,20 @@
 Each run gets one piece, all symbols together, preceded by the strategy's declared look-back
 and an overlap. Two checks test the declaration:
 
-* ``check_on_subset``: a few symbols, once over the whole undivided window and once in pieces;
-  every bar must agree. This is the independent evidence: one side has the full history.
+* ``check_groups``: a few symbols at a time, until every symbol of the Card was covered. Each
+  group runs over the whole undivided window, with the leakage audit of a whole-window run, and
+  in pieces; every bar must agree. This is the independent evidence: one side has the full
+  history.
 * ``run_pieces``: with all symbols, both runs around a boundary compute the overlap and must
-  agree there. Both histories are finite, so this alone cannot show an older dependency.
+  agree there. Both histories are finite, so they can agree although the positions with the
+  full history are different ones: this alone cannot show an older dependency.
 
-What stays undetectable is memory older than the look-back that appears only with more symbols
-than the subset and changes no position in an overlap. A whole window is the same procedure with
-one piece and no boundary. ``SplitModeError`` marks what only split mode refuses: it says
-nothing about the strategy in a whole-window run, nor about the hypothesis.
+What stays undetectable is a dependency older than the look-back, or a leak reaching further
+ahead than a piece, that needs symbols which are never together in one group: more symbols at
+once than a group has, or for example the first and the last symbol of a Card with several
+groups. A whole window is the same procedure with one piece and no boundary.
+``SplitModeError`` marks what only split mode refuses: it says nothing about the strategy in a
+whole-window run, nor about the hypothesis.
 """
 
 from __future__ import annotations
@@ -38,11 +43,12 @@ from evaluation.sandbox.leakage_checks import (
 __all__ = [
     "LOOKBACK_NAME",
     "SplitModeError",
-    "check_on_subset",
+    "check_groups",
     "day_pieces",
     "declared_lookback",
     "epoch_grid",
     "run_pieces",
+    "symbol_groups",
 ]
 
 SignalFn = Callable[[pl.DataFrame], pl.DataFrame]
@@ -99,7 +105,7 @@ class _Timeline:
         self, pieces: Sequence[pl.LazyFrame], *, lookback_bars: int, overlap_ms: int
     ) -> None:
         self.pieces = pieces
-        self._lookback, self._overlap_ms = lookback_bars, overlap_ms
+        self.lookback, self._overlap_ms = lookback_bars, overlap_ms
         grids = [epoch_grid(piece) for piece in pieces]
         self.grid = np.concatenate(grids)
         self._begins = np.cumsum([0, *(own.size for own in grids)])
@@ -112,7 +118,7 @@ class _Timeline:
         return int(np.searchsorted(self.grid, self.grid[begin] - self._overlap_ms))
 
     def warm(self, begin: int) -> int:
-        return max(0, self.seam(begin) - self._lookback)
+        return max(0, self.seam(begin) - self.lookback)
 
     def frame(self, k: int) -> pl.DataFrame:
         """Piece ``k`` preceded by the overlap and the look-back, sorted by symbol and time."""
@@ -140,59 +146,87 @@ def _signals(invoke: SignalFn, frame: pl.DataFrame, signal: str) -> pl.DataFrame
     return output
 
 
-def check_on_subset(
+def symbol_groups(symbols: Sequence[str], size: int) -> list[list[str]]:
+    """Consecutive groups of ``size`` that cover ``symbols``; earlier ones fill up the last."""
+    starts = range(0, max(1, len(symbols) - size + 1), size)
+    groups = [list(symbols[start : start + size]) for start in starts]
+    if groups[-1][-1] != symbols[-1]:
+        groups.append(list(symbols[-size:]))
+    return groups
+
+
+def check_groups(
     invoke: SignalFn,
     pieces: Sequence[pl.LazyFrame],
-    subset: Sequence[str],
+    groups: Sequence[Sequence[str]],
     *,
     signal: str,
     lookback_bars: int,
     overlap_ms: int,
     seed: int,
 ) -> LeakageAuditResult | None:
-    """Whether the look-back holds on ``subset`` (sorted), against its whole undivided window.
+    """Whether the strategy, one group of symbols at a time, is the same in pieces as whole.
 
-    Every bar of the pieces must equal the whole-window run. ``None`` means that it does. A
-    strategy that is simply defective is not a matter of split mode: its error is raised as it
-    is, or the failed leakage audit is returned. Anything else raises ``SplitModeError``.
+    ``groups`` (each sorted) cover every symbol. ``None`` means that each group passed the
+    leakage audit over its whole window, holds a position and gives the same signals in pieces,
+    on every bar. A strategy that is simply defective is not a matter of split mode: its error
+    is raised as it is, or the failed audit is returned. Anything else raises
+    ``SplitModeError``.
     """
-    small = [piece.filter(pl.col("symbol").is_in(list(subset))) for piece in pieces]
-    names = ", ".join(subset)
+    for group in groups:
+        small = [piece.filter(pl.col("symbol").is_in(list(group))) for piece in pieces]
+        try:
+            whole, audit = _audited_whole(invoke, small, group, signal=signal, seed=seed)
+        except _RUN_ERRORS as exc:
+            if len(groups) == 1:
+                raise  # the whole Card over the whole window: what parallel mode runs
+            full = _Timeline(pieces, lookback_bars=lookback_bars, overlap_ms=overlap_ms)
+            _signals(invoke, full.frame(0), signal)  # a defect shows here too and is raised
+            raise SplitModeError(
+                f"The strategy does not run on {', '.join(group)} alone: {exc}"
+            ) from exc
+        if not audit.passed:
+            return audit
+        timeline = _Timeline(small, lookback_bars=lookback_bars, overlap_ms=overlap_ms)
+        _compare_with_whole(invoke, timeline, whole, group, signal)
+        del whole  # before the next group is loaded
+    return None
 
-    def whole_bars() -> pl.DataFrame:
-        # Symbol by symbol, so that the pieces join in order: sorting would hold them twice.
-        ordered = (piece.filter(pl.col("symbol") == name) for name in subset for piece in pieces)
-        return pl.concat(ordered).collect()
 
-    try:
-        whole = _signals(invoke, whole_bars(), signal)
-    except _RUN_ERRORS as exc:
-        full = _Timeline(pieces, lookback_bars=lookback_bars, overlap_ms=overlap_ms)
-        _signals(invoke, full.frame(0), signal)  # a defect shows here too and is raised
-        raise SplitModeError(f"The strategy does not run on {names} alone: {exc}") from exc
+def _audited_whole(
+    invoke: SignalFn, small: Sequence[pl.LazyFrame], group: Sequence[str], *, signal: str, seed: int
+) -> tuple[pl.DataFrame, LeakageAuditResult]:
+    """The signals of ``group`` over the undivided window, and their leakage audit."""
+    # Symbol by symbol, so that the pieces join in order: sorting would hold them twice.
+    ordered = (piece.filter(pl.col("symbol") == name) for name in group for piece in small)
+    bars = pl.concat(ordered).collect()
+    whole = _signals(invoke, bars, signal)
+    return whole, audit_strategy_leakage(
+        invoke, bars, n_cuts=_WINDOW_CUTS, seed=seed, signals=whole
+    )
+
+
+def _compare_with_whole(
+    invoke: SignalFn, timeline: _Timeline, whole: pl.DataFrame, group: Sequence[str], signal: str
+) -> None:
+    names = ", ".join(group)
     if not (whole[signal] != 0).any():
         raise SplitModeError(
-            f"{LOOKBACK_NAME} = {lookback_bars} could not be verified: the strategy holds no "
-            f"position with {names} alone"
+            f"{LOOKBACK_NAME} = {timeline.lookback} could not be verified: the strategy holds no position with {names} "
+            "alone"
         )
-    timeline = _Timeline(small, lookback_bars=lookback_bars, overlap_ms=overlap_ms)
     try:
         parts = [
-            timeline.own(k, _signals(invoke, timeline.frame(k), signal)) for k in range(len(small))
+            timeline.own(k, _signals(invoke, timeline.frame(k), signal))
+            for k in range(len(timeline.pieces))
         ]
     except _RUN_ERRORS as exc:
         raise SplitModeError(f"The strategy runs on the whole window only: {exc}") from exc
     if differences := _compare_frames(whole, pl.concat(parts), LEAKAGE_ATOL):
-        audit = audit_strategy_leakage(
-            invoke, whole_bars(), n_cuts=_WINDOW_CUTS, seed=seed, signals=whole
-        )
-        if not audit.passed:
-            return audit
         raise SplitModeError(
-            f"{LOOKBACK_NAME} = {lookback_bars} does not hold: with {names} the pieces differ from "
-            f"the whole window ({'; '.join(differences)})"
+            f"{LOOKBACK_NAME} = {timeline.lookback} does not hold: with {names} the pieces differ from the whole window "
+            f"({'; '.join(differences)})"
         )
-    return None
 
 
 def run_pieces(
@@ -215,6 +249,8 @@ def run_pieces(
     grid = timeline.grid
     window_cuts = _default_cuts(grid, _WINDOW_CUTS)
     split = len(pieces) > 1
+    if split and timeline.bounds[0][1] < 2:
+        raise SplitModeError("The first piece has a single bar: no cut can test it for leakage")
 
     kept: list[pl.LazyFrame] = []
     audits: list[LeakageAuditResult] = []
@@ -234,7 +270,8 @@ def run_pieces(
         first_cut = int(grid[begin - 1] if k else grid[0])
         cuts = {cut for cut in window_cuts if first_cut <= cut < grid[end - 1]}
         if split:
-            cuts.add(int(grid[end - 1 - min(_END_CUT_BARS, (end - begin) // 2)]))
+            # At least one bar back: for a piece of a single bar that is one of the overlap.
+            cuts.add(int(grid[end - 1 - min(_END_CUT_BARS, max(1, (end - begin) // 2))]))
         audits.append(
             audit_strategy_leakage(invoke, frame, seed=seed, cuts_ms=sorted(cuts), signals=output)
         )

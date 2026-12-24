@@ -34,10 +34,11 @@ from research.cycle.autopsy import ArtifactRejectedError, SkillRunner
 from research.cycle.controller import CycleController, _Implementation, _Measured
 from research.cycle.pieces import (
     SplitModeError,
-    check_on_subset,
+    check_groups,
     day_pieces,
     declared_lookback,
     run_pieces,
+    symbol_groups,
 )
 
 MANDATE = ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
@@ -284,7 +285,7 @@ def _in_pieces(
         calls.append(frame)
         return strategy(frame)
 
-    bounds = zip([0, *edges], [*edges, 10_000], strict=True)
+    bounds = zip([0, *edges], [*edges, 100_000], strict=True)
     kept, audit = run_pieces(
         invoke,
         [_between(bars, *bound).lazy() for bound in bounds],
@@ -298,6 +299,7 @@ def _in_pieces(
     return signals, audit, calls
 
 
+PAIRS = symbol_groups(SYMBOLS, 2)
 LONG = _bars(SYMBOLS, [h for h in range(1200) if not 380 <= h < 410])
 
 
@@ -370,19 +372,19 @@ def test_a_boundary_without_a_bar_to_compare_is_unverified() -> None:
         _in_pieces(_momentum, 12, bars=bars, edges=[300, 600], overlap_hours=7 * 24)
 
 
-def _on_subset(
+def _in_groups(
     strategy: Callable[[pl.DataFrame], pl.DataFrame],
     lookback: int,
     *,
     bars: pl.DataFrame,
     edges: list[int],
-    subset: list[str],
+    groups: list[list[str]],
 ) -> Any:
     bounds = zip([0, *edges], [*edges, 100_000], strict=True)
-    return check_on_subset(
+    return check_groups(
         strategy,
         [_between(bars, *bound).lazy() for bound in bounds],
-        subset,
+        groups,
         signal="target_position",
         lookback_bars=lookback,
         overlap_ms=48 * HOUR,
@@ -390,7 +392,7 @@ def _on_subset(
     )
 
 
-def test_the_subset_check_compares_with_the_whole_history() -> None:
+def test_the_group_check_compares_with_the_whole_history() -> None:
     edges = [300, 600, 900]
 
     def old_history(frame: pl.DataFrame) -> pl.DataFrame:
@@ -401,14 +403,76 @@ def test_the_subset_check_compares_with_the_whole_history() -> None:
     _, audit, _ = _in_pieces(old_history, 0, bars=LONG, edges=edges)
     assert audit.passed  # the boundaries alone cannot show it
     with pytest.raises(SplitModeError, match="does not hold: with A, B the pieces differ"):
-        _on_subset(old_history, 0, bars=LONG, edges=edges, subset=["A", "B"])
-    assert _on_subset(_momentum, 12, bars=LONG, edges=edges, subset=["A", "B"]) is None
-    assert _on_subset(_ranking, 23, bars=LONG, edges=edges, subset=["A", "B"]) is None
+        _in_groups(old_history, 0, bars=LONG, edges=edges, groups=PAIRS)
+    assert _in_groups(_momentum, 12, bars=LONG, edges=edges, groups=PAIRS) is None
+    assert _in_groups(_ranking, 23, bars=LONG, edges=edges, groups=PAIRS) is None
 
 
-def test_the_subset_check_separates_split_stops_from_defects() -> None:
+@pytest.mark.parametrize(
+    ("count", "size", "expected"),
+    [
+        (1, 4, ["A"]),
+        (4, 4, ["ABCD"]),
+        (5, 4, ["ABCD", "BCDE"]),
+        (8, 4, ["ABCD", "EFGH"]),
+        (10, 4, ["ABCD", "EFGH", "GHIJ"]),
+    ],
+)
+def test_the_groups_cover_every_symbol_and_none_is_smaller(
+    count: int, size: int, expected: list[str]
+) -> None:
+    assert ["".join(g) for g in symbol_groups("ABCDEFGHIJ"[:count], size)] == expected
+
+
+def test_a_leak_further_ahead_than_any_piece_is_found_on_the_whole_window() -> None:
+    """Review of d7d5df3: no piece reaches 2400 bars ahead, so whole and pieces agreed."""
+    bars = _bars(["A"], list(range(24 * 1096))).with_columns(
+        pl.lit(100.0).alias(name) for name in ("open", "high", "low", "close")
+    )
+    edges = [(24 * 1096 * k) // 13 for k in range(1, 13)]
+
+    def far_ahead(frame: pl.DataFrame) -> pl.DataFrame:
+        ahead = pl.col("close").shift(-2400).over("symbol")
+        return _with_target(frame, pl.when(ahead > 110).then(0.25).otherwise(0.1))
+
+    _, audit, _ = _in_pieces(far_ahead, 0, bars=bars, edges=edges, overlap_hours=7 * 24)
+    assert audit.passed  # the pieces alone cannot show it
+    audit = _in_groups(far_ahead, 0, bars=bars, edges=edges, groups=[["A"]])
+    assert audit is not None and not audit.future_perturbation_passed
+
+
+def test_a_dependency_of_the_last_symbol_alone_is_found() -> None:
+    """Review of d7d5df3: only the first symbols were compared with the whole window."""
+    names = list("ABCDE")
+    bars = _bars(names, list(range(1200)))
+    edges = [300, 600, 900]
+
+    def only_e(frame: pl.DataFrame) -> pl.DataFrame:
+        old = pl.col("close").shift(700).over("symbol").is_not_null() & (pl.col("symbol") == "E")
+        return _with_target(frame, pl.when(old).then(0.2).otherwise(0.1))
+
+    _, audit, _ = _in_pieces(only_e, 0, bars=bars, edges=edges)
+    assert audit.passed
+    assert _in_groups(only_e, 0, bars=bars, edges=edges, groups=[names[:4]]) is None
+    with pytest.raises(SplitModeError, match="does not hold: with B, C, D, E the pieces differ"):
+        _in_groups(only_e, 0, bars=bars, edges=edges, groups=symbol_groups(names, 4))
+
+
+@pytest.mark.parametrize("edges", [[600, 1199], [600, 601], [598, 1198]])
+def test_a_later_piece_of_a_single_bar_is_audited_in_its_overlap(edges: list[int]) -> None:
+    bars = _bars(SYMBOLS, list(range(1200)))
+    signals, audit, _ = _in_pieces(_momentum, 12, bars=bars, edges=edges)
+    assert audit.passed and signals.height == bars.height
+
+
+def test_a_first_piece_of_a_single_bar_is_a_split_stop() -> None:
+    with pytest.raises(SplitModeError, match="first piece has a single bar"):
+        _in_pieces(_momentum, 12, bars=LONG, edges=[1, 600])
+
+
+def test_the_group_check_separates_split_stops_from_defects() -> None:
     edges = [600]
-    kwargs: dict[str, Any] = {"bars": LONG, "edges": edges, "subset": ["A", "B"]}
+    kwargs: dict[str, Any] = {"bars": LONG, "edges": edges, "groups": PAIRS}
 
     def needs_c(frame: pl.DataFrame) -> pl.DataFrame:
         if "C" not in frame["symbol"].unique().to_list():
@@ -416,20 +480,25 @@ def test_the_subset_check_separates_split_stops_from_defects() -> None:
         return _momentum(frame)
 
     def needs_the_window(frame: pl.DataFrame) -> pl.DataFrame:
-        if frame["ts"].n_unique() < 1000:
+        if frame["ts"].n_unique() < 250:  # shorter than every prefix the audit cuts
             raise ValueError("too short")
         return _momentum(frame)
 
     def only_c(frame: pl.DataFrame) -> pl.DataFrame:
         return _with_target(frame, (pl.col("symbol") == "C").cast(pl.Float64))
 
+    def not_c(frame: pl.DataFrame) -> pl.DataFrame:
+        return _with_target(frame, (pl.col("symbol") == "A").cast(pl.Float64))
+
     for strategy, message in (
         (needs_c, "does not run on A, B alone: C is missing"),
-        (needs_the_window, "runs on the whole window only: too short"),
         (only_c, "holds no position with A, B alone"),
+        (not_c, "holds no position with B, C alone"),
     ):
         with pytest.raises(SplitModeError, match=message):
-            _on_subset(strategy, 12, **kwargs)
+            _in_groups(strategy, 12, **kwargs)
+    with pytest.raises(SplitModeError, match="runs on the whole window only: too short"):
+        _in_groups(needs_the_window, 12, bars=LONG, edges=[1050], groups=PAIRS)
 
     def broken(frame: pl.DataFrame) -> pl.DataFrame:
         raise ValueError("broken")
@@ -439,11 +508,21 @@ def test_the_subset_check_separates_split_stops_from_defects() -> None:
         (lambda f: _momentum(f).head(5), "must return one"),
     ):
         with pytest.raises(ValueError, match=message) as raised:
-            _on_subset(defect, 12, **kwargs)
+            _in_groups(defect, 12, **kwargs)
         assert not isinstance(raised.value, SplitModeError)
     # A leak differs at the end of a piece too, but it is a leak in either mode.
-    audit = _on_subset(_peeking, 12, **kwargs)
+    audit = _in_groups(_peeking, 12, **kwargs)
     assert audit is not None and not audit.passed
+
+    def window_breaks_it(frame: pl.DataFrame) -> pl.DataFrame:
+        if frame["ts"].n_unique() > 1000:
+            raise ValueError("too long")
+        return _momentum(frame)
+
+    # One group is the whole Card: what fails there fails in parallel mode as well.
+    with pytest.raises(ValueError, match="^too long$") as raised:
+        _in_groups(window_breaks_it, 12, bars=LONG, edges=edges, groups=[SYMBOLS])
+    assert not isinstance(raised.value, SplitModeError)
 
 
 def test_the_leakage_audit_covers_every_piece_near_its_end_and_the_window_cuts() -> None:
@@ -550,8 +629,8 @@ def _controller(
         MANDATE, path / "zone_a.sqlite", offline_fixture=True, memory=plan_memory("parallel", 16.0)
     )
     controller._unified_contract = True
-    # Two of the three symbols, so that the check on the subset is not the whole universe.
-    controller._memory = replace(plan_memory(mode, 16.0), subset_symbols=2)
+    # Two of the three symbols at a time, so that no group is the whole universe.
+    controller._memory = replace(plan_memory(mode, 16.0), group_symbols=2)
 
     def load(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
         start, end = (datetime.fromisoformat(kwargs[k]) for k in ("start_utc", "end_utc"))
@@ -618,12 +697,11 @@ def test_split_and_parallel_runs_measure_the_same(
     assert whole is not None and split is not None, split_impl.metadata.get("failure")
     assert len(split_impl.pieces) == 13 and not whole_impl.pieces
     assert split_impl.bars.is_empty() and split_impl.signals is None
-    checked = split_impl.metadata["lookback_checked_on"]
-    assert checked == symbols[:2]
-    # Only the few symbols of the look-back check ever see the whole window.
-    bars_each = YEARS.height // 3
-    assert split_heights[0] == len(checked) * bars_each
-    assert max(split_heights[1:]) < max(whole_heights) / 8
+    groups = split_impl.metadata["split_check_groups"]
+    assert groups == ([["A", "B"], ["B", "C"]] if len(symbols) > 1 else [["B"]])
+    # Only a group of the split check ever sees the whole window.
+    assert max(split_heights) == len(groups[0]) * YEARS.height // 3
+    assert max(split_heights[-60:]) < max(whole_heights) / 8  # the run with all symbols
     assert whole.fill_count > 1000
 
     keys = ["date", "trades"]
@@ -795,6 +873,74 @@ def test_a_symbol_listed_mid_window_stops_a_split_run_before_the_strategy(
     assert json.loads(exposure["evidence_scope_json"])["bars_observed"] > 24 * 500
 
 
+@pytest.mark.parametrize("mode", ["split", "parallel"])
+def test_bars_read_before_a_failed_read_are_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Review of d7d5df3: a missing file after the first read left no exposure."""
+    controller, heights = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    load = controller._bridge.load_bars_window
+    read: list[int] = []
+
+    def missing(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
+        if read:
+            raise FileNotFoundError("partition")
+        frame = load(dataset, venue, **kwargs)
+        read.append(frame.height)
+        return frame
+
+    monkeypatch.setattr(controller._bridge, "load_bars_window", missing)
+    result = _one_card_cycle(controller, monkeypatch)
+    assert result["run_outcomes"][0]["failure"] == "partition" and not heights
+    [exposure] = controller.ledger.query_events(table="exposures")
+    assert json.loads(exposure["evidence_scope_json"])["bars_observed"] == read[0]
+
+
+def _keep_bars(controller: CycleController, monkeypatch: pytest.MonkeyPatch, kept: pl.Expr) -> None:
+    load = controller._bridge.load_bars_window
+    monkeypatch.setattr(
+        controller._bridge, "load_bars_window", lambda *a, **k: load(*a, **k).filter(kept)
+    )
+
+
+@pytest.mark.parametrize("bars_read", [0, 1])
+def test_a_piece_without_bars_is_a_split_stop_and_keeps_the_exposure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bars_read: int
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "split", RANKING_SOURCE)
+    one = (pl.col("ts") == START) & (pl.col("symbol") == "A")
+    _keep_bars(controller, monkeypatch, one if bars_read else pl.lit(False))
+    result = _one_card_cycle(controller, monkeypatch)
+    assert result["card_outcomes"][0]["state"] == "SPLIT_MODE_STOP"
+    assert controller.ledger.query_events(table="trials") == []
+    exposures = controller.ledger.query_events(table="exposures")
+    assert [json.loads(e["evidence_scope_json"])["bars_observed"] for e in exposures] == (
+        [1] * bars_read
+    )
+
+
+@pytest.mark.parametrize("piece", [0, 12])
+def test_a_piece_of_a_single_bar_is_never_an_invalid_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, piece: int
+) -> None:
+    """Review of d7d5df3: the first or last piece gave INVALID, a verdict and a trial."""
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "split", RANKING_SOURCE)
+    first, last = controller._pieces()[piece]
+    stamp = pl.col("ts").dt.epoch("ms")
+    _keep_bars(controller, monkeypatch, ~stamp.is_between(first + 1, last))
+    store = tmp_path / "store"
+    store.mkdir()
+    impl = controller._implement(
+        _hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True, store=store
+    )
+    assert "failure" not in impl.metadata
+    if piece == 0:  # nothing before it to cut
+        assert "single bar" in impl.metadata["split_mode_stop"]
+    else:
+        assert impl.leakage_passed and len(impl.pieces) == 13
+        assert controller._measure_unified(impl, 1).fill_count > 1000
+
+
 def test_the_prompts_state_the_split_contract_only_in_split_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -813,8 +959,8 @@ def test_the_prompts_state_the_split_contract_only_in_split_mode(
     assert "top-level constant LOOKBACK_BARS exactly once" in forecast
     assert f"from 0 to {longest}" in forecast and "a difference above 1e-12" in forecast
     assert "for one part of the window" in forecast
-    assert "only the first 2 Spec symbols in alphabetical order" in forecast
-    assert "tests the strategy on only 2 of the symbols" in card
+    assert "groups of only 2 Spec symbols in alphabetical order" in forecast
+    assert "groups of only 2 of the symbols that together cover all" in card
     controller._memory = plan_memory("parallel", 16.0)
     whole = " ".join(
         [*controller._card_requirements("KNOWLEDGE_DRIVEN"), *controller._forecast_requirements()]
@@ -838,7 +984,7 @@ def test_the_limits_follow_the_detected_ram() -> None:
     for ram in (8, 16, 32, 64):
         parallel, split = plan_memory("parallel", ram), plan_memory("split", ram)
         assert parallel.max_symbols < split.max_symbols
-        assert split.subset_symbols == parallel.max_symbols
+        assert split.group_symbols == parallel.max_symbols
     measured = plan_memory("parallel", 16.0)
     assert (measured.max_symbols, measured.limit_basis) == (4, "measured")
 

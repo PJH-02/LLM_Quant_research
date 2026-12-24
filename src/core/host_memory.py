@@ -38,7 +38,7 @@ class MemoryPlan:
     limit_basis: str  # "measured" or "estimate"
     piece_days: int  # longest piece of a split run
     overlap_days: int  # days before each boundary that two neighbouring runs both compute
-    subset_symbols: int  # symbols whose whole window a split run holds to check the look-back
+    group_symbols: int  # symbols whose whole window a split run holds at a time to check itself
 
     def record(self) -> dict[str, Any]:
         return asdict(self)
@@ -100,5 +100,5 @@ def plan_memory(mode: MemoryMode, ram_gb: float, *, policy_path: Path = _POLICY)
         limit_basis=basis,
         piece_days=_positive(table["split_piece_days"], "split_piece_days"),
         overlap_days=_positive(table["split_overlap_days"], "split_overlap_days"),
-        subset_symbols=_positive(table["by_ram_gb"][tier]["parallel"]["symbols"], "symbols"),
+        group_symbols=_positive(table["by_ram_gb"][tier]["parallel"]["symbols"], "symbols"),
     )

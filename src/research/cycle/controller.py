@@ -124,11 +124,12 @@ from .autopsy import (
 from .pieces import (
     LOOKBACK_NAME,
     SplitModeError,
-    check_on_subset,
+    check_groups,
     day_pieces,
     declared_lookback,
     epoch_grid,
     run_pieces,
+    symbol_groups,
 )
 from .slot_allocator import FixedSlotAllocator, SlotAllocatorProtocol
 
@@ -965,10 +966,10 @@ class CycleController:
                         "entry can be older than that."
                     ),
                     (
-                        f"The host first tests the strategy on only {self._memory.subset_symbols} "
-                        "of the symbols, so the trading rule must be defined for that few symbols "
-                        "too and hold positions with them: size any selection by the number of "
-                        "symbols present."
+                        "The host first tests the strategy on groups of only "
+                        f"{self._memory.group_symbols} of the symbols that together cover all of "
+                        "them, so the trading rule must be defined for any such group and hold "
+                        "positions with it: size any selection by the number of symbols present."
                     ),
                 ]
                 if self._splits
@@ -1215,65 +1216,70 @@ class CycleController:
         # One symbol at a time: a dozen symbols of the whole archive table, sorted together,
         # need several times the memory of the result.
         parts = []
-        for symbol in self._universe(card):
-            part = self._bridge.load_bars_window(
-                "bars_1m",
-                "perp",
-                logical_window="is",
-                start_utc=window["start_utc"],
-                end_utc=window["end_utc"],
-                symbols=[symbol],
-            )
-            if entry == FORECAST_ENTRY:
-                # Exactly the columns of its contract. Orders keep every column: the host
-                # checks their clock against the bars' own ``available_ms``.
-                part = part.select(_BAR_COLUMNS)
-            parts.append(part.sort("ts"))
-        bars = pl.concat(parts, rechunk=False)
-        self._expose(card, bars.height)
-        return bars
+        with self._exposing(card) as read:
+            for symbol in self._universe(card):
+                part = self._bridge.load_bars_window(
+                    "bars_1m",
+                    "perp",
+                    logical_window="is",
+                    start_utc=window["start_utc"],
+                    end_utc=window["end_utc"],
+                    symbols=[symbol],
+                )
+                read.append(part.height)
+                if entry == FORECAST_ENTRY:
+                    # Exactly the columns of its contract. Orders keep every column: the host
+                    # checks their clock against the bars' own ``available_ms``.
+                    part = part.select(_BAR_COLUMNS)
+                parts.append(part.sort("ts"))
+        if sum(read) < 2:
+            raise _ExecutionError("Insufficient IS bars")
+        return pl.concat(parts, rechunk=False)
 
     def _stored_bars(self, card: HypothesisCard, store: Path) -> list[pl.LazyFrame]:
         """The window as one parquet file per piece, for a forecast; only one is in memory."""
         universe = self._universe(card)
         stored: list[pl.LazyFrame] = []
         listed_symbols: list[str] | None = None
-        observed = 0
-        problem: _ExecutionError | SplitModeError | None = None
-        for number, bounds in enumerate(self._pieces()):
-            start, end = (datetime.fromtimestamp(ms / 1000, UTC).isoformat() for ms in bounds)
-            piece = self._bridge.load_bars_window(
-                "bars_1m",
-                "perp",
-                logical_window="is",
-                start_utc=start,
-                end_utc=end,
-                symbols=universe,
-            ).select(_BAR_COLUMNS)
-            if piece.is_empty():
-                problem = SplitModeError(f"No bar from {start} to {end}: nothing to compare")
-                break
-            observed += piece.height
-            symbols = piece["symbol"].unique().sort().to_list()
-            if listed_symbols is not None and symbols != listed_symbols:
-                problem = _ExecutionError(
-                    "Bars of every symbol must share one timestamp grid: "
-                    f"{sorted(set(symbols) ^ set(listed_symbols))} do not cover the whole window"
-                )
-                break
-            listed_symbols = symbols
-            path = store / f"bars-{number:03d}.parquet"
-            piece.sort("symbol", "ts").write_parquet(path)
-            stored.append(pl.scan_parquet(path))
-        if observed or problem is None:
-            self._expose(card, observed)  # also the bars read before a problem showed
-        if problem is not None:
-            raise problem
+        with self._exposing(card) as read:
+            for number, bounds in enumerate(self._pieces()):
+                start, end = (datetime.fromtimestamp(ms / 1000, UTC).isoformat() for ms in bounds)
+                piece = self._bridge.load_bars_window(
+                    "bars_1m",
+                    "perp",
+                    logical_window="is",
+                    start_utc=start,
+                    end_utc=end,
+                    symbols=universe,
+                ).select(_BAR_COLUMNS)
+                read.append(piece.height)
+                if piece.is_empty():
+                    raise SplitModeError(f"No bar from {start} to {end}: nothing to compare")
+                symbols = piece["symbol"].unique().sort().to_list()
+                if listed_symbols is not None and symbols != listed_symbols:
+                    raise _ExecutionError(
+                        "Bars of every symbol must share one timestamp grid: "
+                        f"{sorted(set(symbols) ^ set(listed_symbols))} do not cover the whole window"
+                    )
+                listed_symbols = symbols
+                path = store / f"bars-{number:03d}.parquet"
+                piece.sort("symbol", "ts").write_parquet(path)
+                stored.append(pl.scan_parquet(path))
+        if sum(read) < 2:
+            raise _ExecutionError("Insufficient IS bars")
         return stored
 
+    @contextmanager
+    def _exposing(self, card: HypothesisCard) -> Iterator[list[int]]:
+        """Record the bars whose counts the caller appends, also when reading then fails."""
+        read: list[int] = []
+        try:
+            yield read
+        finally:
+            if sum(read):
+                self._expose(card, sum(read))
+
     def _expose(self, card: HypothesisCard, bars_observed: int) -> None:
-        if bars_observed < 2:
-            raise _ExecutionError("Insufficient IS bars")
         _, data_version = self._bridge._data_root()
         scope = {
             **self._scope(card, 0),
@@ -1377,10 +1383,11 @@ class CycleController:
             f"least {LOOKBACK_NAME} earlier bars, and joins the results. The value at t must "
             "therefore not depend on where the frame starts: no expanding or cumulative statistic, "
             "no row counter, and calendar times taken from ts. The host first runs the module on "
-            f"only the first {self._memory.subset_symbols} Spec symbols in alphabetical order (all "
-            "when there are fewer), once on the whole window and once in parts. It must run and "
-            "hold positions with so few symbols, so derive every selection size from the symbols "
-            "in the frame and never require a certain name or number. The two results must agree "
+            f"groups of only {self._memory.group_symbols} Spec symbols in alphabetical order (all "
+            "at once when there are fewer) that together cover every symbol: each group on the "
+            "whole window, with the leakage audit, and in parts. It must run and hold positions "
+            "with every group, so derive every selection size from the symbols in the frame and "
+            "never require a certain name or number. The two results must agree "
             f"on every bar, and with all symbols the parts must agree where they overlap: a "
             f"difference above {LEAKAGE_ATOL:g} stops the run."
         )
@@ -1532,9 +1539,11 @@ class CycleController:
                     checked = None
                     if self._splits:
                         names = stored[0].select(pl.col("symbol").unique().sort()).collect()
-                        subset = names["symbol"].to_list()[: self._memory.subset_symbols]
-                        metadata["lookback_checked_on"] = subset
-                        checked = check_on_subset(invoke, stored, subset, **checks)
+                        groups = symbol_groups(
+                            names["symbol"].to_list(), self._memory.group_symbols
+                        )
+                        metadata["split_check_groups"] = groups
+                        checked = check_groups(invoke, stored, groups, **checks)
                     if checked is None:
                         kept, checked = run_pieces(invoke, stored, keep=keep, **checks)
                     audit = asdict(checked)
