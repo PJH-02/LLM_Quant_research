@@ -31,6 +31,7 @@ from silos.worldquant.grammar import ROLE_SHAPES, Grammar, GrammarError, Node, r
 
 __all__ = ["EvolveEngine", "report_lines"]
 
+_ONLY_WARNINGS_LEFT = "All required checks passed"  # start of the judge's reason
 _SUB_UNIVERSE_CHECK: Final = "LOW_SUB_UNIVERSE_SHARPE"
 # Every other state (pending, unverified, error) says nothing about the expression.
 _MEASURED: Final = frozenset(
@@ -201,6 +202,8 @@ class EvolveEngine:
         self._limit = self._spent = self._slots = self._robustness_sims = 0
         self.trials: list[dict[str, Any]] = []
         self.reports: list[dict[str, Any]] = []
+        # For the user to look up in BRAIN: not successes, not parents, and only in the output.
+        self.unconfirmed: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------ descriptions of a tree
 
@@ -691,6 +694,13 @@ class EvolveEngine:
             "passed": m is not None and m.state is WQLifecycleState.SUBMITTABLE,
             "sharpe": None if m is None else m.metrics["Sharpe"],
         }
+        # The judge gives this reason only when nothing but an unexplained warning is left.
+        if (
+            m is None
+            and row["state"] == WQLifecycleState.CHECK_UNVERIFIED.value
+            and row["reason"].startswith(_ONLY_WARNINGS_LEFT)
+        ):
+            self.unconfirmed.append({"kind": kind, "evolve_id": candidate.id, **row})
         self._kinds[kind].append(trial)
         self._record(trial)
         return outcome, m
@@ -788,6 +798,8 @@ class EvolveEngine:
             "metrics": dict(report.get("metrics", {})),
             "correlation": None if m is None else m.correlation,
         }
+        if result is not None:
+            row["reason"] = result.report_summary["reason"]
         if (problem := report.get("error") or report.get("lint_issues")) is not None:
             row["error"] = problem
         return row

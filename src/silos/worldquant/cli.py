@@ -754,13 +754,14 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         "campaign_id": campaign,
         "random_seed": args.seed,
         "submittable": engine.reports,
+        "unconfirmed": engine.unconfirmed,  # shown here only, never saved as a list
         "report_path": None,
         "ledger_db": str(zone.ledger_db),
     }
     try:
         output |= engine.run(args.sims)
     except (Exception, KeyboardInterrupt) as exc:
-        if not engine.reports:
+        if not engine.reports and not engine.unconfirmed:
             raise
         output["run_error"] = f"{type(exc).__name__}: {exc}"  # main still exits with 1
     if engine.reports:
