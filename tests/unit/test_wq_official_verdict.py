@@ -414,11 +414,37 @@ def test_only_a_known_final_status_is_trusted(status: Any) -> None:
 def test_metadata_of_other_things_does_not_block() -> None:
     extra = {
         "themes": [{"region": "GLB", "delay": 0, "status": "IN_PROGRESS"}],
-        "classifications": [
-            {"source": "USER", "required_checks": ["NEW"], "requires_submit_only_check": True}
-        ],
+        "classifications": [{"source": "USER"}],
     }
     assert judge({**official(), **extra}).lifecycle_state is S.SUBMITTABLE
+
+
+@pytest.mark.parametrize("place", ["body", "is", "check"])
+@pytest.mark.parametrize("section", ["themes", "classifications"])
+@pytest.mark.parametrize(
+    "control",
+    [
+        {"required_checks": ["OTHER"]},
+        {"requires_submit_only_check": True},
+        {"submit_only": True},
+        {"corr_blocked_ids": ["B2"]},
+        {"checks": []},
+    ],
+)
+def test_a_control_field_in_metadata_is_refused(
+    control: dict[str, Any], section: str, place: str
+) -> None:
+    payload, extra = official(), {section: [{"name": "x", **control}]}
+    if place == "body":
+        payload |= extra
+    elif place == "is":
+        payload["is"] = {"checks": payload["checks"], **extra}
+    else:
+        payload["checks"][0] |= extra
+    result = judge(payload)
+    assert result.lifecycle_state is S.CHECK_UNVERIFIED
+    reason = result.report_summary["reason"]
+    assert next(iter(control)) in reason and "in an unknown place" in reason
 
 
 def test_a_correlation_body_must_belong_to_the_alpha_and_agree_with_its_count() -> None:

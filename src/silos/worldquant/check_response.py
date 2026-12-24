@@ -33,6 +33,16 @@ _FALLBACK_REASONS = frozenset({"fallback_reason", "summary_fallback_reason"})
 _FINAL = frozenset({"COMPLETE", "COMPLETED", "OK", "PASS", "SUCCESS", "UNSUBMITTED"})
 # These describe other things, so a grid, source or status in them is not the response's own.
 _METADATA = frozenset({"themes", "classifications", "competitions", "pyramids"})
+# These state a requirement or a block, wherever they are.
+_CONTROL = frozenset(
+    {
+        "checks",
+        "required_checks",
+        "requires_submit_only_check",
+        "submit_only",
+        "corr_blocked_ids",
+    }
+)
 _PEER_KEYS = ("blocked_ids", "corr_blocked_ids", "alpha_ids", "related_alphas")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_.-]{1,64}", re.ASCII)
 
@@ -162,6 +172,9 @@ def read_check_response(
             grid=_read_grid([dict(requested or {})], []), problems=("there is no check response",)
         )
     problems = trust_problems(body)
+    metadata = [v for d in _dicts(body) for k, v in d.items() if k in _METADATA]
+    misplaced = {name for name, _ in _items(metadata)} & _CONTROL
+    problems += [f"{name} appears in an unknown place" for name in sorted(misplaced)]
     envelopes = _dicts(body, skip=_METADATA | {"checks"})
     grid = _read_grid([dict(requested or {}), *envelopes], problems)
     submit_only = False
