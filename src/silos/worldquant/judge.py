@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -210,8 +210,11 @@ def _decide(
     policy: RequiredChecks | None,
     high: Mapping[str, str],
     errors: list[str],
-) -> tuple[_SnapshotStatus, str]:
-    """Verdict and its reason. SUBMITTABLE is the last line, after every way to refuse it."""
+) -> tuple[_SnapshotStatus, str, list[str]]:
+    """Verdict, its reason, and the unexplained warnings if they alone prevent SUBMITTABLE.
+
+    SUBMITTABLE is the last line, after every way to refuse it.
+    """
     required = {*(policy.required if policy else ()), *response.required}
     blocking = required | {"SELF_CORRELATION", "PROD_CORRELATION"}
     blocking |= policy.when_present.keys() if policy else set()
@@ -223,7 +226,7 @@ def _decide(
         *(f"{name}: value or limit is not a number" for name in unusable),
     ]
     if problems:
-        return WQLifecycleState.CHECK_UNVERIFIED, f"Response refused: {'; '.join(problems)}"
+        return WQLifecycleState.CHECK_UNVERIFIED, f"Response refused: {'; '.join(problems)}", []
 
     contradictions = [text for name, text in high.items() if response.checks.get(name) == "PASS"]
     unconfirmed = [n for n in response.named("WARNING") if n not in blocking | informational]
@@ -240,8 +243,10 @@ def _decide(
             "alpha in BRAIN and decide whether policies/wq_required_checks.yaml may ignore them"
         )
 
-    def verdict(state: _SnapshotStatus, text: str = "") -> tuple[_SnapshotStatus, str]:
-        return state, ". ".join([*([text] if text else []), *notes])
+    def verdict(
+        state: _SnapshotStatus, text: str = "", only: Sequence[str] = ()
+    ) -> tuple[_SnapshotStatus, str, list[str]]:
+        return state, ". ".join([*([text] if text else []), *notes]), list(only)
 
     if failed := response.named("FAIL"):
         blocked = response.corr_failed
@@ -279,8 +284,8 @@ def _decide(
             WQLifecycleState.CHECK_UNVERIFIED, f"Evidence is missing: {'; '.join(errors)}"
         )
     if unconfirmed:
-        return verdict(WQLifecycleState.CHECK_UNVERIFIED, "All required checks passed")
-    return WQLifecycleState.SUBMITTABLE, "Every required check is an official PASS"
+        return verdict(WQLifecycleState.CHECK_UNVERIFIED, "All required checks passed", unconfirmed)
+    return WQLifecycleState.SUBMITTABLE, "Every required check is an official PASS", []
 
 
 def evaluate_tier2_submission_checks(
@@ -328,10 +333,11 @@ def evaluate_tier2_submission_checks(
 
     source: Literal["OFFICIAL", "FALLBACK", "UNVERIFIED"] = "UNVERIFIED"
     lifecycle_state: _SnapshotStatus = WQLifecycleState.CHECK_UNVERIFIED
+    only_warnings: list[str] = []
     if fallback:
         source, reason = "FALLBACK", "The response is a summary fallback, not an official check"
     else:
-        lifecycle_state, reason = _decide(response, policy, high, errors)
+        lifecycle_state, reason, only_warnings = _decide(response, policy, high, errors)
         if lifecycle_state is not WQLifecycleState.CHECK_UNVERIFIED:
             source = "OFFICIAL"
 
@@ -396,6 +402,8 @@ def evaluate_tier2_submission_checks(
         "corr_blocked_ids": blocked_ids,
         "check_details": response.details,
     }
+    if only_warnings:  # everything else is verified
+        report_summary["unconfirmed_warnings"] = only_warnings
     if verification_errors:
         report_summary["verification_errors"] = list(verification_errors)
     return WQEvaluationResult(

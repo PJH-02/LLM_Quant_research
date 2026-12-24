@@ -31,7 +31,6 @@ from silos.worldquant.grammar import ROLE_SHAPES, Grammar, GrammarError, Node, r
 
 __all__ = ["EvolveEngine", "report_lines"]
 
-_ONLY_WARNINGS_LEFT = "All required checks passed"  # start of the judge's reason
 _SUB_UNIVERSE_CHECK: Final = "LOW_SUB_UNIVERSE_SHARPE"
 # Every other state (pending, unverified, error) says nothing about the expression.
 _MEASURED: Final = frozenset(
@@ -202,7 +201,7 @@ class EvolveEngine:
         self._limit = self._spent = self._slots = self._robustness_sims = 0
         self.trials: list[dict[str, Any]] = []
         self.reports: list[dict[str, Any]] = []
-        # For the user to look up in BRAIN: not successes, not parents, and only in the output.
+        # For the user to look up in BRAIN: never successes, and only in the output.
         self.unconfirmed: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------ descriptions of a tree
@@ -694,12 +693,7 @@ class EvolveEngine:
             "passed": m is not None and m.state is WQLifecycleState.SUBMITTABLE,
             "sharpe": None if m is None else m.metrics["Sharpe"],
         }
-        # The judge gives this reason only when nothing but an unexplained warning is left.
-        if (
-            m is None
-            and row["state"] == WQLifecycleState.CHECK_UNVERIFIED.value
-            and row["reason"].startswith(_ONLY_WARNINGS_LEFT)
-        ):
+        if "unconfirmed_warnings" in row:
             self.unconfirmed.append({"kind": kind, "evolve_id": candidate.id, **row})
         self._kinds[kind].append(trial)
         self._record(trial)
@@ -710,10 +704,12 @@ class EvolveEngine:
         result, report = outcome.tier2_result, outcome.tier1_metrics
         state = outcome.tier1_state if result is None else result.lifecycle_state
         metrics = report.get("metrics", {})
+        # Its numbers are verified. Only what the warning means for a submission is open.
+        only_warnings = result is not None and "unconfirmed_warnings" in result.report_summary
         if (
             outcome.cache_hit
             or "error" in report
-            or state not in _MEASURED
+            or not (state in _MEASURED or only_warnings)
             or any(name not in metrics for name in self._policy.objectives)
         ):
             return None
@@ -721,7 +717,7 @@ class EvolveEngine:
         if result is not None:
             pair = (result.report_summary.get("self_corr"), result.report_summary.get("prod_corr"))
             known = [float(value) for value in pair if value is not None]
-        if state is WQLifecycleState.SUBMITTABLE and len(known) < 2:
+        if (state is WQLifecycleState.SUBMITTABLE or only_warnings) and len(known) < 2:
             return None  # a pass without both correlations is not verified
         return Measurement(
             state,
@@ -799,7 +795,9 @@ class EvolveEngine:
             "correlation": None if m is None else m.correlation,
         }
         if result is not None:
-            row["reason"] = result.report_summary["reason"]
+            for key in ("reason", "unconfirmed_warnings"):
+                if key in result.report_summary:
+                    row[key] = result.report_summary[key]
         if (problem := report.get("error") or report.get("lint_issues")) is not None:
             row["error"] = problem
         return row

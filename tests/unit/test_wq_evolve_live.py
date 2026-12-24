@@ -135,7 +135,9 @@ def brain(wire: Wire, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFix
 
         def run(*args: str, code: int = 0) -> dict[str, Any]:
             assert wire.run(list(args)) == code, capsys.readouterr().err
-            return dict(json.loads(capsys.readouterr().out))
+            out = capsys.readouterr().out
+            assert out.count("\n") == 1 and out.endswith("}\n")  # one JSON object, nothing else
+            return dict(json.loads(out))
 
         return brain, run
 
@@ -171,14 +173,15 @@ def test_catalogue_then_evolve_then_correlation(brain: Any, wire: Wire, clock: C
     assert result["mode"] == "live" and result["sim_slots_consumed"] == 3
     assert result["by_kind"]["seed"] | {"median_sharpe": None} == {
         "trials": 3,
-        "measured": 2,
+        "measured": 3,
         "passes": 0,
         "median_sharpe": None,
     }
 
     # Everything passed except a warning that nobody has explained yet: shown, never a success.
     (open_one,) = result["unconfirmed"]
-    assert open_one["alpha_id"] == third["alpha_id"] == "A3" and not third["measured"]
+    assert open_one["alpha_id"] == third["alpha_id"] == "A3" and third["measured"]
+    assert open_one["unconfirmed_warnings"] == ["POOL_ORTHOGONAL"]
     assert open_one["expression"] == third["expression"]
     assert "POOL_ORTHOGONAL" in open_one["reason"] and "BRAIN" in open_one["reason"]
     assert result["submittable"] == [] and result["report_path"] is None
@@ -269,3 +272,47 @@ def test_the_same_catalogue_file_works_for_w1(brain: Any, monkeypatch: pytest.Mo
     result = run("w1", "--live", *options)
     assert result["candidate_count"] == 1
     assert server.posted[0]["regular"] == "rank(ts_mean(implied_volatility_call_30, 5))"
+
+
+CATALOG_KEYS = """status path collected_at_utc operators fields datasets failed_datasets
+    missing_dataset_count fields_in_two_datasets requests elapsed_seconds"""
+EVOLVE_KEYS = """mode campaign_id random_seed submittable unconfirmed report_path ledger_db
+    stop_reason sims_requested sims_spent sims_for_search sims_for_robustness sim_slots_consumed
+    distinct_hypotheses distinct_niches by_kind rounds trials skipped_before_simulation reported
+    prior_checks prior_checks_outside_grammar rejected_w1_seeds excluded_operators excluded_fields
+    unusable_templates categories_without_template"""
+CORRELATION_KEYS = """alpha_id account_alias lifecycle_state source is_summary_fallback reason
+    self_corr prod_corr correlation_limits failed_names warnings corr_blocked_ids check_details
+    expression most_correlated metrics settings sim_slots_consumed ledger_db"""
+
+
+def test_keys_that_scripts_rely_on(
+    brain: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wire: Wire
+) -> None:
+    _, run = brain(*[passing(warnings=False)] * 3)
+    assert run("login", "--account", RC) == {"account": RC, "status": "authenticated"}
+    collected = run("catalog", *LIVE)
+    assert collected.keys() == set(CATALOG_KEYS.split())
+    result = run(*evolve(collected))
+    assert result.keys() == {*EVOLVE_KEYS.split(), "report_error"}
+    result = run("correlation", *LIVE, "--alpha-id", "A1")
+    assert result.keys() == set(CORRELATION_KEYS.split())
+    (listed,) = run("status")["catalogs"]["finished"]
+    assert listed["path"] == collected["path"]
+
+    # A dataset that failed: exit code 1, but the JSON and the usable file are there.
+    complete = LiveBrain.rows
+
+    def short(kind: str, dataset: str | None) -> list[dict[str, Any]]:
+        rows = complete(kind, dataset)
+        return rows[1:] if dataset == "option8" else rows
+
+    monkeypatch.setattr(LiveBrain, "rows", staticmethod(short))
+    partial = run("catalog", *LIVE, code=1)
+    assert partial["status"] == "INCOMPLETE" and list(partial["failed_datasets"]) == ["option8"]
+    assert load_catalog(Path(partial["path"])).missing_datasets == ("option8",)
+
+    # A command that is refused prints nothing on stdout.
+    assert wire.run(["correlation", *LIVE, "--alpha-id", "not-an-id"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "alpha id" in captured.err

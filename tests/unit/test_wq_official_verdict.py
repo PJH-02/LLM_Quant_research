@@ -79,12 +79,16 @@ def test_real_lists_with_every_blocking_check_passed_name_the_open_question() ->
         assert result.report_summary["reason"].startswith("All required checks passed")
         assert "POOL_ORTHOGONAL" in result.report_summary["reason"]
         assert result.report_summary["warnings"] == warned
+        assert result.report_summary["unconfirmed_warnings"] == [
+            name for name in warned if name in UNCONFIRMED
+        ]
 
         decided = [{**c, "result": "PASS"} if c["name"] in UNCONFIRMED else c for c in checks]
         result = judge({"checks": decided}, requested={"region": "USA", "delay": 1})
         assert result.lifecycle_state is S.SUBMITTABLE
         assert set(result.check_snapshot.checks.values()) == {"PASS"}
         assert result.report_summary["warnings"]
+        assert "unconfirmed_warnings" not in result.report_summary
 
 
 @pytest.mark.parametrize("name", [*POLICY.required, *POLICY.when_present])
@@ -102,6 +106,7 @@ def test_a_blocking_check_that_is_not_pass_never_gives_submittable(
         result = judge(payload, self_corr=own, prod_corr=prod)
         assert result.lifecycle_state is not S.SUBMITTABLE
         assert result.check_snapshot.status is result.lifecycle_state
+        assert "unconfirmed_warnings" not in result.report_summary
 
 
 @pytest.mark.parametrize("bad", ["PENDING", "WARNING", "FAIL"])

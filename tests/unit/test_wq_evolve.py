@@ -80,6 +80,7 @@ class SyntheticRunner:
         checks = [
             {"name": "LOW_SHARPE", "result": given["result"] or passed},
             {"name": "SELF_CORRELATION", "result": "FAIL" if corr >= 0.7 else "PASS"},
+            *({"name": name, "result": "WARNING"} for name in given.get("warnings", ())),
         ]
         alpha = f"a{len(self.calls)}"
         result = evaluate_tier2_submission_checks(
@@ -741,6 +742,25 @@ def test_unverified_results_teach_nothing_and_the_run_ends(given: dict[str, Any]
     result = e.run(8)
     assert len(result["trials"]) == 8 and not any(t["measured"] for t in result["trials"])
     assert not parents(e) and not e.reports
+
+
+def test_pass_with_an_unexplained_warning_breeds_but_is_no_success() -> None:
+    recorded: list[dict[str, Any]] = []
+    e = engine(lambda _: {"sharpe": 1.6, "warnings": ["NEW_WARNING"]}, record=recorded.append)
+    result = e.run(20)
+    assert {t["state"] for t in result["trials"]} == {"CHECK_UNVERIFIED"}
+    assert parents(e) and any(t["parents"] for t in result["trials"])
+    assert result["sims_for_robustness"] == 0 and not e.reports
+    assert all(t["measured"] and not t["passed"] for t in recorded)
+    assert len(e.unconfirmed) == 20
+    assert all(row["unconfirmed_warnings"] == ["NEW_WARNING"] for row in e.unconfirmed)
+
+
+@pytest.mark.parametrize("given", [{"result": "PENDING"}, {"result": "WARNING"}, {"corr": 0.7}])
+def test_a_warning_beside_another_open_point_does_not_breed(given: dict[str, Any]) -> None:
+    e = engine(lambda _: {"sharpe": 1.6, "warnings": ["NEW_WARNING"], **given})
+    e.run(12)
+    assert not parents(e) and not e.unconfirmed
 
 
 def test_pass_without_correlation_is_not_verified() -> None:
