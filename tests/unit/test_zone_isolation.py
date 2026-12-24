@@ -816,7 +816,8 @@ def test_verify_baseline_passes(tmp_path: Path) -> None:
     ("summary", "accepted"),
     [
         ("1 파일을 처리했으며 0 파일은 처리하지 못했습니다.", True),
-        ("1 \ufffd\ufffd\ufffd ó\ufffd\ufffd 0 \ufffd\ufffd.", True),
+        ("1 \ufffd\ufffd\ufffd ó\ufffd\ufffd 0 \ufffd\ufffd.", False),
+        ("", False),
         ("1 파일을 처리했으며 1 파일은 처리하지 못했습니다.", False),
         ("0 파일을 처리했으며 1 파일은 처리하지 못했습니다.", False),
         ("HOST\\intruder1:(OI)(CI)(RX) 0", False),
@@ -830,6 +831,23 @@ def test_verify_accepts_only_a_clean_summary_in_any_language(
         item["raw"] = [*item["raw"][:-1], summary]
     code, out = _run_ps(tmp_path, "verify", VERIFY, scenario)
     assert (code == 0) is accepted, out
+
+
+@needs_ps
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["??? 1 ??? 0", *TRAILER],  # An unreadable extra line is not a second summary.
+        [*TRAILER, *TRAILER],
+        [TRAILER[-1]],  # No blank line before it.
+    ],
+)
+def test_verify_accepts_one_summary_at_the_end_only(tmp_path: Path, lines: list[str]) -> None:
+    scenario = _verify_scenario()
+    zone_a = scenario["dirs"][_fx_dirs()["zone_a"]]
+    zone_a["raw"] = [*zone_a["raw"][: -len(TRAILER)], *lines]
+    code, out = _run_ps(tmp_path, "verify", VERIFY, scenario)
+    assert code == 1, out
 
 
 @needs_ps
@@ -850,6 +868,7 @@ def test_verify_reads_the_real_icacls_summary_of_this_windows(tmp_path: Path) ->
     )
     # An ordinary directory must fail, but only because of its entries, which contain ":(".
     assert proc.returncode == 1
+    assert "no verifiable icacls summary" not in proc.stdout
     unreadable = [x for x in proc.stdout.splitlines() if "unverifiable icacls output" in x]
     assert all(":(" in x for x in unreadable), unreadable
 

@@ -47,6 +47,15 @@ function Test-ZoneAcl {
     $otherAccounts = @(foreach ($account in @("quant_dev", "quant_eval", "wq_user")) {
         if ($account -ine $Owner) { "$ComputerName\$account" }
     })
+    # icacls ends with a blank line and one summary. Windows translates its words; only the
+    # counts are stable (1 processed, 0 failed). It is read here and nowhere else, so any other
+    # line that is not an access entry fails below.
+    if ($lines.Count -lt 2 -or ([string]$lines[-2]).Trim() -or
+        [string]$lines[-1] -notmatch '^[^\d:()\uFFFD]*1[^\d:()\uFFFD]+0[^\d:()\uFFFD]*$') {
+        $Failures.Add("$Path has no verifiable icacls summary: $($lines | Select-Object -Last 1)")
+        return
+    }
+    $lines = @($lines | Select-Object -First ($lines.Count - 1))
     $expected = @{ SYSTEM = "F"; ADMIN = "F"; OWNER = "M" }
     $seen = @{}
     foreach ($line in $lines) {
@@ -56,11 +65,7 @@ function Test-ZoneAcl {
             [char]::IsWhiteSpace($text[$Path.Length])) {
             $text = $text.Substring($Path.Length).Trim()
         }
-        # The closing summary is translated by Windows; only its counts are stable (1 processed,
-        # 0 failed). An access entry always contains a colon, so it can never look like this.
-        if (-not $text -or ($text -notmatch '[:()]' -and $text -match '^\D*1\D+0\D*$')) {
-            continue
-        }
+        if (-not $text) { continue }
         if ($text -notmatch '^(?<id>[^:]+):(?<flags>(?:\((?:OI|CI|I|DENY)\))*)\((?<right>F|M|N)\)$') {
             $Failures.Add("$Path has unverifiable icacls output: $text")
             continue
