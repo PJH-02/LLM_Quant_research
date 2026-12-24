@@ -72,6 +72,7 @@ from core.schemas import (
     VerdictRecord,
 )
 from core.work_dir import process_work_dir
+from evaluation.funding_coverage import missing_funding
 from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
 from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
 from evaluation.sandbox.leakage_checks import LEAKAGE_ATOL
@@ -539,6 +540,10 @@ class _DataGapError(ValueError):
 
 class _ExecutionError(ValueError):
     """An implementation did not produce data conforming to the execution contract."""
+
+
+def _iso_ms(stamp_ms: int) -> str:
+    return datetime.fromtimestamp(stamp_ms / 1000, UTC).isoformat()
 
 
 def _on_settlement_minutes(funding: pl.DataFrame) -> pl.DataFrame:
@@ -1312,6 +1317,22 @@ class CycleController:
         minutes = (end - start) // timedelta(minutes=1) + 1
         return {symbol: minutes - span["bars"] for symbol, span in sorted(spans.items())}
 
+    def _require_funding(self, funding: pl.DataFrame, symbols: list[str]) -> None:
+        """Refuse a feed that lacks settlements of the window: each would count as zero.
+
+        Judged on the whole window in both memory modes, by the rule Zone B uses.
+        """
+        start, end = self._pieces()[0][0], self._pieces()[-1][1]
+        missing = missing_funding(funding, symbols, start, end)
+        if missing:
+            raise _DataGapError(
+                "; ".join(
+                    f"{symbol} lacks funding settlements: {len(gaps)} gap{'s'[: len(gaps) - 1]}, "
+                    f"first {_iso_ms(gaps[0][0])} to {_iso_ms(gaps[0][1])}"
+                    for symbol, gaps in missing.items()
+                )
+            )
+
     @contextmanager
     def _exposing(self, card: HypothesisCard) -> Iterator[list[int]]:
         """Record the bars whose counts the caller appends, also when reading then fails."""
@@ -1852,6 +1873,7 @@ class CycleController:
             end_utc=window["end_utc"],
             symbols=orders["symbol"].unique().to_list(),
         )
+        self._require_funding(funding, sorted(orders["symbol"].unique()))
         ticks = self._bridge.load_tick_bp_table()
         backtest = self._backtest(impl.bars, orders, funding, ticks)
         daily_result = cast(pl.DataFrame, backtest["daily_nav"])
@@ -1977,6 +1999,7 @@ class CycleController:
             symbols=symbols,
         )
         funding = _on_settlement_minutes(funding)
+        self._require_funding(funding, symbols)
         table = self._bridge.load_tick_bp_table()
         unpriced = [symbol for symbol in symbols if symbol not in table]
         if unpriced:
@@ -1990,7 +2013,7 @@ class CycleController:
             ),
             factsheet=self._factsheet,
             tick_bp_by_symbol=ticks,
-            funding=funding.select("ts", "symbol", "funding_rate") if funding.height else None,
+            funding=funding.select("ts", "symbol", "funding_rate"),
             max_gross_leverage=_MAX_GROSS_LEVERAGE,
             order_type=order_type,
         )

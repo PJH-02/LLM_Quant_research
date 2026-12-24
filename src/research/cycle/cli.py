@@ -125,6 +125,8 @@ class _FixtureData(CryptoLegacyDataBridge):
             raise ValueError("Unknown synthetic dataset")
         count = 260 if logical_window == "discovery" else 3 * 1440
         step = 480 if dataset == "funding" else 1
+        if dataset == "funding" and logical_window == "is":
+            count = (end - start) // timedelta(minutes=1) + 1  # no settlement may be missing
         timestamps = [start + timedelta(minutes=i) for i in range(0, count - 1, step)]
         # Keep the final minute available for an order placed during the preceding hour.
         if dataset == "bars_1m":
