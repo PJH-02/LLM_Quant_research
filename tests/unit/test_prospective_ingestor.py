@@ -606,12 +606,13 @@ def test_configured_vault_check_covers_the_real_destinations(tmp_path: Path) -> 
     (tmp_path / "klines_1m" / "symbol=ETHUSDT").write_text("", encoding="utf-8")
     with pytest.raises(OSError):
         _check_writable(tmp_path, manifest.name, target[0], ["ETHUSDT"], target[2])
-    # The daily run may already belong to the next UTC date.
-    blocked = tmp_path / "klines_1m" / "symbol=SOLUSDT" / "date=2025-01-02"
-    blocked.parent.mkdir()
-    blocked.write_text("", encoding="utf-8")
-    with pytest.raises(OSError):
-        _check_writable(tmp_path, manifest.name, target[0], ["SOLUSDT"], target[2])
+    # The daily run may already belong to a neighbouring UTC date.
+    for symbol, day in (("SOLUSDT", "2025-01-02"), ("XRPUSDT", "2024-12-31")):
+        blocked = tmp_path / "klines_1m" / f"symbol={symbol}" / f"date={day}"
+        blocked.parent.mkdir()
+        blocked.write_text("", encoding="utf-8")
+        with pytest.raises(OSError):
+            _check_writable(tmp_path, manifest.name, target[0], [symbol], target[2])
     manifest.chmod(stat.S_IREAD)
     try:
         with pytest.raises(PermissionError):
