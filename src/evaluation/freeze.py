@@ -946,6 +946,48 @@ class FreezeWorkflow:
             )
         return bundle
 
+    def recorded_bundle(
+        self,
+        *,
+        card: HypothesisCard,
+        strategy_file: Path,
+        cohort_contract: CohortContract,
+        authorization: HumanFreezeAuthorization,
+        release_policy_path: Path,
+    ) -> FrozenBundle13:
+        """The bundle FROZEN already recorded for exactly this approval; writes nothing."""
+        require_zone_a(self._ledger, strategy_file, release_policy_path)
+        anchors = load_trust_anchors(self._anchors_path)
+        _verify_human(authorization, anchors)
+        approved = authorization.payload
+        if not authorization_is_bound(authorization):
+            raise FreezeApprovalError(code="F_AUTH_BINDING")
+        rows = versioned_events(self._ledger, "FROZEN", card.card_id, card.version)
+        if len(rows) != 1:
+            raise FreezeApprovalError(code="F_FROZEN_NOT_UNIQUE")
+        try:
+            bundle = FrozenBundle13(**ledger_payload(rows[0])["bundle"])
+        except (KeyError, TypeError, ValueError):
+            raise FreezeApprovalError(code="F_AUTH_BINDING") from None
+        frozen = read_frozen(self._ledger, bundle, anchors)
+        expected, _, _, _ = _request(
+            self._ledger,
+            card,
+            strategy_file,
+            cohort_contract,
+            release_policy_path,
+            authorization.approver_id,
+            approved["signed_at_utc"],
+            approved["nonce"],
+        )
+        if canonical_json_hash(plain(approved)) != canonical_json_hash(
+            expected
+        ) or canonical_json_hash(authorization.envelope()) != canonical_json_hash(
+            frozen.authorization.envelope()
+        ):
+            raise FreezeApprovalError(code="F_AUTH_BINDING")
+        return bundle
+
     def finalize_oos_and_mark_ready(
         self,
         *,

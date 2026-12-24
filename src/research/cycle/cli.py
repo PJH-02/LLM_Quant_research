@@ -49,6 +49,7 @@ from evaluation.candidate_report import (
 )
 from evaluation.cohort import LocalCohortManager
 from evaluation.freeze import (
+    FreezeApprovalError,
     FreezeWorkflow,
     FrozenBundle13,
     HumanFreezeAuthorization,
@@ -850,19 +851,28 @@ def _cmd_freeze_approve(args: argparse.Namespace) -> dict[str, Any]:
     workflow = FreezeWorkflow(
         ledger, _cohort_manager(ledger), trust_anchors_path=args.trust_anchors
     )
-    bundle = workflow.approve_freeze(
-        card=card,
-        strategy_file=args.strategy,
-        cohort_contract=cohort,
-        authorization=authorization,
-        release_policy_path=args.release_policy,
-    )
+    approval: dict[str, Any] = {
+        "card": card,
+        "strategy_file": args.strategy,
+        "cohort_contract": cohort,
+        "authorization": authorization,
+        "release_policy_path": args.release_policy,
+    }
+    recorded = False
+    try:
+        bundle = workflow.approve_freeze(**approval)
+    except FreezeApprovalError as exc:
+        if exc.code != "F_ALREADY_FROZEN":
+            raise
+        # An earlier call may have stopped between FROZEN and its bundle file.
+        bundle, recorded = workflow.recorded_bundle(**approval), True
     _write_new(args.bundle_out, _json_bytes(bundle_plain(bundle)))
     return {
         "command": "freeze-approve",
         "card_id": card.card_id,
         "card_version": card.version,
         "state": OwnLifecycleState.FROZEN.value,
+        "already_frozen": recorded,
         "bundle_digest": bundle_digest(bundle),
         "code_hash": bundle.code_hash,
         "bundle_out": str(args.bundle_out),

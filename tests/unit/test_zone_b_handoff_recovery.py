@@ -24,7 +24,7 @@ import pytest
 from core.budget import BudgetManager
 from core.contracts import OwnLifecycleState, ZoneId
 from core.schemas import CohortContract
-from evaluation.freeze import FrozenBundle13
+from evaluation.freeze import FreezeWorkflow, FrozenBundle13, sign_freeze_authorization
 from evaluation.freeze_trust import utc_time
 from evaluation.zone_b import freeze_handoff, trusted_runner
 from evaluation.zone_b.trusted_judge import ZoneBTrustedJudge
@@ -391,14 +391,7 @@ DEFECTS = {
 }
 
 
-@pytest.mark.parametrize("defect", DEFECTS)
-def test_freeze_request_refuses_the_cohort_before_locking_it(
-    tmp_path_factory: pytest.TempPathFactory, capsys: pytest.CaptureFixture[str], defect: str
-) -> None:
-    case = make_case(
-        tmp_path_factory.mktemp("request"),
-        stage3={"run": {"payload_json": {"strategy_source": SOURCE}}},
-    )
+def _register_card(case: Case) -> None:
     card = case.card
     case.a.insert_record(
         "cards",
@@ -412,6 +405,76 @@ def test_freeze_request_refuses_the_cohort_before_locking_it(
             "payload_json": {"card": card.model_dump(mode="json")},
         },
     )
+
+
+def test_a_lost_bundle_file_is_exported_again_for_the_same_approval_only(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    case = make_case(tmp_path_factory.mktemp("approve"))
+    _register_card(case)
+    monkeypatch.setitem(FreezeWorkflow.__init__.__kwdefaults__, "clock", lambda: utc_time(case.at))
+    cohort = case.root / "cohort.json"
+    cohort.write_text(case.cohort.model_dump_json(), encoding="utf-8")
+
+    def authorize(name: str) -> Path:
+        signed = sign_freeze_authorization(case.request(), case.human, APPROVER)
+        path = case.root / name
+        path.write_text(json.dumps(signed.envelope()), encoding="utf-8")
+        return path
+
+    first, second = authorize("first.json"), authorize("second.json")
+
+    def approve(out: str, auth: Path = first, **files: Path) -> tuple[int, str]:
+        code = cli.main(
+            [
+                *("freeze-approve", "--ledger-path", str(case.a.db_path), "--card-id", CARD_ID),
+                *("--cohort-json", str(cohort), "--authorization", str(auth)),
+                *("--strategy", str(files.get("strategy", case.strategy))),
+                *("--release-policy", str(files.get("policy", case.release_policy))),
+                *("--trust-anchors", str(case.anchors), "--bundle-out", str(case.root / out)),
+            ]
+        )
+        return code, capsys.readouterr().err
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "_write_new", _crash)
+        with pytest.raises(Crash):
+            approve("bundle.json")
+    frozen = case.a.query_events()
+    strategy = case.strategy.with_name("other.py")
+    strategy.write_bytes(case.strategy.read_bytes() + b"\n")
+    policy = case.root / "other-policy.yaml"
+    policy.write_bytes(case.release_policy.read_bytes() + b"\n")
+    # A second signature over the same terms, or other inputs, is another approval.
+    for code, err in (
+        approve("bad.json", second),
+        approve("bad.json", strategy=strategy),
+        approve("bad.json", policy=policy),
+    ):
+        assert code == 2 and "F_" in err
+    assert not (case.root / "bad.json").exists()
+
+    code, err = approve("bundle.json")
+    assert code == 0, err
+    exported = (case.root / "bundle.json").read_bytes()
+    assert json.loads(exported) == case.record()["bundle"]
+    code, err = approve("bundle.json")
+    assert code == 2 and "refusing to overwrite" in err
+    assert (case.root / "bundle.json").read_bytes() == exported
+    assert case.a.query_events() == frozen
+
+
+@pytest.mark.parametrize("defect", DEFECTS)
+def test_freeze_request_refuses_the_cohort_before_locking_it(
+    tmp_path_factory: pytest.TempPathFactory, capsys: pytest.CaptureFixture[str], defect: str
+) -> None:
+    case = make_case(
+        tmp_path_factory.mktemp("request"),
+        stage3={"run": {"payload_json": {"strategy_source": SOURCE}}},
+    )
+    _register_card(case)
 
     def request(cohort: CohortContract, name: str) -> int:
         path = case.root / f"{name}.json"
