@@ -16,7 +16,6 @@ from typing import Any
 
 import polars as pl
 import pytest
-import yaml
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 
 from core.cli_adapters import CliInvocationResult, sha256_hex
@@ -30,6 +29,7 @@ from core.contracts import (
     TriageClass,
     VerdictDecision,
 )
+from core.host_memory import plan_memory
 from core.schemas import EDARequest, HypothesisCard, VerdictRecord
 from evaluation.sandbox.leakage_checks import LEAKAGE_ATOL
 from evaluation.simulator import SUPPORTED_ORDER_TYPES
@@ -60,7 +60,12 @@ Reply = dict[str, Any] | Callable[[str], dict[str, Any]]
 
 
 def _controller(tmp_path: Path) -> CycleController:
-    controller = cli.build_controller(MANDATE, tmp_path / "zone_a.sqlite", offline_fixture=True)
+    controller = cli.build_controller(
+        MANDATE,
+        tmp_path / "zone_a.sqlite",
+        offline_fixture=True,
+        memory=plan_memory("parallel", 15.7),
+    )
     controller._unified_contract = True  # the production contract, on synthetic bars
     return controller
 
@@ -573,9 +578,8 @@ def test_cycle_summary_and_ledger_give_every_rejection_reason(
 def test_card_above_the_host_capacity_is_not_run_and_leaves_no_verdict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    policy = yaml.safe_load((ROOT / "policies/budget_defaults.yaml").read_text(encoding="utf-8"))
-    limit = policy["compute"]["max_full_is_backtest_symbols"]
     controller = _controller(tmp_path)
+    limit = controller._memory.max_symbols
     loaded: list[Any] = []
     load = controller._bridge.load_bars_window
 
@@ -660,7 +664,7 @@ def test_host_capacity_describes_only_an_otherwise_runnable_card(
 
     monkeypatch.setattr(controller._bridge, "load_bars_window", unread)
     _script(monkeypatch, {"implement_and_debug": {"python_source": _OFFLINE_FORECAST_SOURCE}})
-    impl = controller._implement(card, "spec", "lock", seed=1, use_sandbox=False)
+    impl = controller._implement(card, "spec", "lock", seed=1, use_sandbox=False, store=tmp_path)
     assert failure in impl.metadata["failure"]
     draft["primary_estimand"]["symbols"] = ["A", "B", "C", "D", "E"]
     draft["cost_feasibility"]["basis"]["order_type"] = "TAKER"
@@ -714,7 +718,9 @@ def _implementation(
     [card], _ = _generate(controller, _slot())
     prompts = _script(monkeypatch, {"implement_and_debug": reply}, status)
     # ``use_sandbox=False`` runs only the trusted fixture source, on synthetic bars.
-    impl = controller._implement(card, "spec", "lock", seed=1, use_sandbox=False)
+    impl = controller._implement(
+        card, "spec", "lock", seed=1, use_sandbox=False, store=controller.ledger.db_path.parent
+    )
     return impl, prompts[0]
 
 

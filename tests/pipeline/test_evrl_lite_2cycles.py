@@ -30,6 +30,7 @@ from core.budget import BudgetManager
 from core.cli_adapters import CliInvocationResult, sha256_hex
 from core.context_compiler import CompiledContextPack, ContextCompiler, ContextItem, ContextMode
 from core.contracts import CliProvider, ZoneId
+from core.host_memory import plan_memory
 from core.model_gateway import ModelGateway
 from core.prompt_compiler import (
     UNTRUSTED_CLOSE,
@@ -1062,6 +1063,7 @@ def _build_harness(tmp_path: Path) -> _Harness:
         triage_engine=DeterministicTriageEngine(factsheet, ledger),
         own_judge=OwnStage0To3Judge(),
         sandbox_runner=sandbox,
+        memory=plan_memory("parallel", 15.7),
         observation_bounds=("2021-01-01T00:00:00Z", "2021-01-01T23:59:59Z"),
     )
 

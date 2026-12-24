@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Final
@@ -56,6 +56,7 @@ __all__ = [
     "SimulationResult",
     "epoch_ms",
     "gross_leverage_exceeds",
+    "simulate_chunks",
     "simulate_target_positions",
     "validate_funding",
 ]
@@ -218,8 +219,6 @@ def _panel(bars: pl.DataFrame, signals: pl.DataFrame) -> _Panel:
         elif not np.array_equal(own, grid):
             raise ValueError("bars of every symbol must share one timestamp grid")
     assert grid is not None  # bars is non-empty
-    if grid.size < 2:
-        raise ValueError("simulation needs at least two bar timestamps")
     close = _real_column(bars["close"], "bars 'close'")
     if np.any(close <= 0):
         raise ValueError("bars 'close' must be finite and positive")
@@ -268,6 +267,13 @@ def _primary_profile(factsheet: Mapping[str, Any]) -> tuple[float, float]:
     return fee, ticks
 
 
+def _require_on_grid(ts: NDArray[np.int64], grid_ts: NDArray[np.int64]) -> None:
+    off_grid = ~np.isin(ts, grid_ts)
+    if np.any(off_grid):
+        first = int(ts[np.flatnonzero(off_grid)[0]])
+        raise ValueError(f"funding timestamp {first} is not on the bar grid")
+
+
 def validate_funding(
     funding: object,
     symbols: tuple[str, ...] | list[str],
@@ -286,10 +292,7 @@ def validate_funding(
     if unknown:
         raise ValueError(f"funding names symbols outside the simulated universe: {unknown}")
     if grid_ts is not None:
-        off_grid = ~np.isin(ts, grid_ts)
-        if np.any(off_grid):
-            first = int(ts[np.flatnonzero(off_grid)[0]])
-            raise ValueError(f"funding timestamp {first} is not on the bar grid")
+        _require_on_grid(ts, grid_ts)
     rates = _real_column(frame["funding_rate"], "funding 'funding_rate'")
     return pl.DataFrame(
         {"ts_ms": ts, "symbol": names, "funding_rate": rates},
@@ -298,15 +301,18 @@ def validate_funding(
 
 
 def _funding_panel(funding: pl.DataFrame | None, panel: _Panel) -> NDArray[np.float64]:
-    """``rate[i, k]`` settled at bar ``k`` (zero where no funding row exists)."""
+    """``rate[i, k]`` settled at bar ``k`` (zero where no funding row exists).
+
+    ``funding`` holds validated rows of the whole run; rows of other chunks are left out.
+    """
     rates = np.zeros_like(panel.close)
     if funding is None:
         return rates
-    rows = validate_funding(funding, panel.symbols, panel.ts_ms)
-    position = {int(ts): k for k, ts in enumerate(panel.ts_ms)}
+    rows = funding.filter(pl.Series(np.isin(funding["ts_ms"].to_numpy(), panel.ts_ms)))
     row_of = {symbol: i for i, symbol in enumerate(panel.symbols)}
-    for ts, symbol, rate in rows.iter_rows():
-        rates[row_of[symbol], position[int(ts)]] = float(rate)
+    where = [row_of[symbol] for symbol in rows["symbol"].to_list()]
+    at = np.searchsorted(panel.ts_ms, rows["ts_ms"].to_numpy())
+    rates[where, at] = rows["funding_rate"].to_numpy()
     return rates
 
 
@@ -361,6 +367,31 @@ def simulate_target_positions(
     leverage ``sum_i |target_position[i, t]|`` must not exceed ``max_gross_leverage``.
     Any violated precondition raises ``ValueError``.
     """
+    return simulate_chunks(
+        [(bars, signals)],
+        factsheet=factsheet,
+        tick_bp_by_symbol=tick_bp_by_symbol,
+        funding=funding,
+        max_gross_leverage=max_gross_leverage,
+        order_type=order_type,
+    )
+
+
+def simulate_chunks(
+    chunks: Iterable[tuple[pl.DataFrame, pl.DataFrame]],
+    *,
+    factsheet: Mapping[str, Any],
+    tick_bp_by_symbol: Mapping[str, float] | float,
+    funding: pl.DataFrame | None = None,
+    max_gross_leverage: float = 1.0,
+    order_type: str = "TAKER",
+) -> SimulationResult:
+    """``simulate_target_positions`` over consecutive ``(bars, signals)`` pieces of one window.
+
+    Only one piece is held at a time. The close, target and position of the last bar and the
+    NAV carry over, so the interval between two pieces is accounted for like any other. Every
+    piece must hold the same symbols; ``funding`` covers the whole window.
+    """
     if order_type not in SUPPORTED_ORDER_TYPES:
         raise ValueError(
             f"order_type {order_type!r} is not supported; the simulator accounts only for "
@@ -369,34 +400,99 @@ def simulate_target_positions(
     leverage_cap = _real(max_gross_leverage, "max_gross_leverage")
     if leverage_cap <= 0:
         raise ValueError("max_gross_leverage must be positive")
-    panel = _panel(bars, signals)
-    ticks = _tick_bps(tick_bp_by_symbol, panel.symbols)
-    fee_bp, slippage_ticks = _primary_profile(factsheet)
-    if gross_leverage_exceeds(panel.target.T, leverage_cap):
-        raise ValueError(f"gross leverage sum |target_position| exceeds {leverage_cap}")
-    funding_rates = _funding_panel(funding, panel)
 
-    rate = np.array([fee_bp + tick * slippage_ticks for tick in ticks], dtype=np.float64)
-    executed = np.concatenate([np.zeros((panel.target.shape[0], 1)), panel.target[:, :-1]], axis=1)
-    price_ret = executed[:, :-1] * (panel.close[:, 1:] / panel.close[:, :-1] - 1.0)
-    funding_ret = -executed[:, :-1] * funding_rates[:, 1:]
-    traded = np.abs(np.diff(executed, axis=1))
-    cost_by_symbol = traded * (rate / 10_000.0)[:, None]
+    symbols: tuple[str, ...] = ()
+    ticks: list[float] = []
+    rate = np.empty(0)
+    grids: list[NDArray[np.int64]] = []
+    series: list[tuple[NDArray[np.float64], ...]] = []  # nav, gross, funding, cost, net, turnover
+    held: list[NDArray[np.float64]] = []  # executed positions, (N, bars)
+    trade_counts: list[NDArray[np.int64]] = []
+    symbol_turnover: list[list[float]] = []
+    fill_frames = [pl.DataFrame(schema=_FILL_SCHEMA)]
+    last_nav, ruined = 1.0, False
+    last_close = last_target = last_executed = np.empty((0, 1))
+    for bars, signals in chunks:
+        panel = _panel(bars, signals)
+        first = not grids
+        if first:
+            symbols = panel.symbols
+            ticks = _tick_bps(tick_bp_by_symbol, symbols)
+            fee_bp, slippage_ticks = _primary_profile(factsheet)
+            rate = np.array([fee_bp + tick * slippage_ticks for tick in ticks], dtype=np.float64)
+            if funding is not None:
+                funding = validate_funding(funding, symbols)
+            last_target = np.zeros((len(symbols), 1))
+        elif panel.symbols != symbols:
+            raise ValueError("bars of every symbol must share one timestamp grid")
+        elif panel.ts_ms[0] <= grids[-1][-1]:
+            raise ValueError("chunks must follow each other in time")
+        if gross_leverage_exceeds(panel.target.T, leverage_cap):
+            raise ValueError(f"gross leverage sum |target_position| exceeds {leverage_cap}")
+        grids.append(panel.ts_ms)
+        if ruined:
+            continue  # the account stopped earlier; the rest is only validated
 
-    gross = np.sum(price_ret, axis=0) + np.sum(funding_ret, axis=0)
-    funding_total = np.sum(funding_ret, axis=0)
-    cost = np.sum(cost_by_symbol, axis=0)
-    turnover = np.sum(traded, axis=0)
-    net = gross - cost
-    nav = np.concatenate([[1.0], np.cumprod(1.0 + net)])
-    ruined = np.flatnonzero(nav <= 0.0)
-    last = int(ruined[0]) if ruined.size else nav.size - 1  # a wiped-out account stops
-    nav = nav[: last + 1]
-    gross, funding_total, cost = gross[:last], funding_total[:last], cost[:last]
-    net, turnover = net[:last], turnover[:last]
-    traded, cost_by_symbol = traded[:, :last], cost_by_symbol[:, :last]
-    executed = executed[:, : last + 1]
-    ts_ms = panel.ts_ms
+        close, closing_ts = panel.close, panel.ts_ms
+        rates = _funding_panel(funding, panel)
+        executed = np.concatenate([last_target, panel.target[:, :-1]], axis=1)
+        last_target = panel.target[:, -1:]
+        if first:
+            rates, closing_ts = rates[:, 1:], closing_ts[1:]
+        else:
+            close = np.concatenate([last_close, close], axis=1)
+            executed = np.concatenate([last_executed, executed], axis=1)
+        last_close, last_executed = close[:, -1:], executed[:, -1:]
+
+        price_ret = executed[:, :-1] * (close[:, 1:] / close[:, :-1] - 1.0)
+        funding_ret = -executed[:, :-1] * rates
+        deltas = np.diff(executed, axis=1)
+        traded = np.abs(deltas)
+        cost_by_symbol = traded * (rate / 10_000.0)[:, None]
+        funding_total = np.sum(funding_ret, axis=0)
+        gross = np.sum(price_ret, axis=0) + funding_total
+        cost = np.sum(cost_by_symbol, axis=0)
+        net = gross - cost
+        nav = np.cumprod(np.concatenate([[last_nav], 1.0 + net]))
+        stops = np.flatnonzero(nav <= 0.0)
+        ruined = bool(stops.size)
+        last = int(stops[0]) if ruined else nav.size - 1  # a wiped-out account stops
+        last_nav = float(nav[last])
+
+        traded, cost_by_symbol = traded[:, :last], cost_by_symbol[:, :last]
+        own = slice(0 if first else 1, last + 1)  # entry 0 repeats the bar before this chunk
+        turnover = np.sum(traded, axis=0)
+        series.append(
+            (nav[own], gross[:last], funding_total[:last], cost[:last], net[:last], turnover)
+        )
+        held.append(executed[:, own].copy())
+        trade_counts.append(np.count_nonzero(traded, axis=0))
+        symbol_turnover.append([math.fsum(row) for row in traded])
+        at, who = np.nonzero(traded.T)
+        fill_frames.append(
+            pl.DataFrame(
+                {
+                    "ts_ms": closing_ts[at],
+                    "symbol": [symbols[i] for i in who],
+                    "delta_position": deltas[who, at],
+                    "cost_ratio": cost_by_symbol[who, at],
+                },
+                schema=_FILL_SCHEMA,
+            )
+        )
+
+    if not grids or sum(grid.size for grid in grids) < 2:
+        raise ValueError("simulation needs at least two bar timestamps")
+    ts_ms = np.concatenate(grids)
+    if funding is not None:
+        _require_on_grid(funding["ts_ms"].to_numpy(), ts_ms)
+    nav, gross, funding_total, cost, net, turnover = (
+        np.concatenate(parts) for parts in zip(*series, strict=True)
+    )
+    executed = np.concatenate(held, axis=1)
+    trades_per_interval = np.concatenate(trade_counts)
+    fills = pl.concat(fill_frames)
+    last = net.size
 
     period_start = _utc_date(int(ts_ms[0])).isoformat()
     period_end = _utc_date(int(ts_ms[last])).isoformat()
@@ -409,7 +505,7 @@ def simulate_target_positions(
         period_end=period_end,
     )
 
-    per_symbol_turnover = [math.fsum(row) for row in traded]
+    per_symbol_turnover = [math.fsum(parts) for parts in zip(*symbol_turnover, strict=True)]
     total_turnover = math.fsum(per_symbol_turnover)
     if len(set(ticks)) == 1:
         weighted_tick = ticks[0]
@@ -431,7 +527,7 @@ def simulate_target_positions(
     ):
         raise ValueError("simulated execution costs do not reconcile with the primary cost model")
 
-    trade_count = int(np.count_nonzero(traded))
+    trade_count = fills.height
     metrics: dict[str, float | None] = {
         "net_calmar": _finite_or_none(nav_metrics.calmar),
         "net_sharpe": _finite_or_none(nav_metrics.sharpe_annualized),
@@ -445,19 +541,7 @@ def simulate_target_positions(
         "cost_margin": _finite_or_none(cost_result.cost_margin),
     }
 
-    fill_rows: dict[str, list[Any]] = {name: [] for name in _FILL_SCHEMA}
-    deltas = np.diff(executed, axis=1)
-    for t in range(last):
-        for i, symbol in enumerate(panel.symbols):
-            if traded[i, t] != 0.0:
-                fill_rows["ts_ms"].append(int(ts_ms[t + 1]))
-                fill_rows["symbol"].append(symbol)
-                fill_rows["delta_position"].append(float(deltas[i, t]))
-                fill_rows["cost_ratio"].append(float(cost_by_symbol[i, t]))
-    fills = pl.DataFrame(fill_rows, schema=_FILL_SCHEMA)
-
     daily: dict[date, tuple[list[float], int, list[float]]] = {}
-    trades_per_interval = np.count_nonzero(traded, axis=0)
     for t in range(last):
         day = _utc_date(int(ts_ms[t + 1]))
         pnl, trades, flow = daily.setdefault(day, ([], 0, []))
@@ -484,13 +568,13 @@ def simulate_target_positions(
         cost_returns=cost,
         net_returns=net,
         turnover_one_way=turnover,
-        positions_by_symbol={s: executed[i].copy() for i, s in enumerate(panel.symbols)},
+        positions_by_symbol={s: executed[i] for i, s in enumerate(symbols)},
         fills=fills,
         trade_count=trade_count,
         nav_metrics=nav_metrics,
         cost_result=cost_result,
         metrics=metrics,
         short_sample_warning=bool(nav_metrics.short_sample_warning),
-        account_ruined=bool(ruined.size),
+        account_ruined=ruined,
         daily_bars=daily_bars,
     )

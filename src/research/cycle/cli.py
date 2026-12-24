@@ -36,6 +36,7 @@ from core.clock import utc_now_iso
 from core.context_compiler import ContextCompiler
 from core.contracts import CliProvider, OwnLifecycleState, ZoneId, canonical_json_hash
 from core.exceptions import QuantOSException, ZoneAccessDeniedError
+from core.host_memory import MemoryMode, MemoryPlan, detect_memory_gb, plan_memory
 from core.model_gateway import ModelGateway
 from core.paths import REPO_ROOT as _ROOT
 from core.prompt_compiler import EvrlMode, PromptCompiler
@@ -471,6 +472,7 @@ def build_controller(
     mandate_path: Path,
     ledger_path: Path,
     *,
+    memory: MemoryPlan,
     offline_fixture: bool = False,
     legacy_repo: Path = _DEFAULT_LEGACY,
     data_root: Path | None = None,
@@ -510,6 +512,7 @@ def build_controller(
         triage_engine=DeterministicTriageEngine(factsheet, parts.ledger),
         own_judge=OwnStage0To3Judge(),
         sandbox_runner=DockerTierARunner(),
+        memory=memory,
         backtest=_fixture_backtest if offline_fixture else None,
         observation_bounds=_FIXTURE_DISCOVERY_BOUNDS if offline_fixture else None,
         evrl_mode=evrl_mode,
@@ -1023,6 +1026,14 @@ def _add_run(commands: Any) -> None:
     run.add_argument(
         "--offline-fixture", action="store_true", help="Use synthetic data and fixture responses."
     )
+    run.add_argument(
+        "--memory-mode",
+        choices=("split", "parallel"),
+        help=(
+            "split: backtest the window in time pieces; parallel: hold it whole in memory. "
+            "Asked on a terminal when left out; required without one."
+        ),
+    )
     run.add_argument("--json", action="store_true", help="Emit the campaign summaries as JSON.")
 
 
@@ -1112,14 +1123,50 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], dict[str, Any]]] = {
 }
 
 
+def _choose_memory(mode: MemoryMode | None, *, offline: bool) -> MemoryPlan:
+    """The memory mode of this run: the flag, or the user's answer on a terminal."""
+    ram_gb, free_gb = detect_memory_gb()
+    if offline:
+        if mode == "split":
+            raise ValueError("the synthetic fixture is too small to split; leave --memory-mode out")
+        return plan_memory("parallel", ram_gb)
+    if mode is not None:
+        return plan_memory(mode, ram_gb)
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise ValueError("choose --memory-mode split or --memory-mode parallel for this run")
+    split, parallel = plan_memory("split", ram_gb), plan_memory("parallel", ram_gb)
+    print(
+        f"RAM {ram_gb:.1f} GB, free now {free_gb:.1f} GB\n"
+        f"  split     time pieces, slower; up to {split.max_symbols} symbols a Card "
+        f"({split.limit_basis})\n"
+        f"  parallel  whole window in memory; up to {parallel.max_symbols} symbols a Card "
+        f"({parallel.limit_basis})",
+        file=sys.stderr,
+    )
+    while True:
+        print("Memory mode [split/parallel]: ", end="", file=sys.stderr, flush=True)
+        answer = sys.stdin.readline()
+        if not answer:
+            raise ValueError("no memory mode was chosen")
+        if answer.strip() == "split":
+            return split
+        if answer.strip() == "parallel":
+            return parallel
+
+
 def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.cycles < 0 or args.seed < 0:
         parser.error("--cycles and --seed must be non-negative")
     offline = args.offline_fixture or args.no_sandbox
+    try:
+        memory = _choose_memory(args.memory_mode, offline=offline)
+    except ValueError as exc:
+        parser.error(str(exc))
     default_file = "zone_a_evrl_fixture.sqlite" if offline else "zone_a_evrl_lite.sqlite"
     controller = build_controller(
         args.mandate,
         args.ledger_path or Path("local") / default_file,
+        memory=memory,
         offline_fixture=offline,
         legacy_repo=args.legacy_repo,
         data_root=args.data_root,

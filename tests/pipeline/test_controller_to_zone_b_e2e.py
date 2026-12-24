@@ -50,6 +50,7 @@ from core.budget import BudgetManager
 from core.cli_adapters import CliInvocationResult, sha256_hex
 from core.context_compiler import ContextCompiler
 from core.contracts import CliProvider, EvidenceClass, OwnLifecycleState, ZoneId
+from core.host_memory import plan_memory
 from core.model_gateway import ModelGateway
 from core.prompt_compiler import PromptCompiler
 from core.schemas import CohortContract, HypothesisCard
@@ -344,6 +345,7 @@ def build_hourly_controller(
         triage_engine=DeterministicTriageEngine(factsheet, ledger),
         own_judge=OwnStage0To3Judge(),
         sandbox_runner=DockerTierARunner(),
+        memory=plan_memory("parallel", 15.7),
         observation_bounds=cli._FIXTURE_DISCOVERY_BOUNDS,
         evrl_mode=evrl_mode,
         sync_procedural_lessons=sync_procedural_lessons,

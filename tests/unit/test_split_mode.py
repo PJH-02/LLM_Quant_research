@@ -1,0 +1,638 @@
+"""Split mode: the window in time pieces must give what the whole window gives.
+
+Covers the simulator over chunks, the piecewise strategy runs with their look-back check and
+leakage audit, the controller end to end, the RAM table and the choice on the command line.
+"""
+
+from __future__ import annotations
+
+import io
+import itertools
+import json
+import runpy
+import sys
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import polars as pl
+import pytest
+import yaml
+
+from core.cli_adapters import CliInvocationResult, sha256_hex
+from core.contracts import CliProvider
+from core.host_memory import MemoryPlan, detect_memory_gb, plan_memory
+from core.paths import REPO_ROOT as ROOT
+from core.schemas import HypothesisCard
+from evaluation.simulator import SimulationResult, simulate_chunks, simulate_target_positions
+from research.cycle import cli
+from research.cycle.controller import CycleController, _Implementation, _Measured
+from research.cycle.pieces import day_pieces, declared_lookback, run_pieces
+
+MANDATE = ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
+FACTSHEET = yaml.safe_load((ROOT / "src/silos/crypto/factsheet.yaml").read_text(encoding="utf-8"))
+START = datetime(2022, 1, 1, tzinfo=UTC)
+HOUR = 3_600_000
+TOLERANCE = 1e-12
+
+
+def _bars(symbols: list[str], hours: list[int], *, seed: int = 5) -> pl.DataFrame:
+    rng = np.random.default_rng(seed)
+    frames = []
+    for index, symbol in enumerate(symbols):
+        close = 100.0 * (1 + index) * np.exp(np.cumsum(rng.normal(0, 0.004, len(hours))))
+        stamps = [START + timedelta(hours=h) for h in hours]
+        frames.append(
+            pl.DataFrame(
+                {
+                    "ts": pl.Series(stamps, dtype=pl.Datetime("ms", "UTC")),
+                    "symbol": [symbol] * len(hours),
+                    "open": close,
+                    "high": close * 1.001,
+                    "low": close * 0.999,
+                    "close": close,
+                    "volume": rng.uniform(1, 9, len(hours)),
+                }
+            )
+        )
+    return pl.concat(frames)
+
+
+def _between(frame: pl.DataFrame, first: int, after: int) -> pl.DataFrame:
+    hour = (pl.col("ts").dt.epoch("ms") - int(START.timestamp() * 1000)) // HOUR
+    return frame.filter(hour >= first, hour < after)
+
+
+# --------------------------------------------------------------------------------------
+# simulator
+# --------------------------------------------------------------------------------------
+
+# 400 hours with two shared gaps; one of them (hours 190-209) hides a chunk edge.
+HOURS = [h for h in range(400) if not (50 <= h < 57 or 190 <= h < 210)]
+SYMBOLS = ["A", "B", "C"]
+
+
+def _targets(bars: pl.DataFrame, *, hold: int = 9) -> pl.DataFrame:
+    """Random positions held for ``hold`` hours, so most chunk edges cut a holding period."""
+    rng = np.random.default_rng(8)
+    blocks = pl.DataFrame(
+        [
+            {"block": block, "symbol": symbol, "target_position": float(weight)}
+            for block in range(400 // hold + 1)
+            for symbol, weight in zip(SYMBOLS, rng.uniform(-0.33, 0.33, 3), strict=True)
+        ]
+    )
+    hour = (pl.col("ts").dt.epoch("ms") - int(START.timestamp() * 1000)) // HOUR
+    return (
+        bars.select("ts", "symbol", (hour // hold).alias("block"))
+        .join(blocks, on=["block", "symbol"], how="left", maintain_order="left")
+        .select("ts", "symbol", "target_position")
+    )
+
+
+def _funding(bars: pl.DataFrame) -> pl.DataFrame:
+    return bars.filter(pl.col("ts").dt.hour() % 8 == 0).select(
+        "ts", "symbol", (pl.col("volume") * 1e-4 - 3e-4).alias("funding_rate")
+    )
+
+
+def _assert_same(split: SimulationResult, whole: SimulationResult) -> None:
+    for name in ("nav", "gross_returns", "funding_returns", "cost_returns", "net_returns"):
+        np.testing.assert_allclose(
+            getattr(split, name), getattr(whole, name), rtol=0, atol=TOLERANCE, err_msg=name
+        )
+    np.testing.assert_array_equal(split.bar_timestamps_ms, whole.bar_timestamps_ms)
+    np.testing.assert_allclose(split.turnover_one_way, whole.turnover_one_way, atol=TOLERANCE)
+    for symbol, position in whole.positions_by_symbol.items():
+        np.testing.assert_array_equal(split.positions_by_symbol[symbol], position)
+    keys = ["ts_ms", "symbol"]
+    assert split.fills.select(keys).equals(whole.fills.select(keys))
+    for name in ("delta_position", "cost_ratio"):
+        np.testing.assert_allclose(split.fills[name], whole.fills[name], atol=TOLERANCE)
+    assert [b.date_utc for b in split.daily_bars] == [b.date_utc for b in whole.daily_bars]
+    assert [b.trade_count for b in split.daily_bars] == [b.trade_count for b in whole.daily_bars]
+    for left, right in zip(split.daily_bars, whole.daily_bars, strict=True):
+        assert left.pnl_ratio == pytest.approx(right.pnl_ratio, abs=TOLERANCE)
+        assert left.turnover_one_way == pytest.approx(right.turnover_one_way, abs=TOLERANCE)
+    assert split.metrics == pytest.approx(whole.metrics, rel=1e-9, abs=TOLERANCE)
+    assert (split.trade_count, split.account_ruined, split.period_start, split.period_end) == (
+        whole.trade_count,
+        whole.account_ruined,
+        whole.period_start,
+        whole.period_end,
+    )
+
+
+def _simulate(
+    bars: pl.DataFrame, signals: pl.DataFrame, edges: list[int], **kwargs: Any
+) -> SimulationResult:
+    bounds = list(zip([0, *edges], [*edges, 10_000], strict=True))
+    return simulate_chunks(
+        [(_between(bars, *bound), _between(signals, *bound)) for bound in bounds],
+        factsheet=FACTSHEET,
+        tick_bp_by_symbol={"A": 1.0, "B": 2.5, "C": 0.3},
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "edges",
+    [
+        [100],  # inside a holding period and inside a day
+        [96, 192, 288],  # a settlement on the first bar of each chunk
+        [97, 193, 289],  # a settlement on the last bar of each chunk
+        [57, 200],  # after a gap and inside one
+        [1, 2, 3, 399],  # chunks of a single bar
+    ],
+)
+def test_chunks_account_for_exactly_what_the_whole_window_does(edges: list[int]) -> None:
+    bars = _bars(SYMBOLS, HOURS)
+    signals, funding = _targets(bars), _funding(bars)
+    whole = _simulate(bars, signals, [], funding=funding)
+    assert whole.trade_count > 100 and np.count_nonzero(whole.funding_returns) > 30
+    _assert_same(_simulate(bars, signals, edges, funding=funding), whole)
+
+
+def test_a_position_held_over_a_boundary_earns_the_interval_between_chunks() -> None:
+    bars = _bars(["A"], [0, 1, 2, 3]).with_columns(close=pl.Series([100.0, 100.0, 110.0, 110.0]))
+    signals = bars.select("ts", "symbol", pl.lit(1.0).alias("target_position"))
+    funding = bars.select("ts", "symbol", pl.Series("funding_rate", [0.0, 0.0, 0.01, 0.0]))
+    kwargs: dict[str, Any] = {"factsheet": FACTSHEET, "tick_bp_by_symbol": 0.0, "funding": funding}
+    split = simulate_chunks(
+        [(_between(bars, a, b), _between(signals, a, b)) for a, b in ((0, 2), (2, 4))], **kwargs
+    )
+    # Executed at bar 1, held over the boundary into bar 2: +10 % price, -1 % funding.
+    np.testing.assert_allclose(split.gross_returns, [0.0, 0.09, 0.0], atol=TOLERANCE)
+    assert split.trade_count == 1
+    _assert_same(split, simulate_target_positions(bars, signals, **kwargs))
+
+
+def test_ruin_in_a_later_chunk_stops_both_accounts_alike_and_still_validates_the_rest() -> None:
+    hours = list(range(12))
+    bars = _bars(["A", "B", "C"], hours)
+    rising = np.where(np.arange(36) % 12 >= 7, 300.0, 100.0)
+    bars = bars.with_columns(close=pl.Series(rising))
+    signals = bars.select(
+        "ts",
+        "symbol",
+        pl.when(pl.col("symbol") == "A").then(-1.0).otherwise(0.0).alias("target_position"),
+    )
+    whole = _simulate(bars, signals, [])
+    assert whole.account_ruined and whole.nav.size == 8
+    _assert_same(_simulate(bars, signals, [4, 6, 10]), whole)
+    _assert_same(_simulate(bars, signals, [7]), whole)  # the first interval of a chunk
+    beyond = signals.with_columns(
+        pl.when(pl.col("ts") == pl.col("ts").max())
+        .then(0.9)
+        .otherwise("target_position")
+        .alias("target_position")
+    )
+    for edges in ([], [4, 10]):
+        with pytest.raises(ValueError, match="gross leverage"):
+            _simulate(bars, beyond, edges)
+
+
+def test_what_the_whole_window_refuses_the_chunks_refuse_too() -> None:
+    bars = _bars(SYMBOLS, HOURS)
+    signals = _targets(bars)
+    late = (pl.col("symbol") != "C") | (pl.col("ts") >= START + timedelta(hours=100))
+    off_grid = _funding(bars).with_columns(pl.col("ts") + pl.duration(minutes=1))
+    for edges in ([], [100], [60, 300]):
+        # C is listed after the window began.
+        with pytest.raises(ValueError, match="share one timestamp grid"):
+            _simulate(bars.filter(late), signals.filter(late), edges)
+        with pytest.raises(ValueError, match="not on the bar grid"):
+            _simulate(bars, signals, edges, funding=off_grid)
+    pieces = [(_between(bars, a, b), _between(signals, a, b)) for a, b in ((200, 400), (0, 200))]
+    with pytest.raises(ValueError, match="follow each other"):
+        simulate_chunks(pieces, factsheet=FACTSHEET, tick_bp_by_symbol=1.0)
+
+
+# --------------------------------------------------------------------------------------
+# strategies in pieces
+# --------------------------------------------------------------------------------------
+
+
+def _with_target(frame: pl.DataFrame, target: pl.Expr) -> pl.DataFrame:
+    return frame.sort("symbol", "ts").select("ts", "symbol", target.alias("target_position"))
+
+
+def _momentum(frame: pl.DataFrame) -> pl.DataFrame:
+    change = (pl.col("close") / pl.col("close").shift(12) - 1.0).over("symbol")
+    return _with_target(frame, change.sign().fill_null(0.0) / 3)
+
+
+def _ranking(frame: pl.DataFrame) -> pl.DataFrame:
+    mean = pl.col("close").rolling_mean(24).over("symbol")
+    scored = frame.sort("symbol", "ts").with_columns((pl.col("close") / mean - 1).alias("score"))
+    rank = pl.col("score").rank("ordinal").over("ts")
+    target = pl.when(rank == 3).then(0.5).when(rank == 1).then(-0.5).otherwise(0.0)
+    return _with_target(scored, target)
+
+
+def _since_start(frame: pl.DataFrame) -> pl.DataFrame:
+    seen = pl.int_range(1, pl.len() + 1).over("symbol")
+    mean = pl.col("close").cum_sum().over("symbol") / seen
+    return _with_target(frame, (pl.col("close") > mean).cast(pl.Float64) / 3)
+
+
+def _latched(frame: pl.DataFrame) -> pl.DataFrame:
+    """Long from a +1.2 % hour until a -1.2 % hour: the entry can be arbitrarily old."""
+    move = pl.col("close") / pl.col("close").shift(1).over("symbol") - 1
+    state = pl.when(move > 0.012).then(1.0).when(move < -0.012).then(0.0).otherwise(None)
+    return _with_target(frame, state.forward_fill().over("symbol").fill_null(0.0) / 3)
+
+
+def _peeking(frame: pl.DataFrame) -> pl.DataFrame:
+    change = (pl.col("close").shift(-1) / pl.col("close") - 1.0).over("symbol")
+    return _with_target(frame, change.sign().fill_null(0.0) / 3)
+
+
+def _in_pieces(
+    strategy: Callable[[pl.DataFrame], pl.DataFrame],
+    lookback: int,
+    *,
+    bars: pl.DataFrame,
+    edges: list[int],
+    overlap_hours: int = 48,
+) -> tuple[pl.DataFrame, Any, list[pl.DataFrame]]:
+    calls: list[pl.DataFrame] = []
+
+    def invoke(frame: pl.DataFrame) -> pl.DataFrame:
+        calls.append(frame)
+        return strategy(frame)
+
+    bounds = zip([0, *edges], [*edges, 10_000], strict=True)
+    kept, audit = run_pieces(
+        invoke,
+        [_between(bars, *bound).lazy() for bound in bounds],
+        signal="target_position",
+        lookback_bars=lookback,
+        overlap_ms=overlap_hours * HOUR,
+        seed=3,
+        keep=lambda _, frame: frame.lazy(),
+    )
+    signals = pl.concat([part.collect() for part in kept]) if kept else pl.DataFrame()
+    return signals, audit, calls
+
+
+LONG = _bars(SYMBOLS, [h for h in range(1200) if not 380 <= h < 410])
+
+
+@pytest.mark.parametrize(("strategy", "lookback"), [(_momentum, 12), (_ranking, 23)])
+@pytest.mark.parametrize("edges", [[600], [300, 600, 900], [395, 700]])
+def test_signals_of_the_pieces_equal_those_of_the_whole_window(
+    strategy: Callable[[pl.DataFrame], pl.DataFrame], lookback: int, edges: list[int]
+) -> None:
+    signals, audit, calls = _in_pieces(strategy, lookback, bars=LONG, edges=edges)
+    assert audit.passed
+    whole = strategy(LONG)
+    joined = signals.sort("symbol", "ts")
+    assert joined.select("ts", "symbol").equals(whole.select("ts", "symbol"))
+    np.testing.assert_allclose(joined["target_position"], whole["target_position"], atol=TOLERANCE)
+    assert max(frame.height for frame in calls) < LONG.height  # never the whole window
+    for frame in calls:  # every run sees all symbols on one clock
+        assert frame["symbol"].unique().sort().to_list() == SYMBOLS
+
+
+@pytest.mark.parametrize(
+    ("strategy", "lookback"),
+    [(_ranking, 5), (_since_start, 24), (_latched, 24)],
+    ids=["too short", "expanding", "held state"],
+)
+def test_a_lookback_that_does_not_hold_stops_the_run(
+    strategy: Callable[[pl.DataFrame], pl.DataFrame], lookback: int
+) -> None:
+    # Without the overlap the rows compared have exactly the declared history.
+    with pytest.raises(ValueError, match="LOOKBACK_BARS = .* does not hold"):
+        _in_pieces(strategy, lookback, bars=LONG, edges=[300, 600, 900])
+
+
+def test_a_strategy_idle_in_every_overlap_counts_as_unverified() -> None:
+    def rare(frame: pl.DataFrame) -> pl.DataFrame:
+        day = pl.col("ts").dt.date() == datetime(2022, 1, 5).date()
+        return _with_target(frame, pl.when(day).then(0.3).otherwise(0.0))
+
+    with pytest.raises(ValueError, match="could not be verified"):
+        _in_pieces(rare, 0, bars=LONG, edges=[600])
+    signals, audit, _ = _in_pieces(
+        lambda f: _with_target(f, pl.lit(0.0)), 0, bars=LONG, edges=[600]
+    )
+    assert audit.passed and signals.height == LONG.height  # it never trades: nothing to verify
+
+
+def test_the_leakage_audit_covers_every_piece_near_its_end_and_the_window_cuts() -> None:
+    signals, audit, calls = _in_pieces(_peeking, 12, bars=LONG, edges=[600])
+    assert not audit.passed and signals.is_empty()
+
+    def peeks_late(frame: pl.DataFrame) -> pl.DataFrame:
+        """Uses the last close of whatever it gets, but only for bars of the last piece."""
+        late = pl.col("ts") >= START + timedelta(hours=1000)
+        last = pl.col("close").last().over("symbol")
+        return _with_target(
+            frame, pl.when(late & (last > pl.col("close"))).then(0.3).otherwise(0.1)
+        )
+
+    _, audit, _ = _in_pieces(peeks_late, 0, bars=LONG, edges=[300, 600, 900])
+    assert not audit.passed and not audit.prefix_truncation_passed
+    assert audit.details[-1].startswith("piece 4: ")
+
+    _, audit, calls = _in_pieces(_momentum, 12, bars=LONG, edges=[600])
+    grid = LONG["ts"].unique().sort()
+    window = {int(grid[round(k * (grid.len() - 1) / 4)].timestamp() * 1000) for k in (1, 2, 3)}
+    shown = [d for d in audit.details if "cuts_ms" in d]
+    cuts = {int(c) for d in shown for c in d.split("[")[1].rstrip("]").split(", ")}
+    assert window <= cuts and len(cuts) == 5  # and one near the end of each piece
+    # Per piece: its run, a repeat for determinism, and two runs for each cut.
+    assert len(calls) == 2 * 2 + 2 * 5
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [("LOOKBACK_BARS = 30\n", 30), ("LOOKBACK_BARS: int = 0\n", 0)],
+)
+def test_the_declared_lookback_is_read_from_the_source(code: str, expected: int) -> None:
+    assert declared_lookback(code) == expected
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "X = 1\n",
+        "LOOKBACK_BARS = 5 * 2\n",
+        "LOOKBACK_BARS = -1\n",
+        "LOOKBACK_BARS = True\n",
+        "LOOKBACK_BARS = 1.5\n",
+        "LOOKBACK_BARS: int\n",
+        "LOOKBACK_BARS = 1\nLOOKBACK_BARS = 2\n",
+        "def f():\n    LOOKBACK_BARS = 3\n",
+    ],
+)
+def test_an_unreadable_lookback_is_refused(code: str) -> None:
+    with pytest.raises(ValueError, match="must assign LOOKBACK_BARS once"):
+        declared_lookback(code)
+
+
+def test_day_pieces_cover_the_window_without_gap_or_overlap() -> None:
+    first = int(START.timestamp() * 1000)
+    last = int(datetime(2025, 1, 1, tzinfo=UTC).timestamp() * 1000) - 1
+    pieces = day_pieces(first, last, 90)
+    assert pieces[0][0] == first and pieces[-1][1] == last and len(pieces) == 13
+    for (_, end), (begin, _) in itertools.pairwise(pieces):
+        assert begin == end + 1 and begin % 86_400_000 == 0
+    assert {(end - begin + 1) // 86_400_000 for begin, end in pieces} == {84, 85}
+    assert day_pieces(first, first + 3 * 86_400_000 - 1, 90) == [
+        (first, first + 3 * 86_400_000 - 1)
+    ]
+
+
+# --------------------------------------------------------------------------------------
+# controller
+# --------------------------------------------------------------------------------------
+
+YEARS = _bars(SYMBOLS, list(range(24 * 1096)))
+RANKING_SOURCE = """\
+import polars as pl
+
+LOOKBACK_BARS = 47
+
+
+def compute_forecast(bars):
+    mean = pl.col("close").rolling_mean(48).over("symbol")
+    frame = bars.sort("symbol", "ts").with_columns((pl.col("close") / mean - 1).alias("score"))
+    rank = pl.col("score").rank("ordinal").over("ts")
+    target = pl.when(rank == 3).then(0.5).when(rank == 1).then(-0.5).otherwise(0.0)
+    return frame.select("ts", "symbol", target.alias("target_position"))
+"""
+SINGLE_SOURCE = """\
+import polars as pl
+
+LOOKBACK_BARS = 12
+
+
+def compute_forecast(bars):
+    change = pl.col("close") / pl.col("close").shift(12) - 1.0
+    return bars.select("ts", "symbol", change.sign().fill_null(0.0).alias("target_position"))
+"""
+
+
+def _controller(
+    path: Path, monkeypatch: pytest.MonkeyPatch, mode: Any, source: str
+) -> tuple[CycleController, list[int]]:
+    """The production contract over three years of synthetic hourly bars, without Docker."""
+    path.mkdir()
+    controller = cli.build_controller(
+        MANDATE, path / "zone_a.sqlite", offline_fixture=True, memory=plan_memory("parallel", 15.7)
+    )
+    controller._unified_contract = True
+    controller._memory = plan_memory(mode, 15.7)
+
+    def load(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
+        start, end = (datetime.fromisoformat(kwargs[k]) for k in ("start_utc", "end_utc"))
+        frame = YEARS.filter(
+            pl.col("ts").is_between(start, end), pl.col("symbol").is_in(kwargs["symbols"])
+        )
+        return _funding(frame) if dataset == "funding" else frame
+
+    heights: list[int] = []
+
+    def signal(strategy: Path, spec: Path, work: Path, bars: pl.DataFrame) -> pl.DataFrame:
+        heights.append(bars.height)
+        return runpy.run_path(str(strategy))["compute_forecast"](bars)
+
+    def invoke(
+        self: object, provider: CliProvider, model: str, prompt: str, **_: object
+    ) -> CliInvocationResult:
+        output = json.dumps({"status": "OK", "artifact": {"python_source": source}})
+        return CliInvocationResult(
+            provider, model, output, "", 0, 0.0, sha256_hex(prompt), sha256_hex(output), False
+        )
+
+    monkeypatch.setattr(controller._bridge, "load_bars_window", load)
+    monkeypatch.setattr(
+        controller._bridge, "load_tick_bp_table", lambda: {"A": 1.0, "B": 2.0, "C": 0.5}
+    )
+    monkeypatch.setattr(controller, "_docker_signal", signal)
+    monkeypatch.setattr(cli._FixtureRunner, "invoke", invoke)
+    return controller, heights
+
+
+def _hypothesis(symbols: list[str], order_type: str = "TAKER") -> HypothesisCard:
+    card = cli._fixture_card(1, False)
+    card["primary_estimand"].update(
+        symbols=symbols, lookback_bars=12, horizon_bars=12, endogenous_position=False
+    )
+    card["cost_feasibility"]["basis"]["order_type"] = order_type
+    return HypothesisCard.model_validate(card)
+
+
+def _run(
+    path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, symbols: list[str], source: str
+) -> tuple[_Implementation, _Measured | None, CycleController, list[int]]:
+    controller, heights = _controller(path, monkeypatch, mode, source)
+    store = path / "store"
+    store.mkdir()
+    impl = controller._implement(
+        _hypothesis(symbols), "spec", "lock", seed=1, use_sandbox=True, store=store
+    )
+    measured = controller._measure_unified(impl, 1) if impl.leakage_passed else None
+    return impl, measured, controller, heights
+
+
+@pytest.mark.parametrize(("symbols", "source"), [(SYMBOLS, RANKING_SOURCE), (["B"], SINGLE_SOURCE)])
+def test_split_and_parallel_runs_measure_the_same(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symbols: list[str], source: str
+) -> None:
+    whole_impl, whole, whole_controller, whole_heights = _run(
+        tmp_path / "whole", monkeypatch, "parallel", symbols, source
+    )
+    split_impl, split, split_controller, split_heights = _run(
+        tmp_path / "split", monkeypatch, "split", symbols, source
+    )
+    assert whole is not None and split is not None, split_impl.metadata.get("failure")
+    assert len(split_impl.pieces) == 13 and not whole_impl.pieces
+    assert split_impl.bars.is_empty() and split_impl.signals is None
+    assert max(split_heights) < max(whole_heights) / 8
+    assert whole.fill_count > 1000
+
+    keys = ["date", "trades"]
+    assert split.daily.select(keys).equals(whole.daily.select(keys))
+    for name in ("net", "turnover"):
+        np.testing.assert_allclose(split.daily[name], whole.daily[name], atol=TOLERANCE)
+    assert whole.nav_returns is not None and split.nav_returns is not None
+    np.testing.assert_allclose(split.nav_returns, whole.nav_returns, atol=TOLERANCE)
+    assert (split.fill_times, split.fill_symbols) == (whole.fill_times, whole.fill_symbols)
+    assert (split.bar_minutes, split.calendar) == (whole.bar_minutes, whole.calendar)
+    assert split.metrics == pytest.approx(whole.metrics, rel=1e-9, abs=TOLERANCE)
+    assert (split.placebo is None) == (whole.placebo is None) == (len(symbols) > 1)
+    if split.placebo is not None and whole.placebo is not None:
+        assert split.placebo.real_sharpe == pytest.approx(whole.placebo.real_sharpe, rel=1e-9)
+
+    # Both modes record the same exposure, and each run says how it was computed.
+    exposures = [
+        [row["exposure_id"] for row in c.ledger.query_events(table="exposures")]
+        for c in (whole_controller, split_controller)
+    ]
+    assert exposures[0] == exposures[1] and len(exposures[0]) == 1
+    assert split_impl.metadata["memory"]["mode"] == "split"
+    assert split_impl.metadata["memory"]["ram_gb"] == 15.7
+
+
+@pytest.mark.parametrize(
+    ("source", "failure"),
+    [
+        (RANKING_SOURCE.replace("= 47", "= 3"), "LOOKBACK_BARS = 3 does not hold"),
+        (RANKING_SOURCE.replace("LOOKBACK_BARS = 47", ""), "must assign LOOKBACK_BARS once"),
+        (RANKING_SOURCE.replace("= 47", "= 999999"), "bars that split mode can verify"),
+        ("def propose_orders(bars, params):\n    return bars\n", "Split mode runs only"),
+    ],
+)
+def test_what_split_cannot_run_is_an_execution_failure_and_never_a_refutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, failure: str
+) -> None:
+    controller, heights = _controller(tmp_path / "split", monkeypatch, "split", source)
+    assessment = controller._assess(_hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True)
+    [verdict] = assessment.verdicts
+    assert failure in verdict.uncertainty["failure"]
+    assert verdict.execution_status.value == "INVALID"
+    assert verdict.evidence_status is None and verdict.decision is None
+    if "does not hold" not in failure:
+        assert not heights and not controller.ledger.query_events(table="exposures")
+
+
+def test_the_prompts_state_the_split_contract_only_in_split_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "split", SINGLE_SOURCE)
+    longest = (84 - 7) * 1440
+    assert controller._max_lookback() == longest
+    card, forecast = (
+        " ".join(rules)
+        for rules in (
+            controller._card_requirements("KNOWLEDGE_DRIVEN"),
+            controller._forecast_requirements(),
+        )
+    )
+    assert f"at most {controller._memory.max_symbols} different symbols" in card
+    assert "in the chosen split mode" in card and f"at most the {longest} one-minute bars" in card
+    assert "top-level constant LOOKBACK_BARS exactly once" in forecast
+    assert f"from 0 to {longest}" in forecast and "a difference above 1e-12" in forecast
+    assert "for one part of the window" in forecast
+    controller._memory = plan_memory("parallel", 15.7)
+    whole = " ".join(
+        [*controller._card_requirements("KNOWLEDGE_DRIVEN"), *controller._forecast_requirements()]
+    )
+    assert "LOOKBACK_BARS" not in whole and "in the chosen parallel mode" in whole
+
+
+# --------------------------------------------------------------------------------------
+# RAM table and command line
+# --------------------------------------------------------------------------------------
+
+
+def test_the_limits_follow_the_detected_ram() -> None:
+    total, free = detect_memory_gb()
+    assert 0 < free < total
+    # Installed RAM is reported a little short.
+    assert [plan_memory("split", ram).tier_ram_gb for ram in (7.8, 15.7, 31.8, 63.7, 200.0)] == [
+        8,
+        16,
+        32,
+        64,
+        64,
+    ]
+    assert plan_memory("split", 12.0).tier_ram_gb == 8  # never rounded up
+    with pytest.raises(ValueError, match="below the smallest size"):
+        plan_memory("split", 6.0)
+    for ram in (8, 16, 32, 64):
+        parallel, split = plan_memory("parallel", ram), plan_memory("split", ram)
+        assert parallel.max_symbols < split.max_symbols
+    measured = plan_memory("parallel", 15.7)
+    assert (measured.max_symbols, measured.limit_basis) == (4, "measured")
+
+
+class _Terminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def _choose(
+    monkeypatch: pytest.MonkeyPatch, typed: str | None, mode: Any = None, *, offline: bool = False
+) -> MemoryPlan:
+    monkeypatch.setattr(cli, "detect_memory_gb", lambda: (15.7, 3.25))
+    monkeypatch.setattr("sys.stdin", io.StringIO() if typed is None else _Terminal(typed))
+    monkeypatch.setattr("sys.stderr", _Terminal())
+    return cli._choose_memory(mode, offline=offline)
+
+
+def test_the_user_is_asked_on_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    plan = _choose(monkeypatch, "\nwhatever\nsplit\n")
+    assert plan.mode == "split"
+    shown = sys.stderr.getvalue()  # type: ignore[attr-defined]
+    assert "RAM 15.7 GB, free now 3.2 GB" in shown
+    for mode in ("split", "parallel"):
+        assert f"up to {plan_memory(mode, 15.7).max_symbols} symbols" in shown  # type: ignore[arg-type]
+    assert shown.count("Memory mode [split/parallel]") == 3  # an empty answer is no choice
+    assert _choose(monkeypatch, "parallel\n").mode == "parallel"
+    with pytest.raises(ValueError, match="no memory mode was chosen"):
+        _choose(monkeypatch, "")
+
+
+def test_without_a_terminal_the_choice_is_required(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _choose(monkeypatch, None, "split").mode == "split"
+    with pytest.raises(ValueError, match="choose --memory-mode split or"):
+        _choose(monkeypatch, None)
+    with pytest.raises(ValueError, match="too small to split"):
+        _choose(monkeypatch, None, "split", offline=True)
+    assert _choose(monkeypatch, None, offline=True).mode == "parallel"
+    monkeypatch.undo()
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    ledger = tmp_path / "zone_a.sqlite"
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["run", "--cycles", "1", "--ledger-path", str(ledger)])
+    assert stopped.value.code == 2 and "--memory-mode" in capsys.readouterr().err
+    assert not ledger.exists()  # nothing had started

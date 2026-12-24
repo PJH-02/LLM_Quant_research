@@ -59,6 +59,7 @@ from core.exceptions import (
     ZoneAccessDeniedError,
 )
 from core.file_lock import exclusive_file_lock
+from core.host_memory import MemoryPlan
 from core.model_gateway import ModelGateway
 from core.paths import REPO_ROOT as _ROOT
 from core.prompt_compiler import EvrlMode, PromptCompiler
@@ -73,11 +74,11 @@ from core.schemas import (
 from core.work_dir import process_work_dir
 from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
 from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
-from evaluation.sandbox.leakage_checks import LEAKAGE_ATOL, audit_strategy_leakage
+from evaluation.sandbox.leakage_checks import LEAKAGE_ATOL
 from evaluation.simulator import (
     SUPPORTED_ORDER_TYPES,
     SimulationResult,
-    simulate_target_positions,
+    simulate_chunks,
 )
 from evaluation.statistics.bootstrap import BootstrapSummary, run_block_bootstrap
 from evaluation.statistics.cost_models import (
@@ -120,6 +121,7 @@ from .autopsy import (
     SkillRunner,
     stage_reached,
 )
+from .pieces import LOOKBACK_NAME, day_pieces, declared_lookback, epoch_grid, run_pieces
 from .slot_allocator import FixedSlotAllocator, SlotAllocatorProtocol
 
 _STEPS = [
@@ -462,6 +464,8 @@ class _Implementation:
     bars: pl.DataFrame
     signals: pl.DataFrame | None
     leakage_passed: bool
+    # Stored (bars, signals) of a split run, in time order; ``bars`` and ``signals`` are empty.
+    pieces: tuple[tuple[pl.LazyFrame, pl.LazyFrame], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -540,6 +544,7 @@ class CycleController:
         triage_engine: DeterministicTriageEngine,
         own_judge: OwnStage0To3Judge,
         sandbox_runner: DockerTierARunner,
+        memory: MemoryPlan,
         slot_allocator: SlotAllocatorProtocol | None = None,
         map_updater: MapUpdaterProtocol | None = None,
         skill_dir: Path | None = None,
@@ -588,12 +593,7 @@ class CycleController:
         # Production IS (no injected backtest) asks for the unified target-position contract.
         self._unified_contract = backtest is None
         self._backtest = backtest if backtest is not None else self._legacy_backtest
-        compute = yaml.safe_load(
-            (_ROOT / "policies/budget_defaults.yaml").read_text(encoding="utf-8")
-        )["compute"]
-        self._max_symbols = compute["max_full_is_backtest_symbols"]
-        if type(self._max_symbols) is not int or self._max_symbols < 1:
-            raise ValueError("max_full_is_backtest_symbols requires a positive integer")
+        self._memory = memory
         self._factsheet = yaml.safe_load(
             (_ROOT / self._policy.cost.factsheet).read_text(encoding="utf-8")
         )
@@ -926,9 +926,21 @@ class CycleController:
                 "was listed before that window began and traded throughout."
             ),
             (
-                f"primary_estimand.symbols names at most {self._max_symbols} different symbols: "
-                "the memory of this host cannot hold a larger one-minute backtest of the whole "
-                f"window. A larger Card is not run ({HOST_CAPACITY})."
+                f"primary_estimand.symbols names at most {self._memory.max_symbols} different symbols: "
+                "the memory of this host cannot hold a larger one-minute backtest in the chosen "
+                f"{self._memory.mode} mode. A larger Card is not run ({HOST_CAPACITY})."
+            ),
+            *(
+                [
+                    (
+                        "The host runs the window in pieces, so the signal at bar t may depend on at "
+                        f"most the {self._max_lookback()} one-minute bars before t. No expanding "
+                        "window, no statistic since the start of the data, and no position whose "
+                        "entry can be older than that."
+                    )
+                ]
+                if self._splits
+                else []
             ),
             (
                 f"Only cost_feasibility.basis.order_type {listed(SUPPORTED_ORDER_TYPES)} can be "
@@ -968,8 +980,34 @@ class CycleController:
         window = self._window("is")
         start, end = (datetime.fromisoformat(window[key]) for key in ("start_utc", "end_utc"))
         rows = (end - start) // timedelta(minutes=1) + 1
+        if self._splits:
+            longest = max(last - first + 1 for first, last in self._pieces()) // _MINUTE_MS
+            rows = longest + self._memory.overlap_days * 1440 + self._max_lookback()
         size = rows * _BAR_ROW_BYTES / 1024**3
-        return f"One symbol has {rows} rows, about {size:.2f} GB in memory before any computation."
+        return (
+            f"One symbol has {'at most ' if self._splits else ''}{rows} rows, about {size:.2f} GB "
+            "in memory before any computation."
+        )
+
+    def _pieces(self) -> list[tuple[int, int]]:
+        """The in-sample window as millisecond bounds: one piece unless the run splits it."""
+        window = self._window("is")
+        start, end = (
+            round(datetime.fromisoformat(window[key]).timestamp() * 1000)
+            for key in ("start_utc", "end_utc")
+        )
+        if self._memory.mode == "parallel":
+            return [(start, end)]
+        return day_pieces(start, end, self._memory.piece_days)
+
+    @property
+    def _splits(self) -> bool:
+        return len(self._pieces()) > 1
+
+    def _max_lookback(self) -> int:
+        """Most bars of history a split run can prove: the shortest piece less the overlap."""
+        shortest = min(last - first + 1 for first, last in self._pieces()) // _MINUTE_MS
+        return shortest - self._memory.overlap_days * 1440
 
     def _generate(
         self,
@@ -1131,20 +1169,21 @@ class CycleController:
             size = len(self._universe(card))
         except _ExecutionError:
             return None  # not runnable on any host: its run records that failure
-        if size <= self._max_symbols:
+        if size <= self._memory.max_symbols:
             return None
         return (
-            f"{size} symbols exceed the {self._max_symbols} this host can backtest "
-            "(policies/budget_defaults.yaml compute.max_full_is_backtest_symbols); not run"
+            f"{size} symbols exceed the {self._memory.max_symbols} this host can backtest "
+            f"in {self._memory.mode} mode (policies/budget_defaults.yaml compute.memory_modes); "
+            "not run"
         )
 
     def _bars(self, card: HypothesisCard, entry: str) -> pl.DataFrame:
+        """The whole window in memory."""
         window = self._window("is")
-        universe = self._universe(card)
         # One symbol at a time: a dozen symbols of the whole archive table, sorted together,
         # need several times the memory of the result.
         parts = []
-        for symbol in universe:
+        for symbol in self._universe(card):
             part = self._bridge.load_bars_window(
                 "bars_1m",
                 "perp",
@@ -1159,10 +1198,41 @@ class CycleController:
                 part = part.select(_BAR_COLUMNS)
             parts.append(part.sort("ts"))
         bars = pl.concat(parts, rechunk=False)
-        if bars.height < 2:
+        self._expose(card, bars.height)
+        return bars
+
+    def _stored_bars(self, card: HypothesisCard, store: Path) -> list[pl.LazyFrame]:
+        """The window as one parquet file per piece, for a forecast; only one is in memory."""
+        universe = self._universe(card)
+        stored, observed = [], 0
+        for number, bounds in enumerate(self._pieces()):
+            start, end = (datetime.fromtimestamp(ms / 1000, UTC).isoformat() for ms in bounds)
+            piece = self._bridge.load_bars_window(
+                "bars_1m",
+                "perp",
+                logical_window="is",
+                start_utc=start,
+                end_utc=end,
+                symbols=universe,
+            ).select(_BAR_COLUMNS)
+            if piece.is_empty():
+                raise _ExecutionError(f"No bar from {start} to {end}")
+            observed += piece.height
+            path = store / f"bars-{number:03d}.parquet"
+            piece.sort("symbol", "ts").write_parquet(path)
+            stored.append(pl.scan_parquet(path))
+        self._expose(card, observed)
+        return stored
+
+    def _expose(self, card: HypothesisCard, bars_observed: int) -> None:
+        if bars_observed < 2:
             raise _ExecutionError("Insufficient IS bars")
         _, data_version = self._bridge._data_root()
-        scope = {**self._scope(card, 0), "data_version": data_version, "bars_observed": bars.height}
+        scope = {
+            **self._scope(card, 0),
+            "data_version": data_version,
+            "bars_observed": bars_observed,
+        }
         exposure_id = "is_" + canonical_json_hash(scope)
         self.ledger.insert_record(
             "exposures",
@@ -1174,7 +1244,6 @@ class CycleController:
             },
             idempotency_key=exposure_id,
         )
-        return bars
 
     def _docker_signal(
         self,
@@ -1217,7 +1286,8 @@ class CycleController:
                 f"Define {FORECAST_ENTRY}(bars) as a top-level function with that one argument, "
                 "an eager polars DataFrame with columns "
                 f"{', '.join(_BAR_COLUMNS)}, sorted by symbol then ts. It holds one-minute bars "
-                f"of the Spec symbols from {window['start_utc']} to {window['end_utc']}; ts is the "
+                f"of the Spec symbols {'for one part of the window ' if self._splits else ''}"
+                f"from {window['start_utc']} to {window['end_utc']}; ts is the "
                 "UTC start of the minute as Datetime in ms, and prices and volume are Float64."
             ),
             (
@@ -1239,6 +1309,7 @@ class CycleController:
                 "resampled bar only from its last minute onward. Two identical runs must give "
                 "identical output."
             ),
+            *([self._lookback_requirement()] if self._splits else []),
             f"Installed packages: {', '.join(packages)} and the standard library.",
             (
                 f"Limits: {self._sandbox_limits()} {self._bar_size()} Use vectorised polars or numpy, and write no "
@@ -1249,6 +1320,18 @@ class CycleController:
                 "do not model them."
             ),
         ]
+
+    def _lookback_requirement(self) -> str:
+        return (
+            f"Assign the top-level constant {LOOKBACK_NAME} exactly once, as an integer literal "
+            f"from 0 to {self._max_lookback()}: how many bars before bar t can change the value at "
+            "t, counting nested windows one after another and any held position or other state. "
+            f"The host calls {FORECAST_ENTRY} on consecutive parts of the window, each with at "
+            f"least {LOOKBACK_NAME} earlier bars, and joins the results. The value at t must "
+            "therefore not depend on where the frame starts: no expanding or cumulative statistic, "
+            "no row counter, and calendar times taken from ts. Where two parts overlap the host "
+            f"compares them, and a difference above {LEAKAGE_ATOL:g} makes the run invalid."
+        )
 
     def _execution_contract(self) -> tuple[str, dict[str, Any]]:
         """The contract an implementation is written to and audited against."""
@@ -1289,7 +1372,9 @@ class CycleController:
         *,
         seed: int,
         use_sandbox: bool,
+        store: Path,
     ) -> _Implementation:
+        """Write the strategy, run it and audit it; a split run keeps its data in ``store``."""
         metadata: dict[str, Any]
         spec_item = _item(lock_id, "REGISTERED_SPEC", card.model_dump(mode="json"))
         contract, capabilities = self._execution_contract()
@@ -1332,9 +1417,11 @@ class CycleController:
                 _FORECAST_CONTRACT if entry == FORECAST_ENTRY else _ORDERS_CONTRACT
             ),
             "seed": seed,
+            "memory": self._memory.record(),
         }
         bars = pl.DataFrame()
         signals = None
+        pieces: tuple[tuple[pl.LazyFrame, pl.LazyFrame], ...] = ()
         passed = False
         try:
             if entry is None:
@@ -1342,7 +1429,13 @@ class CycleController:
                     f"The implementation defines neither {FORECAST_ENTRY} nor {ORDERS_ENTRY}"
                 )
             self._check_order_type(card)
-            bars = self._bars(card, entry)
+            lookback = 0
+            if self._splits:
+                lookback = self._split_lookback(code, entry)
+                stored = self._stored_bars(card, store)
+            else:
+                bars = self._bars(card, entry)
+                stored = [bars.lazy()]
             with process_work_dir("evrl-strategy-") as directory:
                 work = directory
                 strategy, spec = work / "strategy.py", work / "spec.json"
@@ -1365,8 +1458,29 @@ class CycleController:
                     def invoke(frame: pl.DataFrame) -> pl.DataFrame:
                         return self._docker_signal(strategy, spec, work, frame)
 
-                    signals = invoke(bars)
-                    audit = asdict(audit_strategy_leakage(invoke, bars, n_cuts=3, seed=seed))
+                    def keep(number: int, frame: pl.DataFrame) -> pl.LazyFrame:
+                        if not self._splits:
+                            return frame.lazy()
+                        path = store / f"signals-{number:03d}.parquet"
+                        frame.write_parquet(path)
+                        return pl.scan_parquet(path)
+
+                    kept, checked = run_pieces(
+                        invoke,
+                        stored,
+                        signal=_SIGNAL_COLUMN,
+                        lookback_bars=lookback,
+                        overlap_ms=self._memory.overlap_days * 86_400_000,
+                        seed=seed,
+                        keep=keep,
+                    )
+                    audit = asdict(checked)
+                    if self._splits:
+                        pieces = tuple(zip(stored, kept, strict=False))  # fewer if it failed
+                    elif kept:
+                        signals = kept[0].collect()
+                elif self._splits:
+                    raise _ExecutionError("Split mode runs strategies only in the sandbox")
                 else:
                     if code not in _TRUSTED_OFFLINE_SOURCES:
                         raise _ExecutionError(
@@ -1407,16 +1521,34 @@ class CycleController:
         ) as exc:
             metadata["failure"] = str(exc)
         return _Implementation(
-            card, spec_hash, lock_id, code, result.family, metadata, bars, signals, passed
+            card, spec_hash, lock_id, code, result.family, metadata, bars, signals, passed, pieces
         )
+
+    def _split_lookback(self, code: str, entry: str) -> int:
+        """The declared look-back of a strategy that split mode can run."""
+        if entry != FORECAST_ENTRY:
+            raise _ExecutionError(
+                f"Split mode runs only {FORECAST_ENTRY}: the order-based engine needs the whole "
+                "window in memory"
+            )
+        lookback = declared_lookback(code)
+        if lookback > self._max_lookback():
+            raise _ExecutionError(
+                f"{LOOKBACK_NAME} = {lookback} exceeds the {self._max_lookback()} bars that split "
+                "mode can verify"
+            )
+        return lookback
 
     def _assess(
         self, card: HypothesisCard, spec_hash: str, lock_id: str, *, seed: int, use_sandbox: bool
     ) -> _Assessment:
         """Implement and test one Card, then release its bars and signals (GBs per Card)."""
-        impl = self._implement(card, spec_hash, lock_id, seed=seed, use_sandbox=use_sandbox)
-        assessment = self._test(impl, seed)
-        tested = replace(assessment.implementation, bars=pl.DataFrame(), signals=None)
+        with process_work_dir("evrl-bars-") as store:
+            impl = self._implement(
+                card, spec_hash, lock_id, seed=seed, use_sandbox=use_sandbox, store=store
+            )
+            assessment = self._test(impl, seed)
+        tested = replace(assessment.implementation, bars=pl.DataFrame(), signals=None, pieces=())
         return replace(assessment, implementation=tested)
 
     def _legacy_backtest(
@@ -1532,6 +1664,7 @@ class CycleController:
     def _placebo(
         self,
         impl: _Implementation,
+        prices: pl.DataFrame,
         orders: pl.DataFrame,
         seed: int,
         *,
@@ -1555,7 +1688,7 @@ class CycleController:
             or orders["symbol"].n_unique() != 1
         ):
             return None
-        bars = impl.bars.filter(pl.col("symbol") == orders["symbol"][0])
+        bars = prices.filter(pl.col("symbol") == orders["symbol"][0])
         available = bars.select(
             "ts",
             (pl.col(price).shift(-1 - horizon) / pl.col(price).shift(-1) - 1).alias("forward"),
@@ -1664,21 +1797,20 @@ class CycleController:
             daily=daily.select("date", "net", "trades", "turnover"),
             cost=cost,
             nav=nav,
-            placebo=self._placebo(impl, orders, seed),
+            placebo=self._placebo(impl, impl.bars, orders, seed),
             data_version=data_version,
             fill_times=[datetime.fromtimestamp(int(ms) / 1000, UTC) for ms in stamps],
             fill_symbols=[str(symbol) for symbol in fills["symbol"].to_list()]
             if fills.height
             else [],
             fill_count=fills.height,
-            bar_minutes=self._bar_minutes(impl.bars),
+            bar_minutes=self._bar_minutes(epoch_grid(impl.bars.lazy())),
             calendar=(dates[0], dates[-1]),
         )
 
     @staticmethod
-    def _bar_minutes(bars: pl.DataFrame) -> float:
+    def _bar_minutes(stamps: np.ndarray[Any, np.dtype[np.int64]]) -> float:
         """The median bar interval in minutes (shared grid of every symbol)."""
-        stamps = np.unique(bars["ts"].dt.epoch("ms").to_numpy().astype(np.int64))
         if stamps.size < 2:
             raise _ExecutionError("Insufficient IS bars")
         return float(np.median(np.diff(stamps))) / _MINUTE_MS
@@ -1689,20 +1821,23 @@ class CycleController:
         This is the same simulator, cost model, funding convention and NAV rule the Zone B
         Trusted Runner applies out of sample.
         """
-        signals = impl.signals
-        bars = impl.bars
-        if (
-            signals is None
-            or signals.is_empty()
-            or not {"ts", _SIGNAL_COLUMN}.issubset(signals.columns)
-        ):
+        if not impl.pieces and (impl.signals is None or impl.signals.is_empty()):
             raise _ExecutionError("Missing target positions")
-        symbols = sorted(str(symbol) for symbol in bars["symbol"].unique().to_list())
-        if "symbol" not in signals.columns:
-            if len(symbols) != 1:
-                raise _ExecutionError("A cross-sectional forecast must name each symbol")
-            signals = signals.with_columns(pl.lit(symbols[0]).alias("symbol"))
-        signals = signals.select("ts", "symbol", _SIGNAL_COLUMN)
+        # A whole window is one piece.
+        pieces = impl.pieces or ((impl.bars.lazy(), cast(pl.DataFrame, impl.signals).lazy()),)
+        all_bars = pl.concat([bars for bars, _ in pieces])
+        symbols = all_bars.select(pl.col("symbol").unique().sort()).collect()["symbol"].to_list()
+
+        def targets(signals: pl.LazyFrame) -> pl.DataFrame:
+            columns = signals.collect_schema().names()
+            if not {"ts", _SIGNAL_COLUMN}.issubset(columns):
+                raise _ExecutionError("Missing target positions")
+            if "symbol" not in columns:
+                if len(symbols) != 1:
+                    raise _ExecutionError("A cross-sectional forecast must name each symbol")
+                signals = signals.with_columns(pl.lit(symbols[0]).alias("symbol"))
+            return signals.select("ts", "symbol", _SIGNAL_COLUMN).collect()
+
         window = self._window("is")
         _, data_version = self._bridge._data_root()
         funding = self._bridge.load_bars_window(
@@ -1720,9 +1855,11 @@ class CycleController:
             raise _ExecutionError(f"No tick size for {unpriced}: slippage cannot be costed")
         ticks = {symbol: float(table[symbol]) for symbol in symbols}
         order_type = str(impl.card.cost_feasibility.basis["order_type"])
-        simulation = simulate_target_positions(
-            bars.select("ts", "symbol", "close"),
-            signals,
+        simulation = simulate_chunks(
+            (
+                (bars.select("ts", "symbol", "close").collect(), targets(signals))
+                for bars, signals in pieces
+            ),
             factsheet=self._factsheet,
             tick_bp_by_symbol=ticks,
             funding=funding.select("ts", "symbol", "funding_rate") if funding.height else None,
@@ -1748,8 +1885,49 @@ class CycleController:
         days, nav_returns = _daily_nav_returns(simulation.nav, simulation.bar_timestamps_ms)
         if days != cast(list[date], daily["date"].to_list()):
             raise _ExecutionError("Daily NAV returns do not align with the simulator's days")
-        bar_minutes = self._bar_minutes(bars)
-        bar_ts = bars.schema["ts"]
+        grid = np.concatenate([epoch_grid(bars) for bars, _ in pieces])
+        bar_minutes = self._bar_minutes(grid)
+        placebo = None
+        if len(symbols) == 1:
+            placebo = self._forecast_placebo(
+                impl,
+                all_bars.select("ts", "symbol", "close").collect(),
+                pl.concat([targets(signals) for _, signals in pieces]),
+                seed,
+                bar_ms=round(bar_minutes * _MINUTE_MS),
+            )
+        first, last = (
+            datetime.fromtimestamp(int(stamp) / 1000, UTC).date() for stamp in (grid[0], grid[-1])
+        )
+        fills = simulation.fills
+        return _Measured(
+            daily=daily,
+            cost=simulation.cost_result,
+            nav=self._judged_nav(simulation),
+            placebo=placebo,
+            data_version=data_version,
+            fill_times=[
+                datetime.fromtimestamp(int(ms) / 1000, UTC) for ms in fills["ts_ms"].to_list()
+            ],
+            fill_symbols=[str(symbol) for symbol in fills["symbol"].to_list()],
+            fill_count=simulation.trade_count,
+            bar_minutes=bar_minutes,
+            calendar=(first, last),
+            metrics=dict(simulation.metrics),
+            nav_returns=nav_returns,
+        )
+
+    def _forecast_placebo(
+        self,
+        impl: _Implementation,
+        prices: pl.DataFrame,
+        signals: pl.DataFrame,
+        seed: int,
+        *,
+        bar_ms: int,
+    ) -> PlaceboDiagnosticResult | None:
+        """A forecast executes at the close of bar t+1: its placebo uses close-to-close."""
+        bar_ts = prices.schema["ts"]
         signal_ts = pl.col("ts")
         if signals.schema["ts"].is_integer():
             # Integer epoch-ms timestamps (allowed by the contract) joined on the bars' clock.
@@ -1763,33 +1941,7 @@ class CycleController:
             signal_ts.alias("signal_ts"),
             pl.col(_SIGNAL_COLUMN).cast(pl.Float64).alias("target"),
         )
-        first, last = (
-            cast(date, value)
-            for value in bars.select(
-                pl.col("ts").min().dt.date().alias("first"),
-                pl.col("ts").max().dt.date().alias("last"),
-            ).row(0)
-        )
-        fills = simulation.fills
-        return _Measured(
-            daily=daily,
-            cost=simulation.cost_result,
-            nav=self._judged_nav(simulation),
-            # A forecast executes at the close of bar t+1: its placebo uses close-to-close.
-            placebo=self._placebo(
-                impl, orders, seed, bar_ms=round(bar_minutes * _MINUTE_MS), price="close"
-            ),
-            data_version=data_version,
-            fill_times=[
-                datetime.fromtimestamp(int(ms) / 1000, UTC) for ms in fills["ts_ms"].to_list()
-            ],
-            fill_symbols=[str(symbol) for symbol in fills["symbol"].to_list()],
-            fill_count=simulation.trade_count,
-            bar_minutes=bar_minutes,
-            calendar=(first, last),
-            metrics=dict(simulation.metrics),
-            nav_returns=nav_returns,
-        )
+        return self._placebo(impl, prices, orders, seed, bar_ms=bar_ms, price="close")
 
     @staticmethod
     def _judged_nav(simulation: SimulationResult) -> NAVMetrics:
@@ -2244,6 +2396,7 @@ class CycleController:
             "cycle_idx": plan["cycle_idx"],
             "cycle_plan": plan,
             "steps": _STEPS,
+            "memory": self._memory.record(),
             "generated": len(cards) + len(rejected),
             "candidates": len(cards),
             "valid": sum(

@@ -28,6 +28,7 @@ import core.clock
 from core.budget import BudgetManager
 from core.cli_adapters import CliInvocationResult, sha256_hex
 from core.contracts import CliProvider, ZoneId
+from core.host_memory import plan_memory
 from core.schemas import HypothesisCard
 from evaluation import freeze_trust
 from evaluation.cohort import LocalCohortManager
@@ -83,15 +84,29 @@ def test_knowledge_seeding_is_explicit_for_fixture_and_idempotent(tmp_path: Path
     knowledge = ledger_path.with_suffix(".knowledge.sqlite")
     manifest = ROOT / "policies" / "doc_manifest.yaml"
 
-    unseeded = cli.build_controller(MANDATE, ledger_path, offline_fixture=True)
+    unseeded = cli.build_controller(
+        MANDATE, ledger_path, offline_fixture=True, memory=plan_memory("parallel", 15.7)
+    )
     assert unseeded._knowledge.search("funding", limit=12) == []
 
-    seeded = cli.build_controller(MANDATE, ledger_path, offline_fixture=True, seed_knowledge=True)
+    seeded = cli.build_controller(
+        MANDATE,
+        ledger_path,
+        offline_fixture=True,
+        seed_knowledge=True,
+        memory=plan_memory("parallel", 15.7),
+    )
     atoms = seeded._knowledge.search("funding", limit=50)
     assert atoms, "seed_knowledge=True must index knowledge/atoms"
     assert FTSKnowledgeStore(knowledge, manifest).seed_default_atoms() == 0
 
-    again = cli.build_controller(MANDATE, ledger_path, offline_fixture=True, seed_knowledge=True)
+    again = cli.build_controller(
+        MANDATE,
+        ledger_path,
+        offline_fixture=True,
+        seed_knowledge=True,
+        memory=plan_memory("parallel", 15.7),
+    )
     assert again._knowledge.search("funding", limit=50) == atoms
     assert again.evrl_mode == "LITE"
 
@@ -101,13 +116,19 @@ def test_build_controller_rejects_unknown_mode(tmp_path: Path) -> None:
         cli.build_controller(
             MANDATE,
             tmp_path / "zone_a.sqlite",
+            memory=plan_memory("parallel", 15.7),
             offline_fixture=True,
             evrl_mode="MEDIUM",  # type: ignore[arg-type]
         )
 
 
 def test_knowledge_queries_follow_cycle_state_before_defaults(tmp_path: Path) -> None:
-    controller = cli.build_controller(MANDATE, tmp_path / "zone_a.sqlite", offline_fixture=True)
+    controller = cli.build_controller(
+        MANDATE,
+        tmp_path / "zone_a.sqlite",
+        offline_fixture=True,
+        memory=plan_memory("parallel", 15.7),
+    )
 
     fallback = controller._knowledge_queries([], [], [])
     assert fallback[:3] == ("crypto", "funding", "momentum")

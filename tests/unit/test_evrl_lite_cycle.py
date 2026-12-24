@@ -19,6 +19,7 @@ import pytest
 
 from core.contracts import EvidenceStatus, ExecutionStatus, LessonType, VerdictDecision, ZoneId
 from core.exceptions import CliQuotaExhaustedError
+from core.host_memory import plan_memory
 from core.model_gateway import ModelGateway
 from core.schemas import HypothesisCard, JobResult, PromptJob, VerdictRecord
 from evaluation.own_judge import OwnStage0To3Judge
@@ -37,7 +38,9 @@ MANDATE = ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
 
 def fixture_controller(path: Path) -> CycleController:
     path.mkdir()
-    return build_controller(MANDATE, path / "zone_a.sqlite", offline_fixture=True)
+    return build_controller(
+        MANDATE, path / "zone_a.sqlite", offline_fixture=True, memory=plan_memory("parallel", 15.7)
+    )
 
 
 def test_k12_slot_distribution_includes_open_discovery_and_r06_1() -> None:
