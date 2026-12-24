@@ -56,7 +56,7 @@
 
 | 불변 가드 | 구현 위치 | 의도 |
 |---|---|---|
-| **`C:/QuantResearchOS` 분리** | `policies/zones.yaml`, `scripts/bootstrap_zones_windows.ps1` | Git 코드 저장소는 팀원 공유용이므로 SQLite 원장, Zone C Fernet 볼트/세션 쿠키, Ed25519 키, Zone B OOS 봉인 데이터를 OS NTFS ACL이 걸린 저장소 외부 경로에 격리합니다. 또한 저장소 경로에 비ASCII 문자(`박제형`)가 포함될 수 있어 런타임 상태 분리가 더 안전합니다. |
+| **`C:/QuantResearchOS` 분리** | `policies/zones.yaml`, `scripts/bootstrap_zones_windows.ps1` | Git 코드 저장소는 팀원 공유용이므로 SQLite 원장, Zone C Fernet 볼트/세션 쿠키, Ed25519 키, Zone B OOS 봉인 데이터를 OS NTFS ACL이 걸린 저장소 외부 경로에 격리합니다. Zone B의 봉인 디렉토리(`zone_b/sealed_vault`)는 상위 디렉토리의 ACL을 상속하며 Zone B 밖의 경로는 허용하지 않습니다. 또한 저장소 경로에 비ASCII 문자(`박제형`)가 포함될 수 있어 런타임 상태 분리가 더 안전합니다. |
 | **Append-Only SQLite 원장** | `src/registry/ledger.py`, `src/registry/migrations/*.sql` | `BEFORE UPDATE`/`BEFORE DELETE` 트리거로 과거 실행·노출·판정·스킬 제안 이력의 위변조를 차단합니다. |
 | **Zero Mock / Fail-Closed** | 전 모듈 | 예외 삼킴, 조용한 fallback, 가짜 수치 하드코딩, 허용오차 완화를 금지합니다. 예를 들어 `policies/trust_anchors.yaml`이 비어 있으면 동결/스킬 승인이 통과되지 않고 즉시 실패합니다. |
 | **SHA-256 고정 스킬 프롬프트** | `policies/skill_manifest.yaml`, `src/core/prompt_compiler.py` | 에이전트 역할·규칙 프롬프트가 런타임에 몰래 변조되는 것을 방지합니다. 스킬 변경은 `skill_patch.py` + `skill_authorization.py`(Ed25519 서명) + 고정 픽스처 회귀 테스트를 거쳐야 합니다. |

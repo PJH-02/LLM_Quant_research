@@ -8,12 +8,12 @@
   SYSTEM, Administrators or that zone's account, because an owner can rewrite the ACL.
   The directories above the zones must not be writable by anyone but administrators.
   With -Recurse, verify the required rights on every child directory and file.
-  Inherited entries are accepted on descendants only.
+  Inherited entries are accepted on descendants only. The sealed directory must
+  also pass the required grants on to its children.
 #>
 [CmdletBinding()]
 param(
     [string]$BaseRoot = "C:\QuantResearchOS\zones",
-    [string]$VaultRoot = "G:\QuantResearch_ZoneB_Vault",
     [string]$ComputerName = $env:COMPUTERNAME,
     [switch]$Recurse
 )
@@ -25,6 +25,7 @@ function Test-ZoneAcl {
         [string]$Path,
         [string]$Owner,
         [switch]$Root,
+        [switch]$RequireInheritable,
         [switch]$IsFile,
         [System.Collections.Generic.List[string]]$Failures
     )
@@ -92,7 +93,7 @@ function Test-ZoneAcl {
         if (-not $kind) {
             $Failures.Add("$Path grants access to an unexpected principal: $text")
         } elseif ($right -ne $expected[$kind] -or
-            ($Root -and (-not $flags.ContainsKey("OI") -or -not $flags.ContainsKey("CI")))) {
+            ($RequireInheritable -and (-not $flags.ContainsKey("OI") -or -not $flags.ContainsKey("CI")))) {
             $Failures.Add("$Path grant for $kind has unexpected rights or flags: $text")
         } else {
             $seen[$kind] = $true
@@ -125,11 +126,12 @@ if ([string]::IsNullOrWhiteSpace($ComputerName) -or $ComputerName -match '[\\/:]
     exit 1
 }
 
+$sealedDir = Join-Path $BaseRoot "zone_b\sealed_vault"
 $targets = @(
     @{ Path = (Join-Path $BaseRoot "zone_a"); Owner = "quant_dev" },
     @{ Path = (Join-Path $BaseRoot "zone_b"); Owner = "quant_eval" },
     @{ Path = (Join-Path $BaseRoot "zone_c"); Owner = "wq_user" },
-    @{ Path = $VaultRoot; Owner = "quant_eval" }
+    @{ Path = $sealedDir; Owner = "quant_eval"; Child = $true }
 )
 $failures = New-Object System.Collections.Generic.List[string]
 
@@ -147,9 +149,11 @@ foreach ($target in $targets) {
             $failures.Add("missing or not a directory: $dir")
             continue
         }
-        Test-ZoneAcl -Path $dir -Owner $target.Owner -Root -Failures $failures
-        if ($Recurse) {
+        Test-ZoneAcl -Path $dir -Owner $target.Owner -Root:(-not $target.Child) -RequireInheritable -Failures $failures
+        if ($Recurse -and -not $target.Child) {
             foreach ($child in (Get-ChildItem -LiteralPath $dir -Recurse -Force)) {
+                # The sealed directory is checked separately even without -Recurse.
+                if ($child.FullName -eq $sealedDir) { continue }
                 $leaf = -not $child.PSIsContainer
                 Test-ZoneAcl -Path $child.FullName -Owner $target.Owner -IsFile:$leaf -Failures $failures
             }

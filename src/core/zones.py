@@ -71,9 +71,6 @@ class ZonePaths:
     sessions_dir: Path | None = None
     # Preserve the validated grants so a later junction cannot move them.
     _root_anchor: str | None = field(default=None, kw_only=True, repr=False, compare=False)
-    _external_vault_anchor: str | None = field(
-        default=None, kw_only=True, repr=False, compare=False
-    )
 
     def all_paths(self) -> list[Path]:
         candidates = (
@@ -138,8 +135,6 @@ def _remap(
     try:
         rel = Path(os.path.normpath(str(path))).relative_to(Path(os.path.normpath(str(old_root))))
     except ValueError:
-        if zone is ZoneId.ZONE_B and field == "sealed_vault":
-            return new_root / "sealed_vault"
         raise PolicyViolationError(f"{zone.value}.{field} escapes its zone root: {path}") from None
     return new_root / rel
 
@@ -152,7 +147,6 @@ def _validate_zone_set(
     norm: Callable[[Path], str],
     *,
     override_anchor: str | None = None,
-    external_vault_anchor: str | None = None,
 ) -> dict[ZoneId, str]:
     norm_ledgers = {norm(p.ledger_db) for p in zmap.values()}
     if len(norm_ledgers) != len(zmap):
@@ -182,35 +176,11 @@ def _validate_zone_set(
                 continue
             resolved_child = norm(child)
             root = norm_roots[zone]
-            if resolved_child != root and _is_within(resolved_child, root):
-                continue
-            if (
-                zone is ZoneId.ZONE_B
-                and child_field == "sealed_vault"
-                and resolved_child == external_vault_anchor
-            ):
-                _validate_external_vault(zmap, child, norm)
-                continue
-            raise PolicyViolationError(f"{zone.value}.{child_field} escapes its zone root: {child}")
-    return norm_roots
-
-
-def _validate_external_vault(
-    zmap: dict[ZoneId, ZonePaths], vault: Path, norm: Callable[[Path], str]
-) -> None:
-    """The one external grant: Zone B's sealed vault may not overlap any other zone path."""
-    if not vault.is_absolute():
-        raise PolicyViolationError(f"ZONE_B.sealed_vault must be absolute: {vault}")
-    vault_n = norm(vault)
-    for zone, paths in zmap.items():
-        for other in paths.all_paths():
-            if other is vault:
-                continue
-            other_n = norm(other)
-            if _is_within(vault_n, other_n) or _is_within(other_n, vault_n):
+            if resolved_child == root or not _is_within(resolved_child, root):
                 raise PolicyViolationError(
-                    f"ZONE_B.sealed_vault overlaps {zone.value} path: {other}"
+                    f"{zone.value}.{child_field} escapes its zone root: {child}"
                 )
+    return norm_roots
 
 
 def load_zone_config(
@@ -254,25 +224,11 @@ def load_zone_config(
             sessions_dir=opt["sessions_dir"],
         )
 
-    b = original[ZoneId.ZONE_B]
-    vault = b.sealed_vault
-    external_vault = None
-    if vault is not None and not _is_within(_lex(vault), _lex(b.root)):
-        external_vault = _lex(vault)
     # Validate the declared layout without resolving any of the configured paths.
-    _validate_zone_set(original, _lex, external_vault_anchor=external_vault)
+    _validate_zone_set(original, _lex)
     if override_root is None:
-        if external_vault is not None and vault is not None and _norm(vault) != external_vault:
-            raise PolicyViolationError(f"ZONE_B.sealed_vault redirects outside its anchor: {vault}")
-        roots = _validate_zone_set(original, _norm, external_vault_anchor=external_vault)
-        return {
-            zone: replace(
-                paths,
-                _root_anchor=roots[zone],
-                _external_vault_anchor=external_vault if zone is ZoneId.ZONE_B else None,
-            )
-            for zone, paths in original.items()
-        }
+        roots = _validate_zone_set(original, _norm)
+        return {zone: replace(paths, _root_anchor=roots[zone]) for zone, paths in original.items()}
 
     override_anchor = _norm(override_root)
     result: dict[ZoneId, ZonePaths] = {}
@@ -313,7 +269,6 @@ def assert_zone_boundary(
     try:
         target = _norm(target_path)
         root = _norm(own.root)
-        vault_anchor = own._external_vault_anchor if actor_zone is ZoneId.ZONE_B else None
         if root != (own._root_anchor or _lex(own.root)):
             raise ZoneAccessDeniedError(f"{actor_zone.value} root has been redirected: {own.root}")
 
@@ -321,24 +276,11 @@ def assert_zone_boundary(
             if zone is actor_zone:
                 continue
             protected_roots = {paths._root_anchor or _lex(paths.root), _norm(paths.root)}
-            if paths._external_vault_anchor is not None:
-                protected_roots.add(paths._external_vault_anchor)
             if any(_is_within(target, protected) for protected in protected_roots):
                 raise ZoneAccessDeniedError(
                     f"{actor_zone.value} may not access {zone.value} path: {target_path}"
                 )
 
-        if vault_anchor is not None and (
-            _is_within(target, vault_anchor) or _is_within(_lex(target_path), vault_anchor)
-        ):
-            vault = own.sealed_vault
-            if (
-                vault is None
-                or _norm(vault) != vault_anchor
-                or not _is_within(target, vault_anchor)
-            ):
-                raise ZoneAccessDeniedError(f"target escapes the sealed vault: {target_path}")
-            return
         if _is_within(target, root):
             return
     except PolicyViolationError as exc:

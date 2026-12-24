@@ -758,7 +758,7 @@ def test_offload_success_writes_ledger_then_removes_only_allowlisted_snapshots(
     part.write_bytes(b"partition")
     _old(part)
     for name in (
-        "prospective_manifest.jsonl",
+        "snapshot_manifest.jsonl",
         "offload_manifest.jsonl",
         "p.parquet.tmp.123",
         "note.txt",
@@ -818,7 +818,7 @@ def test_offload_success_writes_ledger_then_removes_only_allowlisted_snapshots(
     assert all(
         (vault / name).exists()
         for name in (
-            "prospective_manifest.jsonl",
+            "snapshot_manifest.jsonl",
             "offload_manifest.jsonl",
             "p.parquet.tmp.123",
             "note.txt",
