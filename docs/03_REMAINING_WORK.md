@@ -28,7 +28,7 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-a
 
 - 최초 등록 시 이메일과 비밀번호는 숨김 프롬프트에 입력한다. Persona가 필요하면 브라우저에서 터미널의 비공개 링크를 열고 얼굴 인증 후 Enter를 누른다. 인증 중 다른 로그인을 시작하지 않는다. 세션 만료 시 `login`부터 다시 실행한다.
 - `check`는 `rank(-returns)`(USA/TOP3000, delay 1)를 한 번 실행한다. `--expression 'rank(ts_delta(close, 5))'`로 교체할 수 있다. `check_details`의 값·기준·판정과 self/prod 상관을 확인한다. 예제 전략의 검사 실패는 정상적인 결과일 수 있다. 필수 검사 목록이 없거나 검증이 불완전하면 제출 가능으로 판정하지 않는다.
-- 마지막 명령은 Claude 구독 로그인 후 공개 문헌 `knowledge/atoms/pool_a_initial.yaml`과 `policies/wq_starter_catalog.json`으로 후보를 만들고 첫 후보 한 건만 검사한다. `--check-account`를 생략하면 생성만 한다. 실계정 권한, Persona, 실제 응답 형식과 가용 필드는 위 실연동으로 확인해야 한다.
+- 마지막 명령을 실행하기 전에 `policies/model_routing.yaml`의 `RESEARCHER` 경로에 지정된 구독 CLI에 로그인한다. 이 명령은 공개 문헌 `knowledge/atoms/pool_a_initial.yaml`과 `policies/wq_starter_catalog.json`으로 후보를 만들고 첫 후보 한 건만 검사한다. `--check-account`를 생략하면 생성만 한다. 실계정 권한, Persona, 실제 응답 형식과 가용 필드는 위 실연동으로 확인해야 한다.
 
 ### 3. [PARTIALLY RESOLVED] Own Crypto Full EVRL + Zone B 통합 실행 CLI & 지식 자동 시딩 (`12f88da`, `aa2853b`)
 - [x] `FTSKnowledgeStore.seed_default_atoms()`(manifest 게이트·`BEGIN IMMEDIATE` 멱등) 및 실운영 `build_controller()` 자동 시딩 완료.

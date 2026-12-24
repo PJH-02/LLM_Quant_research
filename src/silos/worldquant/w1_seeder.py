@@ -570,7 +570,7 @@ def _execute_wq_skill(
     timeout = gateway._default_timeout
     try:
         with process_work_dir("wq-skill-") as work_dir:
-            provider, model, effort = gateway.select_route("RESEARCHER", exclude_family="google")
+            provider, model, effort = gateway.select_route("RESEARCHER")
             model_manifest_id = canonical_json_hash(
                 {"cli": provider.value, "model": model, "effort": effort}
             )
@@ -608,9 +608,7 @@ def _execute_wq_skill(
                 .isoformat()
                 .replace("+00:00", "Z"),
             )
-            result = gateway.execute_job(
-                job, prompt, schema, work_dir=work_dir, exclude_family="google"
-            )
+            result = gateway.execute_job(job, prompt, schema, work_dir=work_dir)
     except (BudgetExceededError, CliQuotaExhaustedError) as exc:
         _LOG.info("%s deferred (%s)", skill, type(exc).__name__)
         result = None

@@ -301,7 +301,7 @@ def test_w1_checks_first_candidate_using_defaults(
     )
 
     def invoke(self: Any, provider: CliProvider, *args: Any, **kwargs: Any) -> Any:
-        assert provider in (CliProvider.CLAUDE, CliProvider.CODEX)
+        assert isinstance(provider, CliProvider)
         return fixture.invoke(provider, *args, **kwargs)
 
     monkeypatch.setattr(cli.SubprocessCliRunner, "invoke", invoke)

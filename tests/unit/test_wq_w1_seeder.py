@@ -415,8 +415,8 @@ def test_w1_seeder_validates_and_expands_template_slots(gateway: MagicMock) -> N
         "add(abs(x)",
     ):
         assert rule in prompt
-    assert gateway.select_route.call_args.kwargs["exclude_family"] == "google"
-    assert gateway.execute_job.call_args.kwargs["exclude_family"] == "google"
+    gateway.select_route.assert_called_once_with("RESEARCHER")
+    assert "exclude_family" not in gateway.execute_job.call_args.kwargs
     response = json.dumps({"status": "OK", "artifact": {"templates": [draft()]}})
     parsed, error = ModelGateway._parse(job, response, schema, "test-sha")
     assert not error and parsed is not None and parsed.status is JobStatus.OK

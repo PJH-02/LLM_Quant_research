@@ -171,4 +171,4 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-a
 
 등록 시 이메일과 비밀번호를 숨김 프롬프트에 입력한다. Persona 요청 시 터미널에 표시된 비공개 링크를 직접 열고 얼굴 인증을 마친 뒤 같은 터미널에서 Enter를 누른다. 인증 중 링크를 다시 발급하거나 화면을 공유하지 않는다. 세션이 만료되면 `login`부터 다시 실행한다.
 
-`check`는 `rank(-returns)`(USA/TOP3000, delay 1)를 한 번 시뮬레이션한다. 다른 수식은 같은 명령에 `--expression 'rank(ts_delta(close, 5))'`를 추가한다. 마지막 명령은 로그인된 Claude 구독 CLI와 기본 공개 문헌·카탈로그를 사용하고 첫 후보 한 건만 추가 검사한다. `--check-account`를 빼면 후보만 생성한다. 지표·공식 검사·상관 결과는 Zone C 원장에 기록하며 제출은 항상 BRAIN UI에서 사용자가 직접 한다.
+`check`는 `rank(-returns)`(USA/TOP3000, delay 1)를 한 번 시뮬레이션한다. 다른 수식은 같은 명령에 `--expression 'rank(ts_delta(close, 5))'`를 추가한다. 마지막 명령을 실행하기 전에 `policies/model_routing.yaml`의 `RESEARCHER` 경로에 지정된 구독 CLI에 로그인한다. 이 명령은 기본 공개 문헌·카탈로그를 사용하고 첫 후보 한 건만 추가 검사한다. `--check-account`를 빼면 후보만 생성한다. 지표·공식 검사·상관 결과는 Zone C 원장에 기록하며 제출은 항상 BRAIN UI에서 사용자가 직접 한다.
