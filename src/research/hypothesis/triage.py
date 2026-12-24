@@ -38,6 +38,7 @@ from research.hypothesis.registration import (
     compute_spec_hash,
     resolve_mandate_policy,
 )
+from research.requirements import listed
 
 __all__ = ["CostDiagnosis", "DeterministicTriageEngine", "TriageDecision", "diagnose_cost"]
 
@@ -273,6 +274,47 @@ class DeterministicTriageEngine:
         self._maker_capability: Final = isinstance(maker, Mapping) and (
             maker.get("capability_available") is True
         )
+
+    def requirements(self, policy: MandatePolicy) -> list[str]:
+        """The mandate and Factsheet rules of ``triage_batch`` in words, for the Card prompt."""
+        focus, mandate = policy.focus, policy.mandate
+        floor = self._fee_floor_one_way_bp
+        methods = ", ".join(f"{kind} uses {method}" for kind, method in _EXPECTED_METHOD.items())
+        maker = [] if self._maker_capability else ["order_type MAKER is blocked: no maker fills."]
+        return [
+            f"silo is {mandate.silo.value}; lane is one of: {listed(policy.lanes)}.",
+            (
+                "primary_estimand.horizon is a number and one unit, such as 4h (units: "
+                f"{', '.join(_UNIT_SECONDS)}), and is at least {focus.min_horizon_seconds:g} s."
+            ),
+            (
+                "data_requirements lists every dataset used, each entry with dataset (one of: "
+                f"{listed(mandate.allowed_dataset_ids)}) and availability_status; "
+                f"{listed(_READY_LEVEL)} are ready, {listed(_PROBE_STATUSES)} need a probe, "
+                f"{listed(_MISSING_STATUSES)} block the Card."
+            ),
+            (
+                f"A data_requirements latency ({', '.join(_LATENCY_KEYS)}) below "
+                f"{focus.latency_competition_max_seconds:g} s is blocked."
+            ),
+            *maker,
+            (
+                "A cost item whose name contains fee and whose unit is a bp rate must be at least "
+                f"{floor:g} bp one way ({2.0 * floor:g} bp round trip)."
+            ),
+            (
+                "The cost check needs cost_feasibility.method to fit the Card type: "
+                f"{methods}. The type is CARRY for profile A2 or order_type CARRY, ARBITRAGE for "
+                "lane L3, EVENT for activation_regime EVENT_WINDOW or CONDITIONAL_STRESS, "
+                "CROSS_SECTIONAL for profile A3, otherwise ALWAYS_ON."
+            ),
+            (
+                "The cost check also needs one item whose name starts with gross and one whose "
+                "name starts with cost, both in the same unit. Never invent a value: use null "
+                "with provenance UNKNOWN when there is no basis for a number."
+            ),
+            "budget_estimate.compute is a non-negative number (relative validation cost).",
+        ]
 
     # ------------------------------------------------------------------ ledger lookups
     def _registered_specs(self, campaign_id: str, eval_contract_hash: str) -> set[str]:

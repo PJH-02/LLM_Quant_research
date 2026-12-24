@@ -23,7 +23,7 @@ from core.contracts import (
     canonical_json_hash,
 )
 from core.exceptions import CliQuotaExhaustedError, PolicyViolationError, SchemaValidationError
-from core.model_gateway import ModelGateway
+from core.model_gateway import SCHEMA_REJECTED, ModelGateway
 from core.prompt_compiler import PromptCompiler
 from core.schemas import (
     BudgetRequest,
@@ -36,9 +36,17 @@ from core.schemas import (
 from core.work_dir import process_work_dir
 from registry.ledger import AppendOnlyLedger
 from research.hypothesis.registration import load_mandate_policy
+from research.requirements import listed, with_requirements
 
 Role = Literal["DIRECTOR", "RESEARCHER", "ENGINEER", "REVIEWER"]
 _FAMILY = {CliProvider.CODEX: "openai", CliProvider.CLAUDE: "anthropic", CliProvider.AGY: "google"}
+
+
+class ArtifactRejectedError(SchemaValidationError):
+    """The model answered, but declined the job or never met its output contract.
+
+    A CLI failure (exit code, timeout) is a plain ``SchemaValidationError`` instead.
+    """
 
 
 def stage_reached(verdict: VerdictRecord) -> int:
@@ -170,9 +178,11 @@ class SkillRunner:
             # handoff (or an injected gateway) can leave the initial reservation open.
             self.budget.cancel_if_open(reservation.reservation_id)
         if result.status is not JobStatus.OK or not isinstance(result.artifact, dict):
-            raise SchemaValidationError(
-                f"{skill} returned {result.status.value}: {result.limitations}"
+            answered = result.status is not JobStatus.TECHNICAL_FAILURE or any(
+                text.startswith(SCHEMA_REJECTED) for text in result.limitations
             )
+            error = ArtifactRejectedError if answered else SchemaValidationError
+            raise error(f"{skill} returned {result.status.value}: {result.limitations}")
         if self.ledger is not None:
             events = self.ledger.query_events(
                 filters={
@@ -203,6 +213,43 @@ def _lesson_type(verdict: VerdictRecord) -> LessonType:
     if verdict.decision is VerdictDecision.ADVANCE and stage_reached(verdict) >= 2:
         return LessonType.DEV_POSITIVE_PATTERN
     return LessonType.EVIDENCE_GAP
+
+
+def _accepted_types(verdict: VerdictRecord, category: LessonType) -> frozenset[LessonType]:
+    """The lesson types a model may propose for ``verdict``; any other keeps ``category``."""
+    if verdict.execution_status is not ExecutionStatus.VALID:
+        return frozenset({category})
+    if category in {LessonType.DEV_POSITIVE_PATTERN, LessonType.ECONOMIC_REJECT}:
+        return frozenset(
+            {
+                category,
+                LessonType.BOUNDARY_CONDITION,
+                LessonType.MECHANISM_EVIDENCE,
+                LessonType.COMPETING_EVIDENCE,
+                LessonType.CONTRADICTION,
+            }
+        )
+    if category is LessonType.CLOSED_SCOPE:
+        return frozenset({category, LessonType.CONTRADICTION})
+    return frozenset({category})
+
+
+def _lesson_requirements(
+    card: HypothesisCard, accepted: frozenset[LessonType], category: LessonType
+) -> list[str]:
+    requirements = [
+        (
+            f"type is one of: {listed(kind.value for kind in accepted)}; the host keeps "
+            f"{category.value} for any other value."
+        ),
+        (
+            "supported_competing_explanation is null or exactly one of these ids: "
+            f"{listed(item.id for item in card.competing_explanations)}."
+        ),
+    ]
+    if category is LessonType.EVIDENCE_GAP:
+        requirements.append("next_test is not recorded for an EVIDENCE_GAP: leave it null.")
+    return requirements
 
 
 class AutopsyAndLessonExtractor:
@@ -237,6 +284,7 @@ class AutopsyAndLessonExtractor:
         version = card_version(card)
         source_runs = [verdict.run_id] if verdict.run_id else []
         category = _lesson_type(verdict)
+        accepted = _accepted_types(verdict, category)
         learned: dict[str, Any] = {}
         if stage_reached(verdict) >= 2:
             runner = self._runner
@@ -274,32 +322,23 @@ class AutopsyAndLessonExtractor:
                         },
                     )
                 ],
-                artifact_schema={
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "type": {"enum": [kind.value for kind in LessonType]},
-                        "failed_prediction": {"enum": ["primary", "auxiliary", "both", "none"]},
-                        "supported_competing_explanation": {"type": ["string", "null"]},
-                        "next_test": {"type": ["string", "null"]},
+                artifact_schema=with_requirements(
+                    {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "type": {"enum": [kind.value for kind in LessonType]},
+                            "failed_prediction": {"enum": ["primary", "auxiliary", "both", "none"]},
+                            "supported_competing_explanation": {"type": ["string", "null"]},
+                            "next_test": {"type": ["string", "null"]},
+                        },
                     },
-                },
+                    _lesson_requirements(card, accepted, category),
+                ),
             )
             learned = lesson.artifact
-            additional_categories = {
-                LessonType.BOUNDARY_CONDITION,
-                LessonType.MECHANISM_EVIDENCE,
-                LessonType.COMPETING_EVIDENCE,
-                LessonType.CONTRADICTION,
-            }
             proposed = LessonType(learned.get("type", category.value))
-            if verdict.execution_status is ExecutionStatus.VALID and (
-                (
-                    category in {LessonType.DEV_POSITIVE_PATTERN, LessonType.ECONOMIC_REJECT}
-                    and proposed in additional_categories
-                )
-                or (category is LessonType.CLOSED_SCOPE and proposed is LessonType.CONTRADICTION)
-            ):
+            if proposed in accepted:
                 category = proposed
         explanation = learned.get("supported_competing_explanation")
         if explanation not in {item.id for item in card.competing_explanations}:

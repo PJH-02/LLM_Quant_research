@@ -1,0 +1,574 @@
+"""Every rule the host enforces on an LLM artifact is stated in the prompt that asks for it.
+
+For each stage the compiled prompt (the text sent on CLI stdin) is captured and checked against
+the constants of the real validator, and an artifact that follows only the stated rules is
+passed through that validator.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from copy import deepcopy
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+import pytest
+from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+
+from core.cli_adapters import CliInvocationResult, sha256_hex
+from core.contracts import (
+    CliProvider,
+    EvidenceStatus,
+    ExecutionStatus,
+    LessonType,
+    OwnLifecycleState,
+    TriageClass,
+    VerdictDecision,
+)
+from core.schemas import EDARequest, HypothesisCard, VerdictRecord
+from evaluation.sandbox.leakage_checks import LEAKAGE_ATOL
+from evaluation.simulator import SUPPORTED_ORDER_TYPES
+from research.cycle import cli
+from research.cycle.autopsy import ArtifactRejectedError, stage_reached
+from research.cycle.controller import (
+    _BAR_COLUMNS,
+    _OFFLINE_FORECAST_SOURCE,
+    CycleController,
+    _Implementation,
+    _item,
+)
+from research.hypothesis import card_validator, triage
+from research.hypothesis.card_validator import card_artifact_schema, validate_hypothesis_card
+from research.observation import eda_runner
+from research.observation.cross_eda import _OPERATORS
+from research.requirements import REQUIREMENTS_HEADER
+
+ROOT = Path(__file__).resolve().parents[2]
+MANDATE = ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
+OBSERVATION = _item("obs-1", "OBSERVATION", {"value": 1.0})
+Reply = dict[str, Any] | Callable[[str], dict[str, Any]]
+
+
+def _controller(tmp_path: Path) -> CycleController:
+    controller = cli.build_controller(MANDATE, tmp_path / "zone_a.sqlite", offline_fixture=True)
+    controller._unified_contract = True  # the production contract, on synthetic bars
+    return controller
+
+
+def _script(
+    monkeypatch: pytest.MonkeyPatch, replies: dict[str, Reply], status: str = "OK"
+) -> list[str]:
+    """Answer each skill with ``replies`` and return the prompts exactly as the CLI got them."""
+    prompts: list[str] = []
+
+    def invoke(
+        self: object, provider: CliProvider, model: str, prompt: str, **_: object
+    ) -> CliInvocationResult:
+        prompts.append(prompt)
+        reply = replies[_job(prompt)["task_id"]]
+        body = {"status": status, "artifact": reply(prompt) if callable(reply) else reply}
+        output = json.dumps(body)
+        digest = sha256_hex(prompt)
+        return CliInvocationResult(
+            provider, model, output, "", 0, 0.0, digest, sha256_hex(output), False
+        )
+
+    monkeypatch.setattr(cli._FixtureRunner, "invoke", invoke)
+    return prompts
+
+
+def _job(prompt: str) -> dict[str, Any]:
+    contract = prompt.split("[JOB CONTRACT | controller-assigned, read-only]\n", 1)[1]
+    return dict(json.JSONDecoder().raw_decode(contract)[0])
+
+
+def _artifact_schema(prompt: str) -> dict[str, Any]:
+    """The artifact schema of layer 6, decoded from the prompt text."""
+    layer = prompt.split("=== LAYER 6: STRICT JSON OUTPUT SCHEMA", 1)[1].split("\n", 2)[2]
+    return dict(json.JSONDecoder().raw_decode(layer)[0]["properties"]["artifact"])
+
+
+def _rules(prompt: str) -> str:
+    rules = str(_artifact_schema(prompt)["description"])
+    assert rules.startswith(REQUIREMENTS_HEADER)
+    return rules
+
+
+def _card(**changes: Any) -> dict[str, Any]:
+    """A Card written from the stated rules alone."""
+    return {
+        "card_id": "draft",
+        "root_id": "draft",
+        "silo": "CR",
+        "lane": "L1",
+        "profiles": ["A1"],
+        "entry_mode": "KNOWLEDGE_DRIVEN",
+        "representation": "TargetPositionPolicy",
+        "mechanism_claim": "SPECIFIC",
+        "mechanism": {"actor": "leveraged longs", "constraint": "margin"},
+        "primary_estimand": {
+            "target": "4h forward return",
+            "horizon": "4h",
+            "direction": "positive",
+            "null": "zero mean",
+            "metric": "net Sharpe",
+            "symbols": ["SYNTH-A"],
+        },
+        "minimal_trade_representation": "long after a one-day rise, else flat",
+        "auxiliary_predictions": [
+            {
+                "observable": "volume",
+                "expected": "higher on signal days",
+                "distinguishes_from": "CE1",
+                "status": "TESTABLE",
+                "basis": "bars volume",
+            }
+        ],
+        "competing_explanations": [
+            {"id": "CE1", "text": "chance", "kind": "NON_MECHANISM"},
+            {"id": "CE2", "text": "beta exposure", "kind": "MECHANISM"},
+        ],
+        "falsification": "net Sharpe is not above zero",
+        "cost_feasibility": {
+            "method": "UNCONDITIONAL",
+            "basis": {"period": "per trade", "capital_base": "NAV", "order_type": "TAKER"},
+            "items": [
+                {"name": "gross move", "value": 30, "unit": "bp", "provenance": "ASSUMPTION"},
+                {"name": "cost round trip", "value": 12, "unit": "bp", "provenance": "ASSUMPTION"},
+            ],
+        },
+        "data_requirements": [{"dataset": "bars_1m", "availability_status": "AVAILABLE"}],
+        "activation_regime": "ALWAYS_ON",
+        "complexity": "one rule",
+        "budget_estimate": {"compute": 1},
+        **changes,
+    }
+
+
+def _slot(route: str = "R02_R03", index: int = 1) -> dict[str, Any]:
+    return {"slot_idx": index, "route": route, "effective_route": "R03", "context": []}
+
+
+def _generate(
+    controller: CycleController, *slots: dict[str, Any]
+) -> tuple[list[HypothesisCard], list[dict[str, Any]]]:
+    plan = {"cycle_id": f"{controller.mandate.campaign_id}:1", "seed": 42, "slots": list(slots)}
+    return controller._generate(plan, [], [])
+
+
+# ------------------------------------------------------------------------------ EDA plan
+def _eda(prompt: str) -> dict[str, Any]:
+    window = {"start": "2021-01-01T00:00:00Z", "end": "2021-01-01T04:00:00Z"}
+    first = int(datetime.fromisoformat(window["start"]).timestamp() * 1000)
+    return {
+        "eda_request_id": "draft",
+        "question_id": "draft",
+        "research_question": "Does the return persist?",
+        "dataset_ids": ["bars_1m"],
+        "window": {**window, "zone_label": "DISCOVERY"},
+        "time_alignment": {
+            "event_ms": first,
+            "available_ms": first + 59_999,
+            "decision_ms": first + 59_999,
+            "execution_ms": first + 60_000,
+            "horizon_bars": 60,
+        },
+        "operation": "scan_response",
+        "variables": ["close", "return"],
+        "conditions": ["close > 0"],
+        "statistic": "mean_return",
+        "expected_direction": "positive",
+        "competing_result": "zero",
+        "expected_evaluated_cells": 1,
+        "information_value": "baseline",
+    }
+
+
+def test_eda_prompt_states_every_rule_and_a_request_following_them_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    prompts = _script(
+        monkeypatch,
+        {"eda_plan": _eda, "eda_interpret": {"finding": "flat", "next_action": "PROPOSE_CARD"}},
+    )
+    results, status = controller._explore(f"{controller.mandate.campaign_id}:1", [OBSERVATION])
+    assert (len(results), status) == (1, "PROPOSE_CARD")
+
+    rules = _rules(prompts[0])
+    window = controller._window("discovery")
+    lower, upper = (datetime.fromisoformat(window[key]) for key in ("start_utc", "end_utc"))
+    assert f"zone_label DISCOVERY from {lower.isoformat()} to {upper.isoformat()}" in rules
+    clock = [canonical for canonical, _ in eda_runner._CLOCK_KEYS]
+    assert all(key in rules for key in clock)
+    assert all(name in rules for name in eda_runner.ALLOWED_OPERATIONS)
+    assert all(name in rules for name in eda_runner.ALLOWED_STATISTICS)
+    assert "bars_1m has close, high, low, open, return, volume" in rules
+    assert "funding has funding_rate" in rules
+    assert "open_interest" not in rules  # allowed by the mandate, but there is nothing to read
+    assert " ".join(_OPERATORS) in rules
+    for name, count in {**eda_runner._MAX_DATASETS, **eda_runner._ARITY}.items():
+        assert f"{name} {count}" in rules
+    options = ("horizon_bars", "window_bars", "max_lag", "left_symbol", "right_symbol")
+    assert all(option in rules for option in options)
+    assert "adaptive_flag is true" in rules and "expected_evaluated_cells" in rules
+
+
+def test_eda_example_clock_passes_the_clock_check(tmp_path: Path) -> None:
+    controller = _controller(tmp_path)
+    rules = "\n".join(controller._eda.requirements(controller.mandate))
+    stated = rules.split("For the first bar of the window: ", 1)[1].split(".", 1)[0]
+    clock = {key: int(value) for key, value in (pair.split() for pair in stated.split(", "))}
+    request = EDARequest.model_validate({**_eda(""), "time_alignment": clock})
+    eda_runner._clock(request)
+
+
+def test_rolling_series_stays_out_of_the_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    request = _eda("")
+    request.update(operation="compare_relationship", variables=["close", "volume"], conditions=[])
+    request["time_alignment"].update(left_symbol="SYNTH-A", right_symbol="SYNTH-B")
+    prompts = _script(
+        monkeypatch,
+        {"eda_plan": request, "eda_interpret": {"finding": "x", "next_action": "STOP_SCOPE"}},
+    )
+    _, status = controller._explore(f"{controller.mandate.campaign_id}:1", [OBSERVATION])
+    assert status == "STOP_SCOPE"
+    assert "statistic_by_lag" in prompts[1] and "rolling_correlations" not in prompts[1]
+    [query] = controller.ledger.query_events(table="eda_queries")
+    assert "rolling_correlations" in query["result_json"]
+
+
+# ------------------------------------------------------------------------ hypothesis Card
+def test_card_prompt_states_every_validator_and_triage_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    prompts = _script(monkeypatch, {"hypothesis_card": _card()})
+    _generate(controller, _slot())
+    rules = _rules(prompts[0])
+    policy = controller._policy
+    for values in (
+        card_validator._ESTIMAND_KEYS,
+        card_validator._CAPITAL_BASES,
+        card_validator._ORDER_TYPES,
+        card_validator._PROVENANCE,
+        card_validator._AUX_STATUSES,
+        card_validator._AUX_TEXT_FIELDS,
+        triage._READY_LEVEL,
+        triage._PROBE_STATUSES,
+        triage._MISSING_STATUSES,
+        triage._LATENCY_KEYS,
+        triage._UNIT_SECONDS,
+        [f"{kind} uses {method}" for kind, method in triage._EXPECTED_METHOD.items()],
+        controller.mandate.allowed_dataset_ids,
+        policy.lanes,
+        _BAR_COLUMNS,
+        SUPPORTED_ORDER_TYPES,
+    ):
+        assert [value for value in values if value not in rules] == []
+    for phrase in (
+        "minimal_trade_representation and falsification",
+        "distinguishes_from that equals the id of one entry of competing_explanations",
+        "at least one entry with kind NON_MECHANISM",
+        f"at least {card_validator._MIN_SPECIFIC_EXPLANATIONS} competing_explanations",
+        "non-empty mechanism object",
+        "no auxiliary prediction with status MECHANISM_UNRESOLVED",
+        f"at least {policy.focus.min_horizon_seconds:g} s",
+        f"below {policy.focus.latency_competition_max_seconds:g} s is blocked",
+        "at least 5 bp one way (10 bp round trip)",
+        "order_type MAKER is blocked",
+        "starts with gross",
+        "starts with cost",
+        "primary_estimand.symbols",
+        "must not be PROPOSED_NEW",
+        controller._sandbox.config.memory_limit,
+    ):
+        assert phrase in rules, phrase
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {
+            "mechanism_claim": "UNRESOLVED",
+            "mechanism": {},
+            "competing_explanations": [{"id": "CE1", "text": "chance", "kind": "NON_MECHANISM"}],
+        },
+    ],
+    ids=["specific", "unresolved"],
+)
+def test_card_following_the_stated_rules_is_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changes: dict[str, Any]
+) -> None:
+    controller = _controller(tmp_path)
+    prompts = _script(monkeypatch, {"hypothesis_card": _card(**changes)})
+    [card], rejected = _generate(controller, _slot())
+    assert rejected == [] and len(prompts) == 1
+    assert validate_hypothesis_card(card) == (True, [])
+    [decision] = controller._triage.triage_batch([card], mandate=controller.mandate)
+    assert decision.triage_class is TriageClass.READY, decision.reason
+    assert decision.next_lifecycle_state is OwnLifecycleState.TRIAGED
+
+
+def _broken(path: tuple[str | int, ...], value: Any) -> dict[str, Any]:
+    card = deepcopy(_card())
+    target: Any = card
+    for key in path[:-1]:
+        target = target[key]
+    if value is None:
+        del target[path[-1]]
+    else:
+        target[path[-1]] = value
+    return card
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        *((("primary_estimand", key), None) for key in card_validator._ESTIMAND_KEYS),
+        (("primary_estimand", "null"), " "),
+        (("cost_feasibility", "basis"), None),
+        (("cost_feasibility", "basis", "period"), None),
+        (("cost_feasibility", "basis", "capital_base"), "EQUITY"),
+        (("cost_feasibility", "basis", "order_type"), "MARKET"),
+        (("cost_feasibility", "items"), []),
+        (("auxiliary_predictions",), []),
+        (("auxiliary_predictions", 0, "status"), "MECHANISM_UNRESOLVED"),
+        (("competing_explanations", 0, "kind"), "MECHANISM"),
+        (("competing_explanations",), [{"id": "CE1", "text": "x", "kind": "NON_MECHANISM"}]),
+        (("mechanism",), {}),
+        (("falsification",), " "),
+    ],
+)
+def test_card_schema_catches_each_expressible_breach_for_repair(
+    path: tuple[str | int, ...], value: Any
+) -> None:
+    validator = Draft202012Validator(card_artifact_schema())
+    assert not list(validator.iter_errors(_card()))
+    assert list(validator.iter_errors(_broken(path, value)))
+
+
+def test_card_retry_names_the_error_and_a_second_breach_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    bad = _broken(("cost_feasibility", "basis", "capital_base"), "EQUITY")
+    del bad["primary_estimand"]["null"]
+    prompts = _script(monkeypatch, {"hypothesis_card": bad})
+    cards, [rejected] = _generate(controller, _slot())
+    assert cards == [] and len(prompts) == 2
+    task, retry = prompts
+    assert retry.startswith(task) and "EQUITY" in retry[len(task) :]
+    for reason in ("'EQUITY' is not one of ['INVESTED_CAPITAL', 'NAV']", "'null' is a required"):
+        assert reason in retry and reason in rejected["reason"]
+
+
+def test_only_open_discovery_may_propose_a_new_family(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    card = _card(map_cell={"mechanism_family": "PROPOSED_NEW"})
+    prompts = _script(monkeypatch, {"hypothesis_card": card, "open_discovery": {"question": "q"}})
+    cards, rejected = _generate(controller, _slot("OPEN_DISCOVERY", 1), _slot("R04", 2))
+    assert [card.slot for card in cards] == ["OPEN_DISCOVERY"]
+    assert [entry["slot"] for entry in rejected] == ["R04"]
+    assert "mechanism_family may be PROPOSED_NEW" in _rules(prompts[1])
+
+
+def test_cycle_summary_and_ledger_give_every_rejection_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    dangling = _broken(("auxiliary_predictions", 0, "distinguishes_from"), "chance")
+
+    def card(prompt: str) -> dict[str, Any]:
+        slot = str(_job(prompt)["card_id"])
+        first = card_ids.setdefault(slot, len(card_ids)) == 0
+        return _card(falsification=" ") if first else dangling
+
+    card_ids: dict[str, int] = {}
+    eda = {**_eda(""), "dataset_ids": ["open_interest", "bars_1m"]}
+    _script(
+        monkeypatch,
+        {"hypothesis_card": card, "open_discovery": {"question": "q"}, "eda_plan": eda},
+    )
+    result = controller.run_cycle(1, use_sandbox=False)
+    assert (result["generated"], result["candidates"], result["valid"]) == (12, 11, 0)
+    assert (result["registered"], result["backtests"], result["run_outcomes"]) == (0, 0, [])
+    assert result["eda_rejections"] == ["Too many datasets for this EDA operation"]
+    first, *rest = result["card_outcomes"]
+    assert "falsification" in first["reason"]
+    assert all("names no competing explanation" in entry["reason"] for entry in rest)
+    [event] = controller.ledger.query_events(filters={"event_type": "CARD_REJECTED"})
+    assert json.loads(event["payload_json"]) == first
+
+
+# ------------------------------------------------------------------------- implementation
+def _implementation(
+    controller: CycleController, monkeypatch: pytest.MonkeyPatch, reply: dict[str, Any], status: str
+) -> tuple[_Implementation, str]:
+    prompts = _script(monkeypatch, {"hypothesis_card": _card()})
+    [card], _ = _generate(controller, _slot())
+    prompts = _script(monkeypatch, {"implement_and_debug": reply}, status)
+    # ``use_sandbox=False`` runs only the trusted fixture source, on synthetic bars.
+    impl = controller._implement(card, "spec", "lock", seed=1, use_sandbox=False)
+    return impl, prompts[0]
+
+
+def test_implementation_prompt_states_the_contract_and_a_forecast_following_it_is_simulated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    source = {"python_source": _OFFLINE_FORECAST_SOURCE}
+    impl, prompt = _implementation(controller, monkeypatch, source, "OK")
+    rules = _rules(prompt)
+    config = controller._sandbox.config
+    for phrase in (
+        "compute_forecast(bars) as a top-level function",
+        ", ".join(_BAR_COLUMNS),
+        "columns ts, symbol, target_position",
+        "exactly one row for every input (ts, symbol) row",
+        "never null or NaN",
+        "is at most 1.0 with no tolerance",
+        f"within {LEAKAGE_ATOL:g}",
+        "identical output",
+        "polars==",
+        "numpy==",
+        f"{config.memory_limit} memory, {config.cpus} CPUs, {config.timeout_sec} s",
+        "do not model them",
+    ):
+        assert phrase in rules, phrase
+    assert impl.leakage_passed, impl.metadata
+    assert controller._measure_unified(impl, 1).fill_count > 0
+
+
+def test_declined_implementation_is_an_invalid_run_with_its_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    impl, _ = _implementation(controller, monkeypatch, {"python_source": "x"}, "NEED_INPUT")
+    [verdict] = controller._test(impl, 1).verdicts
+    assert impl.code == "" and impl.metadata["code_hash"] is None
+    assert verdict.execution_status is ExecutionStatus.INVALID
+    assert "NEED_INPUT" in verdict.uncertainty["failure"]
+
+
+def test_settlements_stamped_after_their_minute_are_charged_on_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    impl, _ = _implementation(
+        controller, monkeypatch, {"python_source": _OFFLINE_FORECAST_SOURCE}, "OK"
+    )
+    on_minute = controller._measure_unified(impl, 1)
+    load = controller._bridge.load_bars_window
+
+    def late(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
+        frame = load(dataset, venue, **kwargs)
+        if dataset != "funding":
+            return frame
+        return frame.with_columns(pl.col("ts") + timedelta(milliseconds=47))
+
+    monkeypatch.setattr(controller._bridge, "load_bars_window", late)
+    assert controller._measure_unified(impl, 1).nav == on_minute.nav
+
+
+# ------------------------------------------------------------------ audit, autopsy, lessons
+def test_audit_prompt_gives_the_contract_and_the_effect_of_a_defect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    impl, _ = _implementation(
+        controller, monkeypatch, {"python_source": _OFFLINE_FORECAST_SOURCE}, "OK"
+    )
+    prompts = _script(
+        monkeypatch, {"falsification_audit": {"confirmed_defect": False, "finding": "none"}}
+    )
+    assessment = controller._test(impl, 1)
+    assert assessment.verdicts[0].execution_status is ExecutionStatus.VALID
+    assert "confirmed_defect true makes the run INVALID" in _rules(prompts[0])
+    assert "executed by the host at the close of bar t+1" in prompts[0]
+
+
+@pytest.mark.parametrize(
+    ("tag", "status", "accepted"),
+    [
+        (
+            "ECONOMIC_THRESHOLD_NOT_MET",
+            EvidenceStatus.INCONCLUSIVE,
+            {
+                LessonType.ECONOMIC_REJECT,
+                LessonType.BOUNDARY_CONDITION,
+                LessonType.MECHANISM_EVIDENCE,
+                LessonType.COMPETING_EVIDENCE,
+                LessonType.CONTRADICTION,
+            },
+        ),
+        ("INSUFFICIENT_EVIDENCE", EvidenceStatus.INCONCLUSIVE, {LessonType.EVIDENCE_GAP}),
+        (
+            "REFUTED",
+            EvidenceStatus.REFUTED_IN_SCOPE,
+            {LessonType.CLOSED_SCOPE, LessonType.CONTRADICTION},
+        ),
+    ],
+)
+def test_autopsy_prompt_states_what_the_host_keeps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tag: str,
+    status: EvidenceStatus,
+    accepted: set[LessonType],
+) -> None:
+    controller = _controller(tmp_path)
+    prompts = _script(monkeypatch, {"hypothesis_card": _card()})
+    [card], _ = _generate(controller, _slot())
+    verdict = VerdictRecord(
+        verdict_id="v",
+        run_id="r",
+        execution_status=ExecutionStatus.VALID,
+        evidence_status=status,
+        decision=VerdictDecision.REJECT,
+        policy_version=controller.mandate.policy_version,
+        evidence_scope={"zone": "ZONE_A", "stage": 3},
+        failure_tags=[tag],
+        refutation_ci_upper=0.5,
+    )
+    assert stage_reached(verdict) == 3
+    for kind in LessonType:
+        reply = {"type": kind.value, "supported_competing_explanation": "CE2", "next_test": "n"}
+        prompts = _script(monkeypatch, {"symmetric_autopsy": reply})
+        lesson = controller._autopsy.run_autopsy(
+            card=card,
+            verdict=verdict,
+            trade_summary={},
+            bt_summary={},
+            campaign_id=controller.mandate.campaign_id,
+        )
+        stated = _rules(prompts[0]).split("type is one of: ", 1)[1].split(";", 1)[0]
+        assert set(stated.split(", ")) == {item.value for item in accepted}
+        assert (lesson.type is kind) == (kind in accepted)
+        assert "exactly one of these ids: CE1, CE2." in _rules(prompts[0])
+        assert lesson.supported_competing_explanation == "CE2"
+        dropped = "leave it null" in _rules(prompts[0])
+        assert (lesson.next_test is None) == dropped
+
+
+def test_cli_failure_still_aborts_the_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+
+    def crash(self: object, provider: CliProvider, model: str, prompt: str, **_: object) -> Any:
+        return CliInvocationResult(provider, model, "", "boom", 1, 0.0, "a", "b", False)
+
+    monkeypatch.setattr(cli._FixtureRunner, "invoke", crash)
+    with pytest.raises(Exception, match="CLI exit code 1") as caught:
+        _generate(controller, _slot())
+    assert not isinstance(caught.value, ArtifactRejectedError)

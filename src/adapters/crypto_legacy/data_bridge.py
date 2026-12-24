@@ -101,6 +101,12 @@ class CryptoLegacyDataBridge:
         self._root_override = data_root
         self._allow_zone_b_sealed = allow_zone_b_sealed
 
+    @staticmethod
+    def serves(dataset_id: str) -> bool:
+        """Whether ``dataset[@venue]`` (perp by default) has a partition layout to read."""
+        dataset, _, venue = dataset_id.partition("@")
+        return (dataset, venue or "perp") in _ARCHIVE_LAYOUT
+
     def _guard_environment(self) -> None:
         if not self._allow_zone_b_sealed and os.environ.get("ALPHA_UNSEAL") is not None:
             raise SealedAccessError("ALPHA_UNSEAL is set in a Zone A process")

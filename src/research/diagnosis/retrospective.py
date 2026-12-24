@@ -37,12 +37,15 @@ from research.diagnosis.skill_lifecycle import (
     validate_skill_target,
 )
 from research.diagnosis.skill_patch import (
+    POLICY_LEVER_TOKENS,
+    POLICY_PATH_MARKERS,
     TrustedPathError,
     _tokens,
     apply_skill_patch,
     parse_single_target_diff,
     read_trusted_text,
 )
+from research.requirements import listed, with_requirements
 
 __all__ = [
     "InvalidProvenanceError",
@@ -521,6 +524,42 @@ class ProceduralRetrospectiveEngine:
         )
         return proposal
 
+    def _skill_pins(self) -> dict[str, str]:
+        """The Skill files a proposal may target, by path under the repository."""
+        return {
+            f"skills/{self._prompts.manifest_entry(skill_id).file}": skill_id
+            for skill_id in self._prompts.skill_ids
+        }
+
+    def _requirements(self) -> list[str]:
+        """The rules of ``_validated`` and the diff parser in words, from their constants."""
+        targets = listed(
+            f"{path} (version {self._prompts.skill_entry(skill_id).version})"
+            for path, skill_id in self._skill_pins().items()
+        )
+        return [
+            f"affected_skill is exactly one of these paths: {targets}.",
+            "rollback_version is the version given above for affected_skill.",
+            "evidence_refs holds only IDs from process_record_refs.",
+            (
+                "minimal_diff is one unified diff of affected_skill alone: a line --- a/PATH, a "
+                "line +++ b/PATH, then hunks whose @@ counts match their lines. The Skill text "
+                "is not shown to you, so insert new lines at the top with the hunk header "
+                "@@ -0,0 +1,N @@, where N is the number of added lines."
+            ),
+            "Added lines contain no double braces, control characters or template placeholders.",
+            (
+                "Added lines contain none of these words: "
+                f"{listed(POLICY_LEVER_TOKENS)}; and none of these paths: "
+                f"{listed(POLICY_PATH_MARKERS)}."
+            ),
+            (
+                "No field mentions evaluation results. These terms are refused anywhere: "
+                f"{listed('_'.join(pattern) for pattern in _BARRED)}, and the upper-case words "
+                "PASS, PASSED, FAIL and FAILED."
+            ),
+        ]
+
     def _context_items(self, inputs: dict[str, Any]) -> list[ContextItem]:
         items: list[ContextItem] = []
         for lesson in inputs["impl_defect_lessons"]:
@@ -562,7 +601,7 @@ class ProceduralRetrospectiveEngine:
             ),
             campaign_id=campaign_id,
         )
-        artifact_schema = _artifact_schema()
+        artifact_schema = with_requirements(_artifact_schema(), self._requirements())
         schema: dict[str, Any] = {
             "type": "object",
             "required": ["status"],
@@ -667,10 +706,7 @@ class ProceduralRetrospectiveEngine:
     ) -> dict[str, Any]:
         _scan(artifact, "proposal")
         skill = validate_skill_target(artifact["affected_skill"])
-        pins = {
-            f"skills/{self._prompts.manifest_entry(skill_id).file}": skill_id
-            for skill_id in self._prompts.skill_ids
-        }
+        pins = self._skill_pins()
         if skill not in pins:
             raise SkillApprovalError(
                 f"{skill!r} is not a manifest-pinned Skill markdown under skills/"

@@ -33,6 +33,7 @@ from core.contracts import assert_market_clock
 from core.exceptions import LookaheadViolationError
 
 __all__ = [
+    "LEAKAGE_ATOL",
     "LeakageAuditResult",
     "audit_strategy_leakage",
     "run_future_perturbation_test",
@@ -42,6 +43,7 @@ __all__ = [
 SignalFn = Callable[[pl.DataFrame], pl.DataFrame]
 
 _TS = "ts"
+LEAKAGE_ATOL = 1e-12  # absolute tolerance between two runs of the same strategy
 _KEY_COLUMNS = (_TS, "symbol")
 _PRICE_COLUMNS = ("open", "high", "low", "close")
 _VOLUME_COLUMN = "volume"
@@ -241,7 +243,7 @@ def run_prefix_truncation_test(
     bars: pl.DataFrame,
     cut_timestamps_ms: list[int],
     *,
-    atol: float = 1e-12,
+    atol: float = LEAKAGE_ATOL,
 ) -> tuple[bool, str]:
     """``signal_fn(bars[ts <= cut])`` must equal ``signal_fn(bars)[ts <= cut]`` for each cut.
 
@@ -481,7 +483,7 @@ def run_future_perturbation_test(
     cut_timestamps_ms: list[int],
     *,
     seed: int = 42,
-    atol: float = 1e-12,
+    atol: float = LEAKAGE_ATOL,
 ) -> tuple[bool, str]:
     """Perturbing OHLCV strictly after each cut must not move any signal at ``ts <= cut``."""
     _check_atol(atol)
