@@ -457,9 +457,13 @@ def test_producer_rejects_missing_stage4_verdict(
 
 @pytest.mark.parametrize("scope_version", ["missing", None, 2])
 def test_producer_rejects_unbound_stage4_card_version(
-    tmp_path: Path, scope_version: int | None | Literal["missing"]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scope_version: int | None | Literal["missing"],
 ) -> None:
     case = make_case(tmp_path, producer_key=True, scope_version=scope_version)
+    # A freeze recorded before F_COHORT_CARD existed.
+    monkeypatch.setattr("evaluation.freeze.require_oos_cohort", lambda *_: None)
     case.approve()
     evaluate(case)
     before = case.state()
@@ -612,6 +616,7 @@ GUARD_TESTS: dict[str, str] = {
     "F_CLI_KEY_ENCRYPTION": "test_sign_cli_rejects_unencrypted_key",
     "F_CLI_KEY_PATH": "test_sign_cli_rejects_key_inside_repository",
     "F_CLI_TTY": "test_sign_cli_rejects_noninteractive_input",
+    "F_COHORT_CARD": "test_freeze_rejects_cohort_of_another_card_version",
     "F_COST_CAPABILITY": "test_cost_maker_without_capability_rejected",
     "F_COST_MISSING": "test_cost_missing_primary_fee_rejected",
     "F_COST_PRIMARY": "test_cost_primary_scenario_swapped_rejected",

@@ -829,6 +829,18 @@ def test_freeze_rejects_stage2_run_with_stage3_verdict(tmp_path: Path) -> None:
     assert case.state() == before
 
 
+@pytest.mark.parametrize("scope_version", ["missing", None, 2])
+def test_freeze_rejects_cohort_of_another_card_version(
+    tmp_path: Path, scope_version: int | None | Literal["missing"]
+) -> None:
+    case = make_case(tmp_path, scope_version=scope_version)
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.request()
+    assert exc.value.code == "F_COHORT_CARD"
+    assert case.state() == before
+
+
 def test_freeze_rejects_missing_trials(tmp_path: Path) -> None:
     case = make_case(tmp_path, stage3={"has_trial": False})
     before = case.state()

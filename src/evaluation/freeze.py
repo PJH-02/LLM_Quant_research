@@ -67,6 +67,7 @@ __all__ = [
     "build_freeze_authorization_request",
     "bundle_digest",
     "bundle_plain",
+    "require_oos_cohort",
     "sign_freeze_authorization",
     "validate_cost_policy",
 ]
@@ -109,6 +110,7 @@ GUARD_CODES: Final[frozenset[str]] = frozenset(
         "F_COST_TERM_UNRECOGNIZED",
         "F_COST_ZERO_PRIMARY",
         "F_COST_CAPABILITY",
+        "F_COHORT_CARD",
         "F_ZONE",
         "F_CLI_TTY",
         "F_CLI_KEY_PATH",
@@ -574,6 +576,17 @@ def _bundle(
     )
 
 
+def require_oos_cohort(card: HypothesisCard, cohort: CohortContract) -> None:
+    """Refuse a cohort whose single evaluation could not end in a handoff for this Card."""
+    version = cohort.evidence_scope.get("card_version")
+    if (
+        cohort.candidate_ids != [card.card_id]
+        or type(version) is not int
+        or version != card.version
+    ):
+        raise FreezeApprovalError(code="F_COHORT_CARD")
+
+
 def _request(
     ledger: AppendOnlyLedger,
     card: HypothesisCard,
@@ -598,6 +611,7 @@ def _request(
         release_digest = hashlib.sha256(release_policy.read_bytes()).hexdigest()
     except (OSError, TypeError, ValueError):
         raise FreezeApprovalError(code="F_AUTH_BINDING") from None
+    require_oos_cohort(card, locked)
     evidence = _stage3(ledger, card, code_hash)
     bundle = _bundle(card, locked, evidence, approver)
     data = {

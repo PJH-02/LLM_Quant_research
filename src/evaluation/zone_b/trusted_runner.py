@@ -122,6 +122,7 @@ __all__ = [
     "exposure_scope_covers_run",
     "frozen_terms",
     "load_registration",
+    "recorded_result",
     "register_frozen_cohort",
     "require_registration",
     "require_zone_b_ledger",
@@ -980,6 +981,23 @@ def claimed_run_id(ledger: AppendOnlyLedger, cohort_id: str, candidate_id: str) 
     return run_id if isinstance(run_id, str) else None
 
 
+def recorded_result(
+    ledger: AppendOnlyLedger, cohort_id: str, candidate_id: str
+) -> dict[str, Any] | None:
+    """The result of the candidate's finished run; ``None`` if there is none on record.
+
+    Runs recorded before results were kept have only its hash. The judge checks that hash.
+    """
+    run_id = claimed_run_id(ledger, cohort_id, candidate_id)
+    if run_id is None:
+        return None
+    rows = ledger.query_events(
+        table="events", filters={"event_type": RUN_EVENT_TYPE, "node_id": run_id}
+    )
+    result = json.loads(rows[0]["payload_json"]).get("result") if len(rows) == 1 else None
+    return result if isinstance(result, dict) else None
+
+
 def _simulation_event(result: Mapping[str, Any], *, audit_sha256: str | None = None) -> LedgerEvent:
     """The append-only record binding a run id to the hash of its full result."""
     payload: dict[str, Any] = {
@@ -994,6 +1012,8 @@ def _simulation_event(result: Mapping[str, Any], *, audit_sha256: str | None = N
         "leakage_coverage": result["leakage_coverage"],
         "audit_ref": result["audit_ref"],
         "audit_sha256": audit_sha256,
+        # The run is never repeated, so a judge interrupted after it needs the result itself.
+        "result": dict(result),
     }
     return zone_b_event(
         RUN_EVENT_TYPE,
