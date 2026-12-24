@@ -856,9 +856,10 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
     if not isinstance(bundle, dict) or bundle.get("code_hash") != code_sha:
         raise _CommandError("the strategy file is not the frozen code")
     if not args.register_only:
+        if args.funding_parquet is None:
+            raise _CommandError("--funding-parquet is required: absent funding is not zero funding")
         for path in (args.bars_parquet, args.funding_parquet):
-            if path is not None:
-                assert_zone_boundary(ZoneId.ZONE_B, path, zones)
+            assert_zone_boundary(ZoneId.ZONE_B, path, zones)
         handoff_out: Path = args.handoff_out
         target = handoff_out.resolve()
         if any(
@@ -904,7 +905,7 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
         cohort_contract=cohort,
         oos_bars_loader=lambda: pl.read_parquet(bars_path),
         candidate_id=args.card_id,
-        funding=None if args.funding_parquet is None else pl.read_parquet(args.funding_parquet),
+        funding=pl.read_parquet(args.funding_parquet),
         bar_interval_ms=args.bar_interval_ms,
     )
     verdicts = ZoneBTrustedJudge().evaluate_cohort(

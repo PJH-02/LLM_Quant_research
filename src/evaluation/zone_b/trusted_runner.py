@@ -70,6 +70,7 @@ from core.exceptions import (
 from core.schemas import CohortContract, LedgerEvent
 from core.zones import ZonePaths, assert_zone_boundary
 from evaluation.exposure import known_scope_terms, scope_time
+from evaluation.funding_coverage import missing_funding
 from evaluation.sandbox.docker_runner import (
     STDERR_SNIPPET_CHARS,
     DockerTierARunner,
@@ -1617,6 +1618,8 @@ class ZoneBTrustedRunner:
         ``bar_interval_ms``: before the attempt is claimed (and before any OOS byte is read)
         the rows are checked against the frozen instruments and the declared grid
         ``window_start + k * bar_interval_ms``; the loaded bars must then lie on that grid.
+        A feed that lacks settlements (``evaluation.funding_coverage``) is refused there too:
+        the simulator would count each one as zero.
         """
         if not isinstance(cohort_contract, CohortContract):
             raise TypeError("cohort_contract must be a CohortContract")
@@ -1634,6 +1637,10 @@ class ZoneBTrustedRunner:
                 raise PolicyViolationError(
                     "invalid funding rows: a funding timestamp is not on the bar grid"
                 )
+            missing = missing_funding(funding, terms.symbols, funding_grid.start, funding_grid.end)
+            if missing:
+                gaps = {s: f"{len(g)} gaps, first {g[0]} ms" for s, g in missing.items()}
+                raise PolicyViolationError(f"DATA_GAP: funding lacks settlements: {gaps}")
         elif bar_interval_ms is not None:
             raise PolicyViolationError("bar_interval_ms is only used to align funding rows")
         candidate = _resolve_candidate(terms.cohort, candidate_id)
