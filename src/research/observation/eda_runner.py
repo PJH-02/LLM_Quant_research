@@ -19,7 +19,10 @@ from core.schemas import BudgetDelta, BudgetRequest, EDARequest, ResearchMandate
 from research.requirements import listed
 
 from .cross_eda import (
+    _COMPARISON,
+    _NULL_TEST,
     _OPERATORS,
+    _PERCENTILES,
     _VARIABLES,
     ALLOWED_OPERATIONS,
     ALLOWED_STATISTICS,
@@ -154,6 +157,10 @@ _INTERACTION = "cond_2x2_contrast"
 _MAX_DATASETS = {"extract_state": 1, "scan_response": 1, "compare_relationship": 2}
 _ARITY = {"extract_state": 1, "scan_response": 2, "compare_relationship": 2}
 _INTERACTION_ARITY = 3
+_INTERACTION_CONDITIONS = 2
+_MIN_HORIZON_BARS = 1
+_MIN_WINDOW_BARS = 2
+_MIN_LAG = 0
 
 
 def _clock(req: EDARequest) -> None:
@@ -184,10 +191,11 @@ def _conditions(req: EDARequest, interaction: bool) -> list[str]:
     for index, condition in enumerate(req.conditions):
         if not isinstance(condition, str):
             raise PolicyViolationError("EDA conditions must be declarative strings")
-        variable = req.variables[index] if interaction and index < 2 else req.variables[0]
+        own = interaction and index < _INTERACTION_CONDITIONS
+        variable = req.variables[index if own else 0]
         _condition(condition, variable)
         conditions.append(condition)
-    if interaction and len(conditions) != 2:
+    if interaction and len(conditions) != _INTERACTION_CONDITIONS:
         raise PolicyViolationError("An interaction requires one predicate each for X and Z")
     return conditions
 
@@ -294,33 +302,39 @@ class BoundedEDARunner:
             (
                 "dataset_ids and the variables each holds: "
                 + "; ".join(f"{name} has {', '.join(held)}" for name, held in datasets.items())
-                + ". No other dataset or variable can be used."
+                + ". No other dataset or variable can be used. dataset_ids is never empty. With two "
+                "datasets the first variable is read from the first and the second from the second."
             ),
             (
                 "Number of dataset_ids at most: "
                 + ", ".join(f"{name} {count}" for name, count in _MAX_DATASETS.items())
                 + ". Number of variables exactly: "
                 + ", ".join(f"{name} {count}" for name, count in _ARITY.items())
-                + "."
+                + f" (but {_INTERACTION_ARITY} with statistic {_INTERACTION})."
             ),
             (
                 "scan_response takes variables [state, target] and measures the target value "
-                "time_alignment.horizon_bars bars later (integer, at least 1)."
+                "time_alignment.horizon_bars bars later. horizon_bars and its alias label_horizon "
+                f"are integers of at least {_MIN_HORIZON_BARS}, each checked whenever given."
             ),
             (
                 f"statistic {_INTERACTION} needs operation scan_response, "
-                f"{_INTERACTION_ARITY} variables [X, Z, target] and exactly 2 conditions, one "
+                f"{_INTERACTION_ARITY} variables [X, Z, target] and exactly "
+                f"{_INTERACTION_CONDITIONS} conditions, one "
                 "for X and one for Z."
             ),
             (
                 "compare_relationship takes optional time_alignment integers window_bars (at "
-                "least 2) and max_lag (at least 0), and optional left_symbol and right_symbol "
+                f"least {_MIN_WINDOW_BARS}) and max_lag (at least {_MIN_LAG}), and optional left_symbol and right_symbol "
                 "naming one instrument each; name both to compare two instruments."
             ),
             (
                 "Each condition is a string: an optional variable name, one of the operators "
-                f"{' '.join(_OPERATORS)}, and a number, true, false or a percentile such as p90; "
-                "or a variable name followed by is_not_null. No and/or, no functions."
+                f"{' '.join(_OPERATORS)}, and a finite number or a percentile such as p90 or "
+                f"percentile(97.5), from {_PERCENTILES[0]} to {_PERCENTILES[1]}; or a variable "
+                "name followed by is_not_null. No and/or. Every variable above is numeric, so "
+                "never compare with true or false. The whole string matches one of these "
+                f"patterns: {_COMPARISON.pattern} or {_NULL_TEST.pattern}"
             ),
             (
                 "expected_evaluated_cells is an integer of at least 1, or max_lag + 1 for "
@@ -367,11 +381,11 @@ class BoundedEDARunner:
         conditions = _conditions(req, interaction)
         horizon, window_bars, max_lag = 1, 20, 0
         if req.operation == "scan_response":
-            horizon = _int_option(req, "label_horizon", 1, 1)
-            horizon = _int_option(req, "horizon_bars", horizon, 1)
+            horizon = _int_option(req, "label_horizon", _MIN_HORIZON_BARS, _MIN_HORIZON_BARS)
+            horizon = _int_option(req, "horizon_bars", horizon, _MIN_HORIZON_BARS)
         if req.operation == "compare_relationship":
-            window_bars = _int_option(req, "window_bars", 20, 2)
-            max_lag = _int_option(req, "max_lag", 0, 0)
+            window_bars = _int_option(req, "window_bars", 20, _MIN_WINDOW_BARS)
+            max_lag = _int_option(req, "max_lag", _MIN_LAG, _MIN_LAG)
         cells = max_lag + 1
         if type(req.expected_evaluated_cells) is not int or req.expected_evaluated_cells < cells:
             raise BudgetExceededError(f"EDA requires a reservation for at least {cells} cells")
@@ -509,7 +523,11 @@ class BoundedEDARunner:
     ) -> list[pl.DataFrame]:
         _, root_id = self._bridge._data_root()
         datasets = []
-        for dataset_id in req.dataset_ids:
+        for index, dataset_id in enumerate(req.dataset_ids):
+            # With two datasets each side holds its own variable; conditions belong to the first.
+            wanted = set(req.variables if len(req.dataset_ids) == 1 else [req.variables[index]])
+            if index == 0:
+                wanted |= {_condition(text, req.variables[0])[0] for text in plan.conditions}
             dataset, _, venue = dataset_id.partition("@")
             venue = venue or "perp"
             source = _loaded_months(self._bridge, dataset, venue, plan.start, plan.end)
@@ -531,7 +549,7 @@ class BoundedEDARunner:
                 _check_bar_availability(combined)
                 end_ms = (plan.end - datetime(1970, 1, 1, tzinfo=UTC)) // _MILLISECOND
                 combined = combined.filter(_decision_ms(combined) <= end_ms)
-            if "return" in req.variables and "return" not in combined.columns:
+            if "return" in wanted and "return" not in combined.columns:
                 price = _number_column(combined, "close")
                 combined = combined.with_columns(
                     _by_symbol(price / price.shift(1) - 1, combined).alias("return"),

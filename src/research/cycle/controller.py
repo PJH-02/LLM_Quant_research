@@ -26,8 +26,9 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 from uuid import uuid4
@@ -35,6 +36,7 @@ from uuid import uuid4
 import numpy as np
 import polars as pl
 import yaml
+from pydantic import ValidationError
 
 from adapters.crypto_legacy.bt_bridge import build_cost_model, run_legacy_backtest
 from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge
@@ -111,6 +113,8 @@ from research.observation.fixed_panels import run_fixed_monitoring
 from research.requirements import listed, with_requirements
 
 from .autopsy import (
+    ARTIFACT_REJECTED,
+    AUDIT_REJECTED,
     ArtifactRejectedError,
     AutopsyAndLessonExtractor,
     SkillRunner,
@@ -190,6 +194,10 @@ _MAX_GROSS_LEVERAGE = 1.0
 _PROPOSED_NEW = "PROPOSED_NEW"
 # The bar columns a strategy may rely on.
 _BAR_COLUMNS = ("ts", "symbol", "open", "high", "low", "close", "volume")
+# Every archived settlement of 2020-2024 (1,023,177 rows, 423 symbols) is stamped 0-47 ms after
+# its minute, and no two of a symbol share a minute.
+_MAX_SETTLEMENT_DELAY = timedelta(milliseconds=100)
+_BAR_ROW_BYTES = 64  # six 8-byte columns and a 16-byte string view
 _DAY_MINUTES = 1440.0
 _YEAR_DAYS = 365.0  # crypto trades every calendar day (as evaluation.simulator)
 # Purged walk-forward defaults for daily IS series (05 §4).
@@ -299,6 +307,17 @@ def _keywords(*texts: object) -> list[str]:
 
 def _item(identifier: str, kind: str, content: dict[str, Any]) -> ContextItem:
     return ContextItem(identifier, kind, ZoneId.ZONE_A, ("DEV",), content)
+
+
+def _validation_reason(error: ValidationError) -> str:
+    """Pydantic's errors as ``path: reason``, without the rejected value or a URL."""
+    return "; ".join(
+        f"{'/'.join(map(str, item['loc'])) or '<root>'}: {item['msg']}" for item in error.errors()
+    )
+
+
+def _rejected_slot(card_id: str, route: str, reason: str) -> dict[str, Any]:
+    return {"card_id": card_id, "slot": route, "state": INVALID_CARD, "reason": reason}
 
 
 def _payload(row: dict[str, Any]) -> dict[str, Any]:
@@ -475,6 +494,24 @@ class _Statistics:
 
 class _ExecutionError(ValueError):
     """An implementation did not produce data conforming to the execution contract."""
+
+
+def _on_settlement_minutes(funding: pl.DataFrame) -> pl.DataFrame:
+    """Drop the archive's stamping delay, and refuse any stamp that is not such a delay."""
+    minute = pl.col("ts").dt.truncate("1m")
+    late = funding.filter(pl.col("ts") - minute > _MAX_SETTLEMENT_DELAY)
+    if late.height:
+        raise _ExecutionError(
+            f"Funding settlement of {late['symbol'][0]} at {late['ts'][0]} is more than "
+            f"{_MAX_SETTLEMENT_DELAY // timedelta(milliseconds=1)} ms after its minute"
+        )
+    settled = funding.with_columns(minute)
+    shared = settled.filter(pl.struct("symbol", "ts").is_duplicated())
+    if shared.height:
+        raise _ExecutionError(
+            f"Two funding settlements of {shared['symbol'][0]} fall on {shared['ts'][0]}"
+        )
+    return settled
 
 
 class CycleController:
@@ -764,27 +801,33 @@ class CycleController:
         results: list[ContextItem] = []
         question = self.mandate.objective
         for attempt in range(self._eda_cap):
-            request = self._skills.run(
-                skill="eda_plan",
-                role="RESEARCHER",
-                mode="EMPIRICAL",
-                cycle_id=cycle_id,
-                inputs={"observation_refs": refs, "research_question": question},
-                items=[
-                    _item("eda-policy", "POLICY", {"statistics": supported, "window": window}),
-                    *observations,
-                    *results,
-                ],
-                artifact_schema=with_requirements(EDARequest.model_json_schema(), requirements),
-            )
-            parsed = EDARequest.model_validate(
-                {
-                    **request.artifact,
-                    "eda_request_id": f"{cycle_id}:eda:{attempt + 1}",
-                    "question_id": f"{cycle_id}:question",
-                    "observation_refs": refs,
-                }
-            )
+            try:
+                request = self._skills.run(
+                    skill="eda_plan",
+                    role="RESEARCHER",
+                    mode="EMPIRICAL",
+                    cycle_id=cycle_id,
+                    inputs={"observation_refs": refs, "research_question": question},
+                    items=[
+                        _item("eda-policy", "POLICY", {"statistics": supported, "window": window}),
+                        *observations,
+                        *results,
+                    ],
+                    artifact_schema=with_requirements(EDARequest.model_json_schema(), requirements),
+                )
+                parsed = EDARequest.model_validate(
+                    {
+                        **request.artifact,
+                        "eda_request_id": f"{cycle_id}:eda:{attempt + 1}",
+                        "question_id": f"{cycle_id}:question",
+                        "observation_refs": refs,
+                    }
+                )
+            except ArtifactRejectedError:
+                return results, "EDA_REQUEST_REJECTED"
+            except ValidationError as exc:
+                self._skills.rejection("eda_plan", cycle_id, None, _validation_reason(exc))
+                return results, "EDA_REQUEST_REJECTED"
             try:
                 measured = self._eda.execute_request(
                     parsed,
@@ -796,7 +839,8 @@ class CycleController:
             # The per-bar series stays in the ledger; it would crowd the summary out of a prompt.
             measured.pop("rolling_correlations", None)
             result = _item(parsed.eda_request_id, "EDA_RESULT", measured)
-            interpretation = self._skills.run(
+            interpret = partial(
+                self._skills.run,
                 skill="eda_interpret",
                 role="RESEARCHER",
                 mode="EMPIRICAL",
@@ -818,6 +862,18 @@ class CycleController:
                     "next_action",
                 ),
             )
+            try:
+                interpretation = interpret()
+            except ArtifactRejectedError:
+                # The measurement stands without the model's reading of it.
+                results.append(
+                    _item(
+                        result.item_id,
+                        "EDA_RESULT",
+                        {"measured": measured, "interpretation": None},
+                    )
+                )
+                return results, "EDA_INTERPRETATION_REJECTED"
             results.append(
                 _item(
                     result.item_id,
@@ -852,14 +908,17 @@ class CycleController:
             ),
             (
                 f"Only cost_feasibility.basis.order_type {listed(SUPPORTED_ORDER_TYPES)} can be "
-                "backtested; any other order type is registered but its run is INVALID."
+                "backtested: a Card with any other order type never gets a valid run."
             ),
             (
                 "The strategy sees one-minute bars with only these columns: "
                 f"{', '.join(_BAR_COLUMNS)}. The trading signal must be computable from them; "
                 "funding and every other dataset are not available to it."
             ),
-            f"All bars of all symbols must fit the strategy sandbox: {self._sandbox_limits()}",
+            (
+                "The strategy gets the bars of all symbols at once and must fit the sandbox "
+                f"with its working copies: {self._sandbox_limits()} {self._bar_size()}"
+            ),
             (
                 "Optional primary_estimand fields the host reads: lookback_bars (integer, at "
                 "least 0) and horizon_bars (integer, at least 1), both counted in one-minute "
@@ -879,6 +938,13 @@ class CycleController:
             f"{config.memory_limit} memory, {config.cpus} CPUs, {config.timeout_sec} s wall time "
             "per run and no network."
         )
+
+    def _bar_size(self) -> str:
+        window = self._window("is")
+        start, end = (datetime.fromisoformat(window[key]) for key in ("start_utc", "end_utc"))
+        rows = (end - start) // timedelta(minutes=1) + 1
+        size = rows * _BAR_ROW_BYTES / 1024**3
+        return f"One symbol has {rows} rows, about {size:.2f} GB in memory before any computation."
 
     def _generate(
         self,
@@ -922,17 +988,21 @@ class CycleController:
                 question["instruction"] = (
                     "Propose a new mechanism family if warranted (PROPOSED_NEW)."
                 )
-                discovery = self._skills.run(
-                    skill="open_discovery",
-                    role="RESEARCHER",
-                    mode="EMPIRICAL",
-                    cycle_id=cycle_id,
-                    inputs={"discovery_scope": question},
-                    items=evidence,
-                    artifact_schema=_object_schema(
-                        {"question": {"type": "string", "minLength": 1}}, "question"
-                    ),
-                )
+                try:
+                    discovery = self._skills.run(
+                        skill="open_discovery",
+                        role="RESEARCHER",
+                        mode="EMPIRICAL",
+                        cycle_id=cycle_id,
+                        inputs={"discovery_scope": question},
+                        items=evidence,
+                        artifact_schema=_object_schema(
+                            {"question": {"type": "string", "minLength": 1}}, "question"
+                        ),
+                    )
+                except ArtifactRejectedError as exc:
+                    rejected.append(_rejected_slot(card_id, route, str(exc)))
+                    continue
                 question["discovery_question"] = str(discovery.artifact["question"])
             schema = card_artifact_schema()
             if route != "OPEN_DISCOVERY":
@@ -956,14 +1026,7 @@ class CycleController:
                     artifact_schema=with_requirements(schema, self._card_requirements(route)),
                 )
             except ArtifactRejectedError as exc:
-                rejected.append(
-                    {
-                        "card_id": card_id,
-                        "slot": route,
-                        "state": INVALID_CARD,
-                        "reason": str(exc),
-                    }
-                )
+                rejected.append(_rejected_slot(card_id, route, str(exc)))
                 continue
             raw = result.artifact
             parent_refs = [
@@ -985,22 +1048,29 @@ class CycleController:
                 )
                 if matching:
                     root_id, parents = matching[-1]["root_id"], [raw["parents"][0]]
-            card = HypothesisCard.model_validate(
-                {
-                    **raw,
-                    "card_id": card_id,
-                    "root_id": root_id,
-                    "parents": parents,
-                    "version": 1,
-                    "campaign_id": self.mandate.campaign_id,
-                    "silo": self.mandate.silo,
-                    "cycle_id": cycle_id,
-                    "slot": route,
-                    "sample_id": sample,
-                    "context_snapshot_id": result.snapshot_id,
-                    "model_manifest_id": result.model_id,
-                }
-            )
+            try:
+                card = HypothesisCard.model_validate(
+                    {
+                        **raw,
+                        "card_id": card_id,
+                        "root_id": root_id,
+                        "parents": parents,
+                        "version": 1,
+                        "campaign_id": self.mandate.campaign_id,
+                        "silo": self.mandate.silo,
+                        "cycle_id": cycle_id,
+                        "slot": route,
+                        "sample_id": sample,
+                        "context_snapshot_id": result.snapshot_id,
+                        "model_manifest_id": result.model_id,
+                    }
+                )
+            except ValidationError as exc:
+                # A rule JSON Schema cannot express, such as explanations sharing one id.
+                reason = _validation_reason(exc)
+                self._skills.rejection("hypothesis_card", cycle_id, card_id, reason)
+                rejected.append(_rejected_slot(card_id, route, reason))
+                continue
             if (card.map_cell or {}).get(
                 "mechanism_family"
             ) == _PROPOSED_NEW and route != "OPEN_DISCOVERY":
@@ -1024,7 +1094,11 @@ class CycleController:
             start_utc=window["start_utc"],
             end_utc=window["end_utc"],
             symbols=cast(list[str], universe),
-        ).sort("symbol", "ts")
+        )
+        if self._unified_contract:
+            # Exactly the contract's columns: the archive holds more, at twice the memory.
+            bars = bars.select(_BAR_COLUMNS)
+        bars = bars.sort("symbol", "ts")
         if bars.height < 2:
             raise _ExecutionError("Insufficient IS bars")
         _, data_version = self._bridge._data_root()
@@ -1107,7 +1181,7 @@ class CycleController:
             ),
             f"Installed packages: {', '.join(packages)} and the standard library.",
             (
-                f"Limits: {self._sandbox_limits()} Use vectorised polars or numpy, and write no "
+                f"Limits: {self._sandbox_limits()} {self._bar_size()} Use vectorised polars or numpy, and write no "
                 "file."
             ),
             (
@@ -1274,6 +1348,15 @@ class CycleController:
         return _Implementation(
             card, spec_hash, lock_id, code, result.family, metadata, bars, signals, passed
         )
+
+    def _assess(
+        self, card: HypothesisCard, spec_hash: str, lock_id: str, *, seed: int, use_sandbox: bool
+    ) -> _Assessment:
+        """Implement and test one Card, then release its bars and signals (GBs per Card)."""
+        impl = self._implement(card, spec_hash, lock_id, seed=seed, use_sandbox=use_sandbox)
+        assessment = self._test(impl, seed)
+        tested = replace(assessment.implementation, bars=pl.DataFrame(), signals=None)
+        return replace(assessment, implementation=tested)
 
     def _legacy_backtest(
         self,
@@ -1568,11 +1651,8 @@ class CycleController:
             start_utc=window["start_utc"],
             end_utc=window["end_utc"],
             symbols=symbols,
-        ).with_columns(
-            # The archive stamps a settlement up to tens of ms after its minute. The pinned
-            # engine's convention is the nearest minute; the simulator refuses off-grid rows.
-            pl.col("ts").dt.round("1m")
         )
+        funding = _on_settlement_minutes(funding)
         table = self._bridge.load_tick_bp_table()
         unpriced = [symbol for symbol in symbols if symbol not in table]
         if unpriced:
@@ -1770,7 +1850,8 @@ class CycleController:
             return self._failed(impl, str(exc))
         cost, nav, placebo, daily = measured.cost, measured.nav, measured.placebo, measured.daily
         contract, capabilities = self._execution_contract()
-        audit = self._skills.run(
+        run_audit = partial(
+            self._skills.run,
             skill="falsification_audit",
             role="REVIEWER",
             mode="BLIND_AUDIT",
@@ -1802,6 +1883,11 @@ class CycleController:
                 ],
             ),
         )
+        try:
+            audit = run_audit()
+        except ArtifactRejectedError as exc:
+            # Without an audit the run cannot be judged.
+            return self._failed(impl, str(exc), tag=AUDIT_REJECTED)
         impl.metadata.update(
             audit_context_snapshot_id=audit.snapshot_id,
             audit_model=audit.model_id,
@@ -1991,6 +2077,7 @@ class CycleController:
             seed=seed,
         )
         registered: list[tuple[HypothesisCard, str, str]] = []
+        unregistered: dict[str, str] = {}
         for card, decision in zip(cards, decisions, strict=True):
             if decision.next_lifecycle_state is not OwnLifecycleState.TRIAGED:
                 continue
@@ -2000,13 +2087,13 @@ class CycleController:
                 )
             except RefinementLimitExceededError as exc:
                 self._event(staged, "REFINEMENT_LIMIT", card.card_id, {"reason": str(exc)})
+                unregistered[card.card_id] = str(exc)
                 continue
             registered.append((card, spec_hash, lock_id))
-        implementations = [
-            self._implement(card, spec, lock, seed=seed, use_sandbox=use_sandbox)
+        assessments = [
+            self._assess(card, spec, lock, seed=seed, use_sandbox=use_sandbox)
             for card, spec, lock in registered
         ]
-        assessments = [self._test(impl, seed) for impl in implementations]
         freeze = self._record_assessments(staged, assessments, cycle_id)
         final = [assessment.verdicts[-1] for assessment in assessments]
         run_ids = {a.implementation.card.card_id: a.verdicts[-1].run_id for a in assessments}
@@ -2103,8 +2190,12 @@ class CycleController:
                     {
                         "card_id": card.card_id,
                         "slot": card.slot,
-                        "state": decision.next_lifecycle_state.value,
-                        "reason": decision.reason,
+                        "state": (
+                            "REFINEMENT_LIMIT"
+                            if card.card_id in unregistered
+                            else decision.next_lifecycle_state.value
+                        ),
+                        "reason": unregistered.get(card.card_id, decision.reason),
                     }
                     for card, decision in zip(cards, decisions, strict=True)
                 ),
@@ -2123,6 +2214,14 @@ class CycleController:
             "observations": len(fixed),
             "eda_queries": len(explored),
             "eda_status": eda_status,
+            "artifact_rejections": [
+                {key: payload[key] for key in ("skill", "card_id", "reason")}
+                for payload in map(
+                    _payload,
+                    self.ledger.query_events(filters={"event_type": ARTIFACT_REJECTED}),
+                )
+                if payload["cycle_id"] == cycle_id
+            ],
             "eda_rejections": [
                 _payload(row)["rejection_reason"]
                 for row in self.ledger.query_events(

@@ -308,7 +308,9 @@ class ModelGateway:
             return None, f"JobResult validation failed: {exc.errors(include_url=False)}"
 
     @staticmethod
-    def _repair_prompt(compiled_prompt: str, rejected: str, error: str) -> str:
+    def _repair_prompt(
+        compiled_prompt: str, rejected: str, error: str, output_schema: dict[str, Any]
+    ) -> str:
         """The whole task again (each CLI call is a new session), the answer and its errors."""
         return (
             f"{compiled_prompt}\n\n"
@@ -317,7 +319,8 @@ class ModelGateway:
             f"Previous response (JSON-encoded text): {json.dumps(rejected, ensure_ascii=False)}\n"
             f"Validation error: {error}\n"
             "Correct every listed error, keep the rest, and reply with ONLY one JSON object that "
-            "satisfies the output schema of the task above."
+            "satisfies this output schema (not every caller states it in the task above):\n"
+            + json.dumps(output_schema, ensure_ascii=False, sort_keys=True)
         )
 
     # ---------------------------------------------------------------- execution
@@ -410,7 +413,7 @@ class ModelGateway:
             if repairs >= self._max_repairs:
                 return self._failure(f"{SCHEMA_REJECTED}: {error}")
             repairs += 1
-            prompt = self._repair_prompt(compiled_prompt, result.raw_stdout, error)
+            prompt = self._repair_prompt(compiled_prompt, result.raw_stdout, error, output_schema)
 
     @staticmethod
     def _failure(message: str) -> JobResult:

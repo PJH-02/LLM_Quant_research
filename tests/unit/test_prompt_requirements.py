@@ -35,6 +35,7 @@ from research.cycle import cli
 from research.cycle.autopsy import ArtifactRejectedError, stage_reached
 from research.cycle.controller import (
     _BAR_COLUMNS,
+    _MAX_SETTLEMENT_DELAY,
     _OFFLINE_FORECAST_SOURCE,
     CycleController,
     _Implementation,
@@ -42,8 +43,9 @@ from research.cycle.controller import (
 )
 from research.hypothesis import card_validator, triage
 from research.hypothesis.card_validator import card_artifact_schema, validate_hypothesis_card
+from research.hypothesis.registration import RefinementLimitExceededError
 from research.observation import eda_runner
-from research.observation.cross_eda import _OPERATORS
+from research.observation.cross_eda import _COMPARISON, _NULL_TEST, _OPERATORS, _PERCENTILES
 from research.requirements import REQUIREMENTS_HEADER
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -214,6 +216,19 @@ def test_eda_prompt_states_every_rule_and_a_request_following_them_runs(
         assert f"{name} {count}" in rules
     options = ("horizon_bars", "window_bars", "max_lag", "left_symbol", "right_symbol")
     assert all(option in rules for option in options)
+    for phrase in (
+        f"but {eda_runner._INTERACTION_ARITY} with statistic {eda_runner._INTERACTION}",
+        f"exactly {eda_runner._INTERACTION_CONDITIONS} conditions",
+        f"label_horizon are integers of at least {eda_runner._MIN_HORIZON_BARS}",
+        f"window_bars (at least {eda_runner._MIN_WINDOW_BARS})",
+        f"max_lag (at least {eda_runner._MIN_LAG})",
+        "dataset_ids is never empty",
+        "from {} to {}".format(*_PERCENTILES),
+        "never compare with true or false",
+        _COMPARISON.pattern,
+        _NULL_TEST.pattern,
+    ):
+        assert phrase in rules, phrase
     assert "adaptive_flag is true" in rules and "expected_evaluated_cells" in rules
 
 
@@ -242,6 +257,62 @@ def test_rolling_series_stays_out_of_the_prompt(
     assert "statistic_by_lag" in prompts[1] and "rolling_correlations" not in prompts[1]
     [query] = controller.ledger.query_events(table="eda_queries")
     assert "rolling_correlations" in query["result_json"]
+
+
+def test_each_dataset_supplies_its_own_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``return`` is derived from the bars, never looked for in the funding table."""
+    controller = _controller(tmp_path)
+    request = _eda("")
+    request.update(
+        operation="compare_relationship",
+        dataset_ids=["bars_1m", "funding"],
+        variables=["return", "funding_rate"],
+        conditions=["return > -1"],
+        statistic="rank_ic",
+    )
+    interpretation = {"finding": "x", "next_action": "STOP_SCOPE"}
+    for changes in (
+        {},
+        {
+            "dataset_ids": ["funding", "bars_1m"],
+            "variables": ["funding_rate", "return"],
+            "conditions": [],
+        },
+    ):
+        _script(monkeypatch, {"eda_plan": {**request, **changes}, "eda_interpret": interpretation})
+        results, status = controller._explore(f"{controller.mandate.campaign_id}:1", [OBSERVATION])
+        assert (len(results), status) == (1, "STOP_SCOPE")
+
+
+def _artifact_rejections(controller: CycleController) -> list[dict[str, Any]]:
+    rows = controller.ledger.query_events(filters={"event_type": "ARTIFACT_REJECTED"})
+    return [json.loads(row["payload_json"]) for row in rows]
+
+
+@pytest.mark.parametrize("changes", [{"operation": "guess"}, {"research_question": " "}])
+def test_unusable_eda_plan_ends_only_the_exploration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changes: dict[str, Any]
+) -> None:
+    controller = _controller(tmp_path)
+    _script(monkeypatch, {"eda_plan": {**_eda(""), **changes}})
+    outcome = controller._explore(f"{controller.mandate.campaign_id}:1", [OBSERVATION])
+    assert outcome == ([], "EDA_REQUEST_REJECTED")
+    [rejection] = _artifact_rejections(controller)
+    assert rejection["skill"] == "eda_plan" and next(iter(changes)) in rejection["reason"]
+
+
+def test_unusable_interpretation_keeps_the_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    _script(monkeypatch, {"eda_plan": _eda, "eda_interpret": {"finding": "x"}})
+    [result], status = controller._explore(f"{controller.mandate.campaign_id}:1", [OBSERVATION])
+    assert status == "EDA_INTERPRETATION_REJECTED"
+    assert result.content["interpretation"] is None and result.content["measured"]
+    [rejection] = _artifact_rejections(controller)
+    assert "next_action" in rejection["reason"]
 
 
 # ------------------------------------------------------------------------ hypothesis Card
@@ -281,13 +352,20 @@ def test_card_prompt_states_every_validator_and_triage_rule(
         "no auxiliary prediction with status MECHANISM_UNRESOLVED",
         f"at least {policy.focus.min_horizon_seconds:g} s",
         f"below {policy.focus.latency_competition_max_seconds:g} s is blocked",
-        "at least 5 bp one way (10 bp round trip)",
+        "5 bp, 5 bps",
+        "10 bp_round_trip",
+        "0.05 pct_one_way",
+        "0.01 pct_one_way is only 1 bp",
+        "ARBITRAGE for lane L3 or method EXECUTABLE_GAP",
+        "entries that share an id count as one",
+        "any other order type never gets a valid run",
         "order_type MAKER is blocked",
         "starts with gross",
         "starts with cost",
         "primary_estimand.symbols",
         "must not be PROPOSED_NEW",
         controller._sandbox.config.memory_limit,
+        "One symbol has 1578240 rows, about 0.09 GB",
     ):
         assert phrase in rules, phrase
 
@@ -370,6 +448,55 @@ def test_card_retry_names_the_error_and_a_second_breach_is_recorded(
         assert reason in retry and reason in rejected["reason"]
 
 
+def test_every_stated_minimum_fee_is_where_the_block_starts(tmp_path: Path) -> None:
+    controller = _controller(tmp_path)
+    [rule] = [r for r in controller._triage.requirements(controller._policy) if "contains fee" in r]
+    stated = rule.split("in each unit is ", 1)[1].split(". So", 1)[0].split(", ")
+    assert {text.split()[1] for text in stated} == set(triage._FEE_UNITS)
+    for text in stated:
+        value, unit = text.split()
+        for amount, blocked in ((float(value), False), (float(value) * 0.99, True)):
+            card = _card()
+            card["cost_feasibility"]["items"].append(
+                {"name": "taker fee", "value": amount, "unit": unit, "provenance": "MEASURED"}
+            )
+            [decision] = controller._triage.triage_batch(
+                [HypothesisCard.model_validate(card)], mandate=controller.mandate
+            )
+            assert ("objective cost floor" in decision.reason) == blocked, text
+
+
+def test_executable_gap_overrides_the_regime_as_stated() -> None:
+    card = _card(activation_regime="EVENT_WINDOW", profiles=["A3"])
+    card["cost_feasibility"]["method"] = "EXECUTABLE_GAP"
+    assert triage.diagnose_cost(HypothesisCard.model_validate(card)).cost_type == "ARBITRAGE"
+
+
+def test_card_rejected_after_its_schema_costs_only_its_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Distinct ids cannot be expressed in JSON Schema, so only the Card model catches them."""
+    controller = _controller(tmp_path)
+    same = _broken(("competing_explanations", 1, "id"), "CE1")
+    answers = iter([same, _card()])
+    prompts = _script(monkeypatch, {"hypothesis_card": lambda _: next(answers)})
+    [card], [rejected] = _generate(controller, _slot(index=1), _slot("R04", 2))
+    assert (len(prompts), card.slot, rejected["slot"]) == (2, "R04", "R02_R03")
+    assert "distinct IDs" in rejected["reason"]
+    [recorded] = _artifact_rejections(controller)
+    assert (recorded["card_id"], recorded["reason"]) == (rejected["card_id"], rejected["reason"])
+
+
+def test_unusable_discovery_question_costs_only_its_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    _script(monkeypatch, {"hypothesis_card": _card(), "open_discovery": {"question": ""}})
+    [card], [rejected] = _generate(controller, _slot("OPEN_DISCOVERY", 1), _slot("R04", 2))
+    assert (card.slot, rejected["slot"]) == ("R04", "OPEN_DISCOVERY")
+    assert "open_discovery" in rejected["reason"]
+
+
 def test_only_open_discovery_may_propose_a_new_family(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -406,8 +533,36 @@ def test_cycle_summary_and_ledger_give_every_rejection_reason(
     first, *rest = result["card_outcomes"]
     assert "falsification" in first["reason"]
     assert all("names no competing explanation" in entry["reason"] for entry in rest)
+    [rejection] = result["artifact_rejections"]
+    assert (rejection["skill"], rejection["reason"]) == ("hypothesis_card", first["reason"])
     [event] = controller.ledger.query_events(filters={"event_type": "CARD_REJECTED"})
     assert json.loads(event["payload_json"]) == first
+
+
+def test_summary_reports_the_refinement_limit_of_an_unregistered_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise RefinementLimitExceededError("root has two refinements")
+
+    monkeypatch.setattr("research.cycle.controller.register_and_lock_spec", refuse)
+    _script(
+        monkeypatch,
+        {
+            "eda_plan": _eda,
+            "eda_interpret": {"finding": "x", "next_action": "PROPOSE_CARD"},
+            "open_discovery": {"question": "q"},
+            "hypothesis_card": lambda p: _card(minimal_trade_representation=_job(p)["card_id"]),
+        },
+    )
+    result = controller.run_cycle(1, use_sandbox=False)
+    assert (result["valid"], result["registered"]) == (12, 0)
+    refused = [o for o in result["card_outcomes"] if o["state"] == "REFINEMENT_LIMIT"]
+    assert refused and all(o["reason"] == "root has two refinements" for o in refused)
+    # The rest are beyond the execution limit; no unregistered Card is reported as TRIAGED.
+    assert {o["state"] for o in result["card_outcomes"]} == {"REFINEMENT_LIMIT", "DEFERRED"}
 
 
 # ------------------------------------------------------------------------- implementation
@@ -449,6 +604,44 @@ def test_implementation_prompt_states_the_contract_and_a_forecast_following_it_i
     assert controller._measure_unified(impl, 1).fill_count > 0
 
 
+def test_cards_are_assessed_one_at_a_time_and_release_their_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Twelve Cards of real in-sample bars do not fit in memory together."""
+    controller = _controller(tmp_path)
+    order: list[str] = []
+    implement, test = controller._implement, controller._test
+
+    def implementing(card: HypothesisCard, *args: Any, **kwargs: Any) -> _Implementation:
+        order.append(f"implement {card.card_id}")
+        impl = implement(card, *args, **kwargs)
+        assert impl.bars.columns == list(_BAR_COLUMNS) and impl.signals is not None
+        return impl
+
+    def testing(impl: _Implementation, seed: int) -> Any:
+        order.append(f"test {impl.card.card_id}")
+        return test(impl, seed)
+
+    monkeypatch.setattr(controller, "_implement", implementing)
+    monkeypatch.setattr(controller, "_test", testing)
+    kept: list[Any] = []
+    record = controller._record_assessments
+    monkeypatch.setattr(
+        controller,
+        "_record_assessments",
+        lambda staged, done, cycle_id: (kept.extend(done), record(staged, done, cycle_id))[1],
+    )
+    result = controller.run_cycle(1, use_sandbox=False)
+    assert result["registered"] == len(kept) > 1
+    assert order == [
+        f"{step} {done.implementation.card.card_id}"
+        for done in kept
+        for step in ("implement", "test")
+    ]
+    assert all(done.implementation.bars.is_empty() for done in kept)
+    assert all(done.implementation.signals is None for done in kept)
+
+
 def test_declined_implementation_is_an_invalid_run_with_its_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -460,7 +653,28 @@ def test_declined_implementation_is_an_invalid_run_with_its_reason(
     assert "NEED_INPUT" in verdict.uncertainty["failure"]
 
 
-def test_settlements_stamped_after_their_minute_are_charged_on_it(
+def _measured_with_funding(
+    controller: CycleController,
+    monkeypatch: pytest.MonkeyPatch,
+    impl: _Implementation,
+    change: Callable[[pl.DataFrame], pl.DataFrame],
+) -> Any:
+    load = controller._bridge.load_bars_window
+
+    def changed(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
+        frame = load(dataset, venue, **kwargs)
+        return change(frame) if dataset == "funding" else frame
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller._bridge, "load_bars_window", changed)
+        return controller._measure_unified(impl, 1)
+
+
+def _shifted(milliseconds: int) -> Callable[[pl.DataFrame], pl.DataFrame]:
+    return lambda frame: frame.with_columns(pl.col("ts") + timedelta(milliseconds=milliseconds))
+
+
+def test_settlements_are_charged_on_their_minute_only_within_the_measured_delay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     controller = _controller(tmp_path)
@@ -468,16 +682,17 @@ def test_settlements_stamped_after_their_minute_are_charged_on_it(
         controller, monkeypatch, {"python_source": _OFFLINE_FORECAST_SOURCE}, "OK"
     )
     on_minute = controller._measure_unified(impl, 1)
-    load = controller._bridge.load_bars_window
-
-    def late(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
-        frame = load(dataset, venue, **kwargs)
-        if dataset != "funding":
-            return frame
-        return frame.with_columns(pl.col("ts") + timedelta(milliseconds=47))
-
-    monkeypatch.setattr(controller._bridge, "load_bars_window", late)
-    assert controller._measure_unified(impl, 1).nav == on_minute.nav
+    bound = _MAX_SETTLEMENT_DELAY // timedelta(milliseconds=1)
+    for late in (47, bound):  # 47 ms is the largest delay in the archive
+        measured = _measured_with_funding(controller, monkeypatch, impl, _shifted(late))
+        assert measured.nav == on_minute.nav
+    for off in (bound + 1, 29_000, -1):
+        with pytest.raises(ValueError, match=f"more than {bound} ms after its minute"):
+            _measured_with_funding(controller, monkeypatch, impl, _shifted(off))
+    with pytest.raises(ValueError, match="Two funding settlements of SYNTH-A fall on"):
+        _measured_with_funding(
+            controller, monkeypatch, impl, lambda f: pl.concat([f, _shifted(47)(f)])
+        )
 
 
 # ------------------------------------------------------------------ audit, autopsy, lessons
@@ -495,6 +710,55 @@ def test_audit_prompt_gives_the_contract_and_the_effect_of_a_defect(
     assert assessment.verdicts[0].execution_status is ExecutionStatus.VALID
     assert "confirmed_defect true makes the run INVALID" in _rules(prompts[0])
     assert "executed by the host at the close of bar t+1" in prompts[0]
+
+
+def test_run_without_a_usable_audit_is_not_judged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    impl, _ = _implementation(
+        controller, monkeypatch, {"python_source": _OFFLINE_FORECAST_SOURCE}, "OK"
+    )
+    _script(monkeypatch, {"falsification_audit": {"finding": "unsure"}})
+    [verdict] = controller._test(impl, 1).verdicts
+    assert verdict.execution_status is ExecutionStatus.INVALID
+    assert verdict.decision is None and verdict.failure_tags == ["AUDIT_REJECTED"]
+    assert "confirmed_defect" in verdict.uncertainty["failure"]
+    lesson = controller._autopsy.run_autopsy(
+        card=impl.card,
+        verdict=verdict,
+        trade_summary={},
+        bt_summary={},
+        campaign_id=controller.mandate.campaign_id,
+    )
+    assert lesson.type is LessonType.EVIDENCE_GAP  # not a defect of the code
+
+
+def test_unusable_autopsy_leaves_the_lesson_of_the_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    _script(monkeypatch, {"hypothesis_card": _card()})
+    [card], _ = _generate(controller, _slot())
+    _script(monkeypatch, {"symmetric_autopsy": {"type": "GUESS"}})
+    lesson = controller._autopsy.run_autopsy(
+        card=card,
+        verdict=VerdictRecord(
+            verdict_id="v",
+            run_id="r",
+            execution_status=ExecutionStatus.VALID,
+            evidence_status=EvidenceStatus.INCONCLUSIVE,
+            decision=VerdictDecision.REJECT,
+            policy_version=controller.mandate.policy_version,
+            evidence_scope={"zone": "ZONE_A", "stage": 3},
+            failure_tags=["ECONOMIC_THRESHOLD_NOT_MET"],
+        ),
+        trade_summary={},
+        bt_summary={},
+        campaign_id=controller.mandate.campaign_id,
+    )
+    assert lesson.type is LessonType.ECONOMIC_REJECT
+    assert [item["skill"] for item in _artifact_rejections(controller)] == ["symmetric_autopsy"]
 
 
 @pytest.mark.parametrize(

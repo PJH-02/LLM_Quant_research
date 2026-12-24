@@ -51,7 +51,10 @@ def card_requirements() -> list[str]:
             "distinguishes_from that equals the id of one entry of competing_explanations "
             "(the id itself, not a description)."
         ),
-        "competing_explanations has at least one entry with kind NON_MECHANISM.",
+        (
+            "competing_explanations has at least one entry with kind NON_MECHANISM. Give every "
+            "entry its own id: entries that share an id count as one."
+        ),
         (
             "mechanism_claim SPECIFIC needs a non-empty mechanism object, at least "
             f"{_MIN_SPECIFIC_EXPLANATIONS} competing_explanations with distinct ids, and no "
