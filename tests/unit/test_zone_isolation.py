@@ -1293,6 +1293,8 @@ def test_bootstrap_checks_everything_before_changing_anything() -> None:
         "Protect-ZoneBase",
         "Set-ZoneAcl",
     ]
+    # Accounts the operator had disabled stay disabled.
+    assert "Where-Object { $_.Enabled }" in flow and "Enable-LocalUser -SID $user.SID" in flow
     assert [flow.index(s) for s in steps] == sorted(flow.index(s) for s in steps)
 
 

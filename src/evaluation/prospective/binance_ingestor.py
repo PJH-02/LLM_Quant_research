@@ -8,6 +8,7 @@ import math
 import re
 import socket
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -486,6 +487,19 @@ class ProspectiveIngestor:
         }
 
 
+def _check_writable(vault_root: Path, manifest_file: str) -> None:
+    """Raise unless a run could add partitions to ``vault_root`` and append to its manifest."""
+    lock = vault_root / _LOCK_FILE
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_file_lock(lock, _LOCK_TIMEOUT_SEC), (vault_root / manifest_file).open("ab"):
+        pass
+    for endpoint in _ENDPOINTS:
+        directory = vault_root / endpoint
+        directory.mkdir(exist_ok=True)
+        with tempfile.TemporaryFile(dir=directory):
+            pass
+
+
 def _resolve_cli_date(raw_date: str) -> str:
     if raw_date == "yesterday":
         return (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -524,6 +538,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--vault-root", type=Path, default=None, help="Optional vault root override"
     )
+    parser.add_argument(
+        "--check-configured-vault",
+        action="store_true",
+        help="First require write access to the configured vault and manifest",
+    )
     args = parser.parse_args(argv)
 
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -551,6 +570,11 @@ def main(argv: list[str] | None = None) -> int:
         vault_root = Path(cfg["vault_root"])
 
     assert_zone_boundary(ZoneId.ZONE_B, vault_root, zone_map)
+
+    if args.check_configured_vault:
+        configured = Path(cfg["vault_root"])
+        assert_zone_boundary(ZoneId.ZONE_B, configured, zone_map)
+        _check_writable(configured, manifest_file)
 
     ledger_db = zone_map[ZoneId.ZONE_B].ledger_db
     assert_zone_boundary(ZoneId.ZONE_B, ledger_db, zone_map)

@@ -151,9 +151,13 @@ function Assert-DedicatedTree {
 function Assert-NoZoneProcess {
     # Together with the disabled accounts: nobody can change the trees that are checked next.
     $names = @($zones | ForEach-Object { "$env:COMPUTERNAME\$($_.Account)" })
-    $running = @(Get-Process -IncludeUserName | Where-Object { $_.UserName -in $names })
-    if ($running.Count -gt 0) {
-        throw "stop these zone processes first: $(($running | ForEach-Object { "$($_.ProcessName) ($($_.Id))" }) -join ', ')"
+    # Several snapshots: one alone could miss a process that hands over to a child meanwhile.
+    foreach ($attempt in 1..5) {
+        $running = @(Get-Process -IncludeUserName | Where-Object { $_.UserName -in $names })
+        if ($running.Count -gt 0) {
+            throw "stop these zone processes first: $(($running | ForEach-Object { "$($_.ProcessName) ($($_.Id))" }) -join ', ')"
+        }
+        Start-Sleep -Milliseconds 300
     }
 }
 
@@ -171,12 +175,14 @@ function Protect-ZoneBase {
 function Invoke-ZoneBootstrap {
     # Accounts first: a password prompt must not come between the check and the changes.
     foreach ($z in $zones) { Ensure-ZoneAccount -Account $z.Account }
+    $enabled = @($zones | ForEach-Object { Get-LocalUser -Name $_.Account } | Where-Object { $_.Enabled })
     try {
-        foreach ($z in $zones) { Disable-LocalUser -Name $z.Account }
+        foreach ($user in $enabled) { Disable-LocalUser -SID $user.SID }
         Assert-NoZoneProcess
         Set-ZoneTree
     } finally {
-        foreach ($z in $zones) { Enable-LocalUser -Name $z.Account }
+        # Only those that were enabled before; one failure must not keep the others disabled.
+        foreach ($user in $enabled) { Enable-LocalUser -SID $user.SID -ErrorAction Continue }
     }
 }
 

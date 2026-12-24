@@ -196,7 +196,7 @@ namespace QuantResearchOS {
 function Assert-OnlyWriter {
     # A task under another name would write the same partitions, possibly without the vault lock.
     foreach ($task in @(Get-ScheduledTask)) {
-        if ($task.TaskName -eq $TaskName) { continue }
+        if ($task.TaskPath -eq "\" -and $task.TaskName -eq $TaskName) { continue }
         foreach ($action in @($task.Actions)) {
             if ($action.PSObject.Properties["Arguments"] -and $action.Arguments -like "*evaluation.prospective.binance_ingestor*") {
                 throw "another task runs the ingestor; delete it first: $($task.TaskPath)$($task.TaskName)"
@@ -205,15 +205,27 @@ function Assert-OnlyWriter {
     }
 }
 
+function Wait-NoIngestor {
+    # Also finds a run whose task was deleted or replaced while it was active.
+    $deadline = (Get-Date).AddSeconds($FirstRunTimeoutSec)
+    while ($true) {
+        $running = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like "*evaluation.prospective.binance_ingestor*" })
+        if ($running.Count -eq 0) { return }
+        if ((Get-Date) -ge $deadline) { throw "an earlier ingestor run is still active: process $($running[0].ProcessId)" }
+        Start-Sleep -Seconds 2
+    }
+}
+
 function Wait-TaskSuccess {
-    param([string]$Name)
+    param([string]$Name, $PreviousRun = $null)
     $deadline = (Get-Date).AddSeconds($FirstRunTimeoutSec)
     do {
         Start-Sleep -Seconds 2
-        $result = (Get-ScheduledTaskInfo -TaskName $Name).LastTaskResult
+        $info = Get-ScheduledTaskInfo -TaskName $Name
+        $result = $info.LastTaskResult
         $state = [string](Get-ScheduledTask -TaskName $Name).State
         # 0x41303: has not run yet, 0x41301: still running.
-        $finished = $result -notin @(0x41301, 0x41303) -and $state -notin @("Running", "Queued")
+        $finished = $info.LastRunTime -ne $PreviousRun -and $result -notin @(0x41301, 0x41303) -and $state -notin @("Running", "Queued")
     } while (-not $finished -and (Get-Date) -lt $deadline)
     if (-not $finished) { throw "$Name did not finish within $FirstRunTimeoutSec s" }
     if ($result -ne 0) { throw ("$Name failed with result 0x{0:X}" -f $result) }
@@ -227,7 +239,7 @@ function Invoke-FirstRun {
     $id = [Guid]::NewGuid().ToString("N")
     $name = "${TaskName}_FirstRun_$id"
     $scratch = Join-Path $VaultRoot "first-run-$id"
-    $Action = New-ScheduledTaskAction -Execute $PythonExe -Argument "$CommandArgs --vault-root $scratch" -WorkingDirectory $AppRoot
+    $Action = New-ScheduledTaskAction -Execute $PythonExe -Argument "$CommandArgs --vault-root $scratch --check-configured-vault" -WorkingDirectory $AppRoot
     Register-ScheduledTask -TaskName $name -Action $Action -Principal $Principal -Settings $Settings | Out-Null
     try {
         Start-ScheduledTask -TaskName $name
@@ -239,10 +251,13 @@ function Invoke-FirstRun {
 }
 
 function Write-Leftovers {
+    # Never suggest the deployment that the registered daily task starts from.
+    $task = Get-ScheduledTask -TaskName $TaskName -TaskPath "\" -ErrorAction SilentlyContinue
+    $inUse = if ($null -ne $task) { [string]$task.Actions[0].Execute } else { "" }
     $found = @(Get-ChildItem -Path "$DeployRoot\runtime-*", "$VaultRoot\first-run-*" -Directory -ErrorAction SilentlyContinue)
     foreach ($dir in $found) {
-        if ($replaced -and $dir.FullName -eq $RuntimeRoot) { continue }
-        Write-Host "not used by the new task, delete by hand once no run uses it: $($dir.FullName)"
+        if ($inUse.StartsWith("$($dir.FullName)\", [StringComparison]::OrdinalIgnoreCase)) { continue }
+        Write-Host "not used by the daily task, delete by hand once no run uses it: $($dir.FullName)"
     }
 }
 
@@ -299,9 +314,13 @@ try {
         -Description "Daily Day-1 Prospective Vault Ingestor (00:15 UTC / 09:15 KST) writing to Zone B G: vault." `
         -Force | Out-Null
     $replaced = $true
-    # Ignored by the scheduler if a run is already active.
+    # Every run that starts from now on uses the new deployment. Once the earlier ones are gone
+    # and the clock has passed the last start (whole seconds), a later start is one of those.
+    Wait-NoIngestor
+    $previousRun = (Get-ScheduledTaskInfo -TaskName $TaskName).LastRunTime
+    while ($null -ne $previousRun -and (Get-Date) -lt $previousRun.AddSeconds(2)) { Start-Sleep -Milliseconds 200 }
     Start-ScheduledTask -TaskName $TaskName
-    Wait-TaskSuccess -Name $TaskName
+    Wait-TaskSuccess -Name $TaskName -PreviousRun $previousRun
 } catch {
     Write-Host "FAIL: $($_.Exception.Message)"
     if ($replaced) {

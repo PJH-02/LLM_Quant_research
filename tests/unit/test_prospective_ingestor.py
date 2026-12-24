@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -501,7 +502,7 @@ def test_register_task_first_run_uses_its_own_task(
         "$PythonExe = 'p'; $AppRoot = 'a'; $CommandArgs = '--date yesterday'; "
         "function New-ScheduledTaskAction { param($Execute, $Argument, $WorkingDirectory) $Argument }; "
         "function Register-ScheduledTask { param($TaskName, $Action, $Principal, $Settings) "
-        "$script:used += $TaskName; $vault = ($Action -split ' --vault-root ')[1]; "
+        "$script:used += $TaskName; $vault = ($Action -split ' ')[3]; "
         "New-Item -ItemType Directory -Path $vault | Out-Null; "
         "Write-Host ($vault -like '*first-run-*') }; "
         "function Start-ScheduledTask { param($TaskName) $script:used += $TaskName }; "
@@ -509,7 +510,7 @@ def test_register_task_first_run_uses_its_own_task(
         "function Get-ScheduledTask { param($TaskName) $script:used += $TaskName; "
         "[pscustomobject]@{ State = 'Ready' } }; "
         "function Get-ScheduledTaskInfo { param($TaskName) $script:used += $TaskName; "
-        f"[pscustomobject]@{{ LastTaskResult = {result} }} }}; "
+        f"[pscustomobject]@{{ LastRunTime = Get-Date; LastTaskResult = {result} }} }}; "
         "function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName) "
         "$script:used += $TaskName; Write-Host 'removed' }; "
         "try { Invoke-FirstRun; Write-Host 'accepted' } catch { Write-Host 'refused' }; "
@@ -533,6 +534,7 @@ def test_register_task_replaces_the_daily_task_only_after_the_first_run() -> Non
         "Assert-AdminOnly -Path $RuntimeRoot -Recurse",
         "Invoke-FirstRun",
         "Register-ScheduledTask",
+        "Wait-NoIngestor",
         "Start-ScheduledTask",
         "Wait-TaskSuccess -Name $TaskName",
     ]
@@ -565,6 +567,58 @@ def test_register_task_refuses_a_second_writer(name: str, arguments: str, accept
         "try { Assert-OnlyWriter; 'accepted' } catch { 'refused' }"
     )
     assert proc.stdout.split() == ["accepted" if accepted else "refused"], proc.stderr
+
+
+def test_register_task_waits_for_the_new_daily_run() -> None:
+    """The result of the run before the replacement is not the new deployment's result."""
+    proc = _run_script_functions(
+        "$FirstRunTimeoutSec = 3; $old = Get-Date; "
+        "function Get-ScheduledTask { [pscustomobject]@{ State = 'Ready' } }; "
+        "function Get-ScheduledTaskInfo { [pscustomobject]@{ LastRunTime = $last; LastTaskResult = 0 } }; "
+        "foreach ($last in @($old, $old.AddSeconds(5))) { "
+        "try { Wait-TaskSuccess -Name 'x' -PreviousRun $old; 'accepted' } catch { 'refused' } }"
+    )
+    assert proc.stdout.split() == ["refused", "accepted"], proc.stderr
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_register_task_waits_for_an_orphaned_ingestor(active: bool) -> None:
+    line = "python -m evaluation.prospective.binance_ingestor" if active else "python -m other"
+    proc = _run_script_functions(
+        "$FirstRunTimeoutSec = 1; function Get-CimInstance { "
+        f"[pscustomobject]@{{ ProcessId = 1; CommandLine = '{line}' }} }}; "
+        "try { Wait-NoIngestor; 'free' } catch { 'busy' }"
+    )
+    assert proc.stdout.split() == ["busy" if active else "free"], proc.stderr
+
+
+def test_register_task_never_lists_the_deployment_in_use(tmp_path: Path) -> None:
+    for name in ("d/runtime-1", "d/runtime-2", "v/first-run-1", "v/klines_1m"):
+        (tmp_path / name).mkdir(parents=True)
+    proc = _run_script_functions(
+        f"$TaskName = 'x'; $DeployRoot = '{tmp_path}\\d'; $VaultRoot = '{tmp_path}\\v'; "
+        "function Get-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) "
+        "[pscustomobject]@{ Actions = @([pscustomobject]@{ "
+        'Execute = "$DeployRoot\\runtime-1\\venv\\Scripts\\python.exe" }) } }; Write-Leftovers'
+    )
+    listed = [line.rsplit("\\", 1)[-1] for line in proc.stdout.splitlines()]
+    assert listed == ["runtime-2", "first-run-1"], proc.stdout + proc.stderr
+
+
+def test_configured_vault_check_detects_a_read_only_manifest(tmp_path: Path) -> None:
+    from evaluation.prospective.binance_ingestor import _check_writable
+
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("{}\n", encoding="utf-8")
+    _check_writable(tmp_path, manifest.name)
+    assert manifest.read_text(encoding="utf-8") == "{}\n"
+    assert not [path for path in tmp_path.rglob("*") if path.is_file() and path != manifest][1:]
+    manifest.chmod(stat.S_IREAD)
+    try:
+        with pytest.raises(PermissionError):
+            _check_writable(tmp_path, manifest.name)
+    finally:
+        manifest.chmod(stat.S_IWRITE)
 
 
 @pytest.mark.parametrize("name", [".locks", ".LOCKS", ".locks."])
