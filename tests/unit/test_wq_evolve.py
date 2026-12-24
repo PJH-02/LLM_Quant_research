@@ -1,0 +1,649 @@
+"""evolve: typed grammar, hypothesis-bound variation, caps, learning and robustness (offline)."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import replace as dc_replace
+from itertools import pairwise
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from adapters.genomic_wqb import module_guard
+from adapters.genomic_wqb.headless_runner import WQCandidateSpec, WQSimOutcome
+from core.contracts import WQLifecycleState, ZoneId
+from core.exceptions import BudgetExceededError
+from core.paths import REPO_ROOT
+from core.zones import load_zone_config
+from silos.worldquant import cli
+from silos.worldquant.catalog import CatalogOperator, WQCatalog, load_catalog
+from silos.worldquant.evolve import EvolveEngine, EvolvePolicy, load_policy, load_templates
+from silos.worldquant.grammar import Grammar, GrammarError, Node, parse_signature, walk
+from silos.worldquant.judge import evaluate_tier2_submission_checks
+
+CATALOG_PATH = REPO_ROOT / "tests" / "fixtures" / "wq" / "catalog_test_fixture.json"
+CATALOG = load_catalog(CATALOG_PATH)
+POLICY = load_policy()
+TEMPLATES = load_templates()
+GRID = {"region": "USA", "universe": "TOP3000", "delay": 1}
+RC = "wq_rc_main"
+Score = Callable[[str], dict[str, Any]]
+
+
+class SyntheticRunner:
+    """Stands in for the guarded runner; ``score`` invents the result of an expression."""
+
+    def __init__(self, score: Score) -> None:
+        self.score = score
+        self.calls: list[WQCandidateSpec] = []
+
+    def run_batch(
+        self,
+        candidates: list[WQCandidateSpec],
+        *,
+        campaign_id: str,
+        check_account: str | None = None,
+    ) -> list[WQSimOutcome]:
+        assert check_account == RC
+        return [self._one(spec) for spec in candidates]
+
+    def _one(self, spec: WQCandidateSpec) -> WQSimOutcome:
+        self.calls.append(spec)
+        given = {"sharpe": 0.8, "turnover": 0.3, "drawdown": 0.1, "corr": 0.2, "result": None}
+        given |= self.score(spec.expression)
+        if "error" in given:
+            return WQSimOutcome(
+                spec,
+                RC,
+                None,
+                WQLifecycleState.SYNTAX_VALID,
+                {"error": given["error"]},
+                None,
+                False,
+                0,
+            )
+        corr = given["corr"]
+        passed = "PASS" if given["sharpe"] >= 1.25 else "FAIL"
+        checks = [
+            {"name": "LOW_SHARPE", "result": given["result"] or passed},
+            {"name": "SELF_CORRELATION", "result": "FAIL" if corr >= 0.7 else "PASS"},
+        ]
+        alpha = f"a{len(self.calls)}"
+        result = evaluate_tier2_submission_checks(
+            alpha,
+            RC,
+            "research_consultant",
+            {"checks": checks, "required_checks": [c["name"] for c in checks], **GRID},
+            self_corr=corr,
+            prod_corr=corr / 2,
+        )
+        metrics = {
+            "Sharpe": given["sharpe"],
+            "Turnover": given["turnover"],
+            "Drawdown": given["drawdown"],
+            "Fitness": 1.0,
+            "Return": 0.1,
+        }
+        state = WQLifecycleState.METRIC_CHECKED
+        return WQSimOutcome(spec, RC, alpha, state, {"metrics": metrics}, result, False, 1)
+
+
+def engine(score: Score = lambda _: {}, **options: Any) -> EvolveEngine:
+    options = {
+        "account": RC,
+        "campaign_id": "test",
+        "seed": 0,
+        "policy": POLICY,
+        "templates": TEMPLATES,
+    } | options
+    return EvolveEngine(SyntheticRunner(score), options.pop("catalog", CATALOG), **options)
+
+
+def seed_spec(expression: str, **changes: Any) -> WQCandidateSpec:
+    genome = {"source_atom_ids": ["ATOM-1"], "economic_idea": "slow reaction", "family": "drift"}
+    return dc_replace(
+        WQCandidateSpec(expression, dict(GRID), genome, "drift", "w1_knowledge"), **changes
+    )
+
+
+def policy(**changes: Any) -> EvolvePolicy:
+    return EvolvePolicy.model_validate(POLICY.model_dump() | changes)
+
+
+# ------------------------------------------------------------------ grammar
+
+
+def signature(
+    name: str, definition: str, category: str = "Time Series"
+) -> list[tuple[str, str, bool]]:
+    operator = CatalogOperator(
+        name=name, category=category, scope=("REGULAR",), definition=definition, description=""
+    )
+    return [(p.name, p.kind, p.by_keyword) for p in parse_signature(operator)]
+
+
+@pytest.mark.parametrize(
+    ("name", "definition", "expected"),
+    [
+        ("ts_decay_linear", "ts_decay_linear(x, d, dense=false)", ["x", "d"]),
+        ("winsorize", "winsorize(x, std=4)", ["x"]),
+        ("add", "add(x, y, filter = false), x + y", ["x", "y"]),
+        ("multiply", "multiply(x ,y, ... , filter=false), x * y", ["x", "y"]),
+        ("max", "max(x, y, ..)", ["x", "y"]),
+        ("ts_backfill", 'ts_backfill(x,lookback = d, k=1, ignore="NAN")', ["x", "lookback"]),
+        ("ts_quantile", "ts_quantile(x,d, driver=“gaussian” )", ["x", "d"]),
+        ("reverse", " - x", ["x"]),
+    ],
+)
+def test_signature_is_read_from_the_definition(
+    name: str, definition: str, expected: list[str]
+) -> None:
+    assert [arg[0] for arg in signature(name, definition)] == expected
+
+
+def test_argument_kinds() -> None:
+    assert signature("ts_corr", "ts_corr(x, y, d)") == [
+        ("x", "MATRIX", False),
+        ("y", "MATRIX", False),
+        ("d", "WINDOW", False),
+    ]
+    assert signature("vec_avg", "vec_avg(x)", "Vector") == [("x", "VECTOR", False)]
+    assert signature("group_rank", "group_rank(x, group)", "Group")[1] == ("group", "GROUP", False)
+    assert signature("ts_backfill", "ts_backfill(x, lookback = d)")[1] == (
+        "lookback",
+        "WINDOW",
+        True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "definition"),
+    [
+        ("less", "input1 < input2"),
+        ("if_else", "if_else(input1, input2, input 3)"),
+        ("quantile", "quantile(x, driver = gaussian, sigma = 1.0)"),
+        ("bucket", 'bucket(rank(x), range="0, 1, 0.1" or buckets = "2,5")'),
+        ("group_mean", "group_mean(x, weight, group)"),
+        ("kth_element", "kth_element(x, d, k)"),
+        ("ts_step", "ts_step(1)"),
+        ("rank", "rank(x"),
+        ("rank", "rank(x), rank(x, y)"),
+        ("rank", "zscore(x)"),
+        ("rank", ""),
+        ("rank", "rank(x, rate=2, y)"),
+        ("rank", "rank(x, x)"),
+    ],
+)
+def test_unclear_definitions_are_refused(name: str, definition: str) -> None:
+    with pytest.raises(GrammarError):
+        signature(name, definition)
+
+
+def test_excluded_operators_are_listed_with_a_reason() -> None:
+    grammar = Grammar(CATALOG, POLICY.roles)
+    assert set(grammar.excluded) == {
+        "less", "if_else", "kth_element", "quantile", "bucket", "group_mean", "combo_a",
+    }  # fmt: skip
+    assert "regular" in grammar.excluded["combo_a"]
+    assert all(grammar.excluded.values())
+    assert "ticker" not in grammar.fields  # SYMBOL has no place in an expression
+
+
+@pytest.mark.parametrize(
+    ("text", "written"),
+    [
+        ("-rank(ts_delta(close, 5))", "-rank(ts_delta(close, 5))"),
+        ("rank(close / cap - 1)", "rank(subtract(divide(close, cap), 1))"),
+        ("ts_backfill(close, 63)", "ts_backfill(close, lookback=63)"),
+        ("ts_backfill(close, lookback=63)", "ts_backfill(close, lookback=63)"),
+        ("-1 * rank(close)", "multiply(-1, rank(close))"),
+        (
+            "group_rank(vec_avg(nws_sentiment), sector)",
+            "group_rank(vec_avg(nws_sentiment), sector)",
+        ),
+    ],
+)
+def test_parse_and_render(text: str, written: str) -> None:
+    grammar = Grammar(CATALOG, POLICY.roles)
+    tree = grammar.parse(text)
+    assert grammar.render(tree) == written
+    assert grammar.parse(written) == tree
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rank(unknown_field)",
+        "made_up(close)",
+        "quantile(close)",  # excluded operator
+        "rank(nws_sentiment)",  # VECTOR without a reduction
+        "vec_avg(close)",
+        "group_rank(close, volume)",
+        "rank(sector)",
+        "ts_mean(close, volume)",
+        "ts_mean(close, 2.5)",
+        "ts_mean(close, 0)",
+        "ts_mean(close)",
+        "ts_mean(close, 5, 6)",
+        "winsorize(close, std=3)",
+        "ts_mean(close, 5, d=6)",
+        "close",
+        "rank(close) > 0.5",
+        "rank(close",
+        "rank(close * 0.0000001)",
+        "rank(True * close)",
+        "close.real",
+        "x = rank(close)",
+    ],
+)
+def test_expressions_outside_the_catalogue_are_refused(text: str) -> None:
+    with pytest.raises(GrammarError):
+        Grammar(CATALOG, POLICY.roles).parse(text)
+
+
+def test_role_shape_mismatch_excludes_the_operator() -> None:
+    raw = CATALOG.model_dump()
+    for operator in raw["operators"]:
+        if operator["name"] == "ts_corr":
+            operator["definition"] = "ts_corr(x, d)"
+    grammar = Grammar(WQCatalog.model_validate(raw), POLICY.roles)
+    assert "role" in grammar.excluded["ts_corr"]
+
+
+# ------------------------------------------------------------------ policy
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"unknown": 1},
+        {"min_seed_share": 0.0},
+        {"min_seed_share": 0.9},
+        {"objectives": {"Turnover": "lower"}},
+        {"horizons": {"short": [21, 5], "medium": [63], "long": [252]}},
+        {"roles": {"cross_section": ["rank"]}},
+    ],
+)
+def test_policy_is_validated(change: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        policy(**change)
+
+
+def test_every_template_matches_the_fixture() -> None:
+    e = engine()
+    assert e.unusable_templates == {}
+    assert {o.template.id for o in e._options} == {t.id for t in TEMPLATES}
+    fields = {o.template.id: o.fields for o in e._options}
+    assert "rare_income" not in fields["operating_profitability"]  # coverage 0.1
+    assert "anl4_eps_std" not in fields["estimate_revision"]
+    assert "implied_volatility_mean_skew_30" not in fields["option_fear"]
+
+
+# ------------------------------------------------------------------ generation
+
+
+def test_three_simulations_give_three_different_niches() -> None:
+    for seed in range(10):
+        e = engine(seed=seed)
+        result = e.run(3)
+        assert result["sim_slots_consumed"] == len(result["trials"]) == 3
+        assert result["distinct_niches"] == 3
+        used = Counter(c for t in result["trials"] for c in t["niche"].split("|")[0].split("+"))
+        assert max(used.values()) == 1
+        for trial in result["trials"]:
+            e.grammar.parse(trial["expression"])
+
+
+def test_run_is_deterministic_for_a_seed() -> None:
+    runs = [json.dumps(engine(seed=s).run(40)) for s in (7, 7, 8)]
+    assert runs[0] == runs[1] != runs[2]
+
+
+def test_variation_stays_inside_the_hypothesis() -> None:
+    """Every part of every candidate keeps the sign, horizon and fields of its hypothesis."""
+    joined = mutated = 0
+    for seed in range(5):
+        e = engine(lambda x: {"sharpe": 0.5 + len(x) % 7 / 10}, seed=seed)
+        e.run(80)
+        for candidate in e._candidates.values():
+            assert candidate.depth <= POLICY.max_lineage_depth
+            assert e._too_complex(candidate.tree) is None
+            assert e.grammar.parse(e.grammar.render(candidate.tree)) == candidate.tree
+            joined += len(candidate.parts) == 2
+            mutated += bool(candidate.parents)
+            assert bool(candidate.changes) == bool(candidate.parents)
+            for part in candidate.parts:
+                h = part.hypothesis
+                signs = sum(n.value == "reverse" for _, n in walk(part.tree))
+                assert signs == (h.direction < 0)
+                assert e.niche(part.tree).horizon == h.horizon
+                assert e.niche(part.tree).categories == h.categories
+                allowed = set().union(*h.pools) | set(POLICY.group_fields)
+                assert {n.value for _, n in walk(part.tree) if n.kind == "field"} <= allowed
+            if len(candidate.parts) == 2 and len(candidate.parents) == 2:
+                assert "joined hypotheses" in candidate.changes[0]
+    assert joined and mutated
+
+
+@pytest.mark.skipif(
+    not (module_guard.default_wqb_root() / "server" / "alpha_lint.py").is_file(),
+    reason="GenomicWQB checkout not present",
+)
+def test_generated_expressions_pass_the_real_lint() -> None:
+    lint = module_guard.load_pure_module("alpha_lint")
+    for trial in engine(lambda _: {"sharpe": 0.9}).run(60)["trials"]:
+        assert lint.validate_alpha(trial["expression"]) == []
+
+
+def test_a_field_never_meets_itself() -> None:
+    e = engine()
+    for option in e._options:
+        assert not set(option.fields) & set(option.against)
+    assert "vwap" not in {f for o in e._options for f in o.against}
+    e.run(6)
+    for text in (
+        "rank(ts_corr(vwap, vwap, 63))",
+        "rank(divide(ts_mean(cap, 5), ts_mean(cap, 21)))",
+    ):
+        assert e._refusal(e.grammar.parse(text)) == "same_input_twice"
+
+
+def test_caps_and_seed_share() -> None:
+    e = engine(lambda x: {"sharpe": 0.9})
+    result = e.run(60)
+    for counts in (e._category_sims, e._structure_sims):
+        assert max(counts.values()) <= 20  # ceil(60 * 0.33)
+    for r in result["rounds"][1:]:
+        proposed = r["proposed_seeds"] + r["proposed_children"]
+        assert r["proposed_seeds"] >= POLICY.min_seed_share * proposed
+
+
+def test_low_diversity_raises_the_seed_share() -> None:
+    assert EvolveEngine._effective(["a", "b", "c"]) == pytest.approx(3)
+    assert EvolveEngine._effective(["a", "a", "a"]) == pytest.approx(1)
+    few = [t for t in TEMPLATES if t.id in ("operating_profitability", "asset_growth")]
+    rounds = engine(lambda _: {"sharpe": 0.9}, templates=few).run(40)["rounds"]
+    raised = 0
+    for now, following in pairwise(rounds):
+        if now["effective_niches"] / now["simulated"] < POLICY.min_niche_evenness:
+            assert following["seed_share"] > now["seed_share"]
+            raised += 1
+        else:
+            assert following["seed_share"] == POLICY.min_seed_share or raised
+    assert raised
+
+
+@pytest.mark.parametrize(
+    ("other", "similar"),
+    [
+        ("add(ts_zscore(volume, 5), rank(close))", True),  # order and look-back
+        ("-add(rank(close), ts_zscore(volume, 252))", True),  # a flipped sign is not a new idea
+        ("add(zscore(close), ts_zscore(volume, 63))", True),
+        ("rank(ts_corr(anl4_eps_mean, anl4_sales_std, 63))", False),
+    ],
+)
+def test_similar_expressions_are_skipped(other: str, similar: bool) -> None:
+    e = engine(prior_expressions=["add(rank(close), ts_zscore(volume, 63))"])
+    assert e._too_similar(e.grammar.parse(other)) is similar
+
+
+def test_swapped_normaliser_and_sibling_field_are_similar() -> None:
+    e = engine(prior_expressions=["rank(ts_zscore(anl4_eps_mean, 63))"])
+    for text in (
+        "zscore(ts_zscore(anl4_eps_mean, 63))",
+        "rank(ts_rank(anl4_eps_mean, 126))",
+        "rank(ts_zscore(anl4_eps_median, 63))",
+    ):
+        assert e._too_similar(e.grammar.parse(text)), text
+    for text in ("rank(ts_zscore(anl4_ebitda_low, 63))", "rank(ts_delta(anl4_eps_mean, 63))"):
+        assert not e._too_similar(e.grammar.parse(text)), text
+
+
+def test_expressions_of_earlier_runs_are_not_repeated() -> None:
+    first = [t["expression"] for t in engine().run(12)["trials"]]
+    second = engine(prior_expressions=[*first, "outside(grammar)"])
+    result = second.run(12)
+    assert not {t["expression"] for t in result["trials"]} & set(first)
+    assert (result["prior_checks"], result["prior_checks_outside_grammar"]) == (13, 1)
+
+
+# ------------------------------------------------------------------ W1 seeds
+
+
+def test_w1_seed_enters_with_its_source_and_fixed_look_backs() -> None:
+    e = engine(w1_seeds=[seed_spec("-rank(ts_delta(anl4_eps_mean, 60))")])
+    result = e.run(3)
+    first = result["trials"][0]
+    assert first["expression"] == "-rank(ts_delta(anl4_eps_mean, 63))"
+    assert first["changes"] == ["look-back 60 -> 63 (fixed list)"]
+    hypothesis = e._candidates["c1"].parts[0].hypothesis
+    assert (hypothesis.source, hypothesis.direction, hypothesis.horizon) == ("ATOM-1", -1, "medium")
+    assert "volume" not in set().union(*hypothesis.pools)
+    assert result["rejected_w1_seeds"] == []
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [
+        seed_spec("rank(ts_delta(nowhere, 5))"),
+        seed_spec("rank(-returns)"),  # no look-back
+        seed_spec("rank(ts_delta(close, 5))", genome=None),
+        seed_spec("rank(ts_delta(close, 5))", settings=GRID | {"universe": "TOP500"}),
+        seed_spec("rank(ts_delta(close, 5))", settings=GRID | {"decay": 7}),
+        seed_spec("rank(ts_mean(close * 2 + 3, 5))"),  # two constants
+    ],
+)
+def test_unusable_w1_seeds_are_listed(seed: WQCandidateSpec) -> None:
+    e = engine(w1_seeds=[seed])
+    (rejected,) = e.rejected_seeds
+    assert rejected["expression"] == seed.expression and rejected["reason"]
+
+
+def test_negative_factor_is_recorded_as_direction() -> None:
+    e = engine(w1_seeds=[seed_spec("-1 * rank(ts_delta(close, 5))")])
+    assert e._w1[0][0].hypothesis.direction == -1
+
+
+# ------------------------------------------------------------------ learning
+
+
+def parents(e: EvolveEngine) -> set[str]:
+    return {c.id for front in e._fronts.values() for c, _ in front}
+
+
+def test_correlated_candidates_never_become_parents() -> None:
+    e = engine(lambda _: {"sharpe": 3.0, "corr": 0.7})
+    result = e.run(20)
+    assert {t["state"] for t in result["trials"]} == {"CORR_BLOCKED"}
+    assert all(t["measured"] and not t["parents"] for t in result["trials"])
+    assert not parents(e) and not e.reports
+
+
+def test_failed_checks_with_metrics_teach_and_bad_sharpe_does_not_breed() -> None:
+    e = engine(lambda _: {"sharpe": 0.6})
+    assert e.run(12)["trials"][0]["state"] == "CHECKS_FAIL"
+    assert parents(e)
+    e = engine(lambda _: {"sharpe": -2.0})
+    e.run(12)
+    assert not parents(e)
+
+
+@pytest.mark.parametrize(
+    "given", [{"result": "PENDING"}, {"result": "ERROR"}, {"error": "timeout"}]
+)
+def test_unverified_results_teach_nothing_and_the_run_ends(given: dict[str, Any]) -> None:
+    e = engine(lambda _: {"sharpe": 3.0, **given})
+    result = e.run(8)
+    assert len(result["trials"]) == 8 and not any(t["measured"] for t in result["trials"])
+    assert not parents(e) and not e.reports
+
+
+def test_pass_without_correlation_is_not_verified() -> None:
+    e = engine()
+    outcome, m = e._simulate(e.grammar.parse("rank(ts_mean(close, 5))"), "f", {})
+    assert m is not None and outcome.tier2_result is not None
+    summary = outcome.tier2_result.report_summary | {"prod_corr": None}
+    passed = WQLifecycleState.SUBMITTABLE
+    unread = dc_replace(outcome.tier2_result, lifecycle_state=passed, report_summary=summary)
+    assert e._measure(dc_replace(outcome, tier2_result=unread)) is None
+
+
+def test_front_keeps_trade_offs_only() -> None:
+    e = engine()
+    _, m = e._simulate(Node("op", "rank", (Node("field", "close"),)), "f", {})
+    assert m is not None
+    better = dc_replace(m, metrics=m.metrics | {"Sharpe": 1.0})
+    trade = dc_replace(m, metrics=m.metrics | {"Sharpe": 1.2, "Turnover": 0.6})
+    unread = dc_replace(better, correlation=None)
+    assert e._dominates(better, m) and not e._dominates(m, better) and not e._dominates(m, m)
+    assert not e._dominates(trade, better) and not e._dominates(better, trade)
+    assert e._dominates(better, unread)
+
+
+def test_budget_exhaustion_keeps_the_finished_trials() -> None:
+    e = engine()
+    inner = e._runner.run_batch
+
+    def limited(*args: Any, **kwargs: Any) -> Any:
+        if len(e.trials) == 2:
+            raise BudgetExceededError("daily limit")
+        return inner(*args, **kwargs)
+
+    e._runner.run_batch = limited  # type: ignore[method-assign]
+    result = e.run(10)
+    assert result["stop_reason"] == "BUDGET: daily limit" and len(result["trials"]) == 2
+
+
+def test_exhausted_catalogue_stops_the_run() -> None:
+    only = [t for t in TEMPLATES if t.id == "price_momentum"]
+    result = engine(templates=only).run(50)
+    assert result["stop_reason"] == "NO_NEW_CANDIDATE" and len(result["trials"]) < 10
+
+
+# ------------------------------------------------------------------ robustness
+
+
+def test_success_is_reported_only_after_its_neighbours() -> None:
+    e = engine(lambda _: {"sharpe": 1.6}, templates=TEMPLATES[:1])
+    result = e.run(3)
+    (report,) = e.reports
+    assert result["sim_slots_consumed"] == 2 + ("126" not in report["expression"] or 1)
+    assert report["robustness"]["verdict"] == "PASSED"
+    windows = [
+        n["expression"].split(", ")[-1].rstrip(")") for n in report["robustness"]["neighbours"]
+    ]
+    center = report["expression"].split(", ")[-1].rstrip(")")
+    assert (center, windows) in [("63", ["21", "126"]), ("126", ["63", "252"])]
+    assert report["selection"]["simulations_before_in_run"] == 0
+    assert report["selection"]["simulations_in_run_after_robustness"] == 3
+    assert report["sub_universe_check"] == "NOT_PROVIDED"
+    assert report["hypotheses"][0]["id"] == "estimate_revision"
+    assert [c["id"] for c in report["lineage"]] == ["c1"]
+
+
+def test_lone_spike_is_rejected_and_does_not_breed() -> None:
+    spike: list[str] = []
+
+    def score(expression: str) -> dict[str, Any]:
+        spike.append(expression)
+        return {"sharpe": 2.0 if len(spike) == 1 else 0.3}
+
+    e = engine(score)
+    first = e.run(6)["trials"][0]
+    assert first["state"] == "SUBMITTABLE" and first["robustness"]["verdict"] == "LONE_SPIKE"
+    assert not e.reports and "c1" not in parents(e)
+
+
+def test_success_without_budget_for_neighbours_is_not_reported() -> None:
+    e = engine(lambda _: {"sharpe": 2.0})
+    (trial,) = e.run(1)["trials"]
+    assert trial["robustness"]["verdict"] == "NOT_RUN_BUDGET" and not e.reports
+
+
+def test_unverified_neighbour_blocks_the_report() -> None:
+    seen: list[str] = []
+
+    def score(expression: str) -> dict[str, Any]:
+        seen.append(expression)
+        return {"sharpe": 2.0, "result": None if len(seen) == 1 else "PENDING"}
+
+    e = engine(score)
+    assert e.run(3)["trials"][0]["robustness"]["verdict"] == "UNVERIFIED" and not e.reports
+
+
+def test_lineage_lists_every_ancestor() -> None:
+    e = engine(lambda x: {"sharpe": 0.9 + len(x) % 5 / 10})
+    e.run(80)
+    child = max(e._candidates.values(), key=lambda c: c.depth)
+    lineage = e._lineage(child)
+    assert child.depth >= 2 and lineage[-1]["id"] == child.id and not lineage[0]["parents"]
+    ids = [c["id"] for c in lineage]
+    assert all(p in ids[: ids.index(c["id"])] for c in lineage for p in c["parents"])
+
+
+# ------------------------------------------------------------------ command
+
+
+@pytest.fixture
+def command(tmp_path: Path) -> list[str]:
+    server = tmp_path / "wqb" / "server"
+    server.mkdir(parents=True)
+    (server / "alpha_lint.py").write_text("def validate_alpha(e): return []\n", encoding="utf-8")
+    (server / "research_v2.py").write_text(
+        "def canonicalize(e, s, d): return {'canonical_key': e}\n", encoding="utf-8"
+    )
+    passing = {
+        "checks": [{"name": "LOW_SHARPE", "result": "PASS"}],
+        "required_checks": ["LOW_SHARPE"],
+    }
+    metrics = {"Sharpe": "1.8", "Turnover": "0.3", "Return": "0.1", "Fitness": "1.2"}
+    responses = {
+        "simulations": {"default": {"progress_url": "progress"}},
+        "polls": [{"status": "COMPLETE", "alpha": {"id": f"alpha-{n}"}} for n in range(9)],
+        "harvests": {"default": {"metrics": metrics | {"Drawdown": "0.05"}, "is_status": {}}},
+        "checks": {"default": passing},
+        "self_correlations": {"default": 0.2},
+        "prod_correlations": {"default": 0.3},
+    }
+    fixture = tmp_path / "responses.json"
+    fixture.write_text(json.dumps(responses), encoding="utf-8")
+    return [
+        "evolve",
+        *("--override-root", str(tmp_path / "zones")),
+        *("--wqb-root", str(tmp_path / "wqb")),
+        *("--offline-fixture", str(fixture)),
+        *("--catalog-file", str(CATALOG_PATH)),
+        *("--campaign-id", "시험", "--sims", "3"),
+    ]
+
+
+def test_command_reports_and_remembers(
+    command: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    results = []
+    for _ in range(2):
+        assert cli.main([*command, "--account", RC]) == 0
+        results.append(json.loads(capsys.readouterr().out))
+    first, second = results
+    assert first["mode"] == "offline" and first["sim_slots_consumed"] == 3
+    assert (first["prior_checks"], second["prior_checks"]) == (0, 3)
+    assert first["trials"][0]["expression"] != second["trials"][0]["expression"]
+    report = Path(first["report_path"])
+    assert report.is_relative_to(load_zone_config(
+        REPO_ROOT / "policies" / "zones.yaml", override_root=tmp_path / "zones"
+    )[ZoneId.ZONE_C].root)  # fmt: skip
+    text = report.read_text(encoding="utf-8")
+    assert "Manual submission only" in text and "lineage c1" in text
+    entries = json.loads(report.with_suffix(".json").read_text(encoding="utf-8"))["submittable"]
+    assert [e["selection"]["checks_in_ledger_before_run"] for e in entries] == [0, 3]
+
+
+def test_command_refuses_an_account_without_official_checks(
+    command: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main([*command, "--account", "wq_std_worker_1"]) == 1
+    assert "forbidden from Tier-2" in capsys.readouterr().err

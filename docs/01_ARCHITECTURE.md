@@ -109,8 +109,9 @@ flowchart LR
   - 2차 공식 검사·상관 검증(`SUBMISSION_CHECKED` ~ `SUBMITTABLE`): `research_consultant` 계정 전용.
   - `PENDING`/`ERROR`/미확인/summary fallback 응답은 절대 `SUBMITTABLE`로 승격하지 않습니다.
 - **모듈 구성 (`src/silos/worldquant/` 및 `src/adapters/genomic_wqb/`)**:
-  - `cli.py`: Zone C 통합 실행 CLI (`status`, `login`, `check`, `w05`, `w1`, `w2` — 무제출·Zone C 경계 강제).
-  - `w05_baseline.py`: 0-LLM GA 베이스라인.
+  - `cli.py`: Zone C 통합 실행 CLI (`status`, `login`, `check`, `w05`, `evolve`, `w1`, `w2` — 무제출·Zone C 경계 강제).
+  - `w05_baseline.py`: 0-LLM GA 베이스라인(W2 비교의 대조군이므로 바꾸지 않음).
+  - `grammar.py`, `evolve.py`: 수집한 카탈로그만으로 수식을 만드는 가설 기반 다양성 탐색. 설계 이유와 한계, 실행법은 `02_DESIGN_INTENT.md` 4절.
   - `w1_seeder.py`: 공개 문헌(Pool A)만 허용하는 지식 시딩 및 실패 진단.
   - `w2_benchmark.py`: GA vs LLM 비교 벤치마크.
   - `manual_submit_cli.py`: 사용자가 BRAIN UI에서 수동 제출한 뒤 Zone C 원장에 기록하는 CLI.
@@ -147,7 +148,7 @@ flowchart LR
 | `evaluation.freeze` | `uv run python -m evaluation.freeze sign --request ... --key ... --out ...` | 인간 오프라인 Ed25519 동결 요청 서명(TTY + 암호화된 개인키 필수) |
 | `evaluation.trust_setup` | `uv run python -m evaluation.trust_setup --approver-id human:... --display-name ...` | Zone B 핸드오프 키와 암호화된 인간 승인자 키를 1회 생성하고 `policies/trust_anchors.yaml`에 등록(관리자 셸 + TTY 필수, 실패 시 롤백) |
 | `evaluation.sandbox.entrypoint` | Docker Tier A 컨테이너 `ENTRYPOINT` | 샌드박스 내부 전략 격리 실행 |
-| `silos.worldquant.cli` | `uv run python -m silos.worldquant.cli {status, login, check, w05, w1, w2} [...]` | Zone C 상태 진단, Persona 로그인, 단일 수식 검사, W0.5 GA, W1 공개 문헌 시딩, W2 비교 벤치마크 |
+| `silos.worldquant.cli` | `uv run python -m silos.worldquant.cli {status, login, check, w05, evolve, w1, w2} [...]` | Zone C 상태 진단, Persona 로그인, 단일 수식 검사, W0.5 GA, 가설 기반 다양성 탐색, W1 공개 문헌 시딩, W2 비교 벤치마크 |
 | `adapters.genomic_wqb.vault` | `uv run python -m adapters.genomic_wqb.vault {init-key, add-account, list-accounts, verify} [...]` | Zone C Fernet 자격증명 볼트 초기화·계정 등록(`getpass`/`--password-stdin` 전용, argv 비밀번호 금지)·목록·검증 |
 | `silos.worldquant.manual_submit_cli` | `uv run python -m silos.worldquant.manual_submit_cli ...` | 수동 BRAIN 제출 결과 Zone C 원장 기록 |
 | `tools.dev_gate` | `uv run python tools/dev_gate.py --repo-check [--skip-docker]` | 정적 분석·금지 AST 스캔·전체 테스트 게이트 |

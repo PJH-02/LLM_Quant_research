@@ -1,0 +1,761 @@
+{
+ "schema_version": 1,
+ "region": "USA",
+ "universe": "TOP3000",
+ "delay": 1,
+ "collected_at_utc": "TEST FIXTURE: written by hand, not collected from BRAIN",
+ "operators": [
+  {
+   "name": "add",
+   "category": "Arithmetic",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "add(x, y, filter = false), x + y",
+   "description": "Add all inputs"
+  },
+  {
+   "name": "subtract",
+   "category": "Arithmetic",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "subtract(x, y, filter=false), x - y",
+   "description": ""
+  },
+  {
+   "name": "multiply",
+   "category": "Arithmetic",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "multiply(x ,y, ... , filter=false), x * y",
+   "description": ""
+  },
+  {
+   "name": "divide",
+   "category": "Arithmetic",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "divide(x, y), x / y",
+   "description": ""
+  },
+  {
+   "name": "reverse",
+   "category": "Arithmetic",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": " - x",
+   "description": ""
+  },
+  {
+   "name": "abs",
+   "category": "Arithmetic",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "abs(x)",
+   "description": ""
+  },
+  {
+   "name": "max",
+   "category": "Arithmetic",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "max(x, y, ..)",
+   "description": ""
+  },
+  {
+   "name": "signed_power",
+   "category": "Arithmetic",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "signed_power(x, y)",
+   "description": ""
+  },
+  {
+   "name": "less",
+   "category": "Logical",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "input1 < input2",
+   "description": ""
+  },
+  {
+   "name": "if_else",
+   "category": "Logical",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "if_else(input1, input2, input 3)",
+   "description": ""
+  },
+  {
+   "name": "ts_mean",
+   "category": "Time Series",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "ts_mean(x, d)",
+   "description": ""
+  },
+  {
+   "name": "ts_decay_linear",
+   "category": "Time Series",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "ts_decay_linear(x, d, dense = false)",
+   "description": ""
+  },
+  {
+   "name": "ts_delta",
+   "category": "Time Series",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "ts_delta(x, d)",
+   "description": ""
+  },
+  {
+   "name": "ts_av_diff",
+   "category": "Time Series",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "ts_av_diff(x, d)",
+   "description": ""
+  },
+  {
+   "name": "ts_zscore",
+   "category": "Time Series",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "ts_zscore(x, d)",
+   "description": ""
+  },
+  {
+   "name": "ts_rank",
+   "category": "Time Series",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "ts_rank(x, d, constant = 0)",
+   "description": ""
+  },
+  {
+   "name": "ts_std_dev",
+   "category": "Time Series",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "ts_std_dev(x, d)",
+   "description": ""
+  },
+  {
+   "name": "ts_corr",
+   "category": "Time Series",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "ts_corr(x, y, d)",
+   "description": ""
+  },
+  {
+   "name": "ts_backfill",
+   "category": "Time Series",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "ts_backfill(x,lookback = d, k=1, ignore=\"NAN\")",
+   "description": ""
+  },
+  {
+   "name": "kth_element",
+   "category": "Time Series",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "kth_element(x, d, k)",
+   "description": ""
+  },
+  {
+   "name": "rank",
+   "category": "Cross Sectional",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "rank(x, rate=2)",
+   "description": ""
+  },
+  {
+   "name": "zscore",
+   "category": "Cross Sectional",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "zscore(x)",
+   "description": ""
+  },
+  {
+   "name": "winsorize",
+   "category": "Cross Sectional",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "winsorize(x, std=4)",
+   "description": ""
+  },
+  {
+   "name": "quantile",
+   "category": "Cross Sectional",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "quantile(x, driver = gaussian, sigma = 1.0)",
+   "description": ""
+  },
+  {
+   "name": "vec_avg",
+   "category": "Vector",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "vec_avg(x)",
+   "description": ""
+  },
+  {
+   "name": "vec_sum",
+   "category": "Vector",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "vec_sum(x)",
+   "description": ""
+  },
+  {
+   "name": "bucket",
+   "category": "Transformational",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "bucket(rank(x), range=\"0, 1, 0.1\" or buckets = \"2,5,6,7,10\")",
+   "description": ""
+  },
+  {
+   "name": "group_rank",
+   "category": "Group",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "group_rank(x, group)",
+   "description": ""
+  },
+  {
+   "name": "group_zscore",
+   "category": "Group",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "group_zscore(x, group)",
+   "description": ""
+  },
+  {
+   "name": "group_mean",
+   "category": "Group",
+   "scope": [
+    "COMBO",
+    "REGULAR",
+    "SELECTION"
+   ],
+   "definition": "group_mean(x, weight, group)",
+   "description": ""
+  },
+  {
+   "name": "combo_a",
+   "category": "Combo",
+   "scope": [
+    "COMBO"
+   ],
+   "definition": "combo_a(alpha, nlength = 250, mode = 'algo1')",
+   "description": ""
+  }
+ ],
+ "fields": [
+  {
+   "id": "close",
+   "description": "Daily close price",
+   "dataset_id": "pv1",
+   "category": "Price Volume",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 180000,
+   "alpha_count": 900000
+  },
+  {
+   "id": "vwap",
+   "description": "Daily volume weighted average price",
+   "dataset_id": "pv1",
+   "category": "Price Volume",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 60000,
+   "alpha_count": 300000
+  },
+  {
+   "id": "returns",
+   "description": "Daily returns",
+   "dataset_id": "pv1",
+   "category": "Price Volume",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 140000,
+   "alpha_count": 700000
+  },
+  {
+   "id": "volume",
+   "description": "Daily volume",
+   "dataset_id": "pv1",
+   "category": "Price Volume",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 120000,
+   "alpha_count": 600000
+  },
+  {
+   "id": "adv20",
+   "description": "Average daily volume in past 20 days",
+   "dataset_id": "pv1",
+   "category": "Price Volume",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 80000,
+   "alpha_count": 400000
+  },
+  {
+   "id": "cap",
+   "description": "Daily market capitalization (in millions)",
+   "dataset_id": "pv1",
+   "category": "Price Volume",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 40000,
+   "alpha_count": 200000
+  },
+  {
+   "id": "sector",
+   "description": "Sector grouping",
+   "dataset_id": "pv1",
+   "category": "Price Volume",
+   "type": "GROUP",
+   "coverage": 1.0,
+   "user_count": 10000,
+   "alpha_count": 50000
+  },
+  {
+   "id": "industry",
+   "description": "Industry grouping",
+   "dataset_id": "pv1",
+   "category": "Price Volume",
+   "type": "GROUP",
+   "coverage": 1.0,
+   "user_count": 10000,
+   "alpha_count": 50000
+  },
+  {
+   "id": "subindustry",
+   "description": "Subindustry grouping",
+   "dataset_id": "pv1",
+   "category": "Price Volume",
+   "type": "GROUP",
+   "coverage": 1.0,
+   "user_count": 10000,
+   "alpha_count": 50000
+  },
+  {
+   "id": "ticker",
+   "description": "Ticker",
+   "dataset_id": "pv1",
+   "category": "Price Volume",
+   "type": "SYMBOL",
+   "coverage": 1.0,
+   "user_count": null,
+   "alpha_count": null
+  },
+  {
+   "id": "anl4_eps_mean",
+   "description": "Earnings per share - mean of estimations",
+   "dataset_id": "analyst4",
+   "category": "Analyst",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 1800,
+   "alpha_count": 9000
+  },
+  {
+   "id": "anl4_eps_median",
+   "description": "Earnings per share - median of estimations",
+   "dataset_id": "analyst4",
+   "category": "Analyst",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 600,
+   "alpha_count": 3000
+  },
+  {
+   "id": "anl4_sales_mean",
+   "description": "Sales - mean of estimations",
+   "dataset_id": "analyst4",
+   "category": "Analyst",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 800,
+   "alpha_count": 4000
+  },
+  {
+   "id": "anl4_netprofit_high",
+   "description": "Net income - highest estimation",
+   "dataset_id": "analyst4",
+   "category": "Analyst",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 140,
+   "alpha_count": 700
+  },
+  {
+   "id": "anl4_ebitda_low",
+   "description": "EBITDA - lowest estimation",
+   "dataset_id": "analyst4",
+   "category": "Analyst",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 100,
+   "alpha_count": 500
+  },
+  {
+   "id": "anl4_eps_std",
+   "description": "Earnings per share - standard deviation of estimations",
+   "dataset_id": "analyst4",
+   "category": "Analyst",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 120,
+   "alpha_count": 600
+  },
+  {
+   "id": "anl4_sales_std",
+   "description": "Sales - standard deviation of estimations",
+   "dataset_id": "analyst4",
+   "category": "Analyst",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 40,
+   "alpha_count": 200
+  },
+  {
+   "id": "anl4_eps_number",
+   "description": "Earnings per share - number of estimations",
+   "dataset_id": "analyst4",
+   "category": "Analyst",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 300,
+   "alpha_count": 1500
+  },
+  {
+   "id": "operating_income",
+   "description": "Operating Income After Depreciation",
+   "dataset_id": "fundamental6",
+   "category": "Fundamental",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 12000,
+   "alpha_count": 60000
+  },
+  {
+   "id": "gross_profit",
+   "description": "Gross Profit",
+   "dataset_id": "fundamental6",
+   "category": "Fundamental",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 1600,
+   "alpha_count": 8000
+  },
+  {
+   "id": "cashflow_op",
+   "description": "Operating Activities - Net Cash Flow from operations",
+   "dataset_id": "fundamental6",
+   "category": "Fundamental",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 6000,
+   "alpha_count": 30000
+  },
+  {
+   "id": "net_income",
+   "description": "Net Income (Loss)",
+   "dataset_id": "fundamental6",
+   "category": "Fundamental",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 4000,
+   "alpha_count": 20000
+  },
+  {
+   "id": "ebit",
+   "description": "Earnings Before Interest and Taxes, EBIT",
+   "dataset_id": "fundamental6",
+   "category": "Fundamental",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 5000,
+   "alpha_count": 25000
+  },
+  {
+   "id": "assets",
+   "description": "Assets - Total",
+   "dataset_id": "fundamental6",
+   "category": "Fundamental",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 16000,
+   "alpha_count": 80000
+  },
+  {
+   "id": "inventory",
+   "description": "Inventories - Total",
+   "dataset_id": "fundamental6",
+   "category": "Fundamental",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 3000,
+   "alpha_count": 15000
+  },
+  {
+   "id": "capex",
+   "description": "Capital Expenditures",
+   "dataset_id": "fundamental6",
+   "category": "Fundamental",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 2400,
+   "alpha_count": 12000
+  },
+  {
+   "id": "debt",
+   "description": "Debt",
+   "dataset_id": "fundamental6",
+   "category": "Fundamental",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 4000,
+   "alpha_count": 20000
+  },
+  {
+   "id": "equity",
+   "description": "Common/Ordinary Equity - Total",
+   "dataset_id": "fundamental6",
+   "category": "Fundamental",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 4400,
+   "alpha_count": 22000
+  },
+  {
+   "id": "rare_income",
+   "description": "Operating income of a small segment sample",
+   "dataset_id": "fundamental6",
+   "category": "Fundamental",
+   "type": "MATRIX",
+   "coverage": 0.1,
+   "user_count": 0,
+   "alpha_count": 3
+  },
+  {
+   "id": "nws_sentiment",
+   "description": "Sentiment score of the news item",
+   "dataset_id": "news12",
+   "category": "News",
+   "type": "VECTOR",
+   "coverage": 0.7,
+   "user_count": 400,
+   "alpha_count": 2000
+  },
+  {
+   "id": "nws_headline_tone",
+   "description": "Tone of the headline",
+   "dataset_id": "news12",
+   "category": "News",
+   "type": "VECTOR",
+   "coverage": 0.7,
+   "user_count": 60,
+   "alpha_count": 300
+  },
+  {
+   "id": "nws_item_volume",
+   "description": "Number of news items per stock",
+   "dataset_id": "news12",
+   "category": "News",
+   "type": "VECTOR",
+   "coverage": 0.7,
+   "user_count": 160,
+   "alpha_count": 800
+  },
+  {
+   "id": "scl_sentiment",
+   "description": "Relative sentiment of posts",
+   "dataset_id": "socialmedia12",
+   "category": "Social Media",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 1000,
+   "alpha_count": 5000
+  },
+  {
+   "id": "scl_buzz",
+   "description": "Buzz: relative number of posts",
+   "dataset_id": "socialmedia12",
+   "category": "Social Media",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 1400,
+   "alpha_count": 7000
+  },
+  {
+   "id": "implied_volatility_call_30",
+   "description": "At-the-money option-implied volatility at Call Option strike for 30 days",
+   "dataset_id": "option8",
+   "category": "Option",
+   "type": "MATRIX",
+   "coverage": 0.7,
+   "user_count": 1800,
+   "alpha_count": 9000
+  },
+  {
+   "id": "implied_volatility_call_120",
+   "description": "At-the-money option-implied volatility at Call Option strike for 120 days",
+   "dataset_id": "option8",
+   "category": "Option",
+   "type": "MATRIX",
+   "coverage": 0.7,
+   "user_count": 1200,
+   "alpha_count": 6000
+  },
+  {
+   "id": "implied_volatility_put_60",
+   "description": "Put strike implied volatility over sixty days",
+   "dataset_id": "option8",
+   "category": "Option",
+   "type": "MATRIX",
+   "coverage": 0.7,
+   "user_count": 240,
+   "alpha_count": 1200
+  },
+  {
+   "id": "implied_volatility_mean_skew_30",
+   "description": "Implied volatility skew for 30 days",
+   "dataset_id": "option8",
+   "category": "Option",
+   "type": "MATRIX",
+   "coverage": 0.7,
+   "user_count": 180,
+   "alpha_count": 900
+  },
+  {
+   "id": "si_ratio",
+   "description": "Short interest divided by shares outstanding",
+   "dataset_id": "shortinterest3",
+   "category": "Short Interest",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": null,
+   "alpha_count": null
+  },
+  {
+   "id": "si_days_to_cover",
+   "description": "Days to cover the open short position",
+   "dataset_id": "shortinterest3",
+   "category": "Short Interest",
+   "type": "MATRIX",
+   "coverage": 0.8,
+   "user_count": 30,
+   "alpha_count": 150
+  },
+  {
+   "id": "mdl_quality",
+   "description": "Composite quality model score",
+   "dataset_id": "model16",
+   "category": "Model",
+   "type": "MATRIX",
+   "coverage": 0.95,
+   "user_count": 1000,
+   "alpha_count": 5000
+  }
+ ],
+ "missing_datasets": []
+}

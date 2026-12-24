@@ -46,6 +46,14 @@ from core.schemas import JobResult, PromptJob, WQCheckSnapshot
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant.account_router import AccountRoleError, WQAccountRouter, _parse_accounts
+from silos.worldquant.catalog import WQCatalog, load_catalog
+from silos.worldquant.evolve import (
+    EvolveEngine,
+    load_policy,
+    load_templates,
+    read_reports,
+    write_reports,
+)
 from silos.worldquant.judge import WQEvaluationResult
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 from silos.worldquant.w05_baseline import _SAFE_NAME, W05BaselineEngine
@@ -124,6 +132,22 @@ def build_parser() -> argparse.ArgumentParser:
     w05.add_argument("--start-round", type=int, default=1)
     w05.add_argument("--seeds-file", type=Path)
     w05.add_argument("--reports-dir", type=Path)
+
+    evolve = subcommands.add_parser(
+        "evolve",
+        parents=[config],
+        allow_abbrev=False,
+        help="Search diverse, hypothesis-bound alphas built from a collected catalogue.",
+    )
+    evolve_mode = evolve.add_mutually_exclusive_group(required=True)
+    evolve_mode.add_argument("--offline-fixture", type=Path)
+    evolve_mode.add_argument("--live", action="store_true")
+    evolve.add_argument("--catalog-file", type=Path, required=True)
+    evolve.add_argument("--campaign-id", required=True)
+    evolve.add_argument("--account", required=True, help="Consultant account for all simulations.")
+    evolve.add_argument("--sims", type=int, required=True, help="Most simulations to use.")
+    evolve.add_argument("--seeds-file", type=Path, help="Candidates written by w1 --out.")
+    evolve.add_argument("--seed", type=int, default=0, help="Random seed.")
 
     w1 = subcommands.add_parser(
         "w1", parents=[config], allow_abbrev=False, help="Propose candidates from public atoms."
@@ -556,6 +580,60 @@ def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     }
 
 
+def _tried_expressions(ledger: AppendOnlyLedger, catalog: WQCatalog) -> list[str]:
+    """Every expression already checked on this grid, by any command and campaign."""
+    limit = 100_000
+    grid = {"region": catalog.region, "universe": catalog.universe, "delay": catalog.delay}
+    rows = ledger.query_events(table="wq_checks", filters=grid, limit=limit)
+    if len(rows) == limit:
+        raise ValueError(f"more than {limit} recorded checks: the tried list would be incomplete")
+    summaries = [json.loads(row["payload_json"]).get("report_summary", {}) for row in rows]
+    return [s["expression"] for s in summaries if isinstance(s.get("expression"), str)]
+
+
+def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
+    campaign = _text(args.campaign_id, "campaign-id")
+    if args.sims < 1:
+        raise ValueError("sims must be positive")
+    report = zone.paths.root / "reports" / f"wq_evolve_{_SAFE_NAME.sub('_', campaign)}.json"
+    zone.check_db_paths(budget=True, outputs=[report, report.with_suffix(".md")])
+    catalog = load_catalog(args.catalog_file)
+    seeds = (
+        [_candidate(row) for row in _list(_read_json(args.seeds_file), "seeds")]
+        if args.seeds_file is not None
+        else []
+    )
+    earlier = read_reports(report)
+    policy, templates = load_policy(), load_templates()
+    ledger, budget = _ledger_and_budget(args, zone)
+    WQAccountRouter(args.accounts_config, budget).assert_tier2_allowed(args.account)
+    engine = EvolveEngine(
+        _runner(args, zone, (ledger, budget)),
+        catalog,
+        account=args.account,
+        campaign_id=campaign,
+        seed=args.seed,
+        policy=policy,
+        templates=templates,
+        w1_seeds=seeds,
+        prior_expressions=_tried_expressions(ledger, catalog),
+    )
+    try:
+        result = engine.run(args.sims)
+    finally:
+        # A confirmed success must not be lost when a later simulation stops the run.
+        if engine.reports:
+            write_reports(report, campaign, [*earlier, *engine.reports])
+    return {
+        "mode": "live" if args.live else "offline",
+        "campaign_id": campaign,
+        "random_seed": args.seed,
+        **result,
+        "report_path": str(report.with_suffix(".md")) if engine.reports else None,
+        "ledger_db": str(zone.ledger_db),
+    }
+
+
 @dataclass(frozen=True)
 class _FixtureCliRunner:
     stdout: str
@@ -856,6 +934,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "login": _login,
             "check": _check,
             "w05": _w05,
+            "evolve": _evolve,
             "w1": _w1,
             "w2": _w2,
         }

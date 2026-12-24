@@ -1,0 +1,297 @@
+"""Typed expression trees built only from the operators and fields of one BRAIN catalogue.
+
+Argument kinds come from each operator's definition text. A definition that cannot be read with
+confidence excludes the operator (``Grammar.excluded``); nothing is guessed.
+"""
+
+from __future__ import annotations
+
+import ast
+import keyword
+import math
+import re
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from typing import Final, Literal
+
+from silos.worldquant.catalog import CatalogOperator, WQCatalog
+
+__all__ = ["Grammar", "GrammarError", "Node", "Param", "parse_signature", "replace", "walk"]
+
+ArgKind = Literal["MATRIX", "VECTOR", "GROUP", "WINDOW"]
+
+_WINDOW_NAMES: Final = frozenset({"d", "days", "lookback", "window"})
+_MATRIX_NAMES: Final = frozenset({"x", "y"})
+_ELLIPSIS: Final = frozenset({"...", "..", "…"})
+_QUOTES: Final = "\"'“”"
+_LITERAL: Final = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)|true|false", re.IGNORECASE)
+_INFIX_ALIAS: Final = re.compile(r"\s*,\s*[a-z]\w*\s*(?:[-+*/^]|[<>=!]=?)\s*[a-z]\w*\s*")
+_NEGATION: Final = re.compile(r"\s*-\s*x\s*")
+_INFIX: Final[dict[type[ast.operator], str]] = {
+    ast.Add: "add",
+    ast.Sub: "subtract",
+    ast.Mult: "multiply",
+    ast.Div: "divide",
+}
+_MAX_TEXT: Final = 3000  # the platform's own expression limit, also applied by alpha_lint
+
+# The argument kinds an operator must have to play a role of the policy file.
+ROLE_SHAPES: Final[dict[str, tuple[ArgKind, ...]]] = {
+    "cross_section": ("MATRIX",),
+    "group_norm": ("MATRIX", "GROUP"),
+    "level": ("MATRIX", "WINDOW"),
+    "change": ("MATRIX", "WINDOW"),
+    "own_history": ("MATRIX", "WINDOW"),
+    "dispersion": ("MATRIX", "WINDOW"),
+    "comovement": ("MATRIX", "MATRIX", "WINDOW"),
+    "vector_reduce": ("VECTOR",),
+    "ratio": ("MATRIX", "MATRIX"),
+    "combine": ("MATRIX", "MATRIX"),
+    "reverse": ("MATRIX",),
+}
+
+
+class GrammarError(ValueError):
+    """An operator definition or an expression that the typed grammar does not accept."""
+
+
+@dataclass(frozen=True)
+class Param:
+    name: str
+    kind: ArgKind
+    by_keyword: bool = False  # written as ``name=value``, like ``lookback = d``
+
+
+@dataclass(frozen=True)
+class Node:
+    kind: Literal["op", "field", "window", "number"]
+    value: str
+    args: tuple[Node, ...] = ()
+
+
+def walk(node: Node, path: tuple[int, ...] = ()) -> Iterator[tuple[tuple[int, ...], Node]]:
+    yield path, node
+    for index, child in enumerate(node.args):
+        yield from walk(child, (*path, index))
+
+
+def replace(root: Node, path: tuple[int, ...], new: Node) -> Node:
+    if not path:
+        return new
+    args = list(root.args)
+    args[path[0]] = replace(args[path[0]], path[1:], new)
+    return Node(root.kind, root.value, tuple(args))
+
+
+def _split_arguments(text: str) -> list[str]:
+    parts, current, quoted = [], "", False
+    for char in text:
+        if char in _QUOTES:
+            quoted = not quoted
+        if char == "," and not quoted:
+            parts.append(current.strip())
+            current = ""
+        elif char in "()" and not quoted:
+            raise GrammarError("nested call in the definition")
+        else:
+            current += char
+    if quoted:
+        raise GrammarError("unbalanced quotes in the definition")
+    return [*parts, current.strip()]
+
+
+def _closing_parenthesis(text: str, start: int) -> int:
+    depth, quoted = 0, False
+    for index in range(start, len(text)):
+        char = text[index]
+        if char in _QUOTES:
+            quoted = not quoted
+        elif not quoted and char in "()":
+            depth += 1 if char == "(" else -1
+            if depth == 0:
+                return index
+    raise GrammarError("unbalanced parentheses in the definition")
+
+
+def parse_signature(operator: CatalogOperator) -> tuple[Param, ...]:
+    """Read the required arguments from text such as ``ts_mean(x, d)``.
+
+    Arguments with a literal default (``dense = false``, ``std=4``) are optional and never written.
+    A default that is itself a look-back symbol (``lookback = d``) marks a required keyword.
+    """
+    definition = operator.definition.strip()
+    if operator.name == "reverse" and _NEGATION.fullmatch(definition):
+        return (Param("x", "MATRIX"),)
+    head = re.match(rf"{re.escape(operator.name)}\s*\(", definition)
+    if head is None:
+        raise GrammarError("definition does not start with a call of the operator")
+    end = _closing_parenthesis(definition, head.end() - 1)
+    rest = definition[end + 1 :]
+    if rest.strip() and not _INFIX_ALIAS.fullmatch(rest):
+        raise GrammarError(f"unread text after the call: {rest.strip()!r}")
+
+    is_vector = operator.name.startswith("vec_") or operator.category.casefold() == "vector"
+    params: list[Param] = []
+    optional_seen = False
+    for argument in _split_arguments(definition[head.end() : end]):
+        if argument in _ELLIPSIS:
+            continue
+        name, has_default, default = (part.strip() for part in argument.partition("="))
+        if has_default and default not in _WINDOW_NAMES:
+            quoted = len(default) >= 2 and default[0] in _QUOTES and default[-1] in _QUOTES
+            if not name.isidentifier() or not (quoted or _LITERAL.fullmatch(default)):
+                raise GrammarError(f"unclear default in {argument!r}")
+            optional_seen = True
+            continue
+        kind: ArgKind
+        if name in _WINDOW_NAMES:
+            kind = "WINDOW"
+        elif name == "group" and not has_default:
+            kind = "GROUP"
+        elif name in _MATRIX_NAMES and not has_default:
+            kind = "VECTOR" if is_vector else "MATRIX"
+        else:
+            raise GrammarError(f"unknown argument {argument!r}")
+        if optional_seen and not has_default:
+            raise GrammarError(f"required argument {name!r} after an optional one")
+        if any(param.name == name for param in params):
+            raise GrammarError(f"repeated argument {name!r}")
+        params.append(Param(name, kind, by_keyword=bool(has_default)))
+    if not params:
+        raise GrammarError("no required argument")
+    return tuple(params)
+
+
+class Grammar:
+    def __init__(self, catalog: WQCatalog, roles: Mapping[str, tuple[str, ...]]) -> None:
+        self.fields = {
+            f.id: f
+            for f in catalog.fields
+            if f.type in ("MATRIX", "VECTOR", "GROUP")
+            and f.id.isascii()
+            and f.id.isidentifier()
+            and not keyword.iskeyword(f.id)
+        }
+        self.signatures: dict[str, tuple[Param, ...]] = {}
+        self.excluded: dict[str, str] = {}
+        self.role_of = {name: role for role, names in roles.items() for name in names}
+        for operator in catalog.operators:
+            try:
+                if "REGULAR" not in operator.scope:
+                    raise GrammarError("not usable in a regular alpha")
+                signature = parse_signature(operator)
+                shape = ROLE_SHAPES.get(self.role_of.get(operator.name, ""))
+                if shape is not None and tuple(p.kind for p in signature) != shape:
+                    raise GrammarError(f"arguments differ from its role {shape}")
+            except GrammarError as exc:
+                self.excluded[operator.name] = str(exc)
+            else:
+                self.signatures[operator.name] = signature
+        self.by_role = {
+            role: tuple(name for name in names if name in self.signatures)
+            for role, names in roles.items()
+        }
+
+    # ---------------------------------------------------------------- text
+
+    def render(self, node: Node) -> str:
+        """Write ``node`` and fail on anything that the catalogue does not hold."""
+        if node.kind != "op":
+            if node.kind == "field" and node.value not in self.fields:
+                raise GrammarError(f"field {node.value!r} is not in the catalogue")
+            return node.value
+        params = self._typed(node)
+        texts = [self.render(arg) for arg in node.args]
+        if node.value == "reverse":
+            return f"-{texts[0]}"
+        written = [
+            f"{param.name}={text}" if param.by_keyword else text
+            for param, text in zip(params, texts, strict=True)
+        ]
+        return f"{node.value}({', '.join(written)})"
+
+    def _typed(self, node: Node) -> tuple[Param, ...]:
+        params = self.signatures.get(node.value)
+        if params is None:
+            reason = self.excluded.get(node.value, "not in the catalogue")
+            raise GrammarError(f"operator {node.value!r}: {reason}")
+        if len(params) != len(node.args):
+            raise GrammarError(f"{node.value} takes {len(params)} arguments, got {len(node.args)}")
+        for param, arg in zip(params, node.args, strict=True):
+            kind = "WINDOW" if arg.kind == "window" else "MATRIX"
+            if arg.kind == "field":
+                kind = self.fields[arg.value].type if arg.value in self.fields else "unknown field"
+            if kind != param.kind:
+                raise GrammarError(f"{node.value}: {param.name} must be {param.kind}, got {kind}")
+        return params
+
+    def parse(self, text: str) -> Node:
+        """Read one expression (W1 seed or ledger row) into a typed tree."""
+        if len(text) > _MAX_TEXT:
+            raise GrammarError(f"expression longer than {_MAX_TEXT} characters")
+        try:
+            root = self._read(ast.parse(text.strip(), mode="eval").body)
+        except (SyntaxError, RecursionError) as exc:
+            raise GrammarError(f"malformed expression: {type(exc).__name__}") from None
+        self.render(root)
+        if root.kind != "op":
+            raise GrammarError("an expression needs at least one operator")
+        return root
+
+    def _read(self, node: ast.expr) -> Node:
+        if isinstance(node, ast.Name):
+            return Node("field", node.id)
+        if isinstance(node, ast.Constant):
+            return self._number(node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            operand = self._read(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return operand
+            if operand.kind == "number":
+                return Node(
+                    "number", operand.value[1:] if operand.value[0] == "-" else f"-{operand.value}"
+                )
+            return Node("op", "reverse", (operand,))
+        if isinstance(node, ast.BinOp) and type(node.op) in _INFIX:
+            return Node(
+                "op", _INFIX[type(node.op)], (self._read(node.left), self._read(node.right))
+            )
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            return self._read_call(node.func.id, node)
+        raise GrammarError(f"unsupported syntax {type(node).__name__}")
+
+    def _read_call(self, name: str, node: ast.Call) -> Node:
+        params = self.signatures.get(name)
+        if params is None:
+            raise GrammarError(
+                f"operator {name!r}: {self.excluded.get(name, 'not in the catalogue')}"
+            )
+        given: dict[str | None, ast.expr] = {}
+        if len(node.args) > len(params):
+            raise GrammarError(f"{name} takes {len(params)} arguments, got {len(node.args)}")
+        for param, value in zip(params, node.args, strict=False):
+            given[param.name] = value
+        for item in node.keywords:
+            if item.arg in given or item.arg not in {param.name for param in params}:
+                raise GrammarError(f"{name}: optional or repeated argument {item.arg!r}")
+            given[item.arg] = item.value
+        args = []
+        for param in params:
+            if param.name not in given:
+                raise GrammarError(f"{name}: missing argument {param.name!r}")
+            arg = self._read(given[param.name])
+            if param.kind == "WINDOW" and arg.kind == "number":
+                if not arg.value.isdigit() or int(arg.value) < 1:
+                    raise GrammarError(f"{name}: look-back must be a positive integer")
+                arg = Node("window", arg.value)
+            args.append(arg)
+        return Node("op", name, tuple(args))
+
+    @staticmethod
+    def _number(value: object) -> Node:
+        if type(value) not in (int, float) or not math.isfinite(value):  # type: ignore[arg-type]
+            raise GrammarError(f"unsupported constant {value!r}")
+        text = repr(value)
+        if "e" in text:
+            raise GrammarError("scientific notation is not allowed")
+        return Node("number", text)
