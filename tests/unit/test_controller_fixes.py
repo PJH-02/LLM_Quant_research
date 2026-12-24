@@ -6,17 +6,18 @@ Offline: synthetic hourly bars over the whole window and the fake CLI of ``test_
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import polars as pl
 import pytest
 
 from adapters.crypto_legacy.data_bridge import MissingPartitionError
 from core.model_gateway import ModelGateway
 from core.schemas import HypothesisCard, PromptJob
-from research.cycle.controller import CycleController
+from research.cycle.controller import CycleController, _Measured
 
 from .test_freeze_and_report import Case, case  # noqa: F401 - ``case`` is a fixture
 from .test_split_mode import (
@@ -293,3 +294,55 @@ def test_a_missing_partition_names_the_symbols_it_concerns(
     _change(controller, monkeypatch, dataset, missing)
     reason = _gap_reason(controller, _one_card_cycle(controller, monkeypatch))
     assert reason == "A, B, C: no partition for 2 of 36 months, first month=2022-02"
+
+
+# --------------------------------------------------------------------------------------
+# AR-09: the declared holding period
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("estimand", "overlapping"),
+    [
+        ({"horizon": "48h"}, True),
+        ({"horizon": "48h", "horizon_bars": 48}, True),
+        ({"horizon": "48h", "horizon_bars": 1}, True),
+        ({"horizon": "48h", "horizon_bars": 1, "overlapping_horizon": False}, True),
+        ({"horizon": "4h", "horizon_bars": 48}, True),
+        ({"horizon": "24h", "horizon_bars": 24}, False),
+        ({"horizon": "4h"}, False),
+    ],
+)
+def test_the_longer_declared_horizon_decides_the_overlap_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, estimand: dict[str, Any], overlapping: bool
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    card = _hypothesis(SYMBOLS).model_copy(update={"primary_estimand": estimand})
+    stats = controller._statistics(card, _hourly_measurement(), 1)
+    assert stats.overlapping_horizon is overlapping and (stats.hac is not None) is overlapping
+    if overlapping:
+        two_days = {"horizon": "48h", "horizon_bars": 48}
+        same = card.model_copy(update={"primary_estimand": two_days})
+        assert stats.hac == controller._statistics(same, _hourly_measurement(), 1).hac
+
+
+def _hourly_measurement() -> _Measured:
+    days = [date(2022, 1, 1) + timedelta(days=n) for n in range(400)]
+    net = np.random.default_rng(4).normal(0.001, 0.01, len(days))
+    daily = pl.DataFrame(
+        {"date": days, "net": net, "trades": [2] * len(days), "turnover": [1.0] * len(days)}
+    )
+    unused: Any = None
+    return _Measured(
+        daily=daily,
+        cost=unused,
+        nav=unused,
+        placebo=None,
+        data_version="synthetic",
+        fill_times=[datetime(day.year, day.month, day.day, tzinfo=UTC) for day in days],
+        fill_symbols=["A"] * len(days),
+        fill_count=len(days),
+        bar_minutes=60.0,
+        calendar=(days[0], days[-1]),
+        nav_returns=tuple(net),
+    )

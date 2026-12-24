@@ -107,7 +107,7 @@ from research.hypothesis.registration import (
     register_and_lock_spec,
     resolve_mandate_policy,
 )
-from research.hypothesis.triage import DeterministicTriageEngine
+from research.hypothesis.triage import DeterministicTriageEngine, duration_seconds
 from research.knowledge.fts_store import FTSKnowledgeStore
 from research.observation.cross_eda import ALLOWED_STATISTICS
 from research.observation.eda_runner import BoundedEDARunner
@@ -2259,15 +2259,16 @@ class CycleController:
             symbols=measured.fill_symbols,
         )
         estimand = card.primary_estimand
-        horizon = estimand.get("horizon_bars")
-        holding = (
-            horizon * measured.bar_minutes
-            if type(horizon) is int and horizon >= 1 and measured.bar_minutes > 0
-            else None
+        # The Card may state its horizon twice; the longer one is the cautious reading.
+        bars = estimand.get("horizon_bars")
+        seconds = duration_seconds(estimand.get("horizon"))
+        holding = max(
+            bars * measured.bar_minutes if type(bars) is int and bars >= 1 else 0.0,
+            seconds / 60 if seconds is not None else 0.0,
         )
         declared = estimand.get("overlapping_horizon")
         # A card may declare overlap; it can never declare a multi-day holding away.
-        overlapping = declared is True or (holding is not None and holding > _DAY_MINUTES)
+        overlapping = declared is True or holding > _DAY_MINUTES
         hac = None
         if overlapping:
             # Daily observations: a multi-day holding sets the lag, otherwise the automatic one.
@@ -2275,7 +2276,7 @@ class CycleController:
                 compute_hac_t_stat(
                     net, holding_period_minutes=holding, obs_freq_minutes=_DAY_MINUTES
                 )
-                if holding is not None and holding > _DAY_MINUTES
+                if holding > _DAY_MINUTES
                 else compute_hac_t_stat(net)
             )
         bootstrap = None
