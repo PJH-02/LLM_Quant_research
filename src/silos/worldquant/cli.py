@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import sqlite3
+import stat
 import sys
 from collections import Counter, deque
 from collections.abc import Callable, Sequence
@@ -26,14 +27,20 @@ from adapters.genomic_wqb.headless_runner import (
     WQSimOutcome,
 )
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
-from adapters.genomic_wqb.vault import WqbCredentialVault
+from adapters.genomic_wqb.vault import WqbCredentialVault, _git_work_tree, _is_reparse_point
 from core.budget import BudgetManager
 from core.cli_adapters import CliInvocationResult, CliRunner, SubprocessCliRunner, sha256_hex
-from core.contracts import CliProvider, SiloId, WQLifecycleState, ZoneId
-from core.exceptions import PolicyViolationError, QuantOSException, ZoneAccessDeniedError
+from core.contracts import CliProvider, JobStatus, SiloId, WQLifecycleState, ZoneId
+from core.exceptions import (
+    BudgetExceededError,
+    CliQuotaExhaustedError,
+    PolicyViolationError,
+    QuantOSException,
+    ZoneAccessDeniedError,
+)
 from core.model_gateway import ModelGateway
 from core.paths import REPO_ROOT
-from core.schemas import WQCheckSnapshot
+from core.schemas import JobResult, PromptJob, WQCheckSnapshot
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant.account_router import AccountRoleError, WQAccountRouter, _parse_accounts
@@ -131,6 +138,11 @@ class _ZoneC:
     def check(self, *paths: Path) -> None:
         for path in paths:
             assert_zone_boundary(ZoneId.ZONE_C, path, self.zone_map)
+            repo = _git_work_tree(path)
+            if repo is not None:
+                raise PolicyViolationError(
+                    f"Zone C path is inside the git work tree {repo}: {path}"
+                )
             if path.resolve().is_relative_to(self.wqb_root):
                 raise PolicyViolationError(
                     f"Zone C output is inside the GenomicWQB checkout: {path}"
@@ -216,7 +228,6 @@ def _status(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     vault = WqbCredentialVault(ZoneId.ZONE_C, zone_map=zone.zone_map)
     aliases = vault.list_aliases()
     vault_exists = vault.vault_dir.is_dir()
-    assert_zone_boundary(ZoneId.ZONE_C, vault.key_path, zone.zone_map)
     server_dir = zone.wqb_root / "server"
     return {
         "status": "OK",
@@ -231,7 +242,7 @@ def _status(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         "tier2_rc_aliases": sorted(a.alias for a in accounts.values() if a.tier2_check_enabled),
         "vault": {
             "vault_dir_exists": vault_exists,
-            "key_initialized": vault_exists and vault.key_path.is_file(),
+            "key_initialized": vault_exists and vault._key_initialized(),
             "stored_aliases": aliases,
         },
         "budget_defaults_ok": True,
@@ -475,6 +486,45 @@ class _FixtureCliRunner:
         )
 
 
+class _ObservingModelGateway(ModelGateway):
+    """Expose the single W1 skill's result to the CLI while the seeder handles deferral."""
+
+    last_result: JobResult | None = None
+    last_error: BudgetExceededError | CliQuotaExhaustedError | None = None
+
+    def select_route(
+        self, task_role: str, *, exclude_family: str | None = None, attempt: int = 1
+    ) -> tuple[CliProvider, str, str]:
+        try:
+            return super().select_route(task_role, exclude_family=exclude_family, attempt=attempt)
+        except (BudgetExceededError, CliQuotaExhaustedError) as exc:
+            self.last_error = exc
+            raise
+
+    def execute_job(
+        self,
+        job: PromptJob,
+        compiled_prompt: str,
+        output_schema: dict[str, Any],
+        *,
+        work_dir: Path,
+        exclude_family: str | None = None,
+    ) -> JobResult:
+        try:
+            result = super().execute_job(
+                job,
+                compiled_prompt,
+                output_schema,
+                work_dir=work_dir,
+                exclude_family=exclude_family,
+            )
+        except (BudgetExceededError, CliQuotaExhaustedError) as exc:
+            self.last_error = exc
+            raise
+        self.last_result = result
+        return result
+
+
 def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     campaign = _text(args.campaign_id, "campaign-id")
     if args.delay < 0:
@@ -487,8 +537,9 @@ def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     raw_atoms = yaml.safe_load(args.atoms_file.read_text(encoding="utf-8"))
     atoms = raw_atoms["atoms"] if isinstance(raw_atoms, dict) else raw_atoms
     public_atoms = [_mapping(atom, "atom") for atom in _list(atoms, "atoms")]
-    # Validate the input before any transcript or SQLite creation.
-    filter_public_atoms_for_wq(public_atoms)
+    usable = [atom for atom in filter_public_atoms_for_wq(public_atoms) if "atom_id" in atom]
+    if not usable:
+        raise ValueError("no usable Pool A public literature atoms with atom_id found")
 
     catalog = _mapping(_read_json(args.catalog_file), "catalog")
     fields = {
@@ -510,7 +561,7 @@ def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     else:
         runner = _FixtureCliRunner(args.offline_response_file.read_text(encoding="utf-8"))
     ledger, budget = _ledger_and_budget(args, zone)
-    gateway = ModelGateway(
+    gateway = _ObservingModelGateway(
         args.routing_config, runner, budget, ledger, transcript_dir=transcript_dir, silo=SiloId.WQ
     )
     seeder = W1KnowledgeSeeder(gateway, WQZoneCLedgerMirror(ledger))
@@ -530,12 +581,21 @@ def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         campaign_id=campaign,
         field_categories=categories,
     )
+    result = gateway.last_result
+    if gateway.last_error is not None:
+        raise PolicyViolationError(f"WQ_TEMPLATE skill failed: {gateway.last_error}")
+    if result is None:
+        raise PolicyViolationError("WQ_TEMPLATE skill failed: no result returned")
+    if result.status is not JobStatus.OK:
+        raise PolicyViolationError(f"WQ_TEMPLATE skill failed: {result.status.value}")
+
     records = [asdict(candidate) for candidate in candidates]
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {
         "mode": "live" if args.live else "offline",
+        "skill_status": result.status.value,
         "campaign_id": campaign,
         "candidate_count": len(candidates),
         "candidates": records,
@@ -576,6 +636,29 @@ def _outcome(value: object) -> WQSimOutcome:
         cache_hit=raw["cache_hit"],
         sim_slots_consumed=raw["sim_slots_consumed"],
     )
+
+
+def _check_report_destination(out: Path, root: Path) -> None:
+    target = out.absolute()
+    root = root.absolute()
+    if target == root or not target.is_relative_to(root) or ".." in target.relative_to(root).parts:
+        raise PolicyViolationError("W2 report path must descend directly from the Zone C root")
+    for path in (target, *target.parents):
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        else:
+            if _is_reparse_point(info):
+                raise PolicyViolationError(
+                    f"W2 report path cannot use a link or reparse point: {path}"
+                )
+            if path == target:
+                raise PolicyViolationError(f"W2 report destination already exists: {path}")
+            if not stat.S_ISDIR(info.st_mode):
+                raise PolicyViolationError(f"W2 report ancestor must be a directory: {path}")
+        if path == root:
+            break
 
 
 def _w2(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
@@ -632,6 +715,10 @@ def _w2(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     notes = runner.build_confounding_notes(arms, manual_submit_phases=phases)
     validate_report_evidence(metrics, parse_confounding_notes(notes, names))
 
+    _check_report_destination(out, zone.paths.root)
+    if ledger.db_path.is_relative_to(out.resolve()):
+        raise PolicyViolationError("W2 report destination cannot also be a ledger directory")
+    out.parent.mkdir(parents=True, exist_ok=True)
     ledger.db_path.parent.mkdir(parents=True, exist_ok=True)
     ledger.initialize()
     ids = [

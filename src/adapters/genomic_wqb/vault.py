@@ -84,11 +84,18 @@ def _validate_alias(alias: str) -> str:
 
 
 def _git_work_tree(path: Path) -> Path | None:
+    lexical = Path(os.path.abspath(path))
     resolved = path.resolve(strict=False)
-    for candidate in (resolved, *resolved.parents):
+    for candidate in dict.fromkeys((lexical, *lexical.parents, resolved, *resolved.parents)):
         if (candidate / ".git").exists():
             return candidate
     return None
+
+
+def _is_reparse_point(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
 
 
 def _write_secret(path: Path, payload: bytes, *, exclusive: bool) -> None:
@@ -245,9 +252,7 @@ class WqbCredentialVault:
             directory = os.lstat(self._vault_dir)
         except FileNotFoundError:
             return []
-        if not stat.S_ISDIR(directory.st_mode) or (
-            getattr(directory, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        ):
+        if not stat.S_ISDIR(directory.st_mode) or _is_reparse_point(directory):
             raise PolicyViolationError("WQ vault path must be a regular directory")
 
         aliases: list[str] = []
@@ -258,12 +263,18 @@ class WqbCredentialVault:
                     continue
                 if name.endswith(_CREDENTIAL_SUFFIX):
                     info = entry.stat(follow_symlinks=False)
-                    if not stat.S_ISREG(info.st_mode) or (
-                        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                    ):
+                    if not stat.S_ISREG(info.st_mode) or _is_reparse_point(info):
                         raise VaultCorruptedError("WQ vault contains an irregular credential file")
                     aliases.append(_validate_alias(name.removesuffix(_CREDENTIAL_SUFFIX)))
         return sorted(aliases)
+
+    def _key_initialized(self) -> bool:
+        self._check_path(self._key_path)
+        try:
+            info = self._key_path.lstat()
+        except FileNotFoundError:
+            return False
+        return stat.S_ISREG(info.st_mode) and not _is_reparse_point(info)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -300,12 +311,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             key_path = vault.init_key()
             output = {"status": "OK", "key_path": str(key_path), "vault_dir": str(vault.vault_dir)}
         elif args.command == "add-account":
-            if args.password_stdin:
-                password = sys.stdin.read().rstrip("\r\n")
-            elif not sys.stdin.isatty():
+            if not args.password_stdin and not sys.stdin.isatty():
                 sys.stderr.buffer.write(b"Use --password-stdin when stdin is not a terminal.\n")
                 sys.stderr.flush()
                 return 2
+            vault.credential_path(args.alias)
+            if not args.email.strip():
+                raise ValueError("email must be a non-empty string")
+            vault._fernet()
+            if args.password_stdin:
+                password = sys.stdin.read().rstrip("\r\n")
             else:
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", getpass.GetPassWarning)
@@ -321,10 +336,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
         elif args.command == "list-accounts":
             aliases = vault.list_aliases()
-            vault._check_path(vault.key_path)
             output = {
                 "vault_dir": str(vault.vault_dir),
-                "key_initialized": vault.key_path.is_file(),
+                "key_initialized": vault._key_initialized(),
                 "aliases": aliases,
             }
         else:
