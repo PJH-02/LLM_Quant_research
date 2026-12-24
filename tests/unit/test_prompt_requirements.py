@@ -713,12 +713,31 @@ def test_summary_reports_the_refinement_limit_of_an_unregistered_card(
 
 
 # ------------------------------------------------------------------------- implementation
+def _bar_at_every_settlement(controller: CycleController, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fixture has bars on three days; the simulator needs one wherever funding settles."""
+    load = controller._bridge.load_bars_window
+
+    def complete(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
+        frame = load(dataset, venue, **kwargs)
+        if dataset != "bars_1m" or kwargs["logical_window"] != "is":
+            return frame
+        settled = load("funding", venue, **kwargs).select("ts", "symbol")
+        added = settled.join(frame, on=["symbol", "ts"], how="anti").sort("symbol", "ts")
+        prices = added.join_asof(
+            frame.sort("symbol", "ts"), on="ts", by="symbol", check_sortedness=False
+        )
+        return pl.concat([frame, prices.select(frame.columns)]).sort("symbol", "ts")
+
+    monkeypatch.setattr(controller._bridge, "load_bars_window", complete)
+
+
 def _implementation(
     controller: CycleController, monkeypatch: pytest.MonkeyPatch, reply: dict[str, Any], status: str
 ) -> tuple[_Implementation, str]:
     prompts = _script(monkeypatch, {"hypothesis_card": _card()})
     [card], _ = _generate(controller, _slot())
     prompts = _script(monkeypatch, {"implement_and_debug": reply}, status)
+    _bar_at_every_settlement(controller, monkeypatch)
     # ``use_sandbox=False`` runs only the trusted fixture source, on synthetic bars.
     impl = controller._implement(
         card, "spec", "lock", seed=1, use_sandbox=False, store=controller.ledger.db_path.parent
