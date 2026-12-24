@@ -29,6 +29,7 @@ from core.zones import ZonePaths, load_zone_config
 from evaluation.prospective.binance_ingestor import (
     HttpBinanceFetcher,
     ProspectiveIngestor,
+    _check_writable,
     main,
 )
 from evaluation.prospective.vault_storage import (
@@ -533,8 +534,8 @@ def test_register_task_replaces_the_daily_task_only_after_the_first_run() -> Non
         "Install-Runtime",
         "Assert-AdminOnly -Path $RuntimeRoot -Recurse",
         "Invoke-FirstRun",
-        "Register-ScheduledTask",
         "Wait-NoIngestor",
+        "Register-ScheduledTask",
         "Start-ScheduledTask",
         "Wait-TaskSuccess -Name $TaskName",
     ]
@@ -593,30 +594,36 @@ def test_register_task_waits_for_an_orphaned_ingestor(active: bool) -> None:
 
 
 def test_register_task_never_lists_the_deployment_in_use(tmp_path: Path) -> None:
-    for name in ("d/runtime-1", "d/runtime-2", "v/first-run-1", "v/klines_1m"):
+    names = ("d/runtime-1", "d/runtime-2", "d/runtime-3", "v/first-run-1", "v/klines_1m")
+    for name in names:
         (tmp_path / name).mkdir(parents=True)
     proc = _run_script_functions(
         f"$TaskName = 'x'; $DeployRoot = '{tmp_path}\\d'; $VaultRoot = '{tmp_path}\\v'; "
-        "function Get-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) "
-        "[pscustomobject]@{ Actions = @([pscustomobject]@{ "
-        'Execute = "$DeployRoot\\runtime-1\\venv\\Scripts\\python.exe" }) } }; Write-Leftovers'
+        "function Get-ScheduledTask { foreach ($n in 1, 3) { [pscustomobject]@{ Actions = @("
+        "[pscustomobject]@{ ClassId = 'com' }, [pscustomobject]@{ Arguments = ''; WorkingDirectory = ''; "
+        'Execute = "$DeployRoot\\runtime-$n\\venv\\Scripts\\python.exe" }) } } }; Write-Leftovers'
     )
     listed = [line.rsplit("\\", 1)[-1] for line in proc.stdout.splitlines()]
     assert listed == ["runtime-2", "first-run-1"], proc.stdout + proc.stderr
 
 
-def test_configured_vault_check_detects_a_read_only_manifest(tmp_path: Path) -> None:
-    from evaluation.prospective.binance_ingestor import _check_writable
-
+def test_configured_vault_check_covers_the_real_destinations(tmp_path: Path) -> None:
+    target = (("klines_1m",), ["BTCUSDT"], "2025-01-01")
     manifest = tmp_path / "manifest.jsonl"
     manifest.write_text("{}\n", encoding="utf-8")
-    _check_writable(tmp_path, manifest.name)
+    _check_writable(tmp_path, manifest.name, *target)
+    # An endpoint that is not configured is left alone.
+    _check_writable(tmp_path, "funding_rate", *target)
+    (tmp_path / "funding_rate").unlink()
     assert manifest.read_text(encoding="utf-8") == "{}\n"
     assert not [path for path in tmp_path.rglob("*") if path.is_file() and path != manifest][1:]
+    (tmp_path / "klines_1m" / "symbol=ETHUSDT").write_text("", encoding="utf-8")
+    with pytest.raises(OSError):
+        _check_writable(tmp_path, manifest.name, target[0], ["ETHUSDT"], target[2])
     manifest.chmod(stat.S_IREAD)
     try:
         with pytest.raises(PermissionError):
-            _check_writable(tmp_path, manifest.name)
+            _check_writable(tmp_path, manifest.name, *target)
     finally:
         manifest.chmod(stat.S_IWRITE)
 

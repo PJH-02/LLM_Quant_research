@@ -487,17 +487,24 @@ class ProspectiveIngestor:
         }
 
 
-def _check_writable(vault_root: Path, manifest_file: str) -> None:
-    """Raise unless a run could add partitions to ``vault_root`` and append to its manifest."""
+def _check_writable(
+    vault_root: Path,
+    manifest_file: str,
+    endpoints: Sequence[str],
+    symbols: Sequence[str],
+    date_utc: str,
+) -> None:
+    """Raise unless a run could add these partitions and append to the manifest."""
     lock = vault_root / _LOCK_FILE
     lock.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_file_lock(lock, _LOCK_TIMEOUT_SEC), (vault_root / manifest_file).open("ab"):
         pass
-    for endpoint in _ENDPOINTS:
-        directory = vault_root / endpoint
-        directory.mkdir(exist_ok=True)
-        with tempfile.TemporaryFile(dir=directory):
-            pass
+    for endpoint in endpoints:
+        for symbol in symbols:
+            directory = _safe_partition_path(vault_root, endpoint, symbol, date_utc).parent
+            directory.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryFile(dir=directory):
+                pass
 
 
 def _resolve_cli_date(raw_date: str) -> str:
@@ -556,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
     endpoints = _validate_endpoints(cfg.get("endpoints"))
     manifest_file = _validate_manifest_file(str(cfg.get("manifest_file", _MANIFEST_FILENAME)))
 
+    target_date = _resolve_cli_date(args.date)
     zone_map = load_zone_config(args.zones_config, override_root=args.override_root)
     if args.vault_root is not None:
         vault_root = args.vault_root
@@ -574,7 +582,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_configured_vault:
         configured = Path(cfg["vault_root"])
         assert_zone_boundary(ZoneId.ZONE_B, configured, zone_map)
-        _check_writable(configured, manifest_file)
+        _check_writable(configured, manifest_file, endpoints, args.symbols, target_date)
 
     ledger_db = zone_map[ZoneId.ZONE_B].ledger_db
     assert_zone_boundary(ZoneId.ZONE_B, ledger_db, zone_map)
@@ -597,7 +605,6 @@ def main(argv: list[str] | None = None) -> int:
         endpoints=endpoints,
         manifest_file=manifest_file,
     )
-    target_date = _resolve_cli_date(args.date)
     ingestor.ingest_date(args.symbols, target_date)
     return 0
 

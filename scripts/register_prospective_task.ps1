@@ -251,13 +251,16 @@ function Invoke-FirstRun {
 }
 
 function Write-Leftovers {
-    # Never suggest the deployment that the registered daily task starts from.
-    $task = Get-ScheduledTask -TaskName $TaskName -TaskPath "\" -ErrorAction SilentlyContinue
-    $inUse = if ($null -ne $task) { [string]$task.Actions[0].Execute } else { "" }
+    # Never suggest a deployment that any registered task starts from.
+    $inUse = @(foreach ($task in @(Get-ScheduledTask)) {
+        foreach ($action in @($task.Actions)) {
+            if ($action.PSObject.Properties["Execute"]) { "$($action.Execute) $($action.Arguments) $($action.WorkingDirectory)" }
+        }
+    })
     $found = @(Get-ChildItem -Path "$DeployRoot\runtime-*", "$VaultRoot\first-run-*" -Directory -ErrorAction SilentlyContinue)
     foreach ($dir in $found) {
-        if ($inUse.StartsWith("$($dir.FullName)\", [StringComparison]::OrdinalIgnoreCase)) { continue }
-        Write-Host "not used by the daily task, delete by hand once no run uses it: $($dir.FullName)"
+        if (@($inUse | Where-Object { $_.IndexOf($dir.FullName, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0) { continue }
+        Write-Host "not used by any registered task, delete by hand once no run uses it: $($dir.FullName)"
     }
 }
 
@@ -305,6 +308,9 @@ try {
     $staged = $false  # From here on a process may use the files: they are kept, even on failure.
     Write-Host "running the deployment once as $Account"
     Invoke-FirstRun -Principal $Principal -Settings $Settings
+    # Runs of tasks that no longer exist must end before the new trigger becomes active. The
+    # daily task's own earlier run cannot overlap: the scheduler allows one instance of it.
+    Wait-NoIngestor
     Register-ScheduledTask `
         -TaskName $TaskName `
         -Action $Action `
@@ -314,11 +320,11 @@ try {
         -Description "Daily Day-1 Prospective Vault Ingestor (00:15 UTC / 09:15 KST) writing to Zone B G: vault." `
         -Force | Out-Null
     $replaced = $true
-    # Every run that starts from now on uses the new deployment. Once the earlier ones are gone
-    # and the clock has passed the last start (whole seconds), a later start is one of those.
+    # Every run that starts from now on uses the new deployment. Once the earlier ones are gone,
+    # a start with another timestamp is one of those. Timestamps have whole seconds.
     Wait-NoIngestor
     $previousRun = (Get-ScheduledTaskInfo -TaskName $TaskName).LastRunTime
-    while ($null -ne $previousRun -and (Get-Date) -lt $previousRun.AddSeconds(2)) { Start-Sleep -Milliseconds 200 }
+    Start-Sleep -Seconds 2
     Start-ScheduledTask -TaskName $TaskName
     Wait-TaskSuccess -Name $TaskName -PreviousRun $previousRun
 } catch {
