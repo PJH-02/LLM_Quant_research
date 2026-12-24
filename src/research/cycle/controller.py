@@ -72,6 +72,7 @@ from core.schemas import (
     VerdictRecord,
 )
 from core.work_dir import process_work_dir
+from evaluation.candidate_report import IS_ATTEMPT_EVENT
 from evaluation.funding_coverage import missing_funding
 from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
 from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
@@ -1954,6 +1955,27 @@ class CycleController:
             seed=seed,
         )
 
+    def _record_attempt(self, impl: _Implementation) -> None:
+        """Put a backtest on the main ledger before it runs, so that a stopped cycle keeps it."""
+        attempt_id = uuid4().hex
+        self._event(
+            self.ledger,
+            IS_ATTEMPT_EVENT,
+            attempt_id,
+            {
+                "attempt_id": attempt_id,
+                "card_id": impl.card.card_id,
+                "card_version": impl.card.version,
+                "root_id": impl.card.root_id,
+                "cycle_id": impl.card.cycle_id,
+                "spec_hash": impl.spec_hash,
+                "code_hash": impl.metadata["code_hash"],
+            },
+            node_id=impl.card.card_id,
+            spec_hash=impl.spec_hash,
+        )
+        impl.metadata["is_attempt_id"] = attempt_id  # its run, if one is recorded, names it
+
     def _measure_legacy(self, impl: _Implementation, seed: int) -> _Measured:
         """Legacy ``propose_orders`` accounting through the injected or legacy backtest."""
         card = impl.card
@@ -1970,6 +1992,7 @@ class CycleController:
         )
         self._require_funding(funding, sorted(orders["symbol"].unique()))
         ticks = self._bridge.load_tick_bp_table()
+        self._record_attempt(impl)
         backtest = self._backtest(impl.bars, orders, funding, ticks)
         daily_result = cast(pl.DataFrame, backtest["daily_nav"])
         fills = cast(pl.DataFrame, backtest["fills"])
@@ -2101,6 +2124,7 @@ class CycleController:
             raise _ExecutionError(f"No tick size for {unpriced}: slippage cannot be costed")
         ticks = {symbol: float(table[symbol]) for symbol in symbols}
         order_type = str(impl.card.cost_feasibility.basis["order_type"])
+        self._record_attempt(impl)
         simulation = simulate_chunks(
             (
                 (bars.select("ts", "symbol", "close").collect(), targets(signals))

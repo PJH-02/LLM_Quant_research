@@ -92,6 +92,8 @@ SURVIVOR_LIMITATION: Final = (
     "The instruments were chosen among those that survived the whole in-sample window with bars "
     "throughout. Delisted or later listed instruments are left out, which can flatter the results."
 )
+IS_ATTEMPT_EVENT: Final = "IS_ATTEMPT"
+_ATTEMPT_LIMIT: Final = 100_000
 REPORT_ACTOR: Final = "own.candidate_report"
 
 GUARD_CODES: Final[frozenset[str]] = frozenset(
@@ -221,6 +223,14 @@ class _Trials(_Strict):
     family_N_hypothesis: int
 
 
+class _Attempts(_Strict):
+    """In-sample backtests that were started and left no run, so no trial counts them."""
+
+    family: int
+    campaign: int
+    complete: bool  # False if the campaign has valid runs from before attempts were logged
+
+
 class _Selection(_Strict):
     adjustment: str
     test_count: int
@@ -237,6 +247,7 @@ class _Results(_Strict):
     is_metrics: JSONObject
     is_uncertainty: JSONObject
     trials: _Trials
+    attempts_without_run: _Attempts
     oos: _OOS
     selection: _Selection
     window_exposed_before_evaluation: bool | Literal["UNKNOWN"]
@@ -355,6 +366,26 @@ def _performance_metric(
     return first
 
 
+def _attempts_without_run(ledger: AppendOnlyLedger, card: HypothesisCard) -> dict[str, Any]:
+    campaign = {"campaign_id": card.campaign_id}
+    events = ledger.query_events(
+        filters={**campaign, "event_type": IS_ATTEMPT_EVENT}, limit=_ATTEMPT_LIMIT
+    )
+    runs = ledger.query_events(table="runs", filters=campaign, limit=_ATTEMPT_LIMIT)
+    if _ATTEMPT_LIMIT in (len(events), len(runs)):
+        raise SchemaValidationError(code="R_SCHEMA", field="attempts_without_run")
+    named = [(row, json.loads(row["payload_json"] or "{}").get("is_attempt_id")) for row in runs]
+    kept = {attempt for _, attempt in named}
+    lost = [attempt for attempt in map(ledger_payload, events) if attempt["attempt_id"] not in kept]
+    return {
+        "family": sum(attempt["root_id"] == card.root_id for attempt in lost),
+        "campaign": len(lost),
+        "complete": all(
+            attempt is not None for row, attempt in named if row["execution_status"] == "VALID"
+        ),
+    }
+
+
 def _document(
     frozen: RecordedFreeze,
     bundle: FrozenBundle13,
@@ -362,6 +393,7 @@ def _document(
     inputs: CandidateReportInputs,
     parity: ParityReport | None,
     ledger_path: Path,
+    attempts: dict[str, Any],
 ) -> _Report:
     try:
         annotations = CandidateReportInputs.model_validate(inputs)
@@ -442,6 +474,7 @@ def _document(
                     "is_metrics": metrics,
                     "is_uncertainty": uncertainty,
                     "trials": evidence.identity["trials"],
+                    "attempts_without_run": attempts,
                     "oos": {
                         "effective_disposition": outcome["to_state"],
                         "evidence_status": outcome["evidence_status"],
@@ -711,7 +744,13 @@ def build_candidate_report(
         at = clock()
         outcome, outcome_id = _ready_outcome(zone_a_ledger, frozen, anchors, at)
         document = _document(
-            frozen, frozen_bundle, outcome, report_inputs, parity_report, zone_a_ledger.db_path
+            frozen,
+            frozen_bundle,
+            outcome,
+            report_inputs,
+            parity_report,
+            zone_a_ledger.db_path,
+            _attempts_without_run(zone_a_ledger, frozen.card),
         )
         return _publication(
             zone_a_ledger, frozen.card, out_md_path, _render(document), outcome_id, stamp(at)

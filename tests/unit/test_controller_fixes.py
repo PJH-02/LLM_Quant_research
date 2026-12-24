@@ -17,6 +17,7 @@ import pytest
 from adapters.crypto_legacy.data_bridge import MissingPartitionError
 from core.model_gateway import ModelGateway
 from core.schemas import HypothesisCard, PromptJob
+from evaluation.freeze import append_card_event
 from research.cycle.controller import CycleController, _Measured
 
 from .test_freeze_and_report import Case, case  # noqa: F401 - ``case`` is a fixture
@@ -346,3 +347,99 @@ def _hourly_measurement() -> _Measured:
         calendar=(days[0], days[-1]),
         nav_returns=tuple(net),
     )
+
+
+# --------------------------------------------------------------------------------------
+# AR-12: backtests that a stopped cycle leaves without a run
+# --------------------------------------------------------------------------------------
+
+
+@BOTH
+def test_every_backtest_is_on_record_before_it_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    record = controller._record_assessments
+
+    def stopped(*args: Any, **kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(controller, "_record_assessments", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        _one_card_cycle(controller, monkeypatch)
+    assert controller.ledger.query_events(table="runs") == []
+    [lost] = _attempts(controller)
+    monkeypatch.setattr(controller, "_record_assessments", record)
+    _one_card_cycle(controller, monkeypatch)
+    first, second = _attempts(controller)
+    assert first == lost and first["attempt_id"] != second["attempt_id"]
+    [run] = controller.ledger.query_events(table="runs")
+    assert json.loads(run["payload_json"])["is_attempt_id"] == second["attempt_id"]
+    for key in ("card_id", "root_id", "spec_hash", "code_hash"):
+        assert second[key] == run[key], key
+
+
+@BOTH
+def test_a_card_stopped_before_its_simulation_is_no_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    _change(controller, monkeypatch, "funding", lambda frame: frame.head(1))
+    _one_card_cycle(controller, monkeypatch)
+    assert _attempts(controller) == []
+
+
+def test_a_report_shows_attempts_without_a_run_outside_the_signed_trials(
+    case: Case,  # noqa: F811
+) -> None:
+    bundle = case.ready()
+    [run] = case.a.query_events(table="runs")
+    campaign = run["campaign_id"]
+    for number, (attempt, root) in enumerate(
+        [("lost-1", run["root_id"]), ("lost-2", "another-root"), ("kept", "another-root")]
+    ):
+        append_card_event(
+            case.a,
+            case.card,
+            event_type="IS_ATTEMPT",
+            key=f"attempt-{number}",
+            at="2026-07-01T00:00:00Z",
+            payload={"attempt_id": attempt, "root_id": root},
+        )
+    case.a.insert_record(
+        "runs",
+        {
+            **{key: run[key] for key in ("policy_version", "spec_hash", "code_hash", "stage")},
+            "run_id": "other-run",
+            "attempt": 1,
+            "card_id": "other",
+            "card_version": 1,
+            "root_id": "another-root",
+            "campaign_id": campaign,
+            "execution_status": "VALID",
+            "payload_json": {"is_attempt_id": "kept"},
+        },
+    )
+    path = case.report(bundle)
+    results = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))["sections"][
+        "is_and_oos_results_with_evidence_class"
+    ]
+    # The run of this Card is older than the attempt log, so some may have gone unrecorded.
+    assert results["attempts_without_run"] == {
+        "family": 1,
+        "campaign": 2,
+        "complete": False,
+    }
+    assert set(results["trials"]) == {
+        "trial_ids",
+        *(
+            f"{scope}{n}"
+            for scope in ("", "family_")
+            for n in ("N_raw", "N_unique", "N_hypothesis")
+        ),
+    }
+
+
+def _attempts(controller: CycleController) -> list[dict[str, Any]]:
+    rows = controller.ledger.query_events(filters={"event_type": "IS_ATTEMPT"})
+    return [json.loads(row["payload_json"]) for row in rows]
