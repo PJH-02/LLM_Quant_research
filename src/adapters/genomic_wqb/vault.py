@@ -9,15 +9,21 @@ in the GenomicWQB checkout). Missing keys and undecryptable data fail closed.
 
 from __future__ import annotations
 
+import argparse
+import getpass
 import json
 import os
 import re
 import secrets
+import stat
 import sys
-from collections.abc import Mapping
+import warnings
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NoReturn
 
+import yaml
 from cryptography.fernet import Fernet, InvalidToken
 
 from core.contracts import ZoneId
@@ -32,6 +38,8 @@ __all__ = [
     "VaultKeyMissingError",
     "WqbCredentialVault",
     "WqbCredentials",
+    "build_parser",
+    "main",
 ]
 
 _DEFAULT_ZONE_CONFIG = _REPO_ROOT / "policies" / "zones.yaml"
@@ -76,11 +84,18 @@ def _validate_alias(alias: str) -> str:
 
 
 def _git_work_tree(path: Path) -> Path | None:
+    lexical = Path(os.path.abspath(path))
     resolved = path.resolve(strict=False)
-    for candidate in (resolved, *resolved.parents):
+    for candidate in dict.fromkeys((lexical, *lexical.parents, resolved, *resolved.parents)):
         if (candidate / ".git").exists():
             return candidate
     return None
+
+
+def _is_reparse_point(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
 
 
 def _write_secret(path: Path, payload: bytes, *, exclusive: bool) -> None:
@@ -229,3 +244,121 @@ class WqbCredentialVault:
         ):
             raise VaultCorruptedError(f"stored WQ credentials for {alias!r} are malformed")
         return WqbCredentials(alias=alias, email=document["email"], password=document["password"])
+
+    def list_aliases(self) -> list[str]:
+        """List stored aliases without opening the key or decrypting credentials."""
+        self._check_path(self._vault_dir)
+        try:
+            directory = os.lstat(self._vault_dir)
+        except FileNotFoundError:
+            return []
+        if not stat.S_ISDIR(directory.st_mode) or _is_reparse_point(directory):
+            raise PolicyViolationError("WQ vault path must be a regular directory")
+
+        aliases: list[str] = []
+        with os.scandir(self._vault_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".") or name == _KEY_FILENAME:
+                    continue
+                if name.endswith(_CREDENTIAL_SUFFIX):
+                    info = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or _is_reparse_point(info):
+                        raise VaultCorruptedError("WQ vault contains an irregular credential file")
+                    aliases.append(_validate_alias(name.removesuffix(_CREDENTIAL_SUFFIX)))
+        return sorted(aliases)
+
+    def _key_initialized(self) -> bool:
+        self._check_path(self._key_path)
+        try:
+            info = self._key_path.lstat()
+        except FileNotFoundError:
+            return False
+        return stat.S_ISREG(info.st_mode) and not _is_reparse_point(info)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    class VaultArgumentParser(argparse.ArgumentParser):
+        def error(self, message: str) -> NoReturn:
+            # argparse can quote an unrecognized argument back to stderr.
+            self.print_usage(sys.stderr)
+            self.exit(2, "Invalid vault arguments. Use --help for supported options.\n")
+
+    parser = VaultArgumentParser(prog="python -m adapters.genomic_wqb.vault", allow_abbrev=False)
+    config = VaultArgumentParser(add_help=False)
+    config.add_argument("--zones-config", type=Path, default=_DEFAULT_ZONE_CONFIG)
+    config.add_argument("--override-root", type=Path)
+    subcommands = parser.add_subparsers(dest="command", required=True)
+    subcommands.add_parser("init-key", parents=[config], allow_abbrev=False)
+    subcommands.add_parser("list-accounts", parents=[config], allow_abbrev=False)
+    add = subcommands.add_parser("add-account", parents=[config], allow_abbrev=False)
+    add.add_argument("--alias", required=True)
+    add.add_argument("--email", required=True)
+    add.add_argument("--password-stdin", action="store_true")
+    verify = subcommands.add_parser("verify", parents=[config], allow_abbrev=False)
+    verify.add_argument("--alias", required=True)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    output: dict[str, object]
+    try:
+        vault = WqbCredentialVault(
+            ZoneId.ZONE_C, config_path=args.zones_config, override_root=args.override_root
+        )
+        if args.command == "init-key":
+            key_path = vault.init_key()
+            output = {"status": "OK", "key_path": str(key_path), "vault_dir": str(vault.vault_dir)}
+        elif args.command == "add-account":
+            if not args.password_stdin and not sys.stdin.isatty():
+                sys.stderr.buffer.write(b"Use --password-stdin when stdin is not a terminal.\n")
+                sys.stderr.flush()
+                return 2
+            vault.credential_path(args.alias)
+            if not args.email.strip():
+                raise ValueError("email must be a non-empty string")
+            vault._fernet()
+            if args.password_stdin:
+                password = sys.stdin.read().rstrip("\r\n")
+            else:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    password = getpass.getpass("WorldQuant BRAIN password: ")
+            if not password:
+                raise ValueError("password must be a non-empty string")
+            path = vault.store_credentials(args.alias, args.email, password)
+            output = {
+                "status": "OK",
+                "alias": args.alias,
+                "email": args.email,
+                "credential_path": str(path),
+            }
+        elif args.command == "list-accounts":
+            aliases = vault.list_aliases()
+            output = {
+                "vault_dir": str(vault.vault_dir),
+                "key_initialized": vault._key_initialized(),
+                "aliases": aliases,
+            }
+        else:
+            cred = vault.load_credentials(args.alias)
+            output = {"status": "OK", "alias": cred.alias, "email": cred.email}
+    except (EOFError, getpass.GetPassWarning, UnicodeError):
+        sys.stderr.buffer.write(b"Could not read vault input safely.\n")
+    except yaml.YAMLError:
+        sys.stderr.buffer.write(b"Could not parse the vault zone configuration.\n")
+    except (VaultError, PolicyViolationError, ZoneAccessDeniedError, ValueError, OSError) as exc:
+        sys.stderr.buffer.write(
+            f"{type(exc).__name__}: {exc}\n".encode("utf-8", errors="backslashreplace")
+        )
+    else:
+        sys.stdout.buffer.write((json.dumps(output, ensure_ascii=False) + "\n").encode("utf-8"))
+        sys.stdout.flush()
+        return 0
+    sys.stderr.flush()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
