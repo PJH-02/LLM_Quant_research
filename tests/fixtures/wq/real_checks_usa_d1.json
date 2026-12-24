@@ -1,0 +1,400 @@
+{
+ "note": "Real BRAIN /check lists of 2026-12-25 (USA/TOP3000/delay 1). Alpha ids and local paths removed.",
+ "check1": {
+  "expression": "rank(-returns)",
+  "self_corr": 0.5573,
+  "prod_corr": 0.8593,
+  "metrics": {
+   "Sharpe": 1.38,
+   "Turnover": 1.342,
+   "Return": 0.1146,
+   "Fitness": 0.4,
+   "Drawdown": 0.0697
+  },
+  "settings": {
+   "region": "USA",
+   "universe": "TOP3000",
+   "delay": 1
+  },
+  "checks": [
+   {
+    "value": 1.38,
+    "limit": 1.58,
+    "name": "LOW_SHARPE",
+    "result": "FAIL"
+   },
+   {
+    "value": 0.4,
+    "limit": 1.0,
+    "name": "LOW_FITNESS",
+    "result": "FAIL"
+   },
+   {
+    "value": 1.342,
+    "limit": 0.01,
+    "name": "LOW_TURNOVER",
+    "result": "PASS"
+   },
+   {
+    "value": 1.342,
+    "limit": 0.7,
+    "name": "HIGH_TURNOVER",
+    "result": "FAIL"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "CONCENTRATED_WEIGHT",
+    "result": "PASS"
+   },
+   {
+    "value": 1.13,
+    "limit": 0.6,
+    "name": "LOW_SUB_UNIVERSE_SHARPE",
+    "result": "PASS"
+   },
+   {
+    "value": 0.94,
+    "limit": 1.58,
+    "name": "CLUSTER_TEST",
+    "result": "WARNING"
+   },
+   {
+    "value": 0.63,
+    "limit": 1.58,
+    "name": "POOL_ORTHOGONAL",
+    "result": "WARNING"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "SELF_CORRELATION",
+    "result": "PENDING"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "DATA_DIVERSITY",
+    "result": "PASS"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "PROD_CORRELATION",
+    "result": "PENDING"
+   },
+   {
+    "value": 0,
+    "limit": 4,
+    "name": "REGULAR_SUBMISSION",
+    "result": "PASS"
+   },
+   {
+    "value": 1.342,
+    "limit": 0.2,
+    "name": "HT_TURNOVER",
+    "result": "PASS"
+   },
+   {
+    "value": 0.9197,
+    "limit": 0.75,
+    "name": "HT_HIGH_TURNOVER_RETURNS_RATIO",
+    "result": "PASS"
+   },
+   {
+    "value": 1.29,
+    "limit": 0.7,
+    "name": "HT_LIQUID_TOP500_TOP200_SHARPE_RATIO",
+    "result": "PASS"
+   },
+   {
+    "value": 0.66,
+    "limit": 1,
+    "name": "HT_LIQUID_TOP200_SHARPE",
+    "result": "WARNING"
+   },
+   {
+    "value": -1.22,
+    "limit": 1.0,
+    "name": "HT_AFTER_COST_SHARPE",
+    "result": "WARNING"
+   },
+   {
+    "value": 1.26,
+    "limit": 2.0,
+    "name": "HT_INVESTABLE_MAX_TRADE_SHARPE",
+    "result": "WARNING"
+   },
+   {
+    "value": 0.9303,
+    "limit": 0.2,
+    "name": "HT_INVESTABLE_MAX_TRADE_TURNOVER",
+    "result": "PASS"
+   },
+   {
+    "value": 1.25,
+    "limit": 2.0,
+    "name": "HT_INVESTABLE_MAX_POSITION_SHARPE",
+    "result": "WARNING"
+   },
+   {
+    "value": 1.2865,
+    "limit": 0.2,
+    "name": "HT_INVESTABLE_MAX_POSITION_TURNOVER",
+    "result": "PASS"
+   },
+   {
+    "value": "Industry",
+    "limit": "RAM",
+    "name": "HT_ORTHOGONAL_RAM_NEUTRALIZATION",
+    "result": "WARNING"
+   },
+   {
+    "value": 1.82,
+    "limit": 1.58,
+    "name": "LOW_2Y_SHARPE",
+    "result": "PASS"
+   },
+   {
+    "value": [
+     "High Turnover"
+    ],
+    "limit": null,
+    "name": "MATCHES_CLASSIFICATION",
+    "result": "PASS"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "MATCHES_COMPETITION",
+    "result": "WARNING"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "MATCHES_PYRAMID",
+    "result": "PASS"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "MATCHES_THEMES",
+    "result": "WARNING"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "OSMOSIS_ALLOCATION",
+    "result": "WARNING"
+   }
+  ]
+ },
+ "check3": {
+  "expression": "rank(-ts_mean(returns, 5)) * rank(volume)",
+  "self_corr": 0.7785,
+  "prod_corr": 0.914,
+  "metrics": {
+   "Sharpe": 1.11,
+   "Turnover": 0.4944,
+   "Return": 0.1044,
+   "Fitness": 0.51,
+   "Drawdown": 0.0978
+  },
+  "settings": {
+   "region": "USA",
+   "universe": "TOP3000",
+   "delay": 1
+  },
+  "checks": [
+   {
+    "value": 1.11,
+    "limit": 1.58,
+    "name": "LOW_SHARPE",
+    "result": "FAIL"
+   },
+   {
+    "value": 0.51,
+    "limit": 1.0,
+    "name": "LOW_FITNESS",
+    "result": "FAIL"
+   },
+   {
+    "value": 0.4944,
+    "limit": 0.01,
+    "name": "LOW_TURNOVER",
+    "result": "PASS"
+   },
+   {
+    "value": 0.4944,
+    "limit": 0.7,
+    "name": "HIGH_TURNOVER",
+    "result": "PASS"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "CONCENTRATED_WEIGHT",
+    "result": "PASS"
+   },
+   {
+    "value": 1.11,
+    "limit": 0.48,
+    "name": "LOW_SUB_UNIVERSE_SHARPE",
+    "result": "PASS"
+   },
+   {
+    "value": 0.93,
+    "limit": 1.58,
+    "name": "CLUSTER_TEST",
+    "result": "WARNING"
+   },
+   {
+    "value": -0.17,
+    "limit": 1.58,
+    "name": "POOL_ORTHOGONAL",
+    "result": "WARNING"
+   },
+   {
+    "value": 0.7785,
+    "limit": 0.7,
+    "name": "SELF_CORRELATION",
+    "result": "FAIL"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "DATA_DIVERSITY",
+    "result": "PASS"
+   },
+   {
+    "value": null,
+    "limit": 0.7,
+    "name": "PROD_CORRELATION",
+    "result": "PENDING"
+   },
+   {
+    "value": 0,
+    "limit": 4,
+    "name": "REGULAR_SUBMISSION",
+    "result": "PASS"
+   },
+   {
+    "value": 0.4944,
+    "limit": 0.2,
+    "name": "HT_TURNOVER",
+    "result": "PASS"
+   },
+   {
+    "value": 0.8592,
+    "limit": 0.75,
+    "name": "HT_HIGH_TURNOVER_RETURNS_RATIO",
+    "result": "PASS"
+   },
+   {
+    "value": 0.96,
+    "limit": 0.7,
+    "name": "HT_LIQUID_TOP500_TOP200_SHARPE_RATIO",
+    "result": "PASS"
+   },
+   {
+    "value": 1.06,
+    "limit": 1,
+    "name": "HT_LIQUID_TOP200_SHARPE",
+    "result": "PASS"
+   },
+   {
+    "value": 0.43,
+    "limit": 1.0,
+    "name": "HT_AFTER_COST_SHARPE",
+    "result": "WARNING"
+   },
+   {
+    "value": 0.91,
+    "limit": 2.0,
+    "name": "HT_INVESTABLE_MAX_TRADE_SHARPE",
+    "result": "WARNING"
+   },
+   {
+    "value": 0.3226,
+    "limit": 0.2,
+    "name": "HT_INVESTABLE_MAX_TRADE_TURNOVER",
+    "result": "PASS"
+   },
+   {
+    "value": 1.15,
+    "limit": 2.0,
+    "name": "HT_INVESTABLE_MAX_POSITION_SHARPE",
+    "result": "WARNING"
+   },
+   {
+    "value": 0.4781,
+    "limit": 0.2,
+    "name": "HT_INVESTABLE_MAX_POSITION_TURNOVER",
+    "result": "PASS"
+   },
+   {
+    "value": "Industry",
+    "limit": "RAM",
+    "name": "HT_ORTHOGONAL_RAM_NEUTRALIZATION",
+    "result": "WARNING"
+   },
+   {
+    "value": 1.39,
+    "limit": 1.58,
+    "name": "LOW_2Y_SHARPE",
+    "result": "FAIL"
+   },
+   {
+    "value": [
+     "High Turnover",
+     "Liquid High Turnover"
+    ],
+    "limit": null,
+    "name": "MATCHES_CLASSIFICATION",
+    "result": "PASS"
+   },
+   {
+    "value": null,
+    "limit": 0.5,
+    "name": "POWER_POOL_CORRELATION",
+    "result": "PASS"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "MATCHES_COMPETITION",
+    "result": "WARNING"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "MATCHES_PYRAMID",
+    "result": "PASS"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "OSMOSIS_ALLOCATION",
+    "result": "WARNING"
+   },
+   {
+    "value": 0,
+    "limit": 100,
+    "name": "POWER_POOL_DESCRIPTION_LENGTH",
+    "result": "WARNING"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "POWER_POOL_DESCRIPTION_FORMAT",
+    "result": "WARNING"
+   },
+   {
+    "value": null,
+    "limit": null,
+    "name": "MATCHES_THEMES",
+    "result": "WARNING"
+   }
+  ]
+ }
+}

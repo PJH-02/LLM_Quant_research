@@ -30,6 +30,7 @@ from silos.worldquant.w1_seeder import (
     ZoneIsolationFilterError,
     filter_public_atoms_for_wq,
 )
+from tests.wq_official import correlation_body
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "wq"
@@ -243,8 +244,7 @@ class _ScriptedBrain:
         }
         client.harvest_alpha = lambda alpha_id: self.metrics
         client.check_alpha = lambda alpha_id: self._check(alias, alpha_id)
-        client.read_self_correlation = lambda alpha_id: 0.24
-        client.read_prod_correlation = lambda alpha_id: 0.35
+        client.get_json = lambda path, *a: correlation_body(0.24 if "self" in path else 0.35)
         return client
 
     def _simulate(self, alias: str) -> str:

@@ -14,7 +14,6 @@ from core.contracts import WQLifecycleState, ZoneId
 from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
 from core.zones import load_zone_config
 from registry.ledger import AppendOnlyLedger
-from silos.worldquant.judge import evaluate_tier2_submission_checks
 from silos.worldquant.w2_benchmark import (
     ManualSubmitPhase,
     W2ArmConfig,
@@ -23,6 +22,7 @@ from silos.worldquant.w2_benchmark import (
     parse_confounding_notes,
 )
 from silos.worldquant.w2_report import render_w2_comparison_report
+from tests.wq_official import evaluate_completed as evaluate_tier2_submission_checks
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ZONES_YAML = _REPO_ROOT / "policies" / "zones.yaml"
@@ -395,11 +395,15 @@ def test_submittable_requires_complete_passing_official_checks(
         runner.compute_arm_metrics(_cfg(), [_tamper_snapshot(_outcome(1, "submittable"), **update)])
 
 
+def _checks_with(outcome: WQSimOutcome, **changed: str) -> dict[str, str]:
+    assert outcome.tier2_result is not None
+    return {**outcome.tier2_result.check_snapshot.checks, **changed}
+
+
 def test_corr_blocked_requires_a_failing_official_check(tmp_path: Path) -> None:
     runner = _runner(tmp_path)
-    forged = _tamper_snapshot(
-        _outcome(1, "corr"), checks={"IS_SHARPE": "PASS", "SELF_CORRELATION": "PASS"}
-    )
+    corr = _outcome(1, "corr")
+    forged = _tamper_snapshot(corr, checks=_checks_with(corr, SELF_CORRELATION="PASS"))
     with pytest.raises(PolicyViolationError, match="no failing official correlation check"):
         runner.compute_arm_metrics(_cfg(), [forged])
 
@@ -1035,8 +1039,9 @@ def test_noncorrelation_failure_cannot_support_corr_blocked(tmp_path: Path) -> N
     ledger = _ledger(tmp_path)
     runner = W2BenchmarkRunner(ledger)
     before = _events(ledger)
+    corr = _outcome(1, "corr")
     outcome = _tamper_snapshot(
-        _outcome(1, "corr"), checks={"IS_SHARPE": "FAIL", "SELF_CORRELATION": "PASS"}
+        corr, checks=_checks_with(corr, IS_SHARPE="FAIL", SELF_CORRELATION="PASS")
     )
     for tally in (runner.compute_arm_metrics, runner.family_attempts):
         with pytest.raises(PolicyViolationError, match="no failing official correlation check"):

@@ -16,10 +16,12 @@ from urllib.parse import urlsplit
 import pytest
 import requests
 
-from adapters.genomic_wqb import module_guard, vault
+from adapters.genomic_wqb import brain_reads, headless_runner, module_guard, vault
 from core.contracts import CliProvider, ZoneId
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant import cli
+from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
+from tests.wq_official import correlation_body, with_required_checks
 
 RC = "wq_rc_main"
 LOGIN = ["login", "--account", RC]
@@ -87,23 +89,57 @@ class Wire:
         assert self.run(LOGIN) == 0
         assert "authenticated" in capsys.readouterr().out
 
+    def correlations(self, own: Any = 0.23, prod: Any = 0.31) -> None:
+        self.add("GET", ALPHA + "/correlations/self", body=correlation_body(own))
+        self.add("GET", ALPHA + "/correlations/prod", body={"max": prod})
+
     def simulation(
-        self, check: dict[str, Any], *, prod: Any = 0.31, harvest: dict[str, Any] = PASS
+        self,
+        check: dict[str, Any],
+        *,
+        own: Any = 0.23,
+        prod: Any = 0.31,
+        harvest: dict[str, Any] = PASS,
     ) -> None:
         self.add("OPTIONS", SIM)
         self.add("POST", SIM, 201, Location="/simulations/1")
         self.add("GET", SIM + "/1", body={"progress": 0.5}, **{"Retry-After": "1"})
         self.add("GET", SIM + "/1", body={"status": "WARNING", "alpha": "A1"})
         self.add("GET", ALPHA, body={"is": {**METRICS, "checks": [harvest]}})
+        self.correlations(own, prod)
         self.add("GET", ALPHA + "/check", 429)
         self.add("GET", ALPHA + "/check", body=check)
-        self.add("GET", ALPHA + "/correlations/self", body={"records": [[0.14], [0.23]]})
-        self.add("GET", ALPHA + "/correlations/prod", body={"max": prod})
+
+
+class Clock:
+    """Sleeping only moves this clock, so waits can be asserted."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    clock = Clock()
+    for module in (brain_reads, headless_runner):
+        monkeypatch.setattr(module, "time", clock)
+    return clock
 
 
 @pytest.fixture
 def wire(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    clock: Clock,
 ) -> Iterator[Wire]:
     wire = Wire(tmp_path / "zones")
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", wire.send)
@@ -209,13 +245,15 @@ def test_diagnostic_checks_failed_metrics_and_records_details(
 @pytest.mark.parametrize(
     ("extra", "prod", "expected"),
     [
-        ({}, 0.24, "CHECK_UNVERIFIED"),
+        ({}, 0.24, "SUBMITTABLE"),
         ({"required_checks": ["LOW_TURNOVER"]}, None, "CHECK_UNVERIFIED"),
         ({"required_checks": ["LOW_TURNOVER"]}, False, "CHECK_UNVERIFIED"),
         ({"required_checks": ["LOW_TURNOVER"]}, 0.8, "CHECK_UNVERIFIED"),
         ({"required_checks": ["LOW_TURNOVER"], "fallback": True}, 0.1, "CHECK_UNVERIFIED"),
         ({"required_checks": ["LOW_TURNOVER"], "status": "PENDING"}, 0.1, "CHECK_UNVERIFIED"),
         ({"required_checks": ["LOW_TURNOVER"]}, 0.1, "SUBMITTABLE"),
+        ({"required_checks": ["NEW_CHECK"]}, 0.1, "CHECK_UNVERIFIED"),
+        ({"required_checks": "LOW_TURNOVER"}, 0.1, "CHECK_UNVERIFIED"),
     ],
 )
 def test_real_check_contract(
@@ -226,7 +264,7 @@ def test_real_check_contract(
     expected: str,
 ) -> None:
     wire.login(capsys)
-    wire.simulation({"is": {"checks": [PASS]}, **extra}, prod=prod)
+    wire.simulation(with_required_checks({"is": {"checks": [PASS]}, **extra}), prod=prod)
     assert wire.run(CHECK) == 0
     assert json.loads(capsys.readouterr().out)["lifecycle_state"] == expected
 
@@ -310,3 +348,217 @@ def test_w1_checks_first_candidate_using_defaults(
     assert result["candidate_count"] == 2
     assert result["check"]["expression"] == "rank(ts_mean(returns, 3))"
     assert json.loads(wire.sent[2].body)["regular"] == result["check"]["expression"]
+
+
+REAL = json.loads(
+    (Path(__file__).parents[1] / "fixtures/wq/real_checks_usa_d1.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "state", "failed"),
+    [
+        ("check1", "CHECKS_FAIL", ["LOW_SHARPE", "LOW_FITNESS", "HIGH_TURNOVER"]),
+        (
+            "check3",
+            "CORR_BLOCKED",
+            ["LOW_SHARPE", "LOW_FITNESS", "SELF_CORRELATION", "LOW_2Y_SHARPE"],
+        ),
+    ],
+)
+def test_real_check_lists_give_a_final_verdict_without_waiting(
+    wire: Wire,
+    capsys: pytest.CaptureFixture[str],
+    clock: Clock,
+    name: str,
+    state: str,
+    failed: list[str],
+) -> None:
+    real = REAL[name]
+    pending = {"name": "SELF_CORRELATION", "result": "PENDING"}
+    wire.login(capsys)
+    wire.simulation(
+        {"is": {"checks": real["checks"]}},
+        own=real["self_corr"],
+        prod=real["prod_corr"],
+        harvest=pending,
+    )
+    assert wire.run(CHECK) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["lifecycle_state"] == state and result["source"] == "OFFICIAL"
+    assert result["failed_names"] == failed
+    assert all(item in result["reason"] for item in failed)
+    assert "verification_errors" not in result  # a provisional PENDING harvest is no error
+    assert clock.sleeps == []
+
+
+def _pending(*names: str) -> dict[str, Any]:
+    checks = [{"name": name, "result": "PENDING"} for name in names]
+    return {"is": with_required_checks({"checks": checks})}
+
+
+def test_check_is_read_again_until_the_correlation_is_official(
+    wire: Wire, capsys: pytest.CaptureFixture[str], clock: Clock
+) -> None:
+    wire.login(capsys)
+    wire.simulation(_pending("SELF_CORRELATION", "PROD_CORRELATION"))
+    wire.add("GET", ALPHA + "/check", body=_pending("PROD_CORRELATION"))
+    wire.add("GET", ALPHA + "/check", body=_pending())
+    assert wire.run(CHECK) == 0
+    assert json.loads(capsys.readouterr().out)["lifecycle_state"] == "SUBMITTABLE"
+    assert clock.sleeps == [15.0, 15.0]
+
+
+def test_waiting_for_the_correlation_is_bounded_and_low_numbers_do_not_pass(
+    wire: Wire, capsys: pytest.CaptureFixture[str], clock: Clock
+) -> None:
+    wire.login(capsys)
+    wire.simulation(_pending("PROD_CORRELATION"), own=0.01, prod=0.01)
+    for _ in range(12):
+        wire.add("GET", ALPHA + "/check", body=_pending("PROD_CORRELATION"))
+    assert wire.run(CHECK) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["lifecycle_state"] == "CHECKS_PENDING" and "PROD_CORRELATION" in result["reason"]
+    assert clock.now == 180
+
+
+def _ledger_events(wire: Wire, event_type: str) -> list[dict[str, Any]]:
+    ledger = AppendOnlyLedger(wire.zone / "zone_c_ledger.sqlite", ZoneId.ZONE_C)
+    ledger.initialize()
+    return ledger.query_events(filters={"event_type": event_type})
+
+
+def test_accepted_simulation_is_recorded_and_charged_when_the_session_expires(
+    wire: Wire, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wire.login(capsys)
+    for used in (1, 2):  # a second command is a new process: the count must not restart
+        wire.add("OPTIONS", SIM)
+        wire.add("POST", SIM, 201, Location=f"/simulations/{used}?token=private")
+        for _ in range(2):  # the pinned client gives a refresh race one more try
+            wire.add("GET", f"{SIM}/{used}?token=private", 401)
+        wire.add("DELETE", f"{SIM}/{used}?token=private", 401)
+        assert wire.run(CHECK) == 1
+        error = capsys.readouterr().err
+        assert "Session expired" in error and f"/simulations/{used}," in error
+        assert "private" not in error
+        events = _ledger_events(wire, "WQ_SIM_ACCEPTED")
+        payloads = [json.loads(event["payload_json"]) for event in events]
+        assert [item["location"] for item in payloads] == [
+            f"/simulations/{n}" for n in range(1, used + 1)
+        ]
+        assert {item["account"] for item in payloads} == {RC}
+        settled = [json.loads(e["payload_json"]) for e in _ledger_events(wire, "SETTLE")]
+        assert [item["wq_sim_slots"] for item in settled] == [1] * used
+        ledger = AppendOnlyLedger(wire.zone / "zone_c_ledger.sqlite", ZoneId.ZONE_C)
+        ledger.initialize()
+        assert WQZoneCLedgerMirror(ledger).simulations_today(RC) == used
+
+
+def test_refused_simulation_is_free(wire: Wire, capsys: pytest.CaptureFixture[str]) -> None:
+    wire.login(capsys)
+    wire.add("OPTIONS", SIM)
+    wire.add("POST", SIM, 429)
+    assert wire.run(CHECK) == 1
+    assert "429" in capsys.readouterr().err
+    assert _ledger_events(wire, "WQ_SIM_ACCEPTED") == []
+    (settled,) = _ledger_events(wire, "SETTLE")
+    assert json.loads(settled["payload_json"])["wq_sim_slots"] == 0
+
+
+CORRELATION = ["correlation", "--live", "--account", RC, "--alpha-id", "A1"]
+SETTINGS = {"region": "USA", "universe": "TOP3000", "delay": 1}
+EXISTING = {
+    "id": "A1",
+    "type": "REGULAR",
+    "settings": SETTINGS,
+    "regular": {"code": "rank(-returns)"},
+    "is": {**METRICS, "checks": [PASS]},
+}
+
+
+def test_correlation_judges_an_existing_alpha_without_simulating(
+    wire: Wire, capsys: pytest.CaptureFixture[str], clock: Clock
+) -> None:
+    wire.login(capsys)
+    for _ in range(2):
+        wire.add("OPTIONS", SIM)
+        wire.add("GET", ALPHA, body=EXISTING)
+        wire.add("GET", ALPHA, body=EXISTING)
+        # The alpha itself and a 429 with Retry-After must not disturb the result.
+        wire.add("GET", ALPHA + "/correlations/self", 429, **{"Retry-After": "7"})
+        body = correlation_body(1.0, ("A1", 1.0), ("B2", 0.74), ("C3", 0.2))
+        wire.add("GET", ALPHA + "/correlations/self", body=body)
+        wire.add("GET", ALPHA + "/correlations/prod", body={}, **{"Retry-After": "2"})
+        wire.add("GET", ALPHA + "/correlations/prod", body={"max": 0.31})
+        wire.add("GET", ALPHA + "/check", body=_pending("SELF_CORRELATION"))
+        for _ in range(12):
+            wire.add("GET", ALPHA + "/check", body=_pending("SELF_CORRELATION"))
+        assert wire.run(CORRELATION) == 0
+    result = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert clock.sleeps[:2] == [7.0, 2.0]
+    assert result["lifecycle_state"] == "CORR_BLOCKED" and result["self_corr"] == 0.74
+    assert "correlation endpoint" in result["reason"] and "Sharpe exception" in result["reason"]
+    assert result["most_correlated"][0] == {"alpha_id": "B2", "correlation": 0.74}
+    assert result["corr_blocked_ids"] == ["B2"] and result["correlation_limit"] == 0.7
+    assert result["sim_slots_consumed"] == 0 and result["expression"] == "rank(-returns)"
+    assert not [request for request in wire.sent if request.path_url.startswith(SIM + "/")]
+    assert [r.method for r in wire.sent if r.method == "POST"] == ["POST"]  # the login only
+    ledger = AppendOnlyLedger(Path(result["ledger_db"]), ZoneId.ZONE_C)
+    ledger.initialize()
+    rows = ledger.query_events(table="wq_checks")
+    assert [row["status"] for row in rows] == ["CORR_BLOCKED", "CORR_BLOCKED"]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"settings": {**SETTINGS, "region": "GLB"}}, "region 'GLB'"),
+        ({"settings": {**SETTINGS, "delay": 0}}, "delay 0"),
+        ({"type": "SUPER"}, "Only REGULAR"),
+        ({"id": "Z9"}, "no settings"),
+    ],
+)
+def test_correlation_refuses_an_alpha_of_another_grid(
+    wire: Wire, capsys: pytest.CaptureFixture[str], change: dict[str, Any], message: str
+) -> None:
+    wire.login(capsys)
+    wire.add("OPTIONS", SIM)
+    wire.add("GET", ALPHA, body={**EXISTING, **change})
+    assert wire.run(CORRELATION) == 1
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", ["", "A/1", "A1/../B2", "A1?x=1", "A 1", "A1\n", "가1", "A" * 33])
+def test_correlation_validates_the_alpha_id(
+    wire: Wire, capsys: pytest.CaptureFixture[str], bad: str
+) -> None:
+    assert wire.run([*CORRELATION[:-1], bad]) == 1
+    assert "alpha id must be" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "message"),
+    [
+        ({"message": "See https://x.invalid/a"}, None, "message hidden: contained a link"),
+        ({}, {"location": {"line": 1, "property": "regular"}}, '"property": "regular"'),
+        ({}, {"detail": "go to https://x.invalid"}, "detail: message hidden: contained a link"),
+        ({}, {}, "BRAIN gave no reason (response fields: id, status)"),
+    ],
+)
+def test_failed_simulation_says_why(
+    wire: Wire,
+    capsys: pytest.CaptureFixture[str],
+    first: dict[str, Any],
+    second: dict[str, Any] | None,
+    message: str,
+) -> None:
+    wire.login(capsys)
+    wire.add("OPTIONS", SIM)
+    wire.add("POST", SIM, 201, Location="/simulations/1")
+    wire.add("GET", SIM + "/1", body={"id": "1", "status": "FAIL", **first})
+    if second is not None:
+        wire.add("GET", SIM + "/1", body={"id": "1", "status": "FAIL", **second})
+    assert wire.run(CHECK) == 1
+    error = capsys.readouterr().err
+    assert message in error and "x.invalid" not in error

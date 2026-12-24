@@ -20,6 +20,16 @@ class BrainSession(requests.Session):
         super().__init__()
         self.login = login
         self.error: str | None = None
+        self.status: int | None = None
+        self.retry_after: str | None = None
+
+    def explain(self, value: object) -> str:
+        """The filtered message, or a note that the filter hid it. Never the hidden text."""
+        shown = self.message(value)
+        if shown or not isinstance(value, str) or not value.strip():
+            return shown
+        reason = "a link" if re.search(r"(?i)https?://", value) else "private session data"
+        return f"message hidden: contained {reason}"
 
     def message(self, value: object) -> str:
         if not isinstance(value, str):
@@ -39,7 +49,7 @@ class BrainSession(requests.Session):
             raise PolicyViolationError("Refused non-BRAIN request")
         if request.method == "POST" and target.path == "/authentication" and not self.login:
             raise PolicyViolationError("Session expired. Run login first.")
-        self.error = None
+        self.error = self.status = self.retry_after = None
         try:
             response = super().send(request, **kwargs)
         except requests.Timeout:
@@ -48,6 +58,8 @@ class BrainSession(requests.Session):
         except requests.RequestException:
             self.error = "BRAIN connection failed"
             raise
+        self.status = response.status_code
+        self.retry_after = response.headers.get("Retry-After")
         if response.status_code == 429:
             self.error = "BRAIN concurrency or rate limit (HTTP 429). Retry later."
         elif response.status_code in (401, 403):

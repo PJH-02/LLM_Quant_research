@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -110,7 +111,7 @@ class WQAccountRouter:
     def __init__(self, accounts_yaml: Path, budget_mgr: BudgetManager) -> None:
         self._accounts = _parse_accounts(accounts_yaml)
         self._budget_mgr = budget_mgr
-        self._used_sim_quota: dict[str, int] = {alias: 0 for alias in self._accounts}
+        self._used_today: Callable[[str], int] | None = None
 
     def get_account(self, account_alias: str) -> WQAccountConfig:
         cfg = self._accounts.get(account_alias)
@@ -120,13 +121,13 @@ class WQAccountRouter:
 
     def remaining_sim_quota(self, account_alias: str) -> int:
         cfg = self.get_account(account_alias)
-        return max(0, cfg.daily_sim_quota - self._used_sim_quota[account_alias])
+        if self._used_today is None:
+            raise PolicyViolationError("the router has no record of today's simulations")
+        return max(0, cfg.daily_sim_quota - self._used_today(account_alias))
 
-    def record_sim_usage(self, account_alias: str, slots: int = 1) -> None:
-        if isinstance(slots, bool) or not isinstance(slots, int) or slots < 0:
-            raise ValueError(f"slots must be a non-negative integer, got {slots!r}")
-        self.get_account(account_alias)
-        self._used_sim_quota[account_alias] += slots
+    def read_usage_from(self, used_today: Callable[[str], int]) -> None:
+        """Count daily use from durable records, so a new process does not start at zero."""
+        self._used_today = used_today
 
     def _assert_wq_sim_budget_available(self) -> None:
         for status in self._budget_mgr.get_throttle_status():

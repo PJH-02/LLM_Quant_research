@@ -3,19 +3,31 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from core.clock import utc_now_iso
 from core.contracts import WQLifecycleState
+from core.paths import REPO_ROOT
 from core.schemas import WQCheckSnapshot
 from silos.worldquant.account_router import AccountRoleError
 
 __all__ = [
+    "RequiredChecks",
     "WQEvaluationResult",
     "evaluate_tier1_metrics",
     "evaluate_tier2_submission_checks",
+    "is_correlation_check",
+    "load_required_checks",
 ]
+
+_REQUIRED_CHECKS_PATH = REPO_ROOT / "policies" / "wq_required_checks.yaml"
 
 _TIER1_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
     "Sharpe": ("Sharpe", "sharpe"),
@@ -24,10 +36,9 @@ _TIER1_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
     "Fitness": ("Fitness", "fitness"),
     "Drawdown": ("Drawdown", "drawdown"),
 }
-_VALID_CHECK_RESULTS = frozenset({"PASS", "FAIL", "PENDING", "ERROR", "UNVERIFIED"})
-_CORR_CHECK_NAMES = frozenset({"SELF_CORRELATION", "PROD_CORRELATION", "CORR_TOO_HIGH"})
+_VALID_CHECK_RESULTS = frozenset({"PASS", "FAIL", "PENDING", "WARNING", "ERROR", "UNVERIFIED"})
 
-_CheckResultLiteral = Literal["PASS", "FAIL", "PENDING", "ERROR", "UNVERIFIED"]
+_CheckResultLiteral = Literal["PASS", "FAIL", "PENDING", "WARNING", "ERROR", "UNVERIFIED"]
 _SnapshotStatus = Literal[
     WQLifecycleState.METRIC_CHECKED,
     WQLifecycleState.SUBMISSION_CHECKED,
@@ -50,6 +61,60 @@ class WQEvaluationResult:
     check_snapshot: WQCheckSnapshot
     corr_blocked_ids: tuple[str, ...]
     report_summary: dict[str, Any]
+
+
+class RequiredChecks(BaseModel):
+    """What the official checks of one region/delay mean (policies/wq_required_checks.yaml)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+
+    region: str = Field(min_length=1)
+    delay: int = Field(ge=0)
+    evidence_date: str = Field(min_length=1)
+    evidence_source: str = Field(min_length=1)
+    correlation_limit: float = Field(gt=0, le=1)
+    required: dict[str, str] = Field(min_length=1)
+    when_present: dict[str, str]
+    informational: dict[str, str]
+
+    @model_validator(mode="after")
+    def _one_group_per_name(self) -> RequiredChecks:
+        names = [*self.required, *self.when_present, *self.informational]
+        if len(set(names)) != len(names):
+            raise ValueError("a check name may be in only one group")
+        if not {"SELF_CORRELATION", "PROD_CORRELATION"} <= self.required.keys():
+            raise ValueError("both correlation checks must be required")
+        return self
+
+
+class _RequiredChecksPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    schema_version: Literal[1]
+    version: str = Field(min_length=1)
+    grids: list[RequiredChecks]
+
+
+@lru_cache
+def _read_policy(path: Path) -> _RequiredChecksPolicy:
+    return _RequiredChecksPolicy.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+
+
+def load_required_checks(
+    region: object, delay: object, path: Path = _REQUIRED_CHECKS_PATH
+) -> RequiredChecks | None:
+    """The rules for one grid, or None when no real response has been seen for it."""
+    policy = _read_policy(path)
+    if type(delay) is not int:
+        return None
+    grids = [grid for grid in policy.grids if (grid.region, grid.delay) == (region, delay)]
+    if len(grids) > 1:
+        raise ValueError(f"{path.name} lists {region}/delay {delay} more than once")
+    return grids[0] if grids else None
+
+
+def is_correlation_check(name: str) -> bool:
+    return "CORR" in name.upper()
 
 
 def _finite_float_or_none(value: Any) -> float | None:
@@ -214,7 +279,7 @@ def evaluate_tier1_metrics(
 
 def _extract_checks(
     check_response: dict[str, Any],
-) -> tuple[dict[str, _CheckResultLiteral], list[str], bool, bool, list[str], list[dict[str, Any]]]:
+) -> tuple[dict[str, _CheckResultLiteral], list[str], bool, bool, bool, list[dict[str, Any]]]:
     """Parse platform check entries into normalized results and fail-closed flags."""
     raw_checks = check_response.get("checks")
     if raw_checks is None and isinstance(check_response.get("is"), dict):
@@ -289,15 +354,7 @@ def _extract_checks(
                 detail["submit_only"] = True
             check_details.append(detail)
 
-            upper_name = name.upper()
-            if raw_res == "CORR_TOO_HIGH" or (
-                norm_res == "FAIL"
-                and (
-                    upper_name in _CORR_CHECK_NAMES
-                    or "CORR" in upper_name
-                    or "CORRELATION" in upper_name
-                )
-            ):
+            if raw_res == "CORR_TOO_HIGH" or (norm_res == "FAIL" and is_correlation_check(name)):
                 corr_failed = True
                 for id_key in ("blocked_ids", "corr_blocked_ids", "alpha_ids", "related_alphas"):
                     ids_val = item.get(id_key)
@@ -329,15 +386,7 @@ def _extract_checks(
                 has_unrecognized_or_error = True
             parsed_checks[name] = norm_res
             check_details.append({"name": name, "result": raw_res or "UNVERIFIED"})
-            upper_name = name.upper()
-            if raw_res == "CORR_TOO_HIGH" or (
-                norm_res == "FAIL"
-                and (
-                    upper_name in _CORR_CHECK_NAMES
-                    or "CORR" in upper_name
-                    or "CORRELATION" in upper_name
-                )
-            ):
+            if raw_res == "CORR_TOO_HIGH" or (norm_res == "FAIL" and is_correlation_check(name)):
                 corr_failed = True
     else:
         has_unrecognized_or_error = True
@@ -361,11 +410,96 @@ def _extract_checks(
         corr_blocked_ids,
         has_unrecognized_or_error,
         has_submit_only,
-        [str(c["name"]) for c in check_details if c["result"] in ("FAIL", "CORR_TOO_HIGH")]
-        if corr_failed
-        else [],
+        corr_failed,
         check_details,
     )
+
+
+def _endpoint_blocks(
+    checks: Mapping[str, str],
+    details: list[dict[str, Any]],
+    policy: RequiredChecks | None,
+    correlations: Mapping[str, float | None],
+) -> dict[str, str]:
+    """Correlation checks that the endpoint number puts at or above the limit.
+
+    The number can only block. Nothing here can turn a check into PASS.
+    """
+    if policy is None:
+        return {}
+    blocks = {}
+    for name, value in correlations.items():
+        limits = [policy.correlation_limit]
+        for detail in details:
+            if detail["name"] == name:
+                own = _finite_float_or_none(detail.get("limit"))
+                limits += [own] if own is not None else []
+        if value is not None and value >= min(limits):
+            blocks[name] = (
+                f"{name} {value} >= {min(limits)}. The number comes from the correlation endpoint "
+                f"while /check says {checks.get(name, 'nothing')}. BRAIN's Sharpe exception was "
+                "not applied"
+            )
+    return blocks
+
+
+def _decide(
+    checks: Mapping[str, str],
+    details: list[dict[str, Any]],
+    policy: RequiredChecks | None,
+    grid: str,
+    response_required: list[str],
+    correlations: Mapping[str, float | None],
+    *,
+    corr_failed: bool,
+    submit_only: bool,
+    errors: tuple[str, ...],
+) -> tuple[_SnapshotStatus, str]:
+    """Verdict and its reason for a well-formed official response."""
+    failed = [name for name, result in checks.items() if result == "FAIL"]
+    if failed:
+        state = WQLifecycleState.CORR_BLOCKED if corr_failed else WQLifecycleState.CHECKS_FAIL
+        return state, f"Official FAIL: {', '.join(failed)}"  # type: ignore[return-value]
+
+    blocks = _endpoint_blocks(checks, details, policy, correlations)
+    contradictions = [text for name, text in blocks.items() if checks.get(name) == "PASS"]
+    if contradictions:
+        return WQLifecycleState.CHECK_UNVERIFIED, f"Contradiction: {'; '.join(contradictions)}"
+    waiting = [text for name, text in blocks.items() if checks.get(name) == "PENDING"]
+    if waiting:
+        return WQLifecycleState.CORR_BLOCKED, "; ".join(waiting)
+
+    if policy is None:
+        text = f"No required checks are known for {grid} (policies/wq_required_checks.yaml)"
+        return WQLifecycleState.CHECK_UNVERIFIED, f"{text}, so it can never be SUBMITTABLE"
+    required = {*policy.required, *response_required}
+    blocking = required | policy.when_present.keys()
+    informational = policy.informational.keys() - blocking
+    problems = [f"{name} is missing" for name in sorted(required - checks.keys())]
+    for name, result in checks.items():
+        if name in blocking or name in informational:
+            bad = result == "WARNING" and name in blocking
+        else:
+            bad = result in ("WARNING", "PENDING")
+        if bad:
+            known = "a blocking check" if name in blocking else "not in the policy"
+            problems.append(f"{name} is {result} and {known}")
+    if problems:
+        return WQLifecycleState.CHECK_UNVERIFIED, "; ".join(problems)
+    pending = [name for name, result in checks.items() if result == "PENDING"]
+    if pending:
+        return WQLifecycleState.CHECKS_PENDING, f"BRAIN has not finished: {', '.join(pending)}"
+    if submit_only:
+        return (
+            WQLifecycleState.UNVERIFIABLE_WITHOUT_SUBMIT,
+            "BRAIN evaluates a check only at submission",
+        )
+    unverified = [name for name, result in checks.items() if result == "UNVERIFIED"]
+    if unverified:
+        return WQLifecycleState.CHECK_UNVERIFIED, f"Unverified: {', '.join(unverified)}"
+    if errors:
+        return WQLifecycleState.CHECK_UNVERIFIED, "Some evidence could not be read"
+    return WQLifecycleState.SUBMITTABLE, "Every required check is an official PASS"
 
 
 def evaluate_tier2_submission_checks(
@@ -377,6 +511,7 @@ def evaluate_tier2_submission_checks(
     is_summary_fallback: bool = False,
     self_corr: float | None = None,
     prod_corr: float | None = None,
+    self_peers: tuple[tuple[str, float], ...] = (),
     verification_errors: tuple[str, ...] = (),
     policy_version: str = "wqb-live-policy",
 ) -> WQEvaluationResult:
@@ -404,7 +539,7 @@ def evaluate_tier2_submission_checks(
         corr_blocked_ids,
         has_unrecognized_or_error,
         has_submit_only,
-        corr_failed_names,
+        corr_failed,
         check_details,
     ) = _extract_checks(check_response)
 
@@ -425,7 +560,9 @@ def evaluate_tier2_submission_checks(
     nested = check_response.get("is")
     if isinstance(nested, dict) and "checks" in nested and "checks" in check_response:
         has_unrecognized_or_error |= nested["checks"] != check_response["checks"]
-    if isinstance(required_raw, list) and len(required_checks) != len(required_raw):
+    if required_raw is not None and (
+        not isinstance(required_raw, list) or len(required_checks) != len(required_raw)
+    ):
         has_unrecognized_or_error = True
     if (
         check_response.get("id", alpha_id) != alpha_id
@@ -438,37 +575,52 @@ def evaluate_tier2_submission_checks(
     ):
         has_unrecognized_or_error = True
 
+    region = check_response.get("region")
+    delay = check_response.get("delay")
+    policy = load_required_checks(region, delay)
+    correlations = {
+        "SELF_CORRELATION": _finite_float_or_none(self_corr),
+        "PROD_CORRELATION": _finite_float_or_none(prod_corr),
+    }
     source: Literal["OFFICIAL", "FALLBACK", "UNVERIFIED"]
-    lifecycle_state: _SnapshotStatus
+    lifecycle_state: _SnapshotStatus = WQLifecycleState.CHECK_UNVERIFIED
     if effective_is_summary_fallback:
-        source = "FALLBACK"
-        lifecycle_state = WQLifecycleState.CHECK_UNVERIFIED
+        source, reason = "FALLBACK", "The response is a summary fallback, not an official check"
+    elif missing_response:
+        source, reason = "UNVERIFIED", "No check response"
     elif has_non_official_source or not parsed_checks or has_unrecognized_or_error:
-        source = "UNVERIFIED"
-        lifecycle_state = WQLifecycleState.CHECK_UNVERIFIED
-    elif any(res == "PENDING" for res in parsed_checks.values()):
-        source = "OFFICIAL"
-        lifecycle_state = WQLifecycleState.CHECKS_PENDING
-    elif has_submit_only:
-        source = "OFFICIAL"
-        lifecycle_state = WQLifecycleState.UNVERIFIABLE_WITHOUT_SUBMIT
-    elif corr_failed_names:
-        source = "OFFICIAL"
-        lifecycle_state = WQLifecycleState.CORR_BLOCKED
-    elif any(res == "FAIL" for res in parsed_checks.values()):
-        source = "OFFICIAL"
-        lifecycle_state = WQLifecycleState.CHECKS_FAIL
-    elif (
-        required_checks
-        and not verification_errors
-        and set(required_checks).issubset(parsed_checks)
-        and all(res == "PASS" for res in parsed_checks.values())
-    ):
-        source = "OFFICIAL"
-        lifecycle_state = WQLifecycleState.SUBMITTABLE
+        source, reason = "UNVERIFIED", "The response is malformed, non-official or has an ERROR"
     else:
-        source = "UNVERIFIED"
-        lifecycle_state = WQLifecycleState.CHECK_UNVERIFIED
+        lifecycle_state, reason = _decide(
+            parsed_checks,
+            check_details,
+            policy,
+            f"{region}/delay {delay}",
+            required_checks,
+            correlations,
+            corr_failed=corr_failed,
+            submit_only=has_submit_only,
+            errors=verification_errors,
+        )
+        unverified = lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+        source = "UNVERIFIED" if unverified else "OFFICIAL"
+    informational: set[str] = set()
+    if policy is not None:
+        informational = policy.informational.keys() - set(required_checks)
+        required_checks = list(dict.fromkeys([*policy.required, *required_checks]))
+    if lifecycle_state is WQLifecycleState.CORR_BLOCKED and policy is not None:
+        corr_blocked_ids += [
+            peer
+            for peer, value in self_peers
+            if value >= policy.correlation_limit and peer not in corr_blocked_ids
+        ]
+    # The snapshot and the ledger demand PASS for every recorded check of a SUBMITTABLE row.
+    # Informational warnings therefore stay in check_details, and other warnings are unverified.
+    snapshot_checks: dict[str, Any] = {
+        name: "UNVERIFIED" if result == "WARNING" else result
+        for name, result in parsed_checks.items()
+        if not (result == "WARNING" and name in informational)
+    }
 
     delay_raw = check_response.get("delay")
     delay_val = (
@@ -499,7 +651,7 @@ def evaluate_tier2_submission_checks(
         fitness=_finite_float_or_none(check_response.get("fitness")),
         drawdown=_finite_float_or_none(check_response.get("drawdown")),
         turnover=_finite_float_or_none(check_response.get("turnover")),
-        checks=parsed_checks,
+        checks=snapshot_checks,
         required_checks=required_checks,
         source=source,
         status=lifecycle_state,
@@ -517,16 +669,13 @@ def evaluate_tier2_submission_checks(
         "lifecycle_state": lifecycle_state.value,
         "source": source,
         "is_summary_fallback": effective_is_summary_fallback,
-        "self_corr": _finite_float_or_none(self_corr),
-        "prod_corr": _finite_float_or_none(prod_corr),
-        "corr_failed_names": corr_failed_names,
+        "reason": reason,
+        "self_corr": correlations["SELF_CORRELATION"],
+        "prod_corr": correlations["PROD_CORRELATION"],
+        "failed_names": [name for name, result in parsed_checks.items() if result == "FAIL"],
         "corr_blocked_ids": corr_blocked_ids,
         "check_details": check_details,
     }
-    if missing_response:
-        report_summary["reason"] = "missing_check_response"
-    elif not required_checks:
-        report_summary["reason"] = "missing_required_checks"
     if verification_errors:
         report_summary["verification_errors"] = list(verification_errors)
     return WQEvaluationResult(

@@ -26,6 +26,7 @@ from registry.ledger import AppendOnlyLedger
 from silos.worldquant.account_router import WQAccountRouter
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 from silos.worldquant.w05_baseline import W05BaselineEngine
+from tests.wq_official import correlation_body, with_required_checks
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 POLICY = REPO_ROOT / "policies" / "wq_accounts.yaml"
@@ -121,19 +122,21 @@ class FakeBrain:
         client.poll = poll
         client.harvest_alpha = harvest_alpha
         client.check_alpha = check_alpha
-        client.read_self_correlation = lambda alpha_id: 0.24
-        client.read_prod_correlation = lambda alpha_id: 0.35
+        client.get_json = lambda path, *a: correlation_body(0.24 if "self" in path else 0.35)
         return SafeWqbSessionFacade(client, alias, role)
 
 
-SUBMITTABLE_CHECK: dict[str, Any] = {
-    "checks": [{"name": "LOW_SHARPE", "result": "PASS"}, {"name": "SELF_CORR", "result": "PASS"}],
-    "required_checks": ["LOW_SHARPE", "SELF_CORR"],
-    "region": "USA",
-    "universe": "TOP3000",
-    "delay": 1,
-    "sharpe": 1.8,
-}
+SUBMITTABLE_CHECK: dict[str, Any] = with_required_checks(
+    {
+        "checks": [
+            {"name": "LOW_SHARPE", "result": "PASS"},
+            {"name": "SELF_CORR", "result": "PASS"},
+        ],
+        "required_checks": ["LOW_SHARPE", "SELF_CORR"],
+        "universe": "TOP3000",
+        "sharpe": 1.8,
+    }
+)
 
 
 class Env:
@@ -389,10 +392,18 @@ def test_is_status_fail_blocks_tier1(env: Env, string_metrics: bool) -> None:
     assert out.tier2_result is None and _tier2_calls(env) == 0
 
 
-@pytest.mark.parametrize("bucket", ["error", "pending"])
-def test_is_status_error_or_pending_blocks_tier1_and_is_unlearnable(env: Env, bucket: str) -> None:
+def test_provisional_pending_harvest_reaches_the_official_check(env: Env) -> None:
+    env.brain.is_status[expr(3)] = {"pending": [{"name": "SELF_CORRELATION"}]}
+    env.brain.check = SUBMITTABLE_CHECK
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier1_state is WQLifecycleState.METRIC_CHECKED
+    assert out.tier1_metrics["pending_checks"] == ["SELF_CORRELATION"]
+    assert "error" not in out.tier1_metrics and _tier2_calls(env) == 1
+
+
+def test_is_status_error_blocks_tier1_and_is_unlearnable(env: Env) -> None:
     env.brain.string_metrics = True
-    env.brain.is_status[expr(3)] = {bucket: [{"name": "SELF_CORRELATION"}]}
+    env.brain.is_status[expr(3)] = {"error": [{"name": "SELF_CORRELATION"}]}
     [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
     assert out.tier1_state is WQLifecycleState.CHECKS_FAIL
     assert "error" in out.tier1_metrics
@@ -444,7 +455,7 @@ def test_undetermined_checks_do_not_train_or_wipe_streak(
     streak_before = dict(env.engine._streak)
     env.engine.bandit_means.clear()
     env.engine.bandit_counts.clear()
-    env.brain.check = tier2_check
+    env.brain.check = with_required_checks(tier2_check)
     env.feed([spec(3)])
     summary = env.engine.run_round(campaign_id="c1", round_num=2)
     assert set(summary["state_counts"]) <= {

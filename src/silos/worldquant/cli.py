@@ -12,6 +12,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -21,6 +22,7 @@ import yaml
 from requests.adapters import BaseAdapter
 
 from adapters.genomic_wqb import module_guard
+from adapters.genomic_wqb.brain_reads import PoliteReader
 from adapters.genomic_wqb.headless_runner import (
     HeadlessGenomicRunner,
     WQCandidateSpec,
@@ -46,13 +48,16 @@ from core.schemas import JobResult, PromptJob, WQCheckSnapshot
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant.account_router import AccountRoleError, WQAccountRouter, _parse_accounts
-from silos.worldquant.judge import WQEvaluationResult
+from silos.worldquant.catalog import WQCatalog
+from silos.worldquant.catalog_collect import catalog_status, collect_catalog, partial_path
+from silos.worldquant.judge import WQEvaluationResult, load_required_checks
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 from silos.worldquant.w05_baseline import _SAFE_NAME, W05BaselineEngine
 from silos.worldquant.w1_seeder import (
     W1KnowledgeSeeder,
     ZoneIsolationFilterError,
     filter_public_atoms_for_wq,
+    prompt_catalog,
 )
 from silos.worldquant.w2_benchmark import (
     EVIDENCE_LABEL,
@@ -76,6 +81,11 @@ _PURE_MODULES = (
     "directed_mutation",
     "wqb_api",
 )
+
+
+_CATALOGS = "catalogs"
+_CATALOG_PAUSE_SEC = 1.5  # BRAIN answers 429 after about three pages without a pause
+_CATALOG_WAIT_SEC = 900.0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -113,6 +123,29 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--region", default="USA")
     check.add_argument("--universe", default="TOP3000")
     check.add_argument("--delay", type=int, default=1)
+    correlation = subcommands.add_parser(
+        "correlation",
+        parents=[config],
+        allow_abbrev=False,
+        help="Judge an existing alpha without simulating it again.",
+    )
+    correlation.add_argument("--live", action="store_true", required=True)
+    correlation.add_argument("--account", required=True)
+    correlation.add_argument("--alpha-id", required=True)
+    catalog = subcommands.add_parser(
+        "catalog",
+        parents=[config],
+        allow_abbrev=False,
+        help="Collect the operators and data fields that an account can use.",
+    )
+    catalog.add_argument("--live", action="store_true", required=True)
+    catalog.add_argument("--account", required=True)
+    catalog.add_argument("--datasets", help="Comma-separated dataset ids. Default: all.")
+    catalog.add_argument("--out", type=Path)
+    for grid in (correlation, catalog):
+        grid.add_argument("--region", default="USA")
+        grid.add_argument("--universe", default="TOP3000")
+        grid.add_argument("--delay", type=int, choices=(0, 1), default=1)
     w05 = subcommands.add_parser(
         "w05", parents=[config], allow_abbrev=False, help="Run baseline rounds."
     )
@@ -273,6 +306,7 @@ def _status(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         },
         "budget_defaults_ok": True,
         "routing_config_ok": True,
+        "catalogs": catalog_status(zone.paths.root / _CATALOGS),
     }
 
 
@@ -375,8 +409,19 @@ def _offline_client_type(fixture: _SimulationFixture) -> type:
         def read_prod_correlation(self, alpha_id: str) -> float | None:
             return fixture.correlation("prod_correlations", alpha_id)
 
-        def get_json(self, path: str) -> dict[str, Any]:
-            return fixture.read("json", path)
+        def get_json(self, path: str, deadline_s: float = 0) -> dict[str, Any] | None:
+            alpha_id, _, kind = path.removeprefix("/alphas/").partition("/correlations/")
+            if kind not in ("self", "prod"):
+                return fixture.read("json", path)
+            value = fixture.correlation(f"{kind}_correlations", alpha_id)
+            if value is None:
+                return None
+            columns = [{"name": "id"}, {"name": "correlation"}]
+            return {
+                "schema": {"properties": columns},
+                "records": [["offline-fixture-peer", value]],
+                "max": value,
+            }
 
     stub = ModuleType("offline_wqb_api")
     stub.WqbApiClient = FixtureClient  # type: ignore[attr-defined]
@@ -479,6 +524,13 @@ def _check_one(
     if result is None:
         detail = outcome.tier1_metrics
         raise PolicyViolationError(str(detail.get("error") or detail.get("lint_issues")))
+    return {
+        **_verdict_output(result, outcome.tier1_metrics),
+        "sim_slots_consumed": outcome.sim_slots_consumed,
+    }
+
+
+def _verdict_output(result: WQEvaluationResult, tier1: dict[str, Any]) -> dict[str, Any]:
     if not result.report_summary["check_details"]:
         errors = result.report_summary.get("verification_errors", [])
         raise PolicyViolationError(
@@ -490,9 +542,8 @@ def _check_one(
             {"value": None, "limit": None, **detail}
             for detail in result.report_summary["check_details"]
         ],
-        "metrics": outcome.tier1_metrics.get("metrics", {}),
+        "metrics": tier1.get("metrics", {}),
         "settings": result.check_snapshot.settings,
-        "sim_slots_consumed": outcome.sim_slots_consumed,
     }
 
 
@@ -514,6 +565,55 @@ def _check(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         **_check_one(runner, candidate, "wq_smoke", args.account),
         "ledger_db": str(zone.ledger_db),
     }
+
+
+def _correlation(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
+    zone.check_db_paths(budget=True, outputs=[])
+    result, tier1 = _runner(args, zone).check_existing(
+        args.alpha_id,
+        account=args.account,
+        settings={"region": args.region, "universe": args.universe, "delay": args.delay},
+        campaign_id="wq_smoke",
+    )
+    policy = load_required_checks(args.region, args.delay)
+    return {
+        **_verdict_output(result, tier1),
+        "correlation_limit": policy.correlation_limit if policy else None,
+        "sim_slots_consumed": 0,
+        "ledger_db": str(zone.ledger_db),
+    }
+
+
+def _catalog(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
+    directory = zone.paths.root / _CATALOGS
+    partial = partial_path(directory, args.account, args.region, args.universe, args.delay)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    out = args.out or directory / f"{args.region}_{args.universe}_D{args.delay}_{stamp}.json"
+    lock = Path(f"{partial}.lock")
+    zone.check(partial, lock, out, out.with_name(f"{out.name}.tmp"))
+    if out.exists():
+        raise PolicyViolationError(f"Catalogue already exists: {out}")
+    datasets = [name.strip() for name in (args.datasets or "").split(",") if name.strip()]
+    if args.datasets is not None and not datasets:
+        raise ValueError("--datasets names no dataset")
+    role = _parse_accounts(args.accounts_config).get(args.account)
+    if role is None:
+        raise AccountRoleError(f"Unknown WQ account {args.account!r}")
+    client = SafeWqbSessionFacade(
+        _live_client_factory(args, zone)(args.account), args.account, role.role
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_file_lock(lock, timeout_sec=0):
+        return collect_catalog(
+            PoliteReader(client, max_wait_sec=_CATALOG_WAIT_SEC, interval_sec=_CATALOG_PAUSE_SEC),
+            partial=partial,
+            out=out,
+            region=args.region,
+            universe=args.universe,
+            delay=args.delay,
+            datasets=datasets,
+        )
 
 
 def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
@@ -641,6 +741,12 @@ def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         raise ValueError("no usable Pool A public literature atoms with atom_id found")
 
     catalog = _mapping(_read_json(args.catalog_file), "catalog")
+    if "schema_version" in catalog:
+        collected = WQCatalog.model_validate_json(args.catalog_file.read_text(encoding="utf-8"))
+        grid = (collected.region, collected.universe, collected.delay)
+        if grid != (args.region, args.universe, args.delay):
+            raise ValueError(f"The catalogue is for {grid}, not for the requested grid")
+        catalog = prompt_catalog(collected)
     fields = {
         _text(field, "allowed field")
         for field in _list(catalog["allowed_fields"], "allowed_fields")
@@ -855,6 +961,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "status": _status,
             "login": _login,
             "check": _check,
+            "correlation": _correlation,
+            "catalog": _catalog,
             "w05": _w05,
             "w1": _w1,
             "w2": _w2,
@@ -873,6 +981,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 logger.disabled = disabled
         sys.stdout.buffer.write((json.dumps(output, ensure_ascii=False) + "\n").encode("utf-8"))
         sys.stdout.flush()
+        if args.command == "catalog" and output["failed_datasets"]:
+            return 1
     except (
         QuantOSException,
         ZoneAccessDeniedError,

@@ -26,7 +26,7 @@ from core.paths import REPO_ROOT
 from core.zones import ZonePaths, load_zone_config
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant import cli
-from silos.worldquant.judge import evaluate_tier2_submission_checks
+from tests.wq_official import evaluate_completed as evaluate_tier2_submission_checks
 
 _ZONES = REPO_ROOT / "policies" / "zones.yaml"
 _FIXTURES = REPO_ROOT / "tests" / "fixtures" / "wq"
