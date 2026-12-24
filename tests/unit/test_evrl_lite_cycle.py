@@ -39,7 +39,7 @@ MANDATE = ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
 def fixture_controller(path: Path) -> CycleController:
     path.mkdir()
     return build_controller(
-        MANDATE, path / "zone_a.sqlite", offline_fixture=True, memory=plan_memory("parallel", 15.7)
+        MANDATE, path / "zone_a.sqlite", offline_fixture=True, memory=plan_memory("parallel", 16.0)
     )
 
 
@@ -435,7 +435,8 @@ def test_cli_quota_exhaustion_settles_budget_and_pauses_cleanly(
         return original(self, job, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(ModelGateway, "execute_job", exhaust)
-    assert controller.run_cycle(1, use_sandbox=False)["status"] == "PAUSED_QUOTA"
+    paused = controller.run_cycle(1, use_sandbox=False)
+    assert paused["status"] == "PAUSED_QUOTA" and paused["memory"]["mode"] == "parallel"
     for table in ("cycle_plans", "cards", "runs", "verdicts", "lessons", "scope_verdicts"):
         assert controller.ledger.query_events(table=table) == []
     assert len(controller.ledger.query_events(filters={"event_type": "CYCLE_PAUSED_QUOTA"})) == 1
@@ -458,6 +459,8 @@ def test_cli_offline(tmp_path: Path) -> None:
             "--cycles",
             "1",
             "--offline-fixture",
+            "--memory-mode",
+            "parallel",
             "--ledger-path",
             str(tmp_path / "zone_a.sqlite"),
             "--json",

@@ -1127,9 +1127,10 @@ def _choose_memory(mode: MemoryMode | None, *, offline: bool) -> MemoryPlan:
     """The memory mode of this run: the flag, or the user's answer on a terminal."""
     ram_gb, free_gb = detect_memory_gb()
     if offline:
-        if mode == "split":
-            raise ValueError("the synthetic fixture is too small to split; leave --memory-mode out")
-        return plan_memory("parallel", ram_gb)
+        # Three days of synthetic bars: there is nothing to split.
+        if mode != "parallel":
+            raise ValueError("the synthetic fixture needs --memory-mode parallel")
+        return plan_memory(mode, ram_gb)
     if mode is not None:
         return plan_memory(mode, ram_gb)
     if not (sys.stdin.isatty() and sys.stderr.isatty()):

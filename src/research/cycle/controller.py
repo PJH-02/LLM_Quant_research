@@ -121,7 +121,15 @@ from .autopsy import (
     SkillRunner,
     stage_reached,
 )
-from .pieces import LOOKBACK_NAME, day_pieces, declared_lookback, epoch_grid, run_pieces
+from .pieces import (
+    LOOKBACK_NAME,
+    SplitModeError,
+    check_on_subset,
+    day_pieces,
+    declared_lookback,
+    epoch_grid,
+    run_pieces,
+)
 from .slot_allocator import FixedSlotAllocator, SlotAllocatorProtocol
 
 _STEPS = [
@@ -204,6 +212,7 @@ _EDA_DEFINITION = {
 }
 _MAX_GROSS_LEVERAGE = 1.0
 HOST_CAPACITY = "HOST_CAPACITY"  # a Card this machine cannot backtest; not a verdict on it
+SPLIT_MODE_STOP = "SPLIT_MODE_STOP"  # a strategy only split mode refuses; not a verdict either
 _PROPOSED_NEW = "PROPOSED_NEW"
 # The bar columns a strategy may rely on.
 _BAR_COLUMNS = ("ts", "symbol", "open", "high", "low", "close", "volume")
@@ -354,6 +363,21 @@ class _CycleLedger(AppendOnlyLedger):
         self._columns = target._require_initialized()
         self._connection = connection
         self._journal: list[Callable[[AppendOnlyLedger], Any]] = []
+        self._held = 0
+
+    def hold(self) -> None:
+        """Mark the writes that follow, none of them published yet, for ``withdraw``."""
+        self._held = len(self._journal)
+        self._connection.execute("SAVEPOINT held")
+
+    def release(self) -> None:
+        self._connection.execute("RELEASE held")
+
+    def withdraw(self) -> None:
+        """Drop every write since ``hold``, before anything reaches the real ledger."""
+        self._connection.execute("ROLLBACK TO held")
+        self._connection.execute("RELEASE held")
+        del self._journal[self._held :]
 
     @contextmanager
     def _reader(self) -> Iterator[sqlite3.Connection]:
@@ -939,7 +963,13 @@ class CycleController:
                         f"most the {self._max_lookback()} one-minute bars before t. No expanding "
                         "window, no statistic since the start of the data, and no position whose "
                         "entry can be older than that."
-                    )
+                    ),
+                    (
+                        f"The host first tests the strategy on only {self._memory.subset_symbols} "
+                        "of the symbols, so the trading rule must be defined for that few symbols "
+                        "too and hold positions with them: size any selection by the number of "
+                        "symbols present."
+                    ),
                 ]
                 if self._splits
                 else []
@@ -1207,7 +1237,9 @@ class CycleController:
         """The window as one parquet file per piece, for a forecast; only one is in memory."""
         universe = self._universe(card)
         stored: list[pl.LazyFrame] = []
-        observed, listed_symbols = 0, None
+        listed_symbols: list[str] | None = None
+        observed = 0
+        problem: _ExecutionError | SplitModeError | None = None
         for number, bounds in enumerate(self._pieces()):
             start, end = (datetime.fromtimestamp(ms / 1000, UTC).isoformat() for ms in bounds)
             piece = self._bridge.load_bars_window(
@@ -1219,19 +1251,24 @@ class CycleController:
                 symbols=universe,
             ).select(_BAR_COLUMNS)
             if piece.is_empty():
-                raise _ExecutionError(f"No bar from {start} to {end}")
+                problem = SplitModeError(f"No bar from {start} to {end}: nothing to compare")
+                break
+            observed += piece.height
             symbols = piece["symbol"].unique().sort().to_list()
             if listed_symbols is not None and symbols != listed_symbols:
-                raise _ExecutionError(
+                problem = _ExecutionError(
                     "Bars of every symbol must share one timestamp grid: "
                     f"{sorted(set(symbols) ^ set(listed_symbols))} do not cover the whole window"
                 )
+                break
             listed_symbols = symbols
-            observed += piece.height
             path = store / f"bars-{number:03d}.parquet"
             piece.sort("symbol", "ts").write_parquet(path)
             stored.append(pl.scan_parquet(path))
-        self._expose(card, observed)
+        if observed or problem is None:
+            self._expose(card, observed)  # also the bars read before a problem showed
+        if problem is not None:
+            raise problem
         return stored
 
     def _expose(self, card: HypothesisCard, bars_observed: int) -> None:
@@ -1339,8 +1376,13 @@ class CycleController:
             f"The host calls {FORECAST_ENTRY} on consecutive parts of the window, each with at "
             f"least {LOOKBACK_NAME} earlier bars, and joins the results. The value at t must "
             "therefore not depend on where the frame starts: no expanding or cumulative statistic, "
-            "no row counter, and calendar times taken from ts. Where two parts overlap the host "
-            f"compares them, and a difference above {LEAKAGE_ATOL:g} makes the run invalid."
+            "no row counter, and calendar times taken from ts. The host first runs the module on "
+            f"only the first {self._memory.subset_symbols} Spec symbols in alphabetical order (all "
+            "when there are fewer), once on the whole window and once in parts. It must run and "
+            "hold positions with so few symbols, so derive every selection size from the symbols "
+            "in the frame and never require a certain name or number. The two results must agree "
+            f"on every bar, and with all symbols the parts must agree where they overlap: a "
+            f"difference above {LEAKAGE_ATOL:g} stops the run."
         )
 
     def _execution_contract(self) -> tuple[str, dict[str, Any]]:
@@ -1406,7 +1448,12 @@ class CycleController:
             )
         except ArtifactRejectedError as exc:
             # No code exists, so the run is recorded as INVALID without a code hash.
-            metadata = {"code_hash": None, "seed": seed, "spec_hash": spec_hash}
+            metadata = {
+                "code_hash": None,
+                "seed": seed,
+                "spec_hash": spec_hash,
+                "memory": self._memory.record(),
+            }
             metadata["failure"] = str(exc)
             return _Implementation(
                 card, spec_hash, lock_id, "", "", metadata, pl.DataFrame(), None, False
@@ -1475,22 +1522,28 @@ class CycleController:
                         frame.write_parquet(path)
                         return pl.scan_parquet(path)
 
-                    kept, checked = run_pieces(
-                        invoke,
-                        stored,
-                        signal=_SIGNAL_COLUMN,
-                        lookback_bars=lookback,
-                        overlap_ms=self._memory.overlap_days * 86_400_000,
-                        seed=seed,
-                        keep=keep,
-                    )
+                    checks: dict[str, Any] = {
+                        "signal": _SIGNAL_COLUMN,
+                        "lookback_bars": lookback,
+                        "overlap_ms": self._memory.overlap_days * 86_400_000,
+                        "seed": seed,
+                    }
+                    kept: list[pl.LazyFrame] = []
+                    checked = None
+                    if self._splits:
+                        names = stored[0].select(pl.col("symbol").unique().sort()).collect()
+                        subset = names["symbol"].to_list()[: self._memory.subset_symbols]
+                        metadata["lookback_checked_on"] = subset
+                        checked = check_on_subset(invoke, stored, subset, **checks)
+                    if checked is None:
+                        kept, checked = run_pieces(invoke, stored, keep=keep, **checks)
                     audit = asdict(checked)
                     if self._splits:
                         pieces = tuple(zip(stored, kept, strict=False))  # fewer if it failed
                     elif kept:
                         signals = kept[0].collect()
                 elif self._splits:
-                    raise _ExecutionError("Split mode runs strategies only in the sandbox")
+                    raise SplitModeError("Split mode runs strategies only in the sandbox")
                 else:
                     if code not in _TRUSTED_OFFLINE_SOURCES:
                         raise _ExecutionError(
@@ -1523,6 +1576,8 @@ class CycleController:
                 passed = audit["passed"] is True
         except FileNotFoundError as exc:
             metadata.update(failure_tag="DATA_GAP", failure=str(exc))
+        except SplitModeError as exc:
+            metadata["split_mode_stop"] = str(exc)
         except (
             _ExecutionError,
             ValueError,
@@ -1537,13 +1592,13 @@ class CycleController:
     def _split_lookback(self, code: str, entry: str) -> int:
         """The declared look-back of a strategy that split mode can run."""
         if entry != FORECAST_ENTRY:
-            raise _ExecutionError(
+            raise SplitModeError(
                 f"Split mode runs only {FORECAST_ENTRY}: the order-based engine needs the whole "
                 "window in memory"
             )
         lookback = declared_lookback(code)
         if lookback > self._max_lookback():
-            raise _ExecutionError(
+            raise SplitModeError(
                 f"{LOOKBACK_NAME} = {lookback} exceeds the {self._max_lookback()} bars that split "
                 "mode can verify"
             )
@@ -1552,11 +1607,16 @@ class CycleController:
     def _assess(
         self, card: HypothesisCard, spec_hash: str, lock_id: str, *, seed: int, use_sandbox: bool
     ) -> _Assessment:
-        """Implement and test one Card, then release its bars and signals (GBs per Card)."""
+        """Implement and test one Card, then release its bars and signals (GBs per Card).
+
+        An assessment without a verdict is a stop that only split mode caused.
+        """
         with process_work_dir("evrl-bars-") as store:
             impl = self._implement(
                 card, spec_hash, lock_id, seed=seed, use_sandbox=use_sandbox, store=store
             )
+            if "split_mode_stop" in impl.metadata:
+                return _Assessment(impl, [], None, {}, {})
             assessment = self._test(impl, seed)
         tested = replace(assessment.implementation, bars=pl.DataFrame(), signals=None, pieces=())
         return replace(assessment, implementation=tested)
@@ -2299,7 +2359,7 @@ class CycleController:
             m_limit=self._policy.budgets.ready_execute_m,
             seed=seed,
         )
-        registered: list[tuple[HypothesisCard, str, str]] = []
+        assessments: list[_Assessment] = []
         unregistered: dict[str, tuple[str, str]] = {}
         for card, decision in zip(cards, decisions, strict=True):
             if decision.next_lifecycle_state is not OwnLifecycleState.TRIAGED:
@@ -2310,19 +2370,38 @@ class CycleController:
                 self._event(staged, HOST_CAPACITY, card.card_id, {"reason": reason})
                 unregistered[card.card_id] = (HOST_CAPACITY, reason)
                 continue
+            staged.hold()
             try:
                 spec_hash, lock_id = register_and_lock_spec(
                     card, mandate=self.mandate, ledger=staged
                 )
             except RefinementLimitExceededError as exc:
+                staged.release()
                 self._event(staged, "REFINEMENT_LIMIT", card.card_id, {"reason": str(exc)})
                 unregistered[card.card_id] = ("REFINEMENT_LIMIT", str(exc))
                 continue
-            registered.append((card, spec_hash, lock_id))
-        assessments = [
-            self._assess(card, spec, lock, seed=seed, use_sandbox=use_sandbox)
-            for card, spec, lock in registered
-        ]
+            assessment = self._assess(card, spec_hash, lock_id, seed=seed, use_sandbox=use_sandbox)
+            if assessment.verdicts:
+                staged.release()
+                assessments.append(assessment)
+                continue
+            # Like HOST_CAPACITY the Card stays new: no registration, verdict or trial. The event
+            # keeps what was tried, and bars that were read are already recorded as exposure.
+            staged.withdraw()
+            tried = assessment.implementation.metadata
+            reason = tried["split_mode_stop"]
+            self._event(
+                staged,
+                SPLIT_MODE_STOP,
+                card.card_id,
+                {
+                    "reason": reason,
+                    "card": card.model_dump(mode="json"),
+                    "lock_id": lock_id,
+                    "implementation": tried,
+                },
+            )
+            unregistered[card.card_id] = (SPLIT_MODE_STOP, reason)
         freeze = self._record_assessments(staged, assessments, cycle_id)
         final = [assessment.verdicts[-1] for assessment in assessments]
         run_ids = {a.implementation.card.card_id: a.verdicts[-1].run_id for a in assessments}
@@ -2412,7 +2491,7 @@ class CycleController:
             "valid": sum(
                 d.next_lifecycle_state is not OwnLifecycleState.INVALID for d in decisions
             ),
-            "registered": len(registered),
+            "registered": len(assessments),
             "backtests": sum(bool(assessment.backtest_summary) for assessment in assessments),
             "card_outcomes": [
                 *rejected,
@@ -2491,6 +2570,13 @@ class CycleController:
             previous = _payload(committed[0])
             if previous["cycle_plan"]["seed"] != seed or previous["use_sandbox"] != use_sandbox:
                 raise PolicyViolationError("Completed cycle was recorded with different parameters")
+            # Cycles recorded before the modes existed held the whole window in memory.
+            mode = previous.get("memory", {"mode": "parallel"})["mode"]
+            if mode != self._memory.mode:
+                raise PolicyViolationError(
+                    f"This ledger already holds cycle {cycle_idx} run in {mode} mode; use another "
+                    f"--ledger-path to run it in {self._memory.mode} mode"
+                )
             return previous
         plan, base = self._orient(cycle_idx, seed)
         with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
@@ -2507,6 +2593,7 @@ class CycleController:
                     "status": "PAUSED_QUOTA",
                     "cycle_idx": cycle_idx,
                     "cycle_plan": plan,
+                    "memory": self._memory.record(),
                     "provider": exc.provider,
                     "cooldown_until_utc": exc.cooldown_until_utc,
                 }

@@ -1063,7 +1063,7 @@ def _build_harness(tmp_path: Path) -> _Harness:
         triage_engine=DeterministicTriageEngine(factsheet, ledger),
         own_judge=OwnStage0To3Judge(),
         sandbox_runner=sandbox,
-        memory=plan_memory("parallel", 15.7),
+        memory=plan_memory("parallel", 16.0),
         observation_bounds=("2021-01-01T00:00:00Z", "2021-01-01T23:59:59Z"),
     )
 

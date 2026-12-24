@@ -64,7 +64,7 @@ def _controller(tmp_path: Path) -> CycleController:
         MANDATE,
         tmp_path / "zone_a.sqlite",
         offline_fixture=True,
-        memory=plan_memory("parallel", 15.7),
+        memory=plan_memory("parallel", 16.0),
     )
     controller._unified_contract = True  # the production contract, on synthetic bars
     return controller

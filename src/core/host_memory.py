@@ -23,8 +23,8 @@ __all__ = ["MemoryMode", "MemoryPlan", "detect_memory_gb", "plan_memory"]
 MemoryMode = Literal["split", "parallel"]
 _POLICY = REPO_ROOT / "policies" / "budget_defaults.yaml"
 _GIB = 1024**3
-# Firmware and graphics reserve part of the installed RAM: a 16 GB machine reports 15.7 GB.
-_REPORTED_SHARE = 0.9
+# Outside Windows only the RAM the kernel can use is known, up to 5 % below the installed size.
+_USABLE_SHARE = 0.95
 
 
 @dataclass(frozen=True)
@@ -32,12 +32,13 @@ class MemoryPlan:
     """The chosen mode with the limits that apply to it on this machine."""
 
     mode: MemoryMode
-    ram_gb: float
+    ram_gb: float  # installed
     tier_ram_gb: int
     max_symbols: int
     limit_basis: str  # "measured" or "estimate"
     piece_days: int  # longest piece of a split run
     overlap_days: int  # days before each boundary that two neighbouring runs both compute
+    subset_symbols: int  # symbols whose whole window a split run holds to check the look-back
 
     def record(self) -> dict[str, Any]:
         return asdict(self)
@@ -52,16 +53,20 @@ class _MemoryStatus(ctypes.Structure):
 
 
 def detect_memory_gb() -> tuple[float, float]:
-    """Total and currently free physical memory in GB (GiB)."""
+    """Installed and currently free physical memory in GB (GiB)."""
     if sys.platform == "win32":
+        installed_kb = ctypes.c_ulonglong()
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if not kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(installed_kb)):
+            raise ctypes.WinError(ctypes.get_last_error())
         status = _MemoryStatus()
         status.length = ctypes.sizeof(status)
-        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            raise ctypes.WinError()
-        return status.total / _GIB, status.available / _GIB
+        if not kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return installed_kb.value * 1024 / _GIB, status.available / _GIB
     page = os.sysconf("SC_PAGE_SIZE")
     return (
-        os.sysconf("SC_PHYS_PAGES") * page / _GIB,
+        os.sysconf("SC_PHYS_PAGES") * page / _GIB / _USABLE_SHARE,
         os.sysconf("SC_AVPHYS_PAGES") * page / _GIB,
     )
 
@@ -73,13 +78,13 @@ def _positive(value: object, label: str) -> int:
 
 
 def plan_memory(mode: MemoryMode, ram_gb: float, *, policy_path: Path = _POLICY) -> MemoryPlan:
-    """The limits of ``mode`` for the largest RAM size in the table that this machine has."""
+    """The limits of ``mode`` for the largest RAM size in the table that is installed."""
     if mode not in get_args(MemoryMode):
         raise ValueError(f"unknown memory mode {mode!r}")
     policy = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
     table = policy["compute"]["memory_modes"]
     sizes = [_positive(size, "RAM size") for size in table["by_ram_gb"]]
-    fitting = [size for size in sizes if size * _REPORTED_SHARE <= ram_gb]
+    fitting = [size for size in sizes if size <= ram_gb]
     if not fitting:
         raise ValueError(f"{ram_gb:.1f} GB RAM is below the smallest size in memory_modes")
     tier = max(fitting)
@@ -95,4 +100,5 @@ def plan_memory(mode: MemoryMode, ram_gb: float, *, policy_path: Path = _POLICY)
         limit_basis=basis,
         piece_days=_positive(table["split_piece_days"], "split_piece_days"),
         overlap_days=_positive(table["split_overlap_days"], "split_overlap_days"),
+        subset_symbols=_positive(table["by_ram_gb"][tier]["parallel"]["symbols"], "symbols"),
     )

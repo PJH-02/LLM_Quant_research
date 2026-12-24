@@ -345,7 +345,7 @@ def build_hourly_controller(
         triage_engine=DeterministicTriageEngine(factsheet, ledger),
         own_judge=OwnStage0To3Judge(),
         sandbox_runner=DockerTierARunner(),
-        memory=plan_memory("parallel", 15.7),
+        memory=plan_memory("parallel", 16.0),
         observation_bounds=cli._FIXTURE_DISCOVERY_BOUNDS,
         evrl_mode=evrl_mode,
         sync_procedural_lessons=sync_procedural_lessons,

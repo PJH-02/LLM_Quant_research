@@ -85,7 +85,7 @@ def test_knowledge_seeding_is_explicit_for_fixture_and_idempotent(tmp_path: Path
     manifest = ROOT / "policies" / "doc_manifest.yaml"
 
     unseeded = cli.build_controller(
-        MANDATE, ledger_path, offline_fixture=True, memory=plan_memory("parallel", 15.7)
+        MANDATE, ledger_path, offline_fixture=True, memory=plan_memory("parallel", 16.0)
     )
     assert unseeded._knowledge.search("funding", limit=12) == []
 
@@ -94,7 +94,7 @@ def test_knowledge_seeding_is_explicit_for_fixture_and_idempotent(tmp_path: Path
         ledger_path,
         offline_fixture=True,
         seed_knowledge=True,
-        memory=plan_memory("parallel", 15.7),
+        memory=plan_memory("parallel", 16.0),
     )
     atoms = seeded._knowledge.search("funding", limit=50)
     assert atoms, "seed_knowledge=True must index knowledge/atoms"
@@ -105,7 +105,7 @@ def test_knowledge_seeding_is_explicit_for_fixture_and_idempotent(tmp_path: Path
         ledger_path,
         offline_fixture=True,
         seed_knowledge=True,
-        memory=plan_memory("parallel", 15.7),
+        memory=plan_memory("parallel", 16.0),
     )
     assert again._knowledge.search("funding", limit=50) == atoms
     assert again.evrl_mode == "LITE"
@@ -116,7 +116,7 @@ def test_build_controller_rejects_unknown_mode(tmp_path: Path) -> None:
         cli.build_controller(
             MANDATE,
             tmp_path / "zone_a.sqlite",
-            memory=plan_memory("parallel", 15.7),
+            memory=plan_memory("parallel", 16.0),
             offline_fixture=True,
             evrl_mode="MEDIUM",  # type: ignore[arg-type]
         )
@@ -127,7 +127,7 @@ def test_knowledge_queries_follow_cycle_state_before_defaults(tmp_path: Path) ->
         MANDATE,
         tmp_path / "zone_a.sqlite",
         offline_fixture=True,
-        memory=plan_memory("parallel", 15.7),
+        memory=plan_memory("parallel", 16.0),
     )
 
     fallback = controller._knowledge_queries([], [], [])
@@ -184,6 +184,8 @@ def test_cli_run_full_mode_offline_fixture(
         "run",
         "--mode",
         "full",
+        "--memory-mode",
+        "parallel",
         "--offline-fixture",
         "--cycles",
         "1",

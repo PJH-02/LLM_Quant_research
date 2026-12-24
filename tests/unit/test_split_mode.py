@@ -12,6 +12,7 @@ import json
 import runpy
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -23,13 +24,21 @@ import yaml
 
 from core.cli_adapters import CliInvocationResult, sha256_hex
 from core.contracts import CliProvider
+from core.exceptions import PolicyViolationError
 from core.host_memory import MemoryPlan, detect_memory_gb, plan_memory
 from core.paths import REPO_ROOT as ROOT
 from core.schemas import HypothesisCard
 from evaluation.simulator import SimulationResult, simulate_chunks, simulate_target_positions
 from research.cycle import cli
+from research.cycle.autopsy import ArtifactRejectedError, SkillRunner
 from research.cycle.controller import CycleController, _Implementation, _Measured
-from research.cycle.pieces import day_pieces, declared_lookback, run_pieces
+from research.cycle.pieces import (
+    SplitModeError,
+    check_on_subset,
+    day_pieces,
+    declared_lookback,
+    run_pieces,
+)
 
 MANDATE = ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
 FACTSHEET = yaml.safe_load((ROOT / "src/silos/crypto/factsheet.yaml").read_text(encoding="utf-8"))
@@ -334,6 +343,109 @@ def test_a_strategy_idle_in_every_overlap_counts_as_unverified() -> None:
     assert audit.passed and signals.height == LONG.height  # it never trades: nothing to verify
 
 
+def test_a_window_cut_on_the_last_bar_of_a_piece_is_checked_where_bars_follow_it() -> None:
+    """Review of 24886e9: such a cut was moved one bar back and the leak went unseen."""
+    bars = _bars(["A"], list(range(4 * 84 * 24)))
+    last_bar = START + timedelta(hours=6047)
+
+    def leaking(frame: pl.DataFrame) -> pl.DataFrame:
+        ahead = (pl.col("close").shift(-1) / pl.col("close") - 1).abs()
+        spot = (pl.col("ts") == last_bar) & (ahead > 0.03)
+        return _with_target(frame, pl.when(spot).then(0.25).otherwise(0.1))
+
+    edges = [2016, 4032, 6048]
+    for pieces in ([], edges):
+        _, audit, _ = _in_pieces(leaking, 0, bars=bars, edges=pieces, overlap_hours=7 * 24)
+        assert not audit.passed and not audit.future_perturbation_passed
+        assert any("cut=1662764400000" in detail for detail in audit.details)
+    _, audit, _ = _in_pieces(_momentum, 12, bars=bars, edges=edges, overlap_hours=7 * 24)
+    assert audit.passed
+    assert any("1662764400000" in d for d in audit.details if d.startswith("piece 4: cuts_ms"))
+
+
+def test_a_boundary_without_a_bar_to_compare_is_unverified() -> None:
+    # Eight days without data before hour 600; the other boundary compares normally.
+    bars = _bars(SYMBOLS, [h for h in range(1200) if not 408 <= h < 600])
+    with pytest.raises(SplitModeError, match="no bar to compare before 2022-01-26"):
+        _in_pieces(_momentum, 12, bars=bars, edges=[300, 600], overlap_hours=7 * 24)
+
+
+def _on_subset(
+    strategy: Callable[[pl.DataFrame], pl.DataFrame],
+    lookback: int,
+    *,
+    bars: pl.DataFrame,
+    edges: list[int],
+    subset: list[str],
+) -> Any:
+    bounds = zip([0, *edges], [*edges, 100_000], strict=True)
+    return check_on_subset(
+        strategy,
+        [_between(bars, *bound).lazy() for bound in bounds],
+        subset,
+        signal="target_position",
+        lookback_bars=lookback,
+        overlap_ms=48 * HOUR,
+        seed=3,
+    )
+
+
+def test_the_subset_check_compares_with_the_whole_history() -> None:
+    edges = [300, 600, 900]
+
+    def old_history(frame: pl.DataFrame) -> pl.DataFrame:
+        """Depends on a bar older than any piece: both runs at a boundary lack it alike."""
+        old = pl.col("close").shift(700).over("symbol").is_not_null()
+        return _with_target(frame, pl.when(old).then(0.3).otherwise(0.1))
+
+    _, audit, _ = _in_pieces(old_history, 0, bars=LONG, edges=edges)
+    assert audit.passed  # the boundaries alone cannot show it
+    with pytest.raises(SplitModeError, match="does not hold: with A, B the pieces differ"):
+        _on_subset(old_history, 0, bars=LONG, edges=edges, subset=["A", "B"])
+    assert _on_subset(_momentum, 12, bars=LONG, edges=edges, subset=["A", "B"]) is None
+    assert _on_subset(_ranking, 23, bars=LONG, edges=edges, subset=["A", "B"]) is None
+
+
+def test_the_subset_check_separates_split_stops_from_defects() -> None:
+    edges = [600]
+    kwargs: dict[str, Any] = {"bars": LONG, "edges": edges, "subset": ["A", "B"]}
+
+    def needs_c(frame: pl.DataFrame) -> pl.DataFrame:
+        if "C" not in frame["symbol"].unique().to_list():
+            raise ValueError("C is missing")
+        return _momentum(frame)
+
+    def needs_the_window(frame: pl.DataFrame) -> pl.DataFrame:
+        if frame["ts"].n_unique() < 1000:
+            raise ValueError("too short")
+        return _momentum(frame)
+
+    def only_c(frame: pl.DataFrame) -> pl.DataFrame:
+        return _with_target(frame, (pl.col("symbol") == "C").cast(pl.Float64))
+
+    for strategy, message in (
+        (needs_c, "does not run on A, B alone: C is missing"),
+        (needs_the_window, "runs on the whole window only: too short"),
+        (only_c, "holds no position with A, B alone"),
+    ):
+        with pytest.raises(SplitModeError, match=message):
+            _on_subset(strategy, 12, **kwargs)
+
+    def broken(frame: pl.DataFrame) -> pl.DataFrame:
+        raise ValueError("broken")
+
+    for defect, message in (
+        (broken, "broken"),
+        (lambda f: _momentum(f).head(5), "must return one"),
+    ):
+        with pytest.raises(ValueError, match=message) as raised:
+            _on_subset(defect, 12, **kwargs)
+        assert not isinstance(raised.value, SplitModeError)
+    # A leak differs at the end of a piece too, but it is a leak in either mode.
+    audit = _on_subset(_peeking, 12, **kwargs)
+    assert audit is not None and not audit.passed
+
+
 def test_the_leakage_audit_covers_every_piece_near_its_end_and_the_window_cuts() -> None:
     signals, audit, calls = _in_pieces(_peeking, 12, bars=LONG, edges=[600])
     assert not audit.passed and signals.is_empty()
@@ -435,10 +547,11 @@ def _controller(
     """The production contract over three years of synthetic hourly bars, without Docker."""
     path.mkdir()
     controller = cli.build_controller(
-        MANDATE, path / "zone_a.sqlite", offline_fixture=True, memory=plan_memory("parallel", 15.7)
+        MANDATE, path / "zone_a.sqlite", offline_fixture=True, memory=plan_memory("parallel", 16.0)
     )
     controller._unified_contract = True
-    controller._memory = plan_memory(mode, 15.7)
+    # Two of the three symbols, so that the check on the subset is not the whole universe.
+    controller._memory = replace(plan_memory(mode, 16.0), subset_symbols=2)
 
     def load(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
         start, end = (datetime.fromisoformat(kwargs[k]) for k in ("start_utc", "end_utc"))
@@ -505,7 +618,12 @@ def test_split_and_parallel_runs_measure_the_same(
     assert whole is not None and split is not None, split_impl.metadata.get("failure")
     assert len(split_impl.pieces) == 13 and not whole_impl.pieces
     assert split_impl.bars.is_empty() and split_impl.signals is None
-    assert max(split_heights) < max(whole_heights) / 8
+    checked = split_impl.metadata["lookback_checked_on"]
+    assert checked == symbols[:2]
+    # Only the few symbols of the look-back check ever see the whole window.
+    bars_each = YEARS.height // 3
+    assert split_heights[0] == len(checked) * bars_each
+    assert max(split_heights[1:]) < max(whole_heights) / 8
     assert whole.fill_count > 1000
 
     keys = ["date", "trades"]
@@ -528,29 +646,133 @@ def test_split_and_parallel_runs_measure_the_same(
     ]
     assert exposures[0] == exposures[1] and len(exposures[0]) == 1
     assert split_impl.metadata["memory"]["mode"] == "split"
-    assert split_impl.metadata["memory"]["ram_gb"] == 15.7
+    assert split_impl.metadata["memory"]["ram_gb"] == 16.0
+
+
+OLD_HISTORY_SOURCE = """\
+import polars as pl
+
+LOOKBACK_BARS = 0
+
+
+def compute_forecast(bars):
+    old = pl.col("close").shift(2400).over("symbol").is_not_null()
+    target = pl.when(old).then(0.3).otherwise(0.1)
+    return bars.select("ts", "symbol", target.alias("target_position"))
+"""
 
 
 @pytest.mark.parametrize(
-    ("source", "failure"),
+    ("source", "reason", "bars_read"),
     [
-        (RANKING_SOURCE.replace("= 47", "= 3"), "LOOKBACK_BARS = 3 does not hold"),
-        (RANKING_SOURCE.replace("LOOKBACK_BARS = 47", ""), "must assign LOOKBACK_BARS once"),
-        (RANKING_SOURCE.replace("= 47", "= 999999"), "bars that split mode can verify"),
-        ("def propose_orders(bars, params):\n    return bars\n", "Split mode runs only"),
+        # Review of 24886e9: every boundary agreed, 23,904 bars differed from parallel mode.
+        (OLD_HISTORY_SOURCE, "LOOKBACK_BARS = 0 does not hold: with A, B", True),
+        (RANKING_SOURCE.replace("= 47", "= 3"), "LOOKBACK_BARS = 3 does not hold", True),
+        (RANKING_SOURCE.replace("LOOKBACK_BARS = 47", ""), "must assign LOOKBACK_BARS once", False),
+        (RANKING_SOURCE.replace("= 47", "= 999999"), "bars that split mode can verify", False),
+        ("def propose_orders(bars, params):\n    return bars\n", "Split mode runs only", False),
     ],
 )
-def test_what_split_cannot_run_is_an_execution_failure_and_never_a_refutation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, failure: str
+def test_what_only_split_refuses_is_not_run_and_never_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, reason: str, bars_read: bool
 ) -> None:
     controller, heights = _controller(tmp_path / "split", monkeypatch, "split", source)
-    assessment = controller._assess(_hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True)
-    [verdict] = assessment.verdicts
-    assert failure in verdict.uncertainty["failure"]
-    assert verdict.execution_status.value == "INVALID"
-    assert verdict.evidence_status is None and verdict.decision is None
-    if "does not hold" not in failure:
-        assert not heights and not controller.ledger.query_events(table="exposures")
+    result = _one_card_cycle(controller, monkeypatch)
+    [outcome] = result["card_outcomes"]
+    assert outcome["state"] == "SPLIT_MODE_STOP" and reason in outcome["reason"]
+    assert (result["registered"], result["backtests"], result["run_outcomes"]) == (0, 0, [])
+    [event] = controller.ledger.query_events(filters={"event_type": "SPLIT_MODE_STOP"})
+    payload = json.loads(event["payload_json"])
+    assert payload["reason"] == outcome["reason"]
+    assert payload["implementation"]["strategy_source"] == source
+    assert payload["implementation"]["memory"]["mode"] == "split"
+    assert payload["card"]["card_id"] == outcome["card_id"]
+    for table in ("cards", "runs", "trials", "verdicts", "lessons"):
+        assert controller.ledger.query_events(table=table) == [], table
+    assert not controller.ledger.query_events(filters={"event_type": "SPEC_LOCKED"})
+    assert len(controller.ledger.query_events(table="exposures")) == int(bars_read)
+    assert bool(heights) == bars_read
+
+
+LEAKING_SOURCE = """\
+import polars as pl
+
+LOOKBACK_BARS = 12
+
+
+def compute_forecast(bars):
+    ahead = (pl.col("close").shift(-1) > pl.col("close")).over("symbol")
+    target = ahead.fill_null(False).cast(pl.Float64) / 3
+    return bars.select("ts", "symbol", target.alias("target_position"))
+"""
+
+
+@pytest.mark.parametrize("mode", ["split", "parallel"])
+@pytest.mark.parametrize(
+    ("source", "failure"),
+    [
+        (
+            LEAKING_SOURCE,
+            "Leakage checks failed",
+        ),
+        (
+            "LOOKBACK_BARS = 0\n\n\ndef compute_forecast(bars):\n    raise ValueError('bug')\n",
+            "bug",
+        ),
+        ("LOOKBACK_BARS = 0\n", "defines neither"),
+    ],
+)
+def test_ordinary_defects_count_the_same_in_both_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, source: str, failure: str
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, source)
+    result = _one_card_cycle(controller, monkeypatch)
+    [outcome] = result["run_outcomes"]
+    assert outcome["execution_status"] == "INVALID" and failure in outcome["failure"]
+    assert result["registered"] == 1
+    [trial] = controller.ledger.query_events(table="trials")
+    assert (trial["N_raw"], trial["N_unique"], trial["N_hypothesis"]) == (1, 1, 1)
+    assert not controller.ledger.query_events(filters={"event_type": "SPLIT_MODE_STOP"})
+
+
+def _one_card_cycle(controller: CycleController, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """A cycle whose one generated Card reaches the implementation; no other LLM stage."""
+    monkeypatch.setattr(controller, "_observe", list)
+    monkeypatch.setattr(controller, "_explore", lambda *_: ([], "NOT_ASKED"))
+
+    def generate(plan: dict[str, Any], *_: Any) -> tuple[list[HypothesisCard], list[Any]]:
+        update = {"campaign_id": controller.mandate.campaign_id, "cycle_id": plan["cycle_id"]}
+        return [_hypothesis(SYMBOLS).model_copy(update=update)], []
+
+    monkeypatch.setattr(controller, "_generate", generate)
+    return controller.run_cycle(1)
+
+
+def test_a_recorded_cycle_is_not_replayed_for_another_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, heights = _controller(tmp_path / "c", monkeypatch, "split", OLD_HISTORY_SOURCE)
+    first = _one_card_cycle(controller, monkeypatch)
+    runs = len(heights)
+    assert controller.run_cycle(1) == first and len(heights) == runs
+    controller._memory = plan_memory("parallel", 16.0)
+    with pytest.raises(PolicyViolationError, match="cycle 1 run in split mode; use another"):
+        controller.run_cycle(1)
+
+
+def test_the_memory_mode_is_recorded_when_no_code_was_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "split", SINGLE_SOURCE)
+
+    def rejected(*_: Any, **__: Any) -> Any:
+        raise ArtifactRejectedError("no code")
+
+    monkeypatch.setattr(SkillRunner, "run", rejected)
+    impl = controller._implement(
+        _hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True, store=tmp_path
+    )
+    assert impl.metadata["memory"]["mode"] == "split" and impl.metadata["failure"] == "no code"
 
 
 def test_a_symbol_listed_mid_window_stops_a_split_run_before_the_strategy(
@@ -569,6 +791,8 @@ def test_a_symbol_listed_mid_window_stops_a_split_run_before_the_strategy(
     assessment = controller._assess(_hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True)
     failure = assessment.verdicts[0].uncertainty["failure"]
     assert "['C'] do not cover the whole window" in failure and not heights
+    [exposure] = controller.ledger.query_events(table="exposures")  # the bars that were read
+    assert json.loads(exposure["evidence_scope_json"])["bars_observed"] > 24 * 500
 
 
 def test_the_prompts_state_the_split_contract_only_in_split_mode(
@@ -589,7 +813,9 @@ def test_the_prompts_state_the_split_contract_only_in_split_mode(
     assert "top-level constant LOOKBACK_BARS exactly once" in forecast
     assert f"from 0 to {longest}" in forecast and "a difference above 1e-12" in forecast
     assert "for one part of the window" in forecast
-    controller._memory = plan_memory("parallel", 15.7)
+    assert "only the first 2 Spec symbols in alphabetical order" in forecast
+    assert "tests the strategy on only 2 of the symbols" in card
+    controller._memory = plan_memory("parallel", 16.0)
     whole = " ".join(
         [*controller._card_requirements("KNOWLEDGE_DRIVEN"), *controller._forecast_requirements()]
     )
@@ -604,22 +830,46 @@ def test_the_prompts_state_the_split_contract_only_in_split_mode(
 def test_the_limits_follow_the_detected_ram() -> None:
     total, free = detect_memory_gb()
     assert 0 < free < total
-    # Installed RAM is reported a little short.
-    assert [plan_memory("split", ram).tier_ram_gb for ram in (7.8, 15.7, 31.8, 63.7, 200.0)] == [
-        8,
-        16,
-        32,
-        64,
-        64,
-    ]
-    assert plan_memory("split", 12.0).tier_ram_gb == 8  # never rounded up
+    sizes = (8, 12, 15, 16, 29, 32, 63.9, 64, 200)
+    rows = [plan_memory("split", size).tier_ram_gb for size in sizes]
+    assert rows == [8, 8, 8, 16, 16, 32, 32, 64, 64]  # never rounded up
     with pytest.raises(ValueError, match="below the smallest size"):
-        plan_memory("split", 6.0)
+        plan_memory("split", 7.9)
     for ram in (8, 16, 32, 64):
         parallel, split = plan_memory("parallel", ram), plan_memory("split", ram)
         assert parallel.max_symbols < split.max_symbols
-    measured = plan_memory("parallel", 15.7)
+        assert split.subset_symbols == parallel.max_symbols
+    measured = plan_memory("parallel", 16.0)
     assert (measured.max_symbols, measured.limit_basis) == (4, "measured")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows reports the installed size")
+def test_windows_uses_the_installed_and_not_the_reported_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Kernel:
+        def GetPhysicallyInstalledSystemMemory(self, size: Any) -> int:
+            size._obj.value = 16 * 1024**2  # in kB
+            return 1
+
+        def GlobalMemoryStatusEx(self, status: Any) -> int:
+            status._obj.total, status._obj.available = int(15.7 * 1024**3), 4 * 1024**3
+            return 1
+
+    monkeypatch.setattr("ctypes.WinDLL", lambda *_, **__: Kernel())
+    assert detect_memory_gb() == (16.0, 4.0)
+
+
+@pytest.mark.parametrize(
+    ("usable", "row"), [(12.0, 8), (15.0, 8), (15.3, 16), (29.0, 16), (30.6, 32)]
+)
+def test_elsewhere_the_usable_size_must_be_close_to_the_row(
+    monkeypatch: pytest.MonkeyPatch, usable: float, row: int
+) -> None:
+    values = {"SC_PAGE_SIZE": 4096, "SC_PHYS_PAGES": usable * 1024**3 / 4096, "SC_AVPHYS_PAGES": 1}
+    monkeypatch.setattr("core.host_memory.sys.platform", "linux")
+    monkeypatch.setattr("os.sysconf", values.__getitem__, raising=False)
+    assert plan_memory("split", detect_memory_gb()[0]).tier_ram_gb == row
 
 
 class _Terminal(io.StringIO):
@@ -630,7 +880,7 @@ class _Terminal(io.StringIO):
 def _choose(
     monkeypatch: pytest.MonkeyPatch, typed: str | None, mode: Any = None, *, offline: bool = False
 ) -> MemoryPlan:
-    monkeypatch.setattr(cli, "detect_memory_gb", lambda: (15.7, 3.25))
+    monkeypatch.setattr(cli, "detect_memory_gb", lambda: (16.0, 3.25))
     monkeypatch.setattr("sys.stdin", io.StringIO() if typed is None else _Terminal(typed))
     monkeypatch.setattr("sys.stderr", _Terminal())
     return cli._choose_memory(mode, offline=offline)
@@ -640,9 +890,9 @@ def test_the_user_is_asked_on_a_terminal(monkeypatch: pytest.MonkeyPatch) -> Non
     plan = _choose(monkeypatch, "\nwhatever\nsplit\n")
     assert plan.mode == "split"
     shown = sys.stderr.getvalue()  # type: ignore[attr-defined]
-    assert "RAM 15.7 GB, free now 3.2 GB" in shown
+    assert "RAM 16.0 GB, free now 3.2 GB" in shown
     for mode in ("split", "parallel"):
-        assert f"up to {plan_memory(mode, 15.7).max_symbols} symbols" in shown  # type: ignore[arg-type]
+        assert f"up to {plan_memory(mode, 16.0).max_symbols} symbols" in shown  # type: ignore[arg-type]
     assert shown.count("Memory mode [split/parallel]") == 3  # an empty answer is no choice
     assert _choose(monkeypatch, "parallel\n").mode == "parallel"
     with pytest.raises(ValueError, match="no memory mode was chosen"):
@@ -655,9 +905,10 @@ def test_without_a_terminal_the_choice_is_required(
     assert _choose(monkeypatch, None, "split").mode == "split"
     with pytest.raises(ValueError, match="choose --memory-mode split or"):
         _choose(monkeypatch, None)
-    with pytest.raises(ValueError, match="too small to split"):
-        _choose(monkeypatch, None, "split", offline=True)
-    assert _choose(monkeypatch, None, offline=True).mode == "parallel"
+    for mode in (None, "split"):
+        with pytest.raises(ValueError, match="fixture needs --memory-mode parallel"):
+            _choose(monkeypatch, None, mode, offline=True)
+    assert _choose(monkeypatch, None, "parallel", offline=True).mode == "parallel"
     monkeypatch.undo()
     monkeypatch.setattr("sys.stdin", io.StringIO())
     ledger = tmp_path / "zone_a.sqlite"
