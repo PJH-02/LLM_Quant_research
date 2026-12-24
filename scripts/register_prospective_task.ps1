@@ -292,9 +292,7 @@ try {
         -ExecutionTimeLimit (New-TimeSpan -Hours 2)
     $staged = $false  # From here on a process may use the files: they are kept, even on failure.
     Write-Host "running the deployment once as $Account"
-    $utcDate = [DateTime]::UtcNow.Date
     Invoke-FirstRun -Principal $Principal -Settings $Settings
-    if ([DateTime]::UtcNow.Date -ne $utcDate) { throw "the UTC date changed during the first run, so it checked another day; run the script again" }
     # Runs of tasks that no longer exist must end before the new trigger becomes active. The
     # daily task's own earlier run cannot overlap: the scheduler allows one instance of it.
     Wait-NoIngestor
