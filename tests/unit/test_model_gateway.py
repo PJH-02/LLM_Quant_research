@@ -901,3 +901,20 @@ def test_agy_metacharacters_rejected(tmp_path: Path) -> None:
         runner.invoke(CliProvider.AGY, "m&x", "p", timeout_sec=5, work_dir=tmp_path)
     with pytest.raises(PolicyViolationError):
         runner.invoke(CliProvider.AGY, "m", "p", timeout_sec=5, work_dir=tmp_path, effort="a|b")
+
+
+@pytest.mark.parametrize("late", [True, False], ids=["late_message", "early_message"])
+def test_agy_structured_error_quota_independent_of_field_order(tmp_path: Path, late: bool) -> None:
+    pad = "x" * 600
+    error = (
+        {"metadata": pad, "message": "429 quota exceeded"}
+        if late
+        else {"message": "429 quota exceeded", "metadata": pad}
+    )
+    line = _result_line("ERROR", "", error=error)
+    result = _agy_runner(tmp_path, [line]).invoke(
+        CliProvider.AGY, "m", "p", timeout_sec=30, work_dir=tmp_path
+    )
+    assert result.exit_code == 1
+    assert result.quota_exhausted is True
+    assert len(result.raw_stderr) <= 600

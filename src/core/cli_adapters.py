@@ -234,6 +234,12 @@ def _status_label(status: object) -> str:
 
 def unwrap_agy_stream_json(stdout: str) -> tuple[str, str | None]:
     """Extract the final ``result`` event from agy stream-json NDJSON output."""
+    response, bounded, _full = _unwrap_agy_stream_json_parts(stdout)
+    return response, bounded
+
+
+def _unwrap_agy_stream_json_parts(stdout: str) -> tuple[str, str | None, str | None]:
+    """Return ``(response, bounded_error, full_error)``; full is un-sliced for quota checks."""
     final: dict[str, object] | None = None
     for raw_line in stdout.split("\n"):
         line = raw_line.rstrip("\r")
@@ -250,25 +256,32 @@ def unwrap_agy_stream_json(stdout: str) -> tuple[str, str | None]:
         ):
             final = obj
     if final is None:
-        return stdout, None
+        return stdout, None, None
     res = final["result"]
     assert isinstance(res, dict)
     status = res.get("status")
     raw_response = res.get("response")
     response = _utf8_safe(raw_response) if isinstance(raw_response, str) else ""
     if status == "SUCCESS":
-        return response, None
+        return response, None, None
     raw_err = res.get("error")
     label = _status_label(status)
     if isinstance(raw_err, str) and raw_err.strip():
-        return response, _utf8_safe(raw_err)
+        text = _utf8_safe(raw_err)
+        return response, text, text
     if raw_err is None or isinstance(raw_err, str):
-        return response, f"AGY_STREAM_STATUS: {label}"
+        text = f"AGY_STREAM_STATUS: {label}"
+        return response, text, text
     try:
-        detail = json.dumps(raw_err, ensure_ascii=False)[:500]
+        detail = json.dumps(raw_err, ensure_ascii=False)
     except (TypeError, ValueError, RecursionError):
-        detail = str(raw_err)[:500]
-    return response, f"AGY_STREAM_STATUS: {label}: {_utf8_safe(detail)}"
+        detail = str(raw_err)
+    prefix = f"AGY_STREAM_STATUS: {label}: "
+    return (
+        response,
+        _utf8_safe(prefix + detail[:500]),
+        _utf8_safe(prefix + detail),
+    )
 
 
 def _env_get(env: Mapping[str, str], key: str) -> str | None:
@@ -370,6 +383,8 @@ class SubprocessCliRunner:
         exit_code: int,
         wall: float,
         prompt_sha: str,
+        *,
+        quota_stderr: str | None = None,
     ) -> CliInvocationResult:
         return CliInvocationResult(
             cli_provider=provider,
@@ -380,7 +395,9 @@ class SubprocessCliRunner:
             wall_time_sec=wall,
             prompt_sha256=prompt_sha,
             output_sha256=sha256_hex(stdout),
-            quota_exhausted=detect_quota_exhaustion(stdout, stderr, exit_code, self._patterns),
+            quota_exhausted=detect_quota_exhaustion(
+                stdout, stderr if quota_stderr is None else quota_stderr, exit_code, self._patterns
+            ),
         )
 
     def invoke(
@@ -433,15 +450,21 @@ class SubprocessCliRunner:
             stdout, stderr, code = "", f"CLI_LAUNCH_FAILED: {exc}", BINARY_NOT_FOUND_EXIT_CODE
             wall = time.monotonic() - started
             return self._result(provider, model_name, stdout, stderr, code, wall, prompt_sha)
+        quota_stderr: str | None = None
         try:
             out, err = proc.communicate(
                 _stdin_payload(provider, prompt_text, agy_stream=agy_stream), timeout=timeout_sec
             )
             stdout, stderr, code = _decode(out), _decode(err), proc.returncode
             if agy_stream:
-                stdout, stream_error = unwrap_agy_stream_json(stdout)
-                if stream_error is not None:
-                    stderr = f"{stderr}\n{stream_error}".strip() if stderr else stream_error
+                stdout, bounded_error, full_error = _unwrap_agy_stream_json_parts(stdout)
+                if bounded_error is not None:
+                    quota_stderr = (
+                        f"{stderr}\n{full_error}".strip()
+                        if stderr
+                        else (full_error or bounded_error)
+                    )
+                    stderr = f"{stderr}\n{bounded_error}".strip() if stderr else bounded_error
                     if code == 0:
                         code = 1
         except subprocess.TimeoutExpired:
@@ -454,4 +477,6 @@ class SubprocessCliRunner:
             stderr = _decode(err) + f"\nCLI_TIMEOUT: exceeded {timeout_sec}s"
             code = TIMEOUT_EXIT_CODE
         wall = time.monotonic() - started
-        return self._result(provider, model_name, stdout, stderr, code, wall, prompt_sha)
+        return self._result(
+            provider, model_name, stdout, stderr, code, wall, prompt_sha, quota_stderr=quota_stderr
+        )
