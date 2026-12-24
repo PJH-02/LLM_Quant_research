@@ -10,7 +10,6 @@ Run ``python -m tests.unit.test_wq_evolve_landscape`` for the full table.
 from __future__ import annotations
 
 import hashlib
-import math
 import random
 from collections import Counter
 from collections.abc import Callable
@@ -19,7 +18,7 @@ from statistics import mean
 from typing import Any
 
 from silos.worldquant.evolve import Candidate, EvolveEngine
-from silos.worldquant.grammar import Node, walk
+from silos.worldquant.grammar import Node
 from tests.unit.test_wq_evolve import POLICY, engine, policy
 
 SIMS = 60
@@ -117,7 +116,7 @@ def run_plain_ga(seed: int, *, correlation_aware: bool = False) -> dict[str, flo
     trees: list[Node] = []
     while len(trees) < SIMS:
         candidate = None
-        if len(trees) >= size and rng.random() < 0.9:  # 10 % fresh blood
+        if len(trees) >= size and rng.random() < 0.9:  # one in ten is new
             best = sorted(ranked, key=lambda row: (-row[0], row[1]))[: size // 3]
             parent = rng.choice(best)[2]
             if rng.random() < POLICY.crossover_share:
@@ -160,9 +159,7 @@ def test_the_crowded_peak_is_the_easy_one() -> None:
     score = landscape(e)
     crowded = score("rank(ts_mean(returns, 5))")
     assert crowded["sharpe"] > max(GOOD.values()) and crowded["corr"] >= 0.7
-    assert math.isclose(_noise("a"), _noise("a")) and all(
-        n.kind for _, n in walk(e.grammar.parse("rank(ts_mean(returns, 5))"))
-    )
+    assert _noise("a") != _noise("b") and all(-1 <= _noise(str(n)) < 1 for n in range(100))
 
 
 if __name__ == "__main__":
@@ -171,6 +168,11 @@ if __name__ == "__main__":
         "plain GA": [run_plain_ga(s) for s in seeds],
         "plain GA, blocked = 0": [run_plain_ga(s, correlation_aware=True) for s in seeds],
         "evolve, seeds only": [run_evolve(s, max_lineage_depth=0) for s in seeds],
+        "seeds only, no caps": [
+            run_evolve(s, max_lineage_depth=0, max_category_share=1.0, max_structure_share=1.0)
+            for s in seeds
+        ],
+        "evolve, no crossover": [run_evolve(s, crossover_share=0.0) for s in seeds],
         "evolve": [run_evolve(s) for s in seeds],
     }
     print(f"SYNTHETIC landscape, {SIMS} simulations, mean of {len(seeds)} seeds")

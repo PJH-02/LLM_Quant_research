@@ -110,8 +110,9 @@ flowchart LR
   - `PENDING`/`ERROR`/미확인/summary fallback 응답은 절대 `SUBMITTABLE`로 승격하지 않습니다.
 - **모듈 구성 (`src/silos/worldquant/` 및 `src/adapters/genomic_wqb/`)**:
   - `cli.py`: Zone C 통합 실행 CLI (`status`, `login`, `check`, `w05`, `evolve`, `w1`, `w2` — 무제출·Zone C 경계 강제).
-  - `w05_baseline.py`: 0-LLM GA 베이스라인(W2 비교의 대조군이므로 바꾸지 않음).
-  - `grammar.py`, `evolve.py`: 수집한 카탈로그만으로 수식을 만드는 가설 기반 다양성 탐색. 설계 이유와 한계, 실행법은 `02_DESIGN_INTENT.md` 4절.
+  - `w05_baseline.py`: 0-LLM GA 베이스라인(W2 비교의 대조군이므로 탐색 방식을 바꾸지 않음).
+  - `reports.py`: `w05`와 `evolve`의 후보 보고서 이름·형식, campaign과 실행 방식(live/offline) 확인.
+  - `grammar.py`, `evolve_policy.py`, `evolve.py`: 수집한 카탈로그만으로 수식을 만드는 가설 기반 다양성 탐색. 설계 이유와 한계, 실행법은 `02_DESIGN_INTENT.md` 4절.
   - `w1_seeder.py`: 공개 문헌(Pool A)만 허용하는 지식 시딩 및 실패 진단.
   - `w2_benchmark.py`: GA vs LLM 비교 벤치마크.
   - `manual_submit_cli.py`: 사용자가 BRAIN UI에서 수동 제출한 뒤 Zone C 원장에 기록하는 CLI.
