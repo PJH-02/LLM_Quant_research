@@ -83,7 +83,7 @@ from research.hypothesis.registration import MandatePolicy, load_mandate_policy
 from research.hypothesis.triage import DeterministicTriageEngine
 from research.knowledge.fts_store import FTSKnowledgeStore
 
-from .controller import _OFFLINE_SOURCE, CycleController
+from .controller import _OFFLINE_SOURCE, CycleController, _on_settlement_minutes
 from .reopen_audit import ReopenAuditor
 
 _DEFAULT_MANDATE = _ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
@@ -869,6 +869,17 @@ def _cmd_freeze_approve(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _funding_on_minutes(path: Path) -> pl.DataFrame:
+    """The funding file with its stamping delay dropped by Zone A's own rule."""
+    funding = pl.read_parquet(path)
+    if funding["ts"].dtype.is_integer():
+        funding = funding.with_columns(pl.col("ts").cast(pl.Datetime("ms", "UTC")))
+    try:
+        return _on_settlement_minutes(funding)
+    except ValueError as exc:
+        raise _CommandError(f"invalid funding rows: {exc}") from exc
+
+
 def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
     """Register, evaluate once, then release and hand off; each call continues where one stopped.
 
@@ -970,7 +981,7 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
                 cohort_contract=cohort,
                 oos_bars_loader=lambda: pl.read_parquet(bars_path),
                 candidate_id=args.card_id,
-                funding=lambda: pl.read_parquet(funding_path),
+                funding=lambda: _funding_on_minutes(funding_path),
                 bar_interval_ms=args.bar_interval_ms,
                 admit=lambda: _admit_once(zone_a, cohort, args.card_id),
             )

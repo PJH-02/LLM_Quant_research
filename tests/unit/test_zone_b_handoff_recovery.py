@@ -102,10 +102,12 @@ class Bench:
         self.cohort.write_text(case.cohort.model_dump_json(), encoding="utf-8")
         self.handoff = case.root / "handoff.json"
 
-    def write_funding(self, hours: range) -> None:
+    def write_funding(self, hours: range, late_ms: int = 0) -> None:
         pl.DataFrame(
             {
-                "ts": [utc_time(START) + timedelta(hours=hour) for hour in hours],
+                "ts": [
+                    utc_time(START) + timedelta(hours=hour, milliseconds=late_ms) for hour in hours
+                ],
                 "symbol": ["BTCUSDT"] * len(hours),
                 "funding_rate": [0.0] * len(hours),
             },
@@ -225,6 +227,26 @@ def test_incomplete_funding_is_refused_and_a_complete_feed_still_runs(bench: Ben
     assert bench.count("ZONE_B_ATTEMPT_CLAIMED") == 0
     assert bench.charged() == (0, 0)
     bench.write_funding(range(0, HOURS, 8))
+    code, _, err = bench.zone_b_eval()
+    assert code == 0, err
+    bench.assert_done_once()
+
+
+@pytest.mark.parametrize("integer", [False, True])
+def test_settlements_stamped_late_are_put_on_their_minute(bench: Bench, integer: bool) -> None:
+    def write(late_ms: int) -> None:
+        bench.write_funding(range(0, HOURS, 8), late_ms=late_ms)
+        if integer:
+            frame = pl.read_parquet(bench.funding).with_columns(pl.col("ts").dt.epoch("ms"))
+            frame.write_parquet(bench.funding)
+
+    bench.register()
+    bench.now = ISSUED
+    write(101)  # not a stamping delay
+    code, _, err = bench.zone_b_eval()
+    assert code == 2 and "ms after its minute" in err
+    assert bench.count("ZONE_B_ATTEMPT_CLAIMED") == 0
+    write(47)
     code, _, err = bench.zone_b_eval()
     assert code == 0, err
     bench.assert_done_once()
