@@ -28,6 +28,10 @@ Returns over interval ``t`` (``0 <= t < T-1``), summed across instruments ``i``
 NAV is ``[1, cumprod(1 + net)]`` on a common NAV capital base. An account whose NAV
 reaches zero or below stops at the first such bar: every series is cut there and
 ``account_ruined`` is set.
+
+A settlement that ``funding`` lacks counts as zero, and so does ``funding=None``. The callers of
+both zones therefore check the feed first (``evaluation.funding_coverage``, which also states
+the losses it cannot notice).
 """
 
 from __future__ import annotations

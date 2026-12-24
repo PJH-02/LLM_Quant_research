@@ -791,6 +791,18 @@ def _cmd_retrospective(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _no_target_reason(rows: list[dict[str, Any]]) -> str:
+    """Why ``reopen-audit`` found nothing to audit again."""
+    if not rows:
+        return "the ledger holds no scope verdict yet"
+    if any(row["outcome"] == "REFUTED" for row in rows):
+        return "every REFUTED scope verdict is suspect or contradicted by a later one"
+    return (
+        "no scope verdict is REFUTED: that needs a pre-registered refutation bound, "
+        "which no part of the program computes yet"
+    )
+
+
 def _cmd_reopen_audit(args: argparse.Namespace) -> dict[str, Any]:
     ledger = _existing_ledger(args.ledger_path)
     rows = ledger.query_events(table="scope_verdicts", limit=100_000)
@@ -800,6 +812,7 @@ def _cmd_reopen_audit(args: argparse.Namespace) -> dict[str, Any]:
         "scope_verdicts": len(rows),
         "seed": args.seed,
         "target": target,
+        "reason": _no_target_reason(rows) if target is None else None,
     }
 
 

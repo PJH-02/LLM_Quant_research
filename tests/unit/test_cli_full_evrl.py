@@ -213,7 +213,9 @@ def test_cli_run_full_mode_offline_fixture(
     )
     assert code == 0, err
     assert audit["command"] == "reopen-audit"
-    assert audit["target"] is None or audit["target"]["evidence_status"] == "REFUTED_IN_SCOPE"
+    # Nothing computes a refutation bound, so no verdict can be REFUTED yet.
+    assert audit["target"] is None
+    assert audit["scope_verdicts"] == 0 or "refutation bound" in audit["reason"]
 
     code, retro, err = _run_cli(
         capsys,
@@ -229,6 +231,41 @@ def test_cli_run_full_mode_offline_fixture(
     assert isinstance(retro["should_trigger"], bool)
     assert len(retro["inputs_sha256"]) == 64
     assert retro["proposal"] is None
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "reason"),
+    [
+        ([], "no scope verdict yet"),
+        (["INCONCLUSIVE", "SUPPORTED"], "no part of the program computes"),
+        (["REFUTED", "SUPPORTED"], "contradicted by a later one"),
+        (["REFUTED"], None),
+    ],
+)
+def test_reopen_audit_says_why_it_has_no_target(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    outcomes: list[str],
+    reason: str | None,
+) -> None:
+    path = tmp_path / "zone_a.sqlite"
+    AppendOnlyLedger(path, ZoneId.ZONE_A).initialize()
+    rows = [
+        {
+            "seq_id": n,
+            "verdict_id": "v",
+            "outcome": outcome,
+            "scope_json": "{}",
+            "payload_json": "{}",
+        }
+        for n, outcome in enumerate(outcomes)
+    ]
+    monkeypatch.setattr(AppendOnlyLedger, "query_events", lambda *_, **__: rows)
+    code, audit, err = _run_cli(capsys, "reopen-audit", "--ledger-path", str(path), "--json")
+    assert code == 0, err
+    assert (audit["target"] is None) is (reason is not None)
+    assert audit["reason"] is None if reason is None else reason in audit["reason"]
 
 
 def _seed_interrupted_cycle(ledger: AppendOnlyLedger, campaign: str) -> str:
