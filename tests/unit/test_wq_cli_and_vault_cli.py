@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -438,13 +439,18 @@ def test_w05_offline_full_rounds(
     assert clients == [(_STD, "standard"), (_RC, "research_consultant")]
     (report_path,) = map(Path, result["submittable_reports"])
     assert report_path.is_relative_to(zone_c.root)
-    assert "Manual submission only" in report_path.read_text(encoding="utf-8")
+    text = report_path.read_text(encoding="utf-8")
+    assert "OFFLINE TEST" in text and not re.search("submit(?!table)", text, re.IGNORECASE)
     report = json.loads(report_path.with_suffix(".json").read_text(encoding="utf-8"))
     assert [(x["account_alias"], x["alpha_id"]) for x in report["submittable"]] == [
         (_RC, "alpha-rc")
     ]
 
-    ledger = _read_ledger(zone_c)
+    # Nothing of an offline run reaches the files that a live run reads.
+    assert result["ledger_db"] == str(zone_c.root / "offline" / zone_c.ledger_db.name)
+    assert {path.name for path in zone_c.root.iterdir()} == {"offline"}
+    ledger = AppendOnlyLedger(Path(result["ledger_db"]), ZoneId.ZONE_C)
+    ledger.initialize()
     (row,) = ledger.query_events(table="wq_checks")
     assert (row["account"], row["alpha_id"], row["status"], row["source"]) == (
         _RC,
@@ -454,6 +460,20 @@ def test_w05_offline_full_rounds(
     )
     assert len(ledger.query_events(filters={"event_type": "WQ_EVALUATION"})) == 1
     assert ledger.query_events(table="wq_submission_history") == []
+
+
+@pytest.mark.parametrize("option", ["--ledger-db", "--reports-dir", "--budget-db"])
+def test_w05_offline_refuses_live_files(
+    option: str,
+    baseline_args: list[str],
+    zone_root: Path,
+    zone_c: ZonePaths,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = zone_c.root / "zone_c_ledger.sqlite"
+    assert cli.main(_args("w05", zone_root, *baseline_args, option, str(target))) == 1
+    _error(capsys, "is not usable in offline mode")
+    assert not zone_root.exists()
 
 
 @pytest.mark.parametrize("option", ["--ledger-db", "--reports-dir", "--budget-db"])

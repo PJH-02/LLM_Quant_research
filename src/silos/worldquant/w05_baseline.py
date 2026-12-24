@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import random
-import re
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +22,7 @@ from adapters.genomic_wqb.headless_runner import (
 )
 from core.contracts import WQLifecycleState
 from core.paths import REPO_ROOT as _REPO_ROOT
+from silos.worldquant.reports import RunMode, report_path, write_report
 
 __all__ = ["DORMANT_THRESHOLD", "W05BaselineEngine"]
 
@@ -36,7 +36,6 @@ _UNLEARNABLE = frozenset(
     }
 )
 _TURNOVER_DIRECTIVES = ("decay", "smoothing")
-_SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 def _mutation_class(spec: WQCandidateSpec) -> str:
@@ -51,12 +50,14 @@ class W05BaselineEngine:
         *,
         wqb_root: Path | None = None,
         reports_dir: Path | None = None,
+        mode: RunMode = "live",
         datafield_palette: dict[str, Any] | list[str] | None = None,
     ) -> None:
         module_guard.install_import_guard()
         self._runner = runner
         self._wqb_root = wqb_root
         self._reports_dir = reports_dir if reports_dir is not None else _REPO_ROOT / "reports"
+        self._mode = mode
         self._palette = self._palette_fields(datafield_palette)
         self._genome_models = module_guard.load_pure_module("genome_models", wqb_root=wqb_root)
         self._bandit = module_guard.load_pure_module("bandit", wqb_root=wqb_root)
@@ -249,20 +250,7 @@ class W05BaselineEngine:
         }
         entries = self._submittable.setdefault(campaign_id, [])
         entries.append(entry)
-        safe = _SAFE_NAME.sub("_", campaign_id)
-        self._reports_dir.mkdir(parents=True, exist_ok=True)
-        json_path = self._reports_dir / f"wq_submittable_{safe}.json"
-        md_path = self._reports_dir / f"wq_submittable_{safe}.md"
-        json_path.write_text(
-            json.dumps({"campaign_id": campaign_id, "submittable": entries}, indent=2),
-            encoding="utf-8",
-        )
-        lines = [
-            f"# WQ SUBMITTABLE candidates - {campaign_id}",
-            "",
-            "Manual submission only (UD-04): submit these in BRAIN yourself.",
-            "",
-        ]
+        lines: list[str] = []
         for i, e in enumerate(entries, 1):
             lines += [
                 f"## {i}. {e['alpha_id']}",
@@ -273,8 +261,8 @@ class W05BaselineEngine:
                 f"- snapshot: `{json.dumps(e['snapshot'], sort_keys=True)}`",
                 "",
             ]
-        md_path.write_text("\n".join(lines), encoding="utf-8")
-        return md_path
+        path = report_path(self._reports_dir, "wq_submittable", campaign_id)
+        return write_report(path, campaign_id, self._mode, entries, lines)
 
     # ------------------------------------------------------------------ round
 

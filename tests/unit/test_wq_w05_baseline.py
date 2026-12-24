@@ -25,6 +25,7 @@ from core.exceptions import PolicyViolationError
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant.account_router import WQAccountRouter
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
+from silos.worldquant.reports import report_path
 from silos.worldquant.w05_baseline import W05BaselineEngine
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -277,8 +278,8 @@ def test_submittable_generates_report_without_any_submit_call(env: Env) -> None:
     env.feed([spec(3), spec(4)])
     summary = env.engine.run_round(campaign_id="camp/1", round_num=1)
     assert summary["state_counts"] == {WQLifecycleState.SUBMITTABLE.value: 2}  # no halt
-    md = env.reports / "wq_submittable_camp_1.md"
-    js = env.reports / "wq_submittable_camp_1.json"
+    js = report_path(env.reports, "wq_submittable", "camp/1")
+    md = js.with_suffix(".md")
     assert summary["submittable_reports"] == [str(md), str(md)]
     text = md.read_text(encoding="utf-8")
     assert expr(3) in text and expr(4) in text and RC in text and "snapshot" in text

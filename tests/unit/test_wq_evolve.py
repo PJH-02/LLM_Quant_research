@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from adapters.genomic_wqb import module_guard
 from adapters.genomic_wqb.headless_runner import WQCandidateSpec, WQSimOutcome
 from core.contracts import WQLifecycleState, ZoneId
-from core.exceptions import BudgetExceededError
+from core.exceptions import BudgetExceededError, PolicyViolationError
 from core.paths import REPO_ROOT
 from core.zones import load_zone_config
 from silos.worldquant import cli
@@ -24,6 +24,7 @@ from silos.worldquant.catalog import CatalogOperator, WQCatalog, load_catalog
 from silos.worldquant.evolve import EvolveEngine, EvolvePolicy, load_policy, load_templates
 from silos.worldquant.grammar import Grammar, GrammarError, Node, parse_signature, walk
 from silos.worldquant.judge import evaluate_tier2_submission_checks
+from silos.worldquant.reports import read_entries, report_path, write_report
 
 CATALOG_PATH = REPO_ROOT / "tests" / "fixtures" / "wq" / "catalog_test_fixture.json"
 CATALOG = load_catalog(CATALOG_PATH)
@@ -637,7 +638,8 @@ def test_command_reports_and_remembers(
         REPO_ROOT / "policies" / "zones.yaml", override_root=tmp_path / "zones"
     )[ZoneId.ZONE_C].root)  # fmt: skip
     text = report.read_text(encoding="utf-8")
-    assert "Manual submission only" in text and "lineage c1" in text
+    assert "OFFLINE TEST" in text and "lineage c1" in text
+    assert "submit" not in text.lower().replace("submittable", "")
     entries = json.loads(report.with_suffix(".json").read_text(encoding="utf-8"))["submittable"]
     assert [e["selection"]["checks_in_ledger_before_run"] for e in entries] == [0, 3]
 
@@ -647,3 +649,25 @@ def test_command_refuses_an_account_without_official_checks(
 ) -> None:
     assert cli.main([*command, "--account", "wq_std_worker_1"]) == 1
     assert "forbidden from Tier-2" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("change", [{"mode": "offline"}, {"campaign_id": "other"}, {"mode": None}])
+def test_live_run_refuses_a_foreign_report(tmp_path: Path, change: dict[str, Any]) -> None:
+    path = report_path(tmp_path, "wq_evolve", "camp")
+    write_report(path, "camp", "live", [{"alpha_id": "a"}], [])
+    assert read_entries(path, "camp", "live") == [{"alpha_id": "a"}]
+    content = json.loads(path.read_text(encoding="utf-8")) | change
+    path.write_text(json.dumps(content), encoding="utf-8")
+    with pytest.raises(PolicyViolationError, match="belongs to"):
+        read_entries(path, "camp", "live")
+
+
+def test_report_names_do_not_collide(tmp_path: Path) -> None:
+    ids = ["시험", "실험", "_", "a/b", "a b", "a_b"]
+    assert len({report_path(tmp_path, "wq_evolve", i).name.lower() for i in ids}) == len(ids)
+    assert report_path(tmp_path, "wq_evolve", "wq_first-1.0").name == "wq_evolve_wq_first-1.0.json"
+
+
+def test_live_text_asks_for_manual_submission(tmp_path: Path) -> None:
+    markdown = write_report(report_path(tmp_path, "wq_evolve", "c"), "c", "live", [], [])
+    assert "Manual submission only" in markdown.read_text(encoding="utf-8")

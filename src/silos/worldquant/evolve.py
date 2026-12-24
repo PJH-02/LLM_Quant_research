@@ -26,6 +26,7 @@ from core.exceptions import BudgetExceededError
 from core.paths import REPO_ROOT
 from silos.worldquant.catalog import CatalogField, WQCatalog
 from silos.worldquant.grammar import ROLE_SHAPES, Grammar, GrammarError, Node, replace, walk
+from silos.worldquant.reports import RunMode, write_report
 
 __all__ = ["EvolveEngine", "EvolvePolicy", "HypothesisTemplate", "load_policy", "load_templates"]
 
@@ -1040,26 +1041,10 @@ class EvolveEngine:
         }
 
 
-def read_reports(path: Path) -> list[dict[str, Any]]:
-    """Earlier entries of the same campaign, so that a second run adds to them."""
-    if not path.exists():
-        return []
-    entries = json.loads(path.read_text(encoding="utf-8"))["submittable"]
-    if not isinstance(entries, list):
-        raise TypeError(f"unexpected report format: {path}")
-    return entries
-
-
-def write_reports(path: Path, campaign_id: str, entries: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(
-            {"campaign_id": campaign_id, "submittable": entries}, ensure_ascii=False, indent=2
-        ),
-        encoding="utf-8",
-    )
-    lines = [f"# WQ evolve SUBMITTABLE candidates - {campaign_id}", ""]
-    lines += ["Manual submission only (UD-04): submit these in BRAIN yourself.", ""]
+def write_reports(
+    path: Path, campaign_id: str, mode: RunMode, entries: list[dict[str, Any]]
+) -> None:
+    lines: list[str] = []
     for number, e in enumerate(entries, 1):
         selection = e["selection"]
         lines += [
@@ -1085,4 +1070,4 @@ def write_reports(path: Path, campaign_id: str, entries: list[dict[str, Any]]) -
             for c in e["lineage"]
         ]
         lines.append("")
-    path.with_suffix(".md").write_text("\n".join(lines), encoding="utf-8")
+    write_report(path, campaign_id, mode, entries, lines)

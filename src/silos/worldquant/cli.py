@@ -51,12 +51,12 @@ from silos.worldquant.evolve import (
     EvolveEngine,
     load_policy,
     load_templates,
-    read_reports,
     write_reports,
 )
 from silos.worldquant.judge import WQEvaluationResult
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
-from silos.worldquant.w05_baseline import _SAFE_NAME, W05BaselineEngine
+from silos.worldquant.reports import RunMode, read_entries, report_path
+from silos.worldquant.w05_baseline import W05BaselineEngine
 from silos.worldquant.w1_seeder import (
     W1KnowledgeSeeder,
     ZoneIsolationFilterError,
@@ -184,6 +184,18 @@ class _ZoneC:
     ledger_db: Path
     budget_db: Path
     wqb_root: Path
+    mode: RunMode
+    home: Path  # holds the reports and, unless given, the databases of this mode
+
+    def check_mode(self, *paths: Path) -> None:
+        """Keep the invented results of a simulation fixture apart from everything real."""
+        offline = (self.paths.root / "offline").resolve()
+        for path in paths:
+            if path.resolve().is_relative_to(offline) is not (self.mode == "offline"):
+                raise PolicyViolationError(
+                    f"{path} is not usable in {self.mode} mode: only offline fixture runs "
+                    f"use {offline}, and they use nothing else"
+                )
 
     def check(self, *paths: Path) -> None:
         for path in paths:
@@ -223,14 +235,19 @@ def _zone_context(args: argparse.Namespace) -> _ZoneC:
         raise PolicyViolationError(f"GenomicWQB root must be a directory: {wqb_root}")
     if not (wqb_root / "server").resolve().is_relative_to(wqb_root):
         raise PolicyViolationError("GenomicWQB server directory escapes its checkout")
+    offline = getattr(args, "offline_fixture", None) is not None
+    home = zone_c.root / "offline" if offline else zone_c.root
     context = _ZoneC(
         zone_map,
         zone_c,
-        args.ledger_db or zone_c.ledger_db,
-        args.budget_db or zone_c.root / "zone_c_budget.sqlite",
+        args.ledger_db or (home / zone_c.ledger_db.name if offline else zone_c.ledger_db),
+        args.budget_db or home / "zone_c_budget.sqlite",
         wqb_root,
+        "offline" if offline else "live",
+        home,
     )
     context.check(context.ledger_db, context.budget_db)
+    context.check_mode(context.ledger_db, context.budget_db)
     return context
 
 
@@ -544,17 +561,19 @@ def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     campaign = _text(args.campaign_id, "campaign-id")
     if args.rounds < 1 or args.start_round < 1:
         raise ValueError("rounds and start-round must both be positive")
-    reports = args.reports_dir or zone.paths.root / "reports"
+    reports = args.reports_dir or zone.home / "reports"
     zone.check(reports)
-    stem = f"wq_submittable_{_SAFE_NAME.sub('_', campaign)}"
-    zone.check_db_paths(budget=True, outputs=[reports / f"{stem}.{ext}" for ext in ("json", "md")])
+    zone.check_mode(reports)
+    report = report_path(reports, "wq_submittable", campaign)
+    zone.check_db_paths(budget=True, outputs=[report, report.with_suffix(".md")])
+    read_entries(report, campaign, zone.mode, unmarked=zone.mode)  # never replace another campaign
     seeds = (
         [_candidate(row) for row in _list(_read_json(args.seeds_file), "seeds")]
         if args.seeds_file is not None
         else None
     )
     runner = _runner(args, zone)
-    engine = W05BaselineEngine(runner, wqb_root=zone.wqb_root, reports_dir=reports)
+    engine = W05BaselineEngine(runner, wqb_root=zone.wqb_root, reports_dir=reports, mode=zone.mode)
     rounds = [
         engine.run_round(
             campaign_id=campaign,
@@ -567,7 +586,7 @@ def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     for result in rounds:
         states.update(result["state_counts"])
     return {
-        "mode": "live" if args.live else "offline",
+        "mode": zone.mode,
         "campaign_id": campaign,
         "rounds": rounds,
         "total_candidates": sum(result["candidates"] for result in rounds),
@@ -595,7 +614,7 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     campaign = _text(args.campaign_id, "campaign-id")
     if args.sims < 1:
         raise ValueError("sims must be positive")
-    report = zone.paths.root / "reports" / f"wq_evolve_{_SAFE_NAME.sub('_', campaign)}.json"
+    report = report_path(zone.home / "reports", "wq_evolve", campaign)
     zone.check_db_paths(budget=True, outputs=[report, report.with_suffix(".md")])
     catalog = load_catalog(args.catalog_file)
     seeds = (
@@ -603,7 +622,7 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         if args.seeds_file is not None
         else []
     )
-    earlier = read_reports(report)
+    earlier = read_entries(report, campaign, zone.mode)
     policy, templates = load_policy(), load_templates()
     ledger, budget = _ledger_and_budget(args, zone)
     WQAccountRouter(args.accounts_config, budget).assert_tier2_allowed(args.account)
@@ -623,9 +642,9 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     finally:
         # A confirmed success must not be lost when a later simulation stops the run.
         if engine.reports:
-            write_reports(report, campaign, [*earlier, *engine.reports])
+            write_reports(report, campaign, zone.mode, [*earlier, *engine.reports])
     return {
-        "mode": "live" if args.live else "offline",
+        "mode": zone.mode,
         "campaign_id": campaign,
         "random_seed": args.seed,
         **result,
