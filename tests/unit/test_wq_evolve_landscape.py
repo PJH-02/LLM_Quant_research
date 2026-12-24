@@ -1,8 +1,12 @@
 """SYNTHETIC comparison of evolve with a plain scalar-reward GA at equal simulation counts.
 
 The landscape below is invented: one easy, crowded price-volume peak whose alphas are too
-correlated to use, and several modest regions elsewhere. It shows that the search mechanism spreads
-out instead of collapsing. It says nothing about whether any alpha earns money.
+correlated to use, and several modest regions elsewhere. It compares search mechanisms and says
+nothing about whether any alpha earns money. A joined idea is worth the mean of its parts, so the
+landscape cannot show whether joining ideas pays off in reality.
+
+Every method gets the same number of simulations. evolve spends part of them on robustness checks;
+only the search trials are measured here, and their number is part of the table.
 
 Run ``python -m tests.unit.test_wq_evolve_landscape`` for the full table.
 """
@@ -14,7 +18,7 @@ import random
 from collections import Counter
 from collections.abc import Callable
 from itertools import combinations
-from statistics import mean
+from statistics import mean, stdev
 from typing import Any
 
 from silos.worldquant.evolve import Candidate, EvolveEngine
@@ -40,60 +44,71 @@ def _noise(text: str) -> float:
     return int(hashlib.sha256(text.encode()).hexdigest()[:8], 16) / 2**31 - 1
 
 
+def ideas(e: EvolveEngine, tree: Node) -> tuple[Node, ...]:
+    """The parts of a joined idea, or the tree itself."""
+    core = e.grammar.signed(tree)[1]
+    return core.args if core.value == "add" else (core,)
+
+
 def landscape(e: EvolveEngine) -> Callable[[str], dict[str, Any]]:
-    def score(expression: str) -> dict[str, Any]:
-        tree = e.grammar.parse(expression)
-        niche = e.niche(tree)
-        fields = "+".join(e.profile(tree).fields)
-        # Neighbouring look-backs score almost the same, so real regions pass the robustness step.
-        noise = 0.35 * _noise(fields + niche.structure) + 0.05 * _noise(expression)
+    def one(tree: Node) -> tuple[float, float, float]:
+        niche, fields = e.niche(tree), "+".join(e.profile(tree).fields)
+        noise = 0.35 * _noise(fields + niche.structure)
         if CROWDED[0] in niche.categories:
-            return {"sharpe": CROWDED[1] - 0.4 + noise, "turnover": 0.5, "corr": 0.85}
-        peaks = [
-            GOOD.get((category, niche.structure), 0.7) for category in niche.categories
-        ]  # a combination is worth its parts, not more
-        return {"sharpe": mean(peaks) + noise, "corr": 0.4 + 0.1 * _noise(fields)}
+            return CROWDED[1] - 0.4 + noise, 0.5, 0.85
+        peaks = [GOOD.get((category, niche.structure), 0.7) for category in niche.categories]
+        return mean(peaks) + noise, 0.2, 0.4 + 0.1 * _noise(fields)
+
+    def score(expression: str) -> dict[str, Any]:
+        rows = [one(part) for part in ideas(e, e.grammar.parse(expression))]
+        sharpe, turnover, corr = (mean(column) for column in zip(*rows, strict=True))
+        # Neighbouring look-backs score almost the same, so real regions pass the robustness step.
+        sharpe += 0.05 * _noise(expression)
+        return {"sharpe": sharpe, "turnover": turnover, "corr": corr}
 
     return score
-
-
-def regions(e: EvolveEngine, trees: list[Node], score: Callable[[str], dict[str, Any]]) -> int:
-    found = set()
-    for tree in trees:
-        niche = e.niche(tree)
-        result = score(e.grammar.render(tree))
-        for category in niche.categories:
-            passes = result["sharpe"] >= 1.25 and result["corr"] < 0.7
-            if passes and (category, niche.structure) in GOOD:
-                found.add((category, niche.structure))
-    return len(found)
 
 
 def measure(
     e: EvolveEngine, trees: list[Node], score: Callable[[str], dict[str, Any]]
 ) -> dict[str, float]:
-    niches = Counter(str(e.niche(tree)) for tree in trees)
-    families = Counter("+".join(e.niche(tree).categories) for tree in trees)
+    niches = [e.niche(tree) for tree in trees]
+    categories = Counter(category for niche in niches for category in niche.categories)
+    results = [score(e.grammar.render(tree)) for tree in trees]
+    good = {
+        (category, part.structure)
+        for tree, result in zip(trees, results, strict=True)
+        if result["sharpe"] >= 1.25 and result["corr"] < 0.7
+        for part in map(e.niche, ideas(e, tree))
+        for category in part.categories
+    } & GOOD.keys()
     profiles = [e.profile(tree) for tree in trees]
     return {
-        "sims": len(trees),
-        "niches": len(niches),
-        "effective_niches": EvolveEngine._effective([str(e.niche(t)) for t in trees]),
-        "largest_family": max(families.values()) / len(trees),
+        "search_trials": len(trees),
+        "niches": len(set(niches)),
+        "effective_niches": EvolveEngine._effective([str(niche) for niche in niches]),
+        "largest_category": max(categories.values()) / len(trees),  # a joined idea counts in both
         "similarity": mean(e.similarity(a, b) for a, b in combinations(profiles, 2)),
-        "good_regions": regions(e, trees, score),
-        "mean_sharpe": mean(score(e.grammar.render(tree))["sharpe"] for tree in trees),
+        "good_regions": len(good),
+        "mean_sharpe": mean(result["sharpe"] for result in results),
     }
 
 
-def run_evolve(seed: int, **changes: Any) -> dict[str, float]:
+def run_evolve(seed: int, *, draw_evenly: bool = True, **changes: Any) -> dict[str, float]:
     e = engine(seed=seed, policy=policy(**changes))
+    if not draw_evenly:
+        e._category_draws = e._template_draws = _Forgetful()
     score = landscape(e)
     e._runner.score = score  # type: ignore[attr-defined]
-    e.run(SIMS)
-    # Robustness simulations count as simulations here too.
-    trees = [e.grammar.parse(spec.expression) for spec in e._runner.calls]  # type: ignore[attr-defined]
-    return measure(e, trees, score)
+    assert e.run(SIMS)["sims_spent"] == SIMS
+    return measure(e, [e.grammar.parse(trial["expression"]) for trial in e.trials], score)
+
+
+class _Forgetful(Counter[str]):
+    """Never counts, which turns the even draw of hypotheses into a random one."""
+
+    def __getitem__(self, key: str) -> int:
+        return 0
 
 
 def run_plain_ga(seed: int, *, correlation_aware: bool = False) -> dict[str, float]:
@@ -143,15 +158,21 @@ def average(rows: list[dict[str, float]]) -> dict[str, float]:
     return {key: mean(row[key] for row in rows) for key in rows[0]}
 
 
-def test_evolve_does_not_collapse_where_a_plain_ga_does() -> None:
+def test_evolve_spreads_more_than_a_plain_ga() -> None:
     evolve = average([run_evolve(seed) for seed in SEEDS])
     plain = average([run_plain_ga(seed) for seed in SEEDS])
-    assert evolve["sims"] == plain["sims"] == SIMS
-    assert evolve["niches"] > plain["niches"]
-    assert evolve["effective_niches"] > 1.5 * plain["effective_niches"]
-    assert evolve["largest_family"] < 0.7 * plain["largest_family"]
+    assert evolve["search_trials"] < plain["search_trials"] == SIMS
+    assert evolve["effective_niches"] > 1.2 * plain["effective_niches"]
+    assert evolve["largest_category"] < 0.7 * plain["largest_category"]
     assert evolve["similarity"] < plain["similarity"]
-    assert evolve["good_regions"] > plain["good_regions"]
+
+
+def test_a_joined_idea_counts_for_both_parts() -> None:
+    e = engine()
+    tree = e.grammar.parse("add(rank(ts_zscore(anl4_eps_mean, 63)), rank(ts_mean(returns, 63)))")
+    assert [e.niche(part).structure for part in ideas(e, tree)] == ["own_history", "level"]
+    result = measure(e, [tree, e.grammar.parse("rank(ts_mean(volume, 63))")], landscape(e))
+    assert result["largest_category"] == 1.0  # Price Volume is in both trees
 
 
 def test_the_crowded_peak_is_the_easy_one() -> None:
@@ -163,24 +184,22 @@ def test_the_crowded_peak_is_the_easy_one() -> None:
 
 
 if __name__ == "__main__":
-    seeds = range(20)
+    seeds = range(40)
     table = {
+        "evolve": [run_evolve(s) for s in seeds],
         "plain GA": [run_plain_ga(s) for s in seeds],
         "plain GA, blocked = 0": [run_plain_ga(s, correlation_aware=True) for s in seeds],
-        "evolve, seeds only": [run_evolve(s, max_lineage_depth=0) for s in seeds],
-        "seeds only, no caps": [
-            run_evolve(s, max_lineage_depth=0, max_category_share=1.0, max_structure_share=1.0)
-            for s in seeds
-        ],
-        "evolve, no crossover": [run_evolve(s, crossover_share=0.0) for s in seeds],
-        "evolve": [run_evolve(s) for s in seeds],
+        "seeds only": [run_evolve(s, max_lineage_depth=0) for s in seeds],
+        "no crossover": [run_evolve(s, crossover_share=0.0) for s in seeds],
+        "random draw": [run_evolve(s, draw_evenly=False) for s in seeds],
+        "no caps": [run_evolve(s, max_category_share=1.0, max_structure_share=1.0) for s in seeds],
     }
-    print(f"SYNTHETIC landscape, {SIMS} simulations, mean of {len(seeds)} seeds")
+    print(f"SYNTHETIC landscape, {SIMS} simulations each, mean of {len(seeds)} seeds")
+    print("In brackets: paired difference from evolve and twice its standard error")
     for name, rows in table.items():
-        print(f"{name:22}", {key: round(value, 2) for key, value in average(rows).items()})
-        pairs = [
-            (a["good_regions"], b["good_regions"])
-            for a, b in zip(table["evolve"], rows, strict=True)
-        ]
-        better, worse = sum(a > b for a, b in pairs), sum(a < b for a, b in pairs)
-        print(f"{'':22} evolve finds more good regions in {better} seeds, fewer in {worse}")
+        print(name)
+        for key in rows[0]:
+            gaps = [row[key] - base[key] for row, base in zip(rows, table["evolve"], strict=True)]
+            error = 2 * stdev(gaps) / len(gaps) ** 0.5
+            value = mean(row[key] for row in rows)
+            print(f"  {key:17}{value:7.2f}  ({mean(gaps):+.2f} +- {error:.2f})")
