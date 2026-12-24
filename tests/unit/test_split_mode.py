@@ -22,6 +22,7 @@ import polars as pl
 import pytest
 import yaml
 
+from adapters.crypto_legacy.data_bridge import MissingPartitionError
 from core.cli_adapters import CliInvocationResult, sha256_hex
 from core.contracts import CliProvider
 from core.exceptions import PolicyViolationError
@@ -972,7 +973,7 @@ def test_exposure_survives_what_goes_wrong_after_the_read(
 
     def loading(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
         if read:
-            raise FileNotFoundError("partition")
+            raise MissingPartitionError("partition")
         frame = load(dataset, venue, **kwargs)
         read.append(frame.height)
         if breaks == "root":
@@ -989,7 +990,10 @@ def test_exposure_survives_what_goes_wrong_after_the_read(
     impl = controller._implement(
         _hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True, store=store
     )
-    assert ("volume" if breaks == "columns" else "partition") in impl.metadata["failure"]
+    if breaks == "columns":
+        assert "volume" in impl.metadata["failure"]
+    else:
+        assert impl.metadata["not_run_reason"] == "partition"
     [exposure] = controller.ledger.query_events(table="exposures")
     scope = json.loads(exposure["evidence_scope_json"])
     assert scope["bars_observed"] == read[0] and scope["data_version"]
@@ -1006,16 +1010,50 @@ def test_bars_read_before_a_failed_read_are_recorded(
 
     def missing(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
         if read:
-            raise FileNotFoundError("partition")
+            raise MissingPartitionError("partition")
         frame = load(dataset, venue, **kwargs)
         read.append(frame.height)
         return frame
 
     monkeypatch.setattr(controller._bridge, "load_bars_window", missing)
     result = _one_card_cycle(controller, monkeypatch)
-    assert result["run_outcomes"][0]["failure"] == "partition" and not heights
+    [outcome] = result["card_outcomes"]
+    assert (outcome["state"], outcome["reason"]) == ("DATA_GAP", "partition") and not heights
+    for table in ("cards", "runs", "trials", "verdicts", "lessons"):
+        assert controller.ledger.query_events(table=table) == [], table
     [exposure] = controller.ledger.query_events(table="exposures")
     assert json.loads(exposure["evidence_scope_json"])["bars_observed"] == read[0]
+
+
+@pytest.mark.parametrize("mode", ["split", "parallel"])
+@pytest.mark.parametrize(
+    ("error", "stops"),
+    [(MissingPartitionError, True), (FileNotFoundError, False), (OSError, False)],
+)
+def test_only_a_missing_funding_partition_is_a_data_gap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    error: type[OSError],
+    stops: bool,
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    load = controller._bridge.load_bars_window
+
+    def failing(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
+        if dataset == "funding":
+            raise error("no funding file")
+        return load(dataset, venue, **kwargs)
+
+    monkeypatch.setattr(controller._bridge, "load_bars_window", failing)
+    if not stops:
+        with pytest.raises(error, match="no funding file"):
+            _one_card_cycle(controller, monkeypatch)
+        return
+    result = _one_card_cycle(controller, monkeypatch)
+    assert result["card_outcomes"][0]["state"] == "DATA_GAP"
+    assert controller.ledger.query_events(table="trials") == []
+    assert len(controller.ledger.query_events(table="exposures")) == 1
 
 
 def _keep_bars(controller: CycleController, monkeypatch: pytest.MonkeyPatch, kept: pl.Expr) -> None:

@@ -89,6 +89,10 @@ def _months(start_ms: int, end_ms: int) -> list[str]:
     ]
 
 
+class MissingPartitionError(FileNotFoundError):
+    """A month of an approved dataset is not in the archive, which itself is readable."""
+
+
 class CryptoLegacyDataBridge:
     def __init__(
         self,
@@ -156,6 +160,11 @@ class CryptoLegacyDataBridge:
             )
             for month in _months(start_ms, end_ms)
         ]
+        if missing := [path for path in approved if not path.is_file()]:
+            raise MissingPartitionError(
+                f"The archive has no {dataset} partition for {len(missing)} of {len(approved)} "
+                f"months, first {missing[0].parent.name}"
+            )
         legacy_root = _checked_path(self._legacy_root)
         _checked_path(legacy_root / "src" / "alpha" / "data" / "load.py", within=legacy_root)
         loader = _legacy_module("alpha.data.load", legacy_root)

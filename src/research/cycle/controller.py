@@ -39,7 +39,7 @@ import yaml
 from pydantic import ValidationError
 
 from adapters.crypto_legacy.bt_bridge import build_cost_model, run_legacy_backtest
-from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge
+from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge, MissingPartitionError
 from core.budget import BudgetManager
 from core.clock import utc_now_iso
 from core.context_compiler import ContextCompiler, ContextItem
@@ -1632,11 +1632,9 @@ class CycleController:
                     audit = json.loads((work / "audit.json").read_text(encoding="utf-8"))
                 metadata["leakage_audit"] = audit
                 passed = audit["passed"] is True
-        except FileNotFoundError as exc:
-            metadata.update(failure_tag="DATA_GAP", failure=str(exc))
         except SplitModeError as exc:
             metadata.update(not_run=SPLIT_MODE_STOP, not_run_reason=str(exc))
-        except _DataGapError as exc:
+        except (_DataGapError, MissingPartitionError) as exc:
             metadata.update(not_run=DATA_GAP, not_run_reason=str(exc))
         except (
             _ExecutionError,
@@ -2179,7 +2177,6 @@ class CycleController:
             return self._failed(
                 impl,
                 impl.metadata.get("failure", "Leakage checks failed"),
-                tag=impl.metadata.get("failure_tag", "IMPL_DEFECT"),
             )
         try:
             if impl.metadata.get("entry_fn") == FORECAST_ENTRY:
@@ -2187,8 +2184,9 @@ class CycleController:
             else:
                 measured = self._measure_legacy(impl, seed)
             stats = self._statistics(card, measured, seed)
-        except FileNotFoundError as exc:
-            return self._failed(impl, str(exc), tag="DATA_GAP")
+        except (_DataGapError, MissingPartitionError) as exc:
+            gap = {**impl.metadata, "not_run": DATA_GAP, "not_run_reason": str(exc)}
+            return _Assessment(replace(impl, metadata=gap), [], None, {}, {})
         except (ValueError, KeyError, pl.exceptions.PolarsError) as exc:
             return self._failed(impl, str(exc))
         cost, nav, placebo, daily = measured.cost, measured.nav, measured.placebo, measured.daily

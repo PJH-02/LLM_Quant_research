@@ -18,7 +18,11 @@ from adapters.crypto_legacy.bt_bridge import (
     run_legacy_backtest,
     stats_calibration_metadata,
 )
-from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge, LowBreadthWarning
+from adapters.crypto_legacy.data_bridge import (
+    CryptoLegacyDataBridge,
+    LowBreadthWarning,
+    MissingPartitionError,
+)
 from adapters.crypto_legacy.exposure_importer import import_legacy_exposures
 from adapters.crypto_legacy.o0_inventory import build_o0_inventory
 from core.contracts import ZoneId
@@ -374,3 +378,21 @@ def test_o0_inventory_only_records_approved_partitions(legacy_root: Path, data_r
     assert any("symbol" in entry and "ts" in entry for entry in manifest.lineage)
     assert len(manifest.artifact_refs) == 5
     assert all("2025" not in ref for ref in manifest.artifact_refs)
+
+
+def test_a_missing_month_is_told_from_a_missing_archive(legacy_root: Path, data_root: Path) -> None:
+    def load(root: Path) -> pl.DataFrame:
+        return CryptoLegacyDataBridge(legacy_root, data_root=root).load_bars_window(
+            "kline_1m",
+            "binance_um",
+            logical_window="is",
+            start_utc="2022-01-01",
+            end_utc="2022-03-01",
+        )
+
+    with pytest.raises(MissingPartitionError, match=r"for 2 of 3 months, first month=2022-02"):
+        load(data_root)
+    (data_root / "DATA_ROOT_ID").unlink()
+    with pytest.raises(FileNotFoundError) as raised:
+        load(data_root)
+    assert not isinstance(raised.value, MissingPartitionError)
