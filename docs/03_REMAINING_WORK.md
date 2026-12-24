@@ -1,22 +1,23 @@
 # 03. 잔여 작업 및 실운영 Blocker (Remaining Work)
 
 > 기준일: 2026-12-24  
-> 본 저장소는 **32/32 태스크 및 Astra 적대적 리뷰(`7ca0c90`) 수용 P0/P1 하드닝이 구현·교차 계열 검증 완료**된 상태입니다.  
-> 실제 라이브 운영 전 남은 핵심 항목은 **P0 #2(WorldQuant BRAIN Zone C 실행 CLI)**, **실데이터 `G:\ALPHA_DATA` 1회성 인벤토리·노출 이관**, 그리고 **P1(사용자 1회 인프라·인증 부트스트랩)**입니다.
+> 본 저장소는 **32/32 태스크, Astra 적대적 리뷰(`7ca0c90`) 수용 P0/P1 하드닝, `P0 #2`(WorldQuant Zone C CLI & 볼트 CLI), `P1-4-CLI-FIX`(`codex`/`agy` 실호출 어댑터 수정)가 모두 구현·교차 계열 검증 완료**된 상태입니다.  
+> 실제 라이브 운영 전 남은 핵심 항목은 **사용자 1회 인프라·로그인 부트스트랩(P1)**, **사용자 제외(보류) 항목인 WQ 계정 등록·Persona 인증 및 실연동 스모크**, 그리고 **실데이터 `G:\ALPHA_DATA` 1회성 인벤토리·노출 이관**입니다.
 
 ---
 
 ## P0. 라이브 실행 전 필수 코드·배선 Blocker
 
-### 1. [RESOLVED] 구독 CLI 게이트웨이 모델 ID 및 바이너리 불일치 (`832f81a`)
+### 1. [RESOLVED] 구독 CLI 게이트웨이 모델 ID·바이너리 및 실호출 프로토콜 수정 (`832f81a`, `766b857`)
 - `policies/model_routing.yaml`을 실제 CLI 모델 ID(`claude-opus-5-5`, `claude-sonnet-5-5`, `gemini-4-neon-high`, `gpt-6.2-sol` 등)로 갱신하고 `src/core/cli_adapters.py`에 `CLAUDE` 인자 및 Windows 사용자 설치 경로 폴백 탐색(Orca 런타임 최신 버전 포함)을 추가했습니다.
-- 교차 리뷰 PASS(`gemini-4-neon high`). 실제 구독 계정 대상 라이브 스모크 호출 검증만 P1에서 확인합니다.
+- `P1-4-CLI-FIX`(`766b857`, `35626bf`, 교차 리뷰 `codex / gpt-6.2-sol high` **PASS `0B/0M/0m/0n`**): `codex --skip-git-repo-check --ephemeral`, `agy` `stream-json` 입출력(엄격한 LF 분리, 라인별 디코더 격리, lone surrogate 정규화, `gemini` CLI 폴백 호환, 경계 안전 500자 진단 절단 + 전체 진단 기반 쿼터 감지)을 적용했습니다.
+- **실호출 스모크 검증**: `codex`(`gpt-6-luna`, exit `0`, JSON 정상) 및 `agy`(`gemini-4-hydrogen-low`, exit `0`, JSON 정상, 유료 API 키 4종 제거 확인) 통과. standalone `claude` 런타임(`orca\agent-runtimes\claude\2.1.357\claude.exe`)만 1회 `/login`이 필요합니다(P1 #4).
 
-### 2. WorldQuant BRAIN (Zone C) 실행 CLI 누락 (`CRITICAL`)
-- 구현된 `src/silos/worldquant/w05_baseline.py`, `w1_seeder.py`, `w2_benchmark.py`, `src/adapters/genomic_wqb/headless_runner.py`는 **모두 Python 라이브러리 클래스뿐이며 `__main__` / `argparse` 실행 CLI가 없습니다.**
-- 이전 부트스트랩 런북에 적혀 있던 `python -m adapters.genomic_wqb.vault add-account` 역시 **`src/adapters/genomic_wqb/vault.py`에 CLI 진입점이 존재하지 않습니다.**
-- 현재 Zone C에서 CLI로 바로 실행 가능한 모듈은 `src/silos/worldquant/manual_submit_cli.py`(수동 제출 결과 원장 기록 전용)뿐입니다.
-- 모든 WQ 테스트는 mock HTTP/세션 기반이며, 실제 BRAIN API 응답 스키마와 `GenomicWQB` `wqb_api.py` + `NoSubmitWqbClient` 호환성은 실연동 스모크가 아직 수행되지 않았습니다.
+### 2. [RESOLVED — CODE CLI] WorldQuant BRAIN (Zone C) 실행 CLI 및 자격증명 볼트 CLI (`d1c391c`)
+- `src/adapters/genomic_wqb/vault.py`: `list_aliases()`(symlink/junction/reparse 거부) 및 `python -m adapters.genomic_wqb.vault {init-key, add-account, list-accounts, verify}` CLI 추가(argv `--password` 금지, `getpass`/`--password-stdin` 전용, 키/별칭 사전 검증, `.git` 워크트리 및 Zone C 외부 거부).
+- `src/silos/worldquant/cli.py`: `python -m silos.worldquant.cli {status, w05, w1, w2}` 통합 CLI 추가(`module_guard.install_import_guard()`, 무제출 `make_nosubmit_client_class` + `SafeWqbSessionFacade`, `w05`/`w1` 오프라인·라이브 명시 선택, `w1` 스킬 실패/공개 원자 0건 시 fail-closed, `w2` 사전 검증 및 리포트 상위 경로 확인 후 원장 기록, 모든 경로 `.git` 워크트리 및 Zone C 경계 강제).
+- 교차 리뷰 `claude-opus-5-5 high` **PASS (`0B/0M/0m/1n`)**, 포커스 WQ 스위트 `372 passed, 1 skipped` 및 정적 무제출 감사 `0 errors`.
+- ※ 실제 BRAIN API 응답 스키마와 `GenomicWQB` `wqb_api.py` + `NoSubmitWqbClient` 실연동 스모크는 사용자 WQ 계정 등록 및 Persona 인증(사용자 지시로 보류) 완료 후 수행합니다.
 
 ### 3. [PARTIALLY RESOLVED] Own Crypto Full EVRL + Zone B 통합 실행 CLI & 지식 자동 시딩 (`12f88da`, `aa2853b`)
 - [x] `FTSKnowledgeStore.seed_default_atoms()`(manifest 게이트·`BEGIN IMMEDIATE` 멱등) 및 실운영 `build_controller()` 자동 시딩 완료.
@@ -45,11 +46,12 @@
 
 | 순서 | 작업 | 현황 / 비고 |
 |---|---|---|
-| 1 | **Docker Desktop 기동 및 Tier A 이미지 빌드** | 현재 Docker 데몬이 중지 상태. `src/evaluation/sandbox/Dockerfile.tier_a` 빌드 필요. |
-| 2 | **Zone A/B/C 디렉토리 및 NTFS ACL 구축** | 관리자 PowerShell에서 `scripts/bootstrap_zones_windows.ps1` 및 `scripts/verify_zone_acl.ps1` 실행. `G:` 드라이브(`G:\ALPHA_DATA`, 약 372.5 GB 여유)는 연결 확인됨. `C:\QuantResearchOS\zones\{zone_a,zone_b,zone_c}` 및 `G:\QuantResearch_ZoneB_Vault`는 아직 미생성. |
-| 3 | **Ed25519 신뢰 앵커(Trust Anchors) 등록** | `policies/trust_anchors.yaml`이 의도적으로 비어 있음(`zone_b_handoff_keys: []`, `human_approvers: []`). 저장소·Zone 외부에 암호화된 Ed25519 키쌍 생성 및 공개키 등록 필수(미등록 시 동결·스킬 승인 fail-closed). |
-| 4 | **WQ 계정 등록 및 Persona 인증** | `policies/wq_accounts.yaml`의 예시 별칭(`wq_rc_main`, `wq_std_worker_1`)을 실제 계정 정보로 교체, Zone C Fernet 볼트에 자격증명 등록(P0 #2 CLI 추가 후 또는 Python 호출), 계정별 **BRAIN Persona(얼굴/이메일) 수동 인증** 완료. ※ 실제 알파 제출은 `UD-04`에 따라 영구 수동(BRAIN UI 제출 후 `manual_submit_cli.py record`). |
-| 5 | **Prospective Vault 스케줄러 등록** | `scripts/register_prospective_task.ps1` 실행으로 일일 Binance 1m·funding·OI 수집 작업 스케줄러 등록. |
+| 1 | **Docker Desktop 기동 및 Tier A 이미지 빌드** | **[완료]** Docker Desktop `29.7.2` 기동 확인, `quant-os-tier-a:latest` 빌드 및 라벨(`196f2c3e...`) 검증 완료. Docker 포함 `dev_gate.py --repo-check` 검증(표준 `%LOCALAPPDATA%\Temp` 사용). |
+| 2 | **Zone A/B/C 디렉토리 및 NTFS ACL 구축** | **관리자 PowerShell 1회 실행 대기**: `scripts/bootstrap_zones_windows.ps1` 및 `scripts/verify_zone_acl.ps1` 구문 검증 완료(`PARSE_ERRORS=0`). `G:\ALPHA_DATA` 연결 확인됨, `C:\QuantResearchOS\zones\{zone_a,zone_b,zone_c}` 및 `G:\QuantResearch_ZoneB_Vault` 미생성. |
+| 3 | **Ed25519 신뢰 앵커(Trust Anchors) 등록** | 임시 디렉토리 dry-run 검증 완료(`TRUST_DRYRUN_EXIT=0`, `BEGIN ENCRYPTED PRIVATE KEY`). #2 완료 후 Zone B 핸드오프 키 프로비저닝 및 저장소·Zone 외부 암호화 인간 승인자 키 생성·`policies/trust_anchors.yaml` 등록 대기. |
+| 4 | **구독 CLI 1회 로그인 (standalone `claude`)** | `codex`·`agy` 실호출 스모크 통과(`exit 0`, JSON 정상). standalone `claude` 런타임(`%APPDATA%\orca\agent-runtimes\claude\2.1.357\claude.exe`) 1회 `/login` 필요. |
+| 5 | **WQ 계정 등록 및 Persona 인증** | **사용자 지시로 제외(보류)**. 완료 시 `python -m adapters.genomic_wqb.vault {init-key, add-account}` 등록 및 `silos.worldquant.cli w05 --live` 실연동 스모크 수행. ※ 실제 알파 제출은 `UD-04`에 따라 영구 수동(BRAIN UI 제출 후 `manual_submit_cli.py record`). |
+| 6 | **Prospective Vault 스케줄러 등록** | `-DryRun`(`QuantResearchOS_ProspectiveVault_Daily`, `quant_eval`, `09:15 KST / 00:15 UTC`) 및 `binance_ingestor --help` 검증 완료(`DRYRUN_EXIT=0`, `PARSE_ERRORS=0`). #2 완료 후 관리자 PowerShell에서 실등록 대기. |
 
 ---
 
@@ -77,6 +79,7 @@
 - [ ] `W1-STATS` 비차단 NIT(`n-2`~`n-7`): `effective_primary_rate_bp` 명명 정비, `symbols` 요소 검증, 공용 `_validation` 모듈 추출, Walk-Forward 파산 폴드 `calmar` 일관성(`None` vs `-1.0`).
 - [ ] `tools/review_attest.py`: `core.autocrlf=true` 환경에서 병합 후 줄바꿈 차이로 `--verify`가 실패하는 문제 정리 (`.gitattributes` `eol=lf` 등)
 - [ ] `tests/unit/test_model_gateway.py`: 부하 시 타임아웃 단언(`1.875s` vs `1.8s`) 간헐 플레이크 확인
+- [ ] `P0-2` 후속(`MINOR-4`, `NIT-1`, `NIT-A2-1`): `w2_benchmark.py` `wq_checks` 교차 확인 및 `spec_sha256` 원장 기록, `adapters/genomic_wqb/__init__.py` eager import `runpy` 경고 제거, `vault.py` private helper 가시성 및 observing gateway 결합 정비
 
 ### 선택 확장 · 데이터 수집 이후 과제
 - [ ] **Korea 사일로(`KR`) 활성화**: `policies/silo_backlog.yaml`에서 로컬 데이터 PIT 감사(`pit_audit_passed: true`) 및 외부 실행 확인(`external_execution_confirmed: true`) 완료 후 전환.

@@ -111,11 +111,13 @@ flowchart LR
   - 1차 시뮬레이션 및 핵심 지표(`METRIC_CHECKED`): 다계정 풀(`standard` + `research_consultant`).
   - 2차 공식 검사·상관 검증(`SUBMISSION_CHECKED` ~ `SUBMITTABLE`): `research_consultant` 계정 전용.
   - `PENDING`/`ERROR`/미확인/summary fallback 응답은 절대 `SUBMITTABLE`로 승격하지 않습니다.
-- **모듈 구성 (`src/silos/worldquant/`)**:
+- **모듈 구성 (`src/silos/worldquant/` 및 `src/adapters/genomic_wqb/`)**:
+  - `cli.py`: Zone C 통합 실행 CLI (`status`, `w05`, `w1`, `w2` — 오프라인 픽스처/라이브 명시 선택, 무제출·Zone C 경계 강제).
   - `w05_baseline.py`: 0-LLM GA 베이스라인.
   - `w1_seeder.py`: 공개 문헌(Pool A)만 허용하는 지식 시딩 및 실패 진단.
   - `w2_benchmark.py`: GA vs LLM 비교 벤치마크.
   - `manual_submit_cli.py`: 사용자가 BRAIN UI에서 수동 제출한 뒤 Zone C 원장에 기록하는 CLI.
+  - `adapters/genomic_wqb/vault.py`: Zone C Fernet 자격증명 볼트 CLI (`init-key`, `add-account`, `list-accounts`, `verify` — argv 비밀번호 금지).
 
 ---
 
@@ -136,13 +138,11 @@ flowchart LR
 | `knowledge/` | Pool A/B/C 지식 원자(`knowledge/atoms/*.yaml`) 및 코퍼스 매니페스트(`knowledge/corpus/`) |
 | `scripts/` | Windows 부트스트랩/운영 스크립트 (`bootstrap_zones_windows.ps1`, `verify_zone_acl.ps1`, `register_prospective_task.ps1`, `setup_rclone_zones.ps1`) |
 | `tools/` | 개발 품질 게이트 (`dev_gate.py`, `review_attest.py`, `validate_dag.py`) |
-| `tests/` | `unit/`, `invariants/`, `security/`, `pipeline/`, `prompt_fixtures/` (`test_*.py` 45개 테스트 파일) |
+| `tests/` | `unit/`, `invariants/`, `security/`, `pipeline/`, `prompt_fixtures/` (`test_*.py` 46개 테스트 파일) |
 
 ---
 
 ## 5. 현재 구현된 CLI 진입점
-
-> 라이브 운영에 필요한 CLI가 모두 구현된 것은 아닙니다. 누락된 CLI는 [`03_REMAINING_WORK.md`](03_REMAINING_WORK.md)를 확인하세요.
 
 | 모듈 | 실행 방식 | 용도 |
 |---|---|---|
@@ -150,5 +150,7 @@ flowchart LR
 | `evaluation.freeze` | `uv run python -m evaluation.freeze sign --request ... --key ... --out ...` | 인간 오프라인 Ed25519 동결 요청 서명(TTY + 암호화된 개인키 필수) |
 | `evaluation.prospective.binance_ingestor` | `uv run python -m evaluation.prospective.binance_ingestor ...` | Zone B Prospective Vault 일일 수집 |
 | `evaluation.sandbox.entrypoint` | Docker Tier A 컨테이너 `ENTRYPOINT` | 샌드박스 내부 전략 격리 실행 |
+| `silos.worldquant.cli` | `uv run python -m silos.worldquant.cli {status, w05, w1, w2} [...]` | Zone C 상태 진단(읽기 전용), W0.5 0-LLM GA, W1 공개 문헌 시딩, W2 비교 벤치마크 실행(오프라인 픽스처/라이브 명시 선택, 무제출·Zone C 경계 강제) |
+| `adapters.genomic_wqb.vault` | `uv run python -m adapters.genomic_wqb.vault {init-key, add-account, list-accounts, verify} [...]` | Zone C Fernet 자격증명 볼트 초기화·계정 등록(`getpass`/`--password-stdin` 전용, argv 비밀번호 금지)·목록·검증 |
 | `silos.worldquant.manual_submit_cli` | `uv run python -m silos.worldquant.manual_submit_cli ...` | 수동 BRAIN 제출 결과 Zone C 원장 기록 |
 | `tools.dev_gate` | `uv run python tools/dev_gate.py --repo-check [--skip-docker]` | 정적 분석·금지 AST 스캔·전체 테스트 게이트 |
