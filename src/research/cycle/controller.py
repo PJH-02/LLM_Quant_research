@@ -1341,7 +1341,8 @@ class CycleController:
         """Minutes without a bar for each symbol of the Card, once all of them span the window.
 
         A declared symbol that has no bar on the first or the last day of the window, or in a
-        whole piece of it, raises ``_DataGapError``. A shorter gap in between is only counted.
+        whole piece of it, or lacks a bar that another symbol has, raises ``_DataGapError``. A
+        shorter gap that all symbols share is only counted.
         Both memory modes judge the pieces of split mode, so they give the same answer.
         """
         stamp = pl.col("ts").dt.epoch("ms")
@@ -1372,6 +1373,7 @@ class CycleController:
             )
             .iter_rows(named=True)
         }
+        grid = pl.concat([piece.select(stamp.unique()).collect() for piece in pieces])
         window = self._window("is")
         start, end = (datetime.fromisoformat(window[key]) for key in ("start_utc", "end_utc"))
         minutes = (end - start) // timedelta(minutes=1) + 1
@@ -1388,6 +1390,12 @@ class CycleController:
                     f"{symbol} lacks {minutes - (span['bars'] if span else 0)} minutes, "
                     f"first gap {first} to {last}"
                 )
+            elif span["bars"] < grid.height:
+                lost = grid.join(self._bar_stamps(stored, symbol), on="ts", how="anti")["ts"]
+                problems.append(
+                    f"{symbol} lacks {lost.len()} minutes that other symbols have, "
+                    f"first {_iso_ms(cast(int, lost.min()))}"
+                )
         if problems:
             raise _DataGapError(
                 f"The archive does not cover {start.isoformat()} to {end.isoformat()}: "
@@ -1395,16 +1403,21 @@ class CycleController:
             )
         return {symbol: minutes - span["bars"] for symbol, span in sorted(spans.items())}
 
-    def _first_gap(self, stored: list[pl.LazyFrame], symbol: str) -> tuple[str, str]:
-        """The first and the last minute of the first gap in the bars of one symbol."""
-        stamps = pl.concat(
+    @staticmethod
+    def _bar_stamps(stored: list[pl.LazyFrame], symbol: str) -> pl.DataFrame:
+        """The distinct bar timestamps of one symbol in epoch milliseconds."""
+        return pl.concat(
             [
                 piece.filter(pl.col("symbol") == symbol)
                 .select(pl.col("ts").dt.epoch("ms"))
                 .collect()
                 for piece in stored
             ]
-        )["ts"].unique()
+        ).unique()
+
+    def _first_gap(self, stored: list[pl.LazyFrame], symbol: str) -> tuple[str, str]:
+        """The first and the last minute of the first gap in the bars of one symbol."""
+        stamps = self._bar_stamps(stored, symbol)["ts"]
         start, end = self._pieces()[0][0], self._pieces()[-1][1]
         edges = np.r_[
             start - _MINUTE_MS, np.sort(stamps.to_numpy()), end - end % _MINUTE_MS + _MINUTE_MS

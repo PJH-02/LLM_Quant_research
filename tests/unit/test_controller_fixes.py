@@ -511,10 +511,13 @@ def test_a_bar_missing_at_a_settlement_is_a_data_gap(
 
     monkeypatch.setattr(controller._bridge, "load_bars_window", changed)
     reason = _gap_reason(controller, _one_card_cycle(controller, monkeypatch))
-    assert reason == "; ".join(
-        f"{symbol} lacks the bar of 2 funding settlements, first 2023-05-16T00:00:00+00:00"
-        for symbol in lost
-    )
+    first = "first 2023-05-16T00:00:00+00:00"
+    if lost == "B":  # the other symbols show that the bar exists
+        assert reason.endswith(f"B lacks 2 minutes that other symbols have, {first}")
+    else:
+        assert reason == "; ".join(
+            f"{symbol} lacks the bar of 2 funding settlements, {first}" for symbol in lost
+        )
     assert _attempts(controller) == []
 
 
@@ -549,3 +552,19 @@ def test_a_symbol_absent_from_an_inner_piece_is_a_data_gap(
     for symbol in lost:
         assert f"{symbol} lacks {lacking} minutes, first gap 2022-01-01T00:01" in reason
     assert reason.count("lacks") == len(lost) and not heights
+
+
+@BOTH
+def test_a_bar_that_only_other_symbols_have_is_a_data_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    controller, heights = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    outage = pl.col("ts").is_between(LOST + timedelta(hours=1), LOST + timedelta(hours=3))
+    everywhere = pl.col("ts") == LOST + timedelta(days=1, hours=1)  # counted, never refused
+    kept = ~(((pl.col("symbol") == "B") & outage) | everywhere)
+    _change(controller, monkeypatch, "bars_1m", lambda frame: frame.filter(kept))
+    reason = _gap_reason(controller, _one_card_cycle(controller, monkeypatch))
+    assert reason.endswith(
+        "B lacks 3 minutes that other symbols have, first 2023-05-16T01:00:00+00:00"
+    )
+    assert not heights
