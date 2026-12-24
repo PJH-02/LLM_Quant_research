@@ -27,29 +27,58 @@ def _holder(directory: Path, seconds: float) -> subprocess.Popen[bytes]:
     return process
 
 
-def test_waits_for_a_helper_that_outlives_the_cli(tmp_path: Path) -> None:
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        with process_work_dir("job-", parent=tmp_path) as directory:
-            (directory / "out.txt").write_text("x", encoding="utf-8")
-            holder = _holder(directory, 1.5)
-    assert list(tmp_path.iterdir()) == []
+def test_waits_for_a_helper_that_outlives_the_cli(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with process_work_dir("job-", parent=tmp_path) as directory:
+        (directory / "out.txt").write_text("x", encoding="utf-8")
+        holder = _holder(directory, 1.5)
+    assert list(tmp_path.iterdir()) == [] and not caplog.records
     holder.communicate()
 
 
-def test_a_lasting_holder_costs_a_warning_not_the_result(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_lasting_holder_is_logged_and_never_replaces_the_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fails: bool,
 ) -> None:
     monkeypatch.setattr(work_dir, "_CLEANUP_RETRY_SEC", 0.5)
+    holders = []
+
+    def job() -> str:
+        with process_work_dir("job-", parent=tmp_path) as directory:
+            holders.append(_holder(directory, 60))
+            if fails:
+                raise ValueError("quota")
+            return "answer"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        if fails:
+            with pytest.raises(ValueError, match="quota"):
+                job()
+        else:
+            assert job() == "answer"
+    assert [record.levelname for record in caplog.records] == ["WARNING"]
+    assert "job-" in caplog.text
+    holders[0].kill()
+    holders[0].communicate()
+
+
+def test_a_vanishing_child_does_not_retry_forever(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def vanishing(_: Path) -> None:
+        raise FileNotFoundError("child")
+
+    monkeypatch.setattr(work_dir, "_CLEANUP_RETRY_SEC", 0.5)
+    monkeypatch.setattr(work_dir.shutil, "rmtree", vanishing)
     started = time.monotonic()
-    with (
-        pytest.warns(RuntimeWarning, match="left .*job-"),
-        process_work_dir("job-", parent=tmp_path) as directory,
-    ):
-        holder = _holder(directory, 60)
-    assert time.monotonic() - started < 30
-    holder.kill()
-    holder.communicate()
+    with process_work_dir("job-", parent=tmp_path):
+        pass
+    assert time.monotonic() - started < 10
 
 
 def test_errors_inside_the_block_are_kept(tmp_path: Path) -> None:

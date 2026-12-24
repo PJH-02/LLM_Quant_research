@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import tempfile
 import time
-import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+_LOG = logging.getLogger(__name__)
 _CLEANUP_RETRY_SEC = 30.0
 
 
@@ -19,13 +20,12 @@ def _remove(path: Path) -> None:
         try:
             shutil.rmtree(path)
             return
-        except FileNotFoundError:
+        except OSError as exc:
             if not path.exists():
                 return
-        except OSError as exc:
             if time.monotonic() >= deadline:
                 # The work itself is done: a leftover directory must not discard its result.
-                warnings.warn(f"left {path} behind: {exc}", RuntimeWarning, stacklevel=2)
+                _LOG.warning("left %s behind: %s", path, exc)
                 return
         time.sleep(0.2)
 
