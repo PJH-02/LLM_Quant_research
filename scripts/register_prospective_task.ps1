@@ -10,7 +10,8 @@
     3. runs it once through a separate one-off task, into a first-run-* directory of the vault
        that the daily task never uses, and requires exit code 0,
     4. only then replaces the daily task, starts it for yesterday's data and checks the result.
-  A failure before step 4 leaves the existing daily task and its deployment untouched.
+  A failure before step 4 leaves the existing daily task untouched; a failure in step 4 restores
+  it (or removes the new task if there was none).
   Deployments and first-run directories are never deleted once a run has used them.
   Rerun it after every change to the ingestor: the task never reads the repository.
   -DryRun prints the task definition and changes nothing.
@@ -249,6 +250,18 @@ function Invoke-FirstRun {
     }
 }
 
+function Restore-PreviousTask {
+    param([string]$Xml)
+    Stop-ScheduledTask -TaskName $TaskName -TaskPath "\" -ErrorAction SilentlyContinue
+    if ($Xml) {
+        Register-ScheduledTask -TaskName $TaskName -Xml $Xml -Force | Out-Null
+        Write-Host "The previous daily task was restored."
+    } else {
+        Unregister-ScheduledTask -TaskName $TaskName -TaskPath "\" -Confirm:$false
+        Write-Host "The new daily task was removed; there was none before."
+    }
+}
+
 if ($DryRun) {
     Write-Output "DryRun: TaskName=$TaskName Account=$Account Time=$TriggerTimeLocal (00:15 UTC) Dir=$AppRoot Execute=$PythonExe Arguments=$CommandArgs"
     return
@@ -263,6 +276,7 @@ if (-not $identity.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Admi
 
 $staged = $false
 $replaced = $false
+$previousTask = ""
 try {
     $user = Get-LocalUser -Name $Account -ErrorAction SilentlyContinue
     if ($null -eq $user) { throw "local account $Account does not exist; run bootstrap_zones_windows.ps1 first" }
@@ -296,6 +310,10 @@ try {
     # Runs of tasks that no longer exist must end before the new trigger becomes active. The
     # daily task's own earlier run cannot overlap: the scheduler allows one instance of it.
     Wait-NoIngestor
+    if (Get-ScheduledTask -TaskName $TaskName -TaskPath "\" -ErrorAction SilentlyContinue) {
+        $previousTask = [string](Export-ScheduledTask -TaskName $TaskName -TaskPath "\")
+    }
+    $replaced = $true
     Register-ScheduledTask `
         -TaskName $TaskName `
         -Action $Action `
@@ -304,7 +322,6 @@ try {
         -Settings $Settings `
         -Description "Daily Day-1 Prospective Vault Ingestor (00:15 UTC / 09:15 KST) writing to Zone B G: vault." `
         -Force | Out-Null
-    $replaced = $true
     # Every run that starts from now on uses the new deployment. Once the earlier ones are gone,
     # a start with another timestamp is one of those. Timestamps have whole seconds.
     Wait-NoIngestor
@@ -315,7 +332,9 @@ try {
 } catch {
     Write-Host "FAIL: $($_.Exception.Message)"
     if ($replaced) {
-        Write-Host "The daily task was replaced and stays scheduled, but its run for yesterday did not succeed. Fix the cause and start it again."
+        try { Restore-PreviousTask -Xml $previousTask } catch {
+            Write-Host "FAIL: could not restore the previous daily task: $($_.Exception.Message)"
+        }
     }
     if ($staged -and -not $replaced) {
         try { Remove-Item -LiteralPath $RuntimeRoot -Recurse -Force } catch {

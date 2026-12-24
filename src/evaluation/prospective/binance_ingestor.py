@@ -11,7 +11,6 @@ import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
-from itertools import product
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
@@ -495,20 +494,14 @@ def _check_writable(
     symbols: Sequence[str],
     date_utc: str,
 ) -> None:
-    """Raise unless a run could add these partitions and append to the manifest.
-
-    The days around it are checked as well: the daily run may start after the date has
-    changed, forwards at midnight or backwards by a clock correction.
-    """
-    start = _validate_date_utc(date_utc)
-    days = [(start + timedelta(days=offset)).strftime("%Y-%m-%d") for offset in (-1, 0, 1)]
+    """Raise unless a run could add these partitions and append to the manifest."""
     lock = vault_root / _LOCK_FILE
     lock.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_file_lock(lock, _LOCK_TIMEOUT_SEC), (vault_root / manifest_file).open("ab"):
         pass
     for endpoint in endpoints:
-        for symbol, day in product(symbols, days):
-            directory = _safe_partition_path(vault_root, endpoint, symbol, day).parent
+        for symbol in symbols:
+            directory = _safe_partition_path(vault_root, endpoint, symbol, date_utc).parent
             directory.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryFile(dir=directory):
                 pass

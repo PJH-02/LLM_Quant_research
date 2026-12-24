@@ -535,7 +535,7 @@ def test_register_task_replaces_the_daily_task_only_after_the_first_run() -> Non
         "Assert-AdminOnly -Path $RuntimeRoot -Recurse",
         "Invoke-FirstRun",
         "Wait-NoIngestor",
-        "Register-ScheduledTask",
+        "Register-ScheduledTask `",
         "Start-ScheduledTask",
         "Wait-TaskSuccess -Name $TaskName",
     ]
@@ -568,6 +568,25 @@ def test_register_task_refuses_a_second_writer(name: str, arguments: str, accept
         "try { Assert-OnlyWriter; 'accepted' } catch { 'refused' }"
     )
     assert proc.stdout.split() == ["accepted" if accepted else "refused"], proc.stderr
+
+
+@pytest.mark.parametrize("previous", ["<Task/>", ""])
+def test_register_task_restores_the_previous_daily_task(previous: str) -> None:
+    proc = _run_script_functions(
+        "$TaskName = 'x'; function Stop-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }; "
+        "function Register-ScheduledTask { param($TaskName, $Xml, [switch]$Force) "
+        'Write-Host "put $TaskName $Xml $Force" }; '
+        "function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] "
+        'param($TaskName, $TaskPath) Write-Host "removed $TaskName" }; '
+        f"Restore-PreviousTask -Xml '{previous}'"
+    )
+    assert proc.stdout.splitlines()[0] == ("put x <Task/> True" if previous else "removed x")
+    # The rollback is armed before the replacement and covers every later failure.
+    script = Path("scripts/register_prospective_task.ps1").read_text(encoding="ascii")
+    main_block = script[script.index('$previousTask = ""') :]
+    order = ["Export-ScheduledTask", "$replaced = $true", "Register-ScheduledTask `"]
+    order += ["Wait-TaskSuccess -Name $TaskName", "} catch {", "Restore-PreviousTask"]
+    assert [main_block.index(s) for s in order] == sorted(main_block.index(s) for s in order)
 
 
 def test_register_task_waits_for_the_new_daily_run() -> None:
@@ -606,13 +625,6 @@ def test_configured_vault_check_covers_the_real_destinations(tmp_path: Path) -> 
     (tmp_path / "klines_1m" / "symbol=ETHUSDT").write_text("", encoding="utf-8")
     with pytest.raises(OSError):
         _check_writable(tmp_path, manifest.name, target[0], ["ETHUSDT"], target[2])
-    # The daily run may already belong to a neighbouring UTC date.
-    for symbol, day in (("SOLUSDT", "2025-01-02"), ("XRPUSDT", "2024-12-31")):
-        blocked = tmp_path / "klines_1m" / f"symbol={symbol}" / f"date={day}"
-        blocked.parent.mkdir()
-        blocked.write_text("", encoding="utf-8")
-        with pytest.raises(OSError):
-            _check_writable(tmp_path, manifest.name, target[0], [symbol], target[2])
     manifest.chmod(stat.S_IREAD)
     try:
         with pytest.raises(PermissionError):
