@@ -255,15 +255,18 @@ function Invoke-FirstRun {
 function Restore-PreviousTask {
     param([string]$Xml)
     # An active run is left to finish: stopping it could separate a partition from its receipt.
-    try { Wait-NoIngestor } catch { Write-Host "restoring while a run is still active: $($_.Exception.Message)" }
+    try { Wait-NoIngestor } catch { Write-Host "STILL ACTIVE: $($_.Exception.Message). Wait until it has ended before starting another run." }
     if ($Xml) {
         Register-ScheduledTask -TaskName $TaskName -Xml $Xml -Force | Out-Null
-        Write-Host "The previous daily task was restored, but not started. If the vault manifest has no"
-        Write-Host "complete entries for yesterday, run: Start-ScheduledTask -TaskName $TaskName"
+        $state = [string](Get-ScheduledTask -TaskName $TaskName -TaskPath "\").State
+        Write-Host "The previous daily task was restored (state: $state). It was not started."
     } else {
         Unregister-ScheduledTask -TaskName $TaskName -TaskPath "\" -Confirm:$false
         Write-Host "The new daily task was removed; there was none before."
     }
+    $pending = [DateTime]::UtcNow.AddDays(-1).ToString("yyyy-MM-dd")
+    Write-Host "PENDING: the capture of $pending (UTC) may be incomplete. Check its entries in the vault manifest."
+    Write-Host "To repeat it, rerun this script or start the daily task before the next 00:00 UTC (enable it first if it is disabled)."
 }
 
 if ($DryRun) {

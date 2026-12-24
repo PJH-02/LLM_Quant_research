@@ -13,7 +13,7 @@ import sys
 import threading
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -573,7 +573,8 @@ def test_register_task_refuses_a_second_writer(name: str, arguments: str, accept
 @pytest.mark.parametrize("previous", ["<Task/>", ""])
 def test_register_task_restores_the_previous_daily_task(previous: str) -> None:
     proc = _run_script_functions(
-        "$TaskName = 'x'; function Stop-ScheduledTask { Write-Host 'stopped a writer' }; "
+        "$TaskName = 'x'; function Get-ScheduledTask { [pscustomobject]@{ State = 'Disabled' } }; "
+        "function Stop-ScheduledTask { Write-Host 'stopped a writer' }; "
         "function Wait-NoIngestor { Write-Host 'drained'; throw 'still active' }; "
         "function Start-ScheduledTask { Write-Host 'started' }; "
         "function Register-ScheduledTask { param($TaskName, $Xml, [switch]$Force) "
@@ -583,11 +584,14 @@ def test_register_task_restores_the_previous_daily_task(previous: str) -> None:
         f"Restore-PreviousTask -Xml '{previous}'"
     )
     lines = proc.stdout.splitlines()
-    assert lines[0] == "drained" and lines[1].startswith("restoring while"), proc.stderr
+    assert lines[0] == "drained" and lines[1].startswith("STILL ACTIVE: still active"), proc.stderr
     assert lines[2] == ("put x <Task/> True" if previous else "removed x")
-    # Nothing is started twice behind the operator's back; the way to do it is shown.
-    assert "started" not in lines
-    assert ("run: Start-ScheduledTask -TaskName x" in proc.stdout) == bool(previous)
+    assert ("(state: Disabled)" in proc.stdout) == bool(previous)
+    # Nothing is started behind the operator's back; the affected date is named.
+    assert not any(line.startswith("start ") for line in lines)
+    assert (
+        f"PENDING: the capture of {datetime.now(UTC) - timedelta(days=1):%Y-%m-%d}" in proc.stdout
+    )
     # The rollback is armed by the replacement itself and covers every later failure.
     script = Path("scripts/register_prospective_task.ps1").read_text(encoding="ascii")
     main_block = script[script.index('$previousTask = ""') :]
