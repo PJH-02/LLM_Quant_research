@@ -112,7 +112,7 @@ flowchart LR
   - 2차 공식 검사·상관 검증(`SUBMISSION_CHECKED` ~ `SUBMITTABLE`): `research_consultant` 계정 전용.
   - `PENDING`/`ERROR`/미확인/summary fallback 응답은 절대 `SUBMITTABLE`로 승격하지 않습니다.
 - **모듈 구성 (`src/silos/worldquant/` 및 `src/adapters/genomic_wqb/`)**:
-  - `cli.py`: Zone C 통합 실행 CLI (`status`, `w05`, `w1`, `w2` — 오프라인 픽스처/라이브 명시 선택, 무제출·Zone C 경계 강제).
+  - `cli.py`: Zone C 통합 실행 CLI (`status`, `login`, `check`, `w05`, `w1`, `w2` — 무제출·Zone C 경계 강제).
   - `w05_baseline.py`: 0-LLM GA 베이스라인.
   - `w1_seeder.py`: 공개 문헌(Pool A)만 허용하는 지식 시딩 및 실패 진단.
   - `w2_benchmark.py`: GA vs LLM 비교 벤치마크.
@@ -151,7 +151,24 @@ flowchart LR
 | `evaluation.trust_setup` | `uv run python -m evaluation.trust_setup --approver-id human:... --display-name ...` | Zone B 핸드오프 키와 암호화된 인간 승인자 키를 1회 생성하고 `policies/trust_anchors.yaml`에 등록(관리자 셸 + TTY 필수, 실패 시 롤백) |
 | `evaluation.prospective.binance_ingestor` | `uv run python -m evaluation.prospective.binance_ingestor ...` | Zone B Prospective Vault 일일 수집 |
 | `evaluation.sandbox.entrypoint` | Docker Tier A 컨테이너 `ENTRYPOINT` | 샌드박스 내부 전략 격리 실행 |
-| `silos.worldquant.cli` | `uv run python -m silos.worldquant.cli {status, w05, w1, w2} [...]` | Zone C 상태 진단(읽기 전용), W0.5 0-LLM GA, W1 공개 문헌 시딩, W2 비교 벤치마크 실행(오프라인 픽스처/라이브 명시 선택, 무제출·Zone C 경계 강제) |
+| `silos.worldquant.cli` | `uv run python -m silos.worldquant.cli {status, login, check, w05, w1, w2} [...]` | Zone C 상태 진단, Persona 로그인, 단일 수식 검사, W0.5 GA, W1 공개 문헌 시딩, W2 비교 벤치마크 |
 | `adapters.genomic_wqb.vault` | `uv run python -m adapters.genomic_wqb.vault {init-key, add-account, list-accounts, verify} [...]` | Zone C Fernet 자격증명 볼트 초기화·계정 등록(`getpass`/`--password-stdin` 전용, argv 비밀번호 금지)·목록·검증 |
 | `silos.worldquant.manual_submit_cli` | `uv run python -m silos.worldquant.manual_submit_cli ...` | 수동 BRAIN 제출 결과 Zone C 원장 기록 |
 | `tools.dev_gate` | `uv run python tools/dev_gate.py --repo-check [--skip-docker]` | 정적 분석·금지 AST 스캔·전체 테스트 게이트 |
+
+### BRAIN 최초 실행
+
+Zone C 구축 후 저장소와 구독 CLI 로그인이 있는 **본인 계정의 관리자 권한 PowerShell 5.1**에서 저장소 루트를 연다. `wq_user`로 전환하거나 ACL을 변경하지 않는다. 실제 Research Consultant 계정에만 `wq_rc_main`을 사용한다. 한 줄씩 실행하고 오류가 나면 중단한다.
+
+```powershell
+$env:PYTHONUTF8 = "1"
+uv run python -m adapters.genomic_wqb.vault init-key
+uv run python -m adapters.genomic_wqb.vault add-account --alias wq_rc_main
+uv run python -m silos.worldquant.cli login --account wq_rc_main
+uv run python -m silos.worldquant.cli check --live --account wq_rc_main
+uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-account wq_rc_main
+```
+
+등록 시 이메일과 비밀번호를 숨김 프롬프트에 입력한다. Persona 요청 시 터미널에 표시된 비공개 링크를 직접 열고 얼굴 인증을 마친 뒤 같은 터미널에서 Enter를 누른다. 인증 중 링크를 다시 발급하거나 화면을 공유하지 않는다. 세션이 만료되면 `login`부터 다시 실행한다.
+
+`check`는 `rank(-returns)`(USA/TOP3000, delay 1)를 한 번 시뮬레이션한다. 다른 수식은 같은 명령에 `--expression 'rank(ts_delta(close, 5))'`를 추가한다. 마지막 명령은 로그인된 Claude 구독 CLI와 기본 공개 문헌·카탈로그를 사용하고 첫 후보 한 건만 추가 검사한다. `--check-account`를 빼면 후보만 생성한다. 지표·공식 검사·상관 결과는 Zone C 원장에 기록하며 제출은 항상 BRAIN UI에서 사용자가 직접 한다.

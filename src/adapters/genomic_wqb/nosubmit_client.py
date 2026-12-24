@@ -19,8 +19,9 @@ from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any, NoReturn, cast
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin, urlsplit
 
+from adapters.genomic_wqb.live_session import BrainSession
 from core.exceptions import PolicyViolationError, SubmitForbiddenError
 
 __all__ = [
@@ -312,6 +313,11 @@ class SafeWqbSessionFacade:
     def account_role(self) -> str:
         return self._account_role
 
+    @property
+    def request_error(self) -> str | None:
+        session = self._client.session
+        return session.error if isinstance(session, BrainSession) else None
+
     def authenticate(self, *args: Any, **kwargs: Any) -> Any:
         return self._client.authenticate(*args, **kwargs)
 
@@ -331,10 +337,28 @@ class SafeWqbSessionFacade:
         return self._client.accessible_datasets(*args, **kwargs)
 
     def submit_simulation(self, *args: Any, **kwargs: Any) -> Any:
-        return self._client.submit_simulation(*args, **kwargs)
+        if not isinstance(self._client.session, BrainSession):
+            return self._client.submit_simulation(*args, **kwargs)
+        # Do not replay an ambiguous POST on a network timeout.
+        location = self._client.submit_simulation(*args, **kwargs, _retry_net=True)
+        if not location or location == "RATE_LIMITED":
+            return location
+        url = urljoin("https://api.worldquantbrain.com/", location)
+        target = urlsplit(url)
+        if (
+            target.scheme != "https"
+            or target.netloc != "api.worldquantbrain.com"
+            or not target.path.startswith("/simulations/")
+        ):
+            raise PolicyViolationError("Invalid BRAIN simulation Location")
+        assert_not_submit_url(url)
+        return url
 
     def poll(self, *args: Any, **kwargs: Any) -> Any:
-        return self._client.poll(*args, **kwargs)
+        result = self._client.poll(*args, **kwargs)
+        if isinstance(self._client.session, BrainSession) and isinstance(result, dict):
+            result["message"] = self._client.session.message(result.get("message"))
+        return result
 
     def cancel(self, *args: Any, **kwargs: Any) -> Any:
         return self._client.cancel(*args, **kwargs)

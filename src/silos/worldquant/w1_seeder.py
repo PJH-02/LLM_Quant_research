@@ -88,6 +88,27 @@ _INFIX: dict[type[ast.AST], str] = {
 }
 _DRAFT_CONFIG = ConfigDict(extra="forbid", str_strip_whitespace=True, str_min_length=1)
 
+_TEMPLATE_RULES = """
+Use only status and artifact as top-level keys. No fences or commentary. Every string
+must be nonblank after trimming. No key or value may contain the substring submit,
+submission or 제출 (case insensitive). Use exact case for catalog names and atom IDs.
+Each expansion must be a single balanced FASTEXPR, 5-3000 ASCII characters on one
+line, no tabs, scientific notation, assignments, attributes, strings, keywords, trailing
+commas, chained comparisons or **. Use only finite decimal numbers, field identifiers,
+positional calls, parentheses, unary +/- and these catalog-mapped binary operators:
++ add, - subtract, * multiply, / divide, ^ power, % mod, == equal, != not_equal,
+> greater, >= greater_equal, < less, <= less_equal. Unary minus on a nonliteral
+requires reverse in operators. Only use operators from allowed_ops and fields from
+allowed_fields, declaring all in the draft, including any slot choices. Directly wrap
+vector fields in an allowed vec_* reduction. Each uncategorized field counts as its
+own category. Keep both parenthesis nesting and AST depth at most 8.
+For / or divide, the denominator must be a literal of magnitude >= 0.00000001
+or exactly max(abs(x), floor) or add(abs(x), floor) with a positive numeric literal
+floor >= 0.00000001. Use ASCII identifiers [A-Za-z_][A-Za-z0-9_]* as slot names
+and symbolic choices. Slot keys must match all and only the {placeholders}, without
+braces in the keys. No other braces or nested slot values. No booleans or nulls.
+"""
+
 
 @dataclass(frozen=True, config=_DRAFT_CONFIG)
 class WQTemplateDraft:
@@ -529,7 +550,8 @@ def _execute_wq_skill(
     _require_zone_c_gateway(gateway)
     skill_text = (skill_dir / _SKILL_FILES[skill]).read_text(encoding="utf-8")
     context_json = json.dumps(context, ensure_ascii=False, allow_nan=False, sort_keys=True)
-    prompt = f"{skill_text.rstrip()}\n\nInput JSON\n{context_json}"
+    rules = _TEMPLATE_RULES if skill == "WQ_TEMPLATE" else ""
+    prompt = f"{skill_text.rstrip()}\n{rules}\nInput JSON\n{context_json}"
     schema = JobResult.model_json_schema()
     artifact_schema = dict(artifact_schema)
     schema["$defs"].update(artifact_schema.pop("$defs", {}))
@@ -548,7 +570,7 @@ def _execute_wq_skill(
     timeout = gateway._default_timeout
     try:
         with process_work_dir("wq-skill-") as work_dir:
-            provider, model, effort = gateway.select_route("RESEARCHER")
+            provider, model, effort = gateway.select_route("RESEARCHER", exclude_family="google")
             model_manifest_id = canonical_json_hash(
                 {"cli": provider.value, "model": model, "effort": effort}
             )
@@ -586,7 +608,9 @@ def _execute_wq_skill(
                 .isoformat()
                 .replace("+00:00", "Z"),
             )
-            result = gateway.execute_job(job, prompt, schema, work_dir=work_dir)
+            result = gateway.execute_job(
+                job, prompt, schema, work_dir=work_dir, exclude_family="google"
+            )
     except (BudgetExceededError, CliQuotaExhaustedError) as exc:
         _LOG.info("%s deferred (%s)", skill, type(exc).__name__)
         result = None

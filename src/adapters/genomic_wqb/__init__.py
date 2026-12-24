@@ -1,5 +1,7 @@
 """GenomicWQB adapter (W0 gate): pure-module guard, no-submit client, Zone C vault."""
 
+from typing import TYPE_CHECKING, Any
+
 from adapters.genomic_wqb.module_guard import (
     FORBIDDEN_MODULES,
     PURE_ALLOWED_MODULES,
@@ -19,14 +21,26 @@ from adapters.genomic_wqb.nosubmit_client import (
     is_submit_url,
     make_nosubmit_client_class,
 )
-from adapters.genomic_wqb.vault import (
-    VaultCorruptedError,
-    VaultCredentialMissingError,
-    VaultError,
-    VaultKeyMissingError,
-    WqbCredentials,
-    WqbCredentialVault,
-)
+
+if TYPE_CHECKING:
+    from adapters.genomic_wqb.vault import (
+        VaultCorruptedError,
+        VaultCredentialMissingError,
+        VaultError,
+        VaultKeyMissingError,
+        WqbCredentials,
+        WqbCredentialVault,
+    )
+
+
+def __getattr__(name: str) -> Any:
+    # Preserve package exports without importing the vault CLI before python -m runs it.
+    if name in __all__ and name.startswith(("Vault", "Wqb")):
+        from adapters.genomic_wqb import vault
+
+        return getattr(vault, name)
+    raise AttributeError(name)
+
 
 __all__ = [
     "FORBIDDEN_MODULES",

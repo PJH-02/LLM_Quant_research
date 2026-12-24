@@ -13,11 +13,22 @@
 - `P1-4-CLI-FIX`(`766b857`, `35626bf`, 교차 리뷰 `codex / gpt-6.2-sol high` **PASS `0B/0M/0m/0n`**): `codex --skip-git-repo-check --ephemeral`, `agy` `stream-json` 입출력(엄격한 LF 분리, 라인별 디코더 격리, lone surrogate 정규화, `gemini` CLI 폴백 호환, 경계 안전 500자 진단 절단 + 전체 진단 기반 쿼터 감지)을 적용했습니다.
 - **실호출 스모크 검증**: `codex`(`gpt-6-luna`, exit `0`, JSON 정상) 및 `agy`(`gemini-4-hydrogen-low`, exit `0`, JSON 정상, 유료 API 키 4종 제거 확인) 통과. standalone `claude` 런타임(`orca\agent-runtimes\claude\2.1.357\claude.exe`)만 1회 `/login`이 필요합니다(P1 #4).
 
-### 2. [RESOLVED — CODE CLI] WorldQuant BRAIN (Zone C) 실행 CLI 및 자격증명 볼트 CLI (`d1c391c`)
-- `src/adapters/genomic_wqb/vault.py`: `list_aliases()`(symlink/junction/reparse 거부) 및 `python -m adapters.genomic_wqb.vault {init-key, add-account, list-accounts, verify}` CLI 추가(argv `--password` 금지, `getpass`/`--password-stdin` 전용, 키/별칭 사전 검증, `.git` 워크트리 및 Zone C 외부 거부).
-- `src/silos/worldquant/cli.py`: `python -m silos.worldquant.cli {status, w05, w1, w2}` 통합 CLI 추가(`module_guard.install_import_guard()`, 무제출 `make_nosubmit_client_class` + `SafeWqbSessionFacade`, `w05`/`w1` 오프라인·라이브 명시 선택, `w1` 스킬 실패/공개 원자 0건 시 fail-closed, `w2` 사전 검증 및 리포트 상위 경로 확인 후 원장 기록, 모든 경로 `.git` 워크트리 및 Zone C 경계 강제).
-- 교차 리뷰 `claude-opus-5-5 high` **PASS (`0B/0M/0m/1n`)**, 포커스 WQ 스위트 `372 passed, 1 skipped` 및 정적 무제출 감사 `0 errors`.
-- ※ 실제 BRAIN API 응답 스키마와 `GenomicWQB` `wqb_api.py` + `NoSubmitWqbClient` 실연동 스모크는 사용자 WQ 계정 등록 및 Persona 인증(사용자 지시로 보류) 완료 후 수행합니다.
+### 2. WorldQuant BRAIN (Zone C) 최초 로그인 및 단일 수식 검사
+
+Zone C 구축 후 **본인 Windows 계정으로 관리자 권한 PowerShell 5.1**을 열고 저장소 루트에서 한 줄씩 실행한다. 오류가 나면 다음 단계로 넘어가지 않는다. Administrators 권한으로 Zone C에 접근하며 저장소와 구독 CLI 로그인이 없는 `wq_user`로 전환하지 않는다. `wq_rc_main`은 실제 Research Consultant 계정 전용이다.
+
+```powershell
+$env:PYTHONUTF8 = "1"
+uv run python -m adapters.genomic_wqb.vault init-key
+uv run python -m adapters.genomic_wqb.vault add-account --alias wq_rc_main
+uv run python -m silos.worldquant.cli login --account wq_rc_main
+uv run python -m silos.worldquant.cli check --live --account wq_rc_main
+uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-account wq_rc_main
+```
+
+- 최초 등록 시 이메일과 비밀번호는 숨김 프롬프트에 입력한다. Persona가 필요하면 브라우저에서 터미널의 비공개 링크를 열고 얼굴 인증 후 Enter를 누른다. 인증 중 다른 로그인을 시작하지 않는다. 세션 만료 시 `login`부터 다시 실행한다.
+- `check`는 `rank(-returns)`(USA/TOP3000, delay 1)를 한 번 실행한다. `--expression 'rank(ts_delta(close, 5))'`로 교체할 수 있다. `check_details`의 값·기준·판정과 self/prod 상관을 확인한다. 예제 전략의 검사 실패는 정상적인 결과일 수 있다. 필수 검사 목록이 없거나 검증이 불완전하면 제출 가능으로 판정하지 않는다.
+- 마지막 명령은 Claude 구독 로그인 후 공개 문헌 `knowledge/atoms/pool_a_initial.yaml`과 `policies/wq_starter_catalog.json`으로 후보를 만들고 첫 후보 한 건만 검사한다. `--check-account`를 생략하면 생성만 한다. 실계정 권한, Persona, 실제 응답 형식과 가용 필드는 위 실연동으로 확인해야 한다.
 
 ### 3. [PARTIALLY RESOLVED] Own Crypto Full EVRL + Zone B 통합 실행 CLI & 지식 자동 시딩 (`12f88da`, `aa2853b`)
 - [x] `FTSKnowledgeStore.seed_default_atoms()`(manifest 게이트·`BEGIN IMMEDIATE` 멱등) 및 실운영 `build_controller()` 자동 시딩 완료.
@@ -50,7 +61,7 @@
 | 2 | **Zone A/B/C 디렉토리 및 NTFS ACL 구축** | **관리자 PowerShell 1회 실행 대기**: `scripts/bootstrap_zones_windows.ps1 -ApplyDeny -GeneratePassword`. 실행 후 일반(비관리자) 셸은 Zone 폴더에 접근할 수 없다. |
 | 3 | **Ed25519 신뢰 앵커(Trust Anchors) 등록** | #2 이후 **관리자 셸**에서 `uv run python -m evaluation.trust_setup --approver-id human:<id> --display-name <이름>` 1회 실행 대기(비밀번호 2회 입력, 실패 시 롤백). |
 | 4 | **구독 CLI 1회 로그인 (standalone `claude`)** | `codex`·`agy` 실호출 스모크 통과(`exit 0`, JSON 정상). standalone `claude` 런타임(`%APPDATA%\orca\agent-runtimes\claude\2.1.357\claude.exe`) 1회 `/login` 필요. |
-| 5 | **WQ 계정 등록 및 Persona 인증** | **사용자 지시로 제외(보류)**. 완료 시 `python -m adapters.genomic_wqb.vault {init-key, add-account}` 등록 및 `silos.worldquant.cli w05 --live` 실연동 스모크 수행. ※ 실제 알파 제출은 `UD-04`에 따라 영구 수동(BRAIN UI 제출 후 `manual_submit_cli.py record`). |
+| 5 | **WQ 계정 등록 및 Persona 인증** | 위 P0 2번 순서로 본인이 로그인하고 단일 시뮬레이션과 W1 검사 결과를 Zone C 원장에서 확인한다. 실제 알파 제출은 `UD-04`에 따라 BRAIN UI에서만 수동으로 진행한다. |
 | 6 | **Prospective Vault 스케줄러 등록** | #2 이후 **관리자 셸**에서 `scripts/register_prospective_task.ps1` 실행 대기. `quant_eval`은 개발자 프로필을 읽을 수 없으므로 `C:\Program Files\QuantResearchOS\runtime-*`에 코드·Python·의존성을 배포(관리자만 쓰기)하고, 일회용 작업으로 금고의 `first-run-*` 폴더에 먼저 1회 수집해 `0`으로 끝나야 일일 작업을 등록하고 어제 자료 수집까지 확인한다(실패 시 기존 작업을 유지하거나 되돌린다). 수집기 변경 시 재실행(이전 배포는 자동 삭제하지 않는다). OI는 바이낸스가 최근 약 30일만 제공하므로 지연분은 복구할 수 없다. |
 
 ---
