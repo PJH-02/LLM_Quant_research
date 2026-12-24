@@ -48,10 +48,11 @@ function Test-ZoneAcl {
         if ($account -ine $Owner) { "$ComputerName\$account" }
     })
     # icacls ends with a blank line and one summary. Windows translates its words; only the
-    # counts are stable (1 processed, 0 failed). It is read here and nowhere else, so any other
-    # line that is not an access entry fails below.
+    # counts are stable (1 processed, 0 failed). Undecodable text shows as ? or
+    # U+FFFD. The summary is read here and nowhere else, so any other line that is not an
+    # access entry fails below.
     if ($lines.Count -lt 2 -or ([string]$lines[-2]).Trim() -or
-        [string]$lines[-1] -notmatch '^[^\d:()\uFFFD]*1[^\d:()\uFFFD]+0[^\d:()\uFFFD]*$') {
+        [string]$lines[-1] -notmatch '^(?=.*\p{L})[^\d:()?\uFFFD]*1[^\d:()?\uFFFD]+0[^\d:()?\uFFFD]*$') {
         $Failures.Add("$Path has no verifiable icacls summary: $($lines | Select-Object -Last 1)")
         return
     }

@@ -817,6 +817,8 @@ def test_verify_baseline_passes(tmp_path: Path) -> None:
     [
         ("1 파일을 처리했으며 0 파일은 처리하지 못했습니다.", True),
         ("1 \ufffd\ufffd\ufffd ó\ufffd\ufffd 0 \ufffd\ufffd.", False),
+        ("??? 1 ??? 0", False),
+        ("1 0", False),
         ("", False),
         ("1 파일을 처리했으며 1 파일은 처리하지 못했습니다.", False),
         ("0 파일을 처리했으며 1 파일은 처리하지 못했습니다.", False),
