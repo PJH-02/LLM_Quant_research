@@ -575,16 +575,19 @@ def test_register_task_restores_the_previous_daily_task(previous: str) -> None:
     proc = _run_script_functions(
         "$TaskName = 'x'; function Stop-ScheduledTask { Write-Host 'stopped a writer' }; "
         "function Wait-NoIngestor { Write-Host 'drained'; throw 'still active' }; "
-        'function Start-ScheduledTask { param($TaskName) Write-Host "start $TaskName" }; '
+        "function Start-ScheduledTask { Write-Host 'started' }; "
         "function Register-ScheduledTask { param($TaskName, $Xml, [switch]$Force) "
         'Write-Host "put $TaskName $Xml $Force" }; '
         "function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] "
         'param($TaskName, $TaskPath) Write-Host "removed $TaskName" }; '
         f"Restore-PreviousTask -Xml '{previous}'"
     )
-    lines = [line for line in proc.stdout.splitlines() if not line.startswith(("The", "restoring"))]
-    expected = ["put x <Task/> True", "start x"] if previous else ["removed x"]
-    assert lines == ["drained", *expected], proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0] == "drained" and lines[1].startswith("restoring while"), proc.stderr
+    assert lines[2] == ("put x <Task/> True" if previous else "removed x")
+    # Nothing is started twice behind the operator's back; the way to do it is shown.
+    assert "started" not in lines
+    assert ("run: Start-ScheduledTask -TaskName x" in proc.stdout) == bool(previous)
     # The rollback is armed by the replacement itself and covers every later failure.
     script = Path("scripts/register_prospective_task.ps1").read_text(encoding="ascii")
     main_block = script[script.index('$previousTask = ""') :]

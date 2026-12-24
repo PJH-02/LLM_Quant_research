@@ -20,7 +20,6 @@
 param(
     [string]$RepoRoot = "",
     [string]$UvPath = "uv",
-    [int]$FirstRunTimeoutSec = 900,
     [switch]$DryRun
 )
 
@@ -36,6 +35,9 @@ if (-not $RepoRoot) {
 $TaskName = "QuantResearchOS_ProspectiveVault_Daily"
 $Account = "quant_eval"
 $VaultRoot = "G:\QuantResearch_ZoneB_Vault"
+
+# Far longer than a run needs: one day is six requests, each with 15 s to connect and to answer.
+$FirstRunTimeoutSec = 900
 
 $PythonVersion = "3.12"
 # Not a parameter, and asked from Windows rather than from the environment.
@@ -252,14 +254,12 @@ function Invoke-FirstRun {
 
 function Restore-PreviousTask {
     param([string]$Xml)
-    # An active run is left to finish: stopping it could separate a partition from its receipt,
-    # and the scheduler would drop a start of the restored task while it is active.
+    # An active run is left to finish: stopping it could separate a partition from its receipt.
     try { Wait-NoIngestor } catch { Write-Host "restoring while a run is still active: $($_.Exception.Message)" }
     if ($Xml) {
         Register-ScheduledTask -TaskName $TaskName -Xml $Xml -Force | Out-Null
-        # Makes up for a scheduled start that fell into the handover.
-        Start-ScheduledTask -TaskName $TaskName
-        Write-Host "The previous daily task was restored and started for yesterday's data."
+        Write-Host "The previous daily task was restored, but not started. If the vault manifest has no"
+        Write-Host "complete entries for yesterday, run: Start-ScheduledTask -TaskName $TaskName"
     } else {
         Unregister-ScheduledTask -TaskName $TaskName -TaskPath "\" -Confirm:$false
         Write-Host "The new daily task was removed; there was none before."
