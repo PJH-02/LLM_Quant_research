@@ -899,13 +899,14 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
     )
     runner = ZoneBTrustedRunner(paths, paths.sealed_vault, sandbox, zone_b, zone_map=zones)
     bars_path: Path = args.bars_parquet
+    funding_path: Path = args.funding_parquet
     result = runner.run_isolated_strategy(
         strategy_file=args.strategy,
         expected_sha256=code_sha,
         cohort_contract=cohort,
         oos_bars_loader=lambda: pl.read_parquet(bars_path),
         candidate_id=args.card_id,
-        funding=pl.read_parquet(args.funding_parquet),
+        funding=lambda: pl.read_parquet(funding_path),
         bar_interval_ms=args.bar_interval_ms,
     )
     verdicts = ZoneBTrustedJudge().evaluate_cohort(
