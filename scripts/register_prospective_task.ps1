@@ -112,6 +112,13 @@ function Initialize-DeployRoot {
     Assert-AdminOnly -Path $TaskRoot
 }
 
+function Enter-Registration {
+    # Held until the script ends, so that one registration cannot remove another one's deployment.
+    # The file is in the administrator-only directory and is released even after a crash.
+    try { [IO.File]::Open((Join-Path $TaskRoot "registration.lock"), "OpenOrCreate", "ReadWrite", "None") }
+    catch { throw "another registration of $TaskName is running: $($_.Exception.Message)" }
+}
+
 function Install-Runtime {
     param([string]$Uv)
     # Always a new directory: a failed deployment never touches the one in use.
@@ -244,12 +251,14 @@ if (-not $identity.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Admi
 }
 
 $replaced = $false
+$lock = $null
 try {
     $user = Get-LocalUser -Name $Account -ErrorAction SilentlyContinue
     if ($null -eq $user) { throw "local account $Account does not exist; run bootstrap_zones_windows.ps1 first" }
     $uv = (Get-Command $UvPath -CommandType Application | Select-Object -First 1).Source
 
     Initialize-DeployRoot
+    $lock = Enter-Registration
     Install-Runtime -Uv $uv
     Assert-AdminOnly -Path $RuntimeRoot -Recurse
     Grant-BatchLogonRight -Sid $user.SID.Value
@@ -286,6 +295,8 @@ try {
         }
     }
     exit 1
+} finally {
+    if ($null -ne $lock) { $lock.Dispose() }
 }
 
 Write-Host "Prospective Vault task registered and verified."

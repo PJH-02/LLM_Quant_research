@@ -2,6 +2,9 @@
 
 Run from an elevated shell after ``scripts/bootstrap_zones_windows.ps1``: the handoff key is
 created inside the Zone B secrets directory, which ordinary accounts cannot write.
+
+This command is the only supported writer of ``trust_anchors.yaml`` while it runs: do not edit
+the file in another program until it has finished.
 """
 
 from __future__ import annotations
@@ -73,7 +76,8 @@ def _write_anchors(
             yaml.safe_dump(document, stream, sort_keys=False, allow_unicode=True)
         load_trust_anchors(draft)  # The production loader decides whether it is valid.
         # Two registrations cannot meet here: the handoff key file is created exclusively first
-        # and exists until its owner has finished. This catches a manual edit of the file.
+        # and exists until its owner has finished. This only detects an earlier manual edit;
+        # editing the file during registration is not supported (see the module docstring).
         if path.read_bytes() != expected:
             raise TrustSetupError(f"{path} changed during registration; nothing was replaced")
         os.replace(draft, path)
@@ -144,6 +148,9 @@ def _verify_zone_acls(zone_b: ZonePaths) -> None:
     """Refuse unless owners and ACLs of the configured zones are exactly right."""
     if zone_b.sealed_vault is None:
         raise TrustSetupError("Zone B has no sealed vault configured")
+    # The script checks <base>/zone_b: it must be the very directory that receives the key.
+    if zone_b.root.name != "zone_b" or zone_b.secrets_dir != zone_b.root / "secrets":
+        raise TrustSetupError(f"unsupported Zone B layout: {zone_b.root}, {zone_b.secrets_dir}")
     script = REPO_ROOT / "scripts" / "verify_zone_acl.ps1"
     result = subprocess.run(
         [
@@ -190,6 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     if not sys.stdin.isatty():
         parser.exit(2, "an interactive terminal is required\n")
     anchors = REPO_ROOT / "policies" / "trust_anchors.yaml"
+    print(f"Do not edit {anchors} until this command has finished.")
     try:
         zones = load_zone_config(REPO_ROOT / "policies" / "zones.yaml")
         verify = partial(_verify_zone_acls, zones[ZoneId.ZONE_B])

@@ -9,7 +9,9 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -558,6 +560,19 @@ def test_register_task_cleanup_is_limited_to_its_own_idle_task(tmp_path: Path, s
         assert (tmp_path / name).is_dir()
 
 
+def test_register_task_allows_one_registration_at_a_time(tmp_path: Path) -> None:
+    proc = _run_script_functions(
+        f"$TaskName = 'x'; $TaskRoot = '{tmp_path}'; $first = Enter-Registration; "
+        "try { Enter-Registration; Write-Output 'missed' } catch { Write-Output 'refused' }; "
+        "$first.Dispose(); $second = Enter-Registration; Write-Output 'free'"
+    )
+    assert proc.stdout.split() == ["refused", "free"], proc.stdout + proc.stderr
+    script = Path("scripts/register_prospective_task.ps1").read_text(encoding="ascii")
+    main_block = script[script.index("$lock = $null") :]
+    order = ["Enter-Registration", "Install-Runtime", "Remove-OldRuntimes", "$lock.Dispose()"]
+    assert [main_block.index(s) for s in order] == sorted(main_block.index(s) for s in order)
+
+
 def test_register_task_refuses_redirected_or_foreign_directories(tmp_path: Path) -> None:
     target, link = tmp_path / "target", tmp_path / "link"
     target.mkdir()
@@ -731,6 +746,57 @@ def test_rerun_same_date_preserves_prior_partition_files(
     assert Path(kline_entries[0]["target_path"]) == part0
     assert kline_entries[0]["sha256"] == part0_sha
     assert Path(kline_entries[1]["target_path"]) == part1
+
+
+def test_concurrent_ingestion_of_one_date_keeps_every_partition(tmp_path: Path) -> None:
+    """The first run of a new deployment may overlap the daily task."""
+    runs = 4
+    barrier = threading.Barrier(runs)
+
+    class _Together(_StubFetcher):
+        def fetch_klines_1m(self, symbol: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+            barrier.wait(timeout=30)
+            return super().fetch_klines_1m(symbol, start_ms, end_ms)
+
+    def ingest(volume: int) -> None:
+        fetcher = _Together(klines=[{"open_time": 1735689600000, "volume": float(volume)}])
+        ProspectiveIngestor(
+            vault_root=tmp_path, fetcher=fetcher, endpoints=("klines_1m",)
+        ).ingest_date(["BTCUSDT"], "2025-01-01")
+
+    with ThreadPoolExecutor(runs) as pool:
+        list(pool.map(ingest, range(runs)))
+    lines = (tmp_path / "prospective_manifest.jsonl").read_text(encoding="utf-8").splitlines()
+    entries = [json.loads(line) for line in lines]
+    assert len({entry["target_path"] for entry in entries}) == runs
+    for entry in entries:
+        data = Path(entry["target_path"]).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == entry["sha256"]
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_publish_waits_for_a_briefly_held_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: bool
+) -> None:
+    replace, calls = os.replace, 0
+
+    def held(source: Path, target: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls < 3 or not released:
+            raise PermissionError(13, "held by a scanner")
+        replace(source, target)
+
+    monkeypatch.setattr("evaluation.prospective.vault_storage.os.replace", held)
+    monkeypatch.setattr("evaluation.prospective.vault_storage._PUBLISH_RETRY_SEC", 0.5)
+    target = tmp_path / "part-000.parquet"
+    if released:
+        atomic_write_parquet_to_vault(pl.DataFrame({"a": [1]}), target)
+        assert target.exists() and calls == 3
+    else:
+        with pytest.raises(PermissionError):
+            atomic_write_parquet_to_vault(pl.DataFrame({"a": [1]}), target)
+        assert list(tmp_path.iterdir()) == []
 
 
 def test_atomic_write_cleans_tmp_on_keyboard_interrupt(

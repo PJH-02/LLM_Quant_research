@@ -15,11 +15,13 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$BaseRoot = "C:\QuantResearchOS\zones",
-    [string]$VaultRoot = "G:\QuantResearch_ZoneB_Vault",
     [switch]$ApplyDeny,
     [switch]$GeneratePassword
 )
+
+# Fixed, as in policies/zones.yaml: ownership and ACLs below these directories are replaced.
+$BaseRoot = "C:\QuantResearchOS\zones"
+$VaultRoot = "G:\QuantResearch_ZoneB_Vault"
 
 $ErrorActionPreference = "Stop"
 $env:PYTHONUTF8 = "1"
@@ -113,11 +115,29 @@ function Set-ZoneAcl {
     Write-Host "acl applied: $Dir -> $Account"
 }
 
+function Assert-DedicatedTree {
+    param([string]$Vault)
+    # Nothing is changed unless every existing directory is a real one and holds only zones.
+    $parent = Split-Path -Parent $BaseRoot
+    foreach ($dir in @($parent, $BaseRoot, $Vault) + @($zones | ForEach-Object { Join-Path $BaseRoot $_.Name })) {
+        $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+        if ($null -ne $item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            throw "zone path is a junction or symbolic link: $dir"
+        }
+    }
+    $allowed = @{ $parent = @(Split-Path -Leaf $BaseRoot); $BaseRoot = @($zones | ForEach-Object { $_.Name }) }
+    foreach ($dir in $allowed.Keys) {
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        foreach ($child in @(Get-ChildItem -LiteralPath $dir -Force)) {
+            if ($child.Name -notin $allowed[$dir]) { throw "unexpected content, move it away first: $($child.FullName)" }
+        }
+    }
+}
+
 function Protect-ZoneBase {
     # Below C:\ every user inherits Modify, which would allow renaming or replacing whole zones.
     # The zone directories have their own protected ACLs and are not affected.
     foreach ($dir in @((Split-Path -Parent $BaseRoot), $BaseRoot)) {
-        if ($dir -eq [System.IO.Path]::GetPathRoot($dir)) { continue }
         Assert-ZoneDirectory -Dir $dir
         Invoke-Icacls @($dir, "/setowner", "*S-1-5-32-544", "/Q")
         Invoke-Icacls @($dir, "/reset", "/Q")
@@ -126,6 +146,7 @@ function Protect-ZoneBase {
 }
 
 function Invoke-ZoneBootstrap {
+    Assert-DedicatedTree -Vault $VaultRoot
     Assert-RequiredVault -Vault $VaultRoot
     foreach ($z in $zones) { Ensure-ZoneAccount -Account $z.Account }
 

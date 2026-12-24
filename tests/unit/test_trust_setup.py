@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import IO
 
@@ -178,12 +179,12 @@ def test_second_registration_during_the_first_changes_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The exclusive handoff key file serialises registrations up to the final replacement."""
-    replace = trust_setup.os.replace
+    commit = trust_setup.os.replace
 
     def second_at_commit(source: Path, target: Path) -> None:
         with pytest.raises(TrustSetupError, match="unpinned handoff key"):
             _register(zones, anchors, tmp_path / "second.pem", approver_id="human:second")
-        replace(source, target)
+        commit(source, target)
 
     monkeypatch.setattr(trust_setup.os, "replace", second_at_commit)
     _register(zones, anchors, tmp_path / "human.pem")
@@ -223,6 +224,20 @@ def test_redirected_secrets_directory_is_refused(
     with pytest.raises(TrustSetupError, match="redirected"):
         _register(zones, anchors, tmp_path / "human.pem")
     assert list(target.iterdir()) == []
+
+
+def test_verified_directory_must_be_the_one_that_gets_the_key(
+    zones: dict[ZoneId, ZonePaths], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(trust_setup.subprocess, "run", lambda *_, **__: pytest.fail("not reached"))
+    zone_b = zones[ZoneId.ZONE_B]
+    renamed = zone_b.root.with_name("eval_zone")
+    for changes in (
+        {"root": renamed, "secrets_dir": renamed / "secrets"},
+        {"secrets_dir": zone_b.root / "other"},
+    ):
+        with pytest.raises(TrustSetupError, match="unsupported Zone B layout"):
+            trust_setup._verify_zone_acls(replace(zone_b, **changes))
 
 
 def test_unverified_zone_acls_stop_the_command(

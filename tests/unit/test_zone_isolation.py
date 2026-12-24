@@ -1224,6 +1224,61 @@ def test_bootstrap_requires_vault_and_directories(tmp_path: Path) -> None:
     assert code == 0 and any("New-Item" in line for line in out), out
 
 
+@needs_ps
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (None, ""),
+        ("zones/zone_a/cache", ""),
+        ("notes.txt", "unexpected content"),
+        ("zones/zone_d", "unexpected content"),
+        ("link:zones", "junction"),
+        ("link:zones/zone_b", "junction"),
+    ],
+)
+def test_bootstrap_touches_only_dedicated_directories(
+    tmp_path: Path, extra: str | None, message: str
+) -> None:
+    base = tmp_path / "QuantResearchOS"
+    if extra and extra.startswith("link:"):
+        link, target = base / extra[5:], tmp_path / "shared"
+        target.mkdir()
+        link.parent.mkdir(parents=True)
+        subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target)], check=True)
+    elif extra:
+        (base / extra).mkdir(parents=True)
+    ps = _powershell()
+    assert ps is not None
+    command = (
+        "$ErrorActionPreference = 'Stop'; $t = $null; $e = $null; "
+        "$ast = [System.Management.Automation.Language.Parser]::ParseFile("
+        f"'{BOOTSTRAP}', [ref]$t, [ref]$e); "
+        "$ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] "
+        "-and $args[0].Name -eq 'Assert-DedicatedTree' }, $false) "
+        "| ForEach-Object { Invoke-Expression $_.Extent.Text }; "
+        f"$BaseRoot = '{base}\\zones'; "
+        "$zones = @(@{ Name = 'zone_a' }, @{ Name = 'zone_b' }, @{ Name = 'zone_c' }); "
+        f"try {{ Assert-DedicatedTree -Vault '{tmp_path}\\vault'; 'accepted' }} "
+        "catch { ($_.Exception.Message -split ':')[0] }"
+    )
+    proc = subprocess.run(
+        [ps, "-NoProfile", "-Command", command],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert (message or "accepted") in proc.stdout, proc.stdout + proc.stderr
+
+
+def test_bootstrap_checks_everything_before_changing_anything() -> None:
+    boot = BOOTSTRAP.read_text(encoding="utf-8")
+    assert "[string]$BaseRoot" not in boot and "[string]$VaultRoot" not in boot
+    flow = boot[boot.index("function Invoke-ZoneBootstrap") :]
+    steps = ["Assert-DedicatedTree", "Assert-RequiredVault", "Ensure-ZoneAccount"]
+    assert [flow.index(s) for s in steps] == sorted(flow.index(s) for s in steps)
+
+
 def test_scripts_make_vault_required_and_reset_children() -> None:
     boot = BOOTSTRAP.read_text(encoding="utf-8")
     flow = boot[boot.index("function Invoke-ZoneBootstrap") :]

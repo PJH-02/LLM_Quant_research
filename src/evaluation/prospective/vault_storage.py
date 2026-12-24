@@ -7,6 +7,7 @@ import json
 import math
 import os
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ import pyarrow.parquet as pq  # type: ignore[import-untyped]
 from core.clock import utc_now_iso
 
 _SCAN_CHUNK_BYTES = 65536
+_PUBLISH_RETRY_SEC = 10.0
 _GIB_BYTES = float(1024**3)
 _MANIFEST_FILENAME = "prospective_manifest.jsonl"
 
@@ -114,6 +116,19 @@ def _compute_sha256(file_path: Path) -> str:
     return digest.hexdigest()
 
 
+def _publish(tmp_path: Path, target_path: Path) -> None:
+    """Rename into place, waiting while a virus scanner or indexer holds the new file open."""
+    deadline = time.monotonic() + _PUBLISH_RETRY_SEC
+    while True:
+        try:
+            os.replace(tmp_path, target_path)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
 def atomic_write_parquet_to_vault(
     df: pl.DataFrame, target_path: Path, *, nul_threshold: int = 512
 ) -> VaultWriteReceipt:
@@ -139,7 +154,7 @@ def atomic_write_parquet_to_vault(
         sha256_hex = _compute_sha256(tmp_path)
         bytes_written = tmp_path.stat().st_size
         captured_at = utc_now_iso()
-        os.replace(tmp_path, target_path)
+        _publish(tmp_path, target_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise

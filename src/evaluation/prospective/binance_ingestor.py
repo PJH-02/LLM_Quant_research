@@ -21,6 +21,7 @@ import yaml
 
 from core.clock import utc_now_iso
 from core.contracts import LedgerProtocol, SiloId, ZoneId, canonical_json_hash
+from core.file_lock import exclusive_file_lock
 from core.schemas import LedgerEvent
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from evaluation.prospective.vault_storage import (
@@ -34,6 +35,8 @@ from registry.ledger import AppendOnlyLedger
 
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_LOCK_FILENAME = "ingest.lock"
+_LOCK_TIMEOUT_SEC = 120.0
 _ENDPOINTS = ("klines_1m", "funding_rate", "open_interest_hist")
 _EVENT_TIME_KEYS: dict[str, str] = {
     "klines_1m": "open_time",
@@ -418,6 +421,7 @@ class ProspectiveIngestor:
         self._assert_zone_b(self.vault_root)
         self._assert_zone_b(self.vault_root / self.manifest_file)
         self._handle_capacity_check(date_utc)
+        self.vault_root.mkdir(parents=True, exist_ok=True)
 
         start_ms = int(day_start.timestamp() * 1000)
         end_ms = start_ms + 86_400_000 - 1
@@ -447,26 +451,29 @@ class ProspectiveIngestor:
                     continue
 
                 min_ms, max_ms = _extract_event_time_bounds(rows, endpoint)
-                target_path = _safe_partition_path(self.vault_root, endpoint, symbol, date_utc)
-                self._assert_zone_b(target_path)
+                # Another run may ingest the same date: choose the free name, publish the file
+                # and record it as one step.
+                with exclusive_file_lock(self.vault_root / _LOCK_FILENAME, _LOCK_TIMEOUT_SEC):
+                    target_path = _safe_partition_path(self.vault_root, endpoint, symbol, date_utc)
+                    self._assert_zone_b(target_path)
 
-                df = pl.DataFrame(rows)
-                receipt = atomic_write_parquet_to_vault(
-                    df, target_path, nul_threshold=self.nul_threshold
-                )
-                append_prospective_manifest(
-                    self.vault_root,
-                    receipt,
-                    metadata={
-                        "status": "OK",
-                        "symbol": symbol,
-                        "endpoint": endpoint,
-                        "date_utc": date_utc,
-                        "data_min_event_time_ms": min_ms,
-                        "data_max_event_time_ms": max_ms,
-                    },
-                    manifest_file=self.manifest_file,
-                )
+                    df = pl.DataFrame(rows)
+                    receipt = atomic_write_parquet_to_vault(
+                        df, target_path, nul_threshold=self.nul_threshold
+                    )
+                    append_prospective_manifest(
+                        self.vault_root,
+                        receipt,
+                        metadata={
+                            "status": "OK",
+                            "symbol": symbol,
+                            "endpoint": endpoint,
+                            "date_utc": date_utc,
+                            "data_min_event_time_ms": min_ms,
+                            "data_max_event_time_ms": max_ms,
+                        },
+                        manifest_file=self.manifest_file,
+                    )
                 partitions_written += 1
 
         return {
