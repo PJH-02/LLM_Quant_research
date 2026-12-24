@@ -190,6 +190,16 @@ ORDERS_ENTRY = "propose_orders"
 _FORECAST_CONTRACT = "tier_a_forecast_v1"
 _ORDERS_CONTRACT = "tier_a_orders_v1"
 _SIGNAL_COLUMN = "target_position"
+# What an EDA result measured: without it a later prompt sees numbers of unknown meaning.
+_EDA_DEFINITION = {
+    "dataset_ids",
+    "window",
+    "time_alignment",
+    "operation",
+    "variables",
+    "conditions",
+    "statistic",
+}
 _MAX_GROSS_LEVERAGE = 1.0
 _PROPOSED_NEW = "PROPOSED_NEW"
 # The bar columns a strategy may rely on.
@@ -838,7 +848,8 @@ class CycleController:
                 return results, "EDA_REQUEST_REJECTED"
             # The per-bar series stays in the ledger; it would crowd the summary out of a prompt.
             measured.pop("rolling_correlations", None)
-            result = _item(parsed.eda_request_id, "EDA_RESULT", measured)
+            asked = parsed.model_dump(mode="json", include=_EDA_DEFINITION)
+            result = _item(parsed.eda_request_id, "EDA_RESULT", {"request": asked, **measured})
             interpret = partial(
                 self._skills.run,
                 skill="eda_interpret",
@@ -870,7 +881,7 @@ class CycleController:
                     _item(
                         result.item_id,
                         "EDA_RESULT",
-                        {"measured": measured, "interpretation": None},
+                        {"request": asked, "measured": measured, "interpretation": None},
                     )
                 )
                 return results, "EDA_INTERPRETATION_REJECTED"
@@ -879,6 +890,7 @@ class CycleController:
                     result.item_id,
                     "EDA_RESULT",
                     {
+                        "request": asked,
                         "measured": measured,
                         "interpretation": interpretation.artifact,
                     },
@@ -920,9 +932,10 @@ class CycleController:
                 f"with its working copies: {self._sandbox_limits()} {self._bar_size()}"
             ),
             (
-                "Optional primary_estimand fields the host reads: lookback_bars (integer, at "
-                "least 0) and horizon_bars (integer, at least 1), both counted in one-minute "
-                "bars, endogenous_position (boolean) and overlapping_horizon (boolean)."
+                "Inside primary_estimand, never at the top level of the Card, the host also reads "
+                "these optional keys: lookback_bars (integer, at least 0) and horizon_bars "
+                "(integer, at least 1), both counted in one-minute bars, endogenous_position "
+                "(boolean) and overlapping_horizon (boolean)."
             ),
             family,
             (
@@ -1087,18 +1100,22 @@ class CycleController:
             or any(not isinstance(symbol, str) or not symbol for symbol in universe)
         ):
             raise _ExecutionError("The registered primary estimand must declare symbols")
-        bars = self._bridge.load_bars_window(
-            "bars_1m",
-            "perp",
-            logical_window="is",
-            start_utc=window["start_utc"],
-            end_utc=window["end_utc"],
-            symbols=cast(list[str], universe),
-        )
-        if self._unified_contract:
-            # Exactly the contract's columns: the archive holds more, at twice the memory.
-            bars = bars.select(_BAR_COLUMNS)
-        bars = bars.sort("symbol", "ts")
+        # One symbol at a time: a dozen symbols of the whole archive table, sorted together,
+        # need several times the memory of the result.
+        parts = []
+        for symbol in sorted(set(cast(list[str], universe))):
+            part = self._bridge.load_bars_window(
+                "bars_1m",
+                "perp",
+                logical_window="is",
+                start_utc=window["start_utc"],
+                end_utc=window["end_utc"],
+                symbols=[symbol],
+            )
+            if self._unified_contract:
+                part = part.select(_BAR_COLUMNS)  # exactly the columns of the contract
+            parts.append(part.sort("ts"))
+        bars = pl.concat(parts, rechunk=False)
         if bars.height < 2:
             raise _ExecutionError("Insufficient IS bars")
         _, data_version = self._bridge._data_root()

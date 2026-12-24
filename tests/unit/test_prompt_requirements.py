@@ -35,6 +35,7 @@ from research.cycle import cli
 from research.cycle.autopsy import ArtifactRejectedError, stage_reached
 from research.cycle.controller import (
     _BAR_COLUMNS,
+    _EDA_DEFINITION,
     _MAX_SETTLEMENT_DELAY,
     _OFFLINE_FORECAST_SOURCE,
     CycleController,
@@ -199,6 +200,10 @@ def test_eda_prompt_states_every_rule_and_a_request_following_them_runs(
     )
     results, status = controller._explore(f"{controller.mandate.campaign_id}:1", [OBSERVATION])
     assert (len(results), status) == (1, "PROPOSE_CARD")
+    # The reader of a result, now and in the Card prompt, is told what was measured.
+    asked = EDARequest.model_validate(_eda("")).model_dump(mode="json", include=_EDA_DEFINITION)
+    assert results[0].content["request"] == asked
+    assert "scan_response" in prompts[1] and "horizon_bars" in prompts[1]
 
     rules = _rules(prompts[0])
     window = controller._window("discovery")
@@ -363,6 +368,7 @@ def test_card_prompt_states_every_validator_and_triage_rule(
         "starts with gross",
         "starts with cost",
         "primary_estimand.symbols",
+        "Inside primary_estimand, never at the top level of the Card",
         "must not be PROPOSED_NEW",
         controller._sandbox.config.memory_limit,
         "One symbol has 1578240 rows, about 0.09 GB",
