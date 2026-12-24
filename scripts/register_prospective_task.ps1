@@ -7,12 +7,12 @@
     1. deploys src, policies, a private Python and the locked dependencies to a new directory
        below Program Files, and verifies that only administrators can write or replace it,
     2. grants the account the "Log on as a batch job" right,
-    3. runs it once through a separate one-off task, into a temporary directory of the vault
+    3. runs it once through a separate one-off task, into a first-run-* directory of the vault
        that the daily task never uses, and requires exit code 0,
-    4. only then replaces the daily task and starts it for yesterday's data.
+    4. only then replaces the daily task, starts it for yesterday's data and checks the result.
   A failure before step 4 leaves the existing daily task and its deployment untouched.
-  Older deployments are never deleted, because a run may still use them; the script lists
-  them so that they can be removed by hand.
+  Deployments and first-run directories are never deleted once a run has used them; the
+  script lists them so that they can be removed by hand.
   Rerun it after every change to the ingestor: the task never reads the repository.
   -DryRun prints the task definition and changes nothing.
 #>
@@ -193,10 +193,37 @@ namespace QuantResearchOS {
     [QuantResearchOS.Lsa]::Add($Sid, "SeBatchLogonRight")
 }
 
+function Assert-OnlyWriter {
+    # A task under another name would write the same partitions, possibly without the vault lock.
+    foreach ($task in @(Get-ScheduledTask)) {
+        if ($task.TaskName -eq $TaskName) { continue }
+        foreach ($action in @($task.Actions)) {
+            if ($action.PSObject.Properties["Arguments"] -and $action.Arguments -like "*evaluation.prospective.binance_ingestor*") {
+                throw "another task runs the ingestor; delete it first: $($task.TaskPath)$($task.TaskName)"
+            }
+        }
+    }
+}
+
+function Wait-TaskSuccess {
+    param([string]$Name)
+    $deadline = (Get-Date).AddSeconds($FirstRunTimeoutSec)
+    do {
+        Start-Sleep -Seconds 2
+        $result = (Get-ScheduledTaskInfo -TaskName $Name).LastTaskResult
+        $state = [string](Get-ScheduledTask -TaskName $Name).State
+        # 0x41303: has not run yet, 0x41301: still running.
+        $finished = $result -notin @(0x41301, 0x41303) -and $state -notin @("Running", "Queued")
+    } while (-not $finished -and (Get-Date) -lt $deadline)
+    if (-not $finished) { throw "$Name did not finish within $FirstRunTimeoutSec s" }
+    if ($result -ne 0) { throw ("$Name failed with result 0x{0:X}" -f $result) }
+}
+
 function Invoke-FirstRun {
     param($Principal, $Settings)
     # A one-off name without a trigger: no other launch can be mistaken for this one. Its own
     # directory on the vault proves the access without touching the daily task's partitions.
+    # The account can write there, so an elevated recursive delete would not be safe.
     $id = [Guid]::NewGuid().ToString("N")
     $name = "${TaskName}_FirstRun_$id"
     $scratch = Join-Path $VaultRoot "first-run-$id"
@@ -204,20 +231,18 @@ function Invoke-FirstRun {
     Register-ScheduledTask -TaskName $name -Action $Action -Principal $Principal -Settings $Settings | Out-Null
     try {
         Start-ScheduledTask -TaskName $name
-        $deadline = (Get-Date).AddSeconds($FirstRunTimeoutSec)
-        do {
-            Start-Sleep -Seconds 2
-            $result = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
-            $state = [string](Get-ScheduledTask -TaskName $name).State
-            # 0x41303: has not run yet, 0x41301: still running.
-            $finished = $result -notin @(0x41301, 0x41303) -and $state -notin @("Running", "Queued")
-        } while (-not $finished -and (Get-Date) -lt $deadline)
-        if (-not $finished) { throw "the first run did not finish within $FirstRunTimeoutSec s" }
-        if ($result -ne 0) { throw ("the first run failed with result 0x{0:X}" -f $result) }
+        Wait-TaskSuccess -Name $name
     } finally {
         Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $name -Confirm:$false
-        if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Continue }
+    }
+}
+
+function Write-Leftovers {
+    $found = @(Get-ChildItem -Path "$DeployRoot\runtime-*", "$VaultRoot\first-run-*" -Directory -ErrorAction SilentlyContinue)
+    foreach ($dir in $found) {
+        if ($replaced -and $dir.FullName -eq $RuntimeRoot) { continue }
+        Write-Host "not used by the new task, delete by hand once no run uses it: $($dir.FullName)"
     }
 }
 
@@ -240,6 +265,10 @@ try {
     if ($null -eq $user) { throw "local account $Account does not exist; run bootstrap_zones_windows.ps1 first" }
     $uv = (Get-Command $UvPath -CommandType Application | Select-Object -First 1).Source
 
+    Assert-OnlyWriter
+    & (Join-Path $RepoRoot "scripts\verify_zone_acl.ps1") -VaultRoot $VaultRoot -Recurse
+    if ($LASTEXITCODE -ne 0) { throw "the zone ACLs do not verify; run bootstrap_zones_windows.ps1 first" }
+
     Initialize-DeployRoot
     # Always a new directory: a failed deployment never touches the one in use.
     New-Item -ItemType Directory -Path $RuntimeRoot | Out-Null
@@ -258,6 +287,7 @@ try {
         -StartWhenAvailable `
         -DontStopOnIdleEnd `
         -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+    $staged = $false  # From here on a process may use the files: they are kept, even on failure.
     Write-Host "running the deployment once as $Account"
     Invoke-FirstRun -Principal $Principal -Settings $Settings
     Register-ScheduledTask `
@@ -271,20 +301,21 @@ try {
     $replaced = $true
     # Ignored by the scheduler if a run is already active.
     Start-ScheduledTask -TaskName $TaskName
+    Wait-TaskSuccess -Name $TaskName
 } catch {
     Write-Host "FAIL: $($_.Exception.Message)"
     if ($replaced) {
-        Write-Host "The daily task was replaced and verified; only starting it now failed. It runs at its next scheduled time."
-    } elseif ($staged) {
+        Write-Host "The daily task was replaced and stays scheduled, but its run for yesterday did not succeed. Fix the cause and start it again."
+    }
+    if ($staged -and -not $replaced) {
         try { Remove-Item -LiteralPath $RuntimeRoot -Recurse -Force } catch {
             Write-Host "FAIL: could not remove ${RuntimeRoot}: $($_.Exception.Message)"
         }
     }
+    Write-Leftovers
     exit 1
 }
 
-foreach ($old in @(Get-ChildItem -LiteralPath $DeployRoot -Directory -Filter "runtime-*" | Where-Object { $_.FullName -ne $RuntimeRoot })) {
-    Write-Host "older deployment, delete it by hand once no run uses it: $($old.FullName)"
-}
+Write-Leftovers
 Write-Host "Prospective Vault task registered and verified."
 exit 0

@@ -1282,7 +1282,17 @@ def test_bootstrap_checks_everything_before_changing_anything() -> None:
     boot = BOOTSTRAP.read_text(encoding="utf-8")
     assert "[string]$BaseRoot" not in boot and "[string]$VaultRoot" not in boot
     flow = boot[boot.index("function Invoke-ZoneBootstrap") :]
-    steps = ["Assert-DedicatedTree", "Assert-RequiredVault", "Ensure-ZoneAccount"]
+    steps = [
+        "Ensure-ZoneAccount",
+        "Disable-LocalUser",
+        "Assert-NoZoneProcess",
+        "Set-ZoneTree",
+        "finally",
+        "Enable-LocalUser",
+        "Assert-DedicatedTree",
+        "Protect-ZoneBase",
+        "Set-ZoneAcl",
+    ]
     assert [flow.index(s) for s in steps] == sorted(flow.index(s) for s in steps)
 
 

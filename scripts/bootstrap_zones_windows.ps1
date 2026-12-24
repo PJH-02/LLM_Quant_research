@@ -2,7 +2,8 @@
 .SYNOPSIS
   Create Zone A/B/C local accounts, directories and NTFS ACLs (run once, as Administrator).
 .DESCRIPTION
-  Idempotent; run it while no zone process is active. Accounts: quant_dev (Zone A), quant_eval (Zone B), wq_user (Zone C).
+  Idempotent. The zone accounts are disabled while the directories are checked and changed;
+  the script stops if one of their processes is running. Accounts: quant_dev (Zone A), quant_eval (Zone B), wq_user (Zone C).
   Each zone directory (and the Zone B sealed vault, which is REQUIRED) is reset with
   icacls /reset /T so pre-existing explicit grants and protected child ACLs are dropped,
   then inheritance is removed and only SYSTEM, Administrators and its own account are
@@ -147,6 +148,15 @@ function Assert-DedicatedTree {
     }
 }
 
+function Assert-NoZoneProcess {
+    # Together with the disabled accounts: nobody can change the trees that are checked next.
+    $names = @($zones | ForEach-Object { "$env:COMPUTERNAME\$($_.Account)" })
+    $running = @(Get-Process -IncludeUserName | Where-Object { $_.UserName -in $names })
+    if ($running.Count -gt 0) {
+        throw "stop these zone processes first: $(($running | ForEach-Object { "$($_.ProcessName) ($($_.Id))" }) -join ', ')"
+    }
+}
+
 function Protect-ZoneBase {
     # Below C:\ every user inherits Modify, which would allow renaming or replacing whole zones.
     # The zone directories have their own protected ACLs and are not affected.
@@ -159,10 +169,20 @@ function Protect-ZoneBase {
 }
 
 function Invoke-ZoneBootstrap {
+    # Accounts first: a password prompt must not come between the check and the changes.
+    foreach ($z in $zones) { Ensure-ZoneAccount -Account $z.Account }
+    try {
+        foreach ($z in $zones) { Disable-LocalUser -Name $z.Account }
+        Assert-NoZoneProcess
+        Set-ZoneTree
+    } finally {
+        foreach ($z in $zones) { Enable-LocalUser -Name $z.Account }
+    }
+}
+
+function Set-ZoneTree {
     Assert-DedicatedTree -Vault $VaultRoot
     Assert-RequiredVault -Vault $VaultRoot
-    foreach ($z in $zones) { Ensure-ZoneAccount -Account $z.Account }
-
     Protect-ZoneBase
 
     foreach ($z in $zones) {

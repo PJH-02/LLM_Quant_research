@@ -518,31 +518,59 @@ def test_register_task_first_run_uses_its_own_task(
     )
     verdict = "accepted" if accepted else "refused"
     assert proc.stdout.split() == ["True", "removed", verdict, "1", "True"], proc.stderr
-    # The run wrote to a directory of its own inside the vault, and nothing of it remains.
-    assert list(tmp_path.iterdir()) == []
+    # The run wrote to a directory of its own inside the vault; nothing deletes it elevated.
+    assert [path.name[:10] for path in tmp_path.iterdir()] == ["first-run-"]
 
 
 def test_register_task_replaces_the_daily_task_only_after_the_first_run() -> None:
     script = Path("scripts/register_prospective_task.ps1").read_text(encoding="ascii")
     main = script[script.index("$replaced = $false") :]
     steps = [
+        "Assert-OnlyWriter",
+        "verify_zone_acl.ps1",
         "Initialize-DeployRoot",
         "Install-Runtime",
         "Assert-AdminOnly -Path $RuntimeRoot -Recurse",
         "Invoke-FirstRun",
         "Register-ScheduledTask",
         "Start-ScheduledTask",
+        "Wait-TaskSuccess -Name $TaskName",
     ]
     assert [main.index(step) for step in steps] == sorted(main.index(step) for step in steps)
 
 
-def test_register_task_deletes_only_the_deployment_it_created() -> None:
+def test_register_task_deletes_only_a_deployment_that_never_ran() -> None:
     script = Path("scripts/register_prospective_task.ps1").read_text(encoding="ascii")
-    assert re.findall(r"Remove-Item -LiteralPath (\S+)", script) == ["$scratch", "$RuntimeRoot"]
-    assert script.count("Remove-Item") == 2
-    main_block = script[script.index("$staged = $false") :]
-    order = ["New-Item", "$staged = $true", "Install-Runtime", "} elseif ($staged)", "Remove-Item"]
+    assert re.findall(r"Remove-Item (.+?) -Recurse", script) == ["-LiteralPath $RuntimeRoot"]
+    main_block = script[script.index("$replaced = $false") :]
+    order = ["$staged = $true", "Install-Runtime", "$staged = $false", "Invoke-FirstRun"]
+    order += ["if ($staged -and -not $replaced)", "Remove-Item"]
     assert [main_block.index(s) for s in order] == sorted(main_block.index(s) for s in order)
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "accepted"),
+    [
+        ("x", "-m evaluation.prospective.binance_ingestor", True),
+        ("other", "-m something.else", True),
+        ("other", '/c "python -m evaluation.prospective.binance_ingestor"', False),
+    ],
+)
+def test_register_task_refuses_a_second_writer(name: str, arguments: str, accepted: bool) -> None:
+    proc = _run_script_functions(
+        "Set-StrictMode -Version Latest; $TaskName = 'x'; function Get-ScheduledTask { "
+        "[pscustomobject]@{ TaskName = 'com'; TaskPath = '\\'; Actions = @([pscustomobject]@{ ClassId = 1 }) }; "
+        f"[pscustomobject]@{{ TaskName = '{name}'; TaskPath = '\\'; "
+        f"Actions = @([pscustomobject]@{{ Arguments = '{arguments}' }}) }} }}; "
+        "try { Assert-OnlyWriter; 'accepted' } catch { 'refused' }"
+    )
+    assert proc.stdout.split() == ["accepted" if accepted else "refused"], proc.stderr
+
+
+@pytest.mark.parametrize("name", [".locks", ".LOCKS", ".locks."])
+def test_manifest_cannot_be_the_lock_directory(tmp_path: Path, name: str) -> None:
+    with pytest.raises(ValueError, match="Unsafe manifest_file"):
+        ProspectiveIngestor(vault_root=tmp_path, fetcher=_StubFetcher(), manifest_file=name)
 
 
 @pytest.mark.parametrize("name", ["ingest.lock", "manifest.log"])

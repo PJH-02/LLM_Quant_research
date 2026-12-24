@@ -35,7 +35,6 @@ from registry.ledger import AppendOnlyLedger
 
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-# In its own directory, which no manifest_file can name.
 _LOCK_FILE = Path(".locks") / "ingest.lock"
 _LOCK_TIMEOUT_SEC = 120.0
 _ENDPOINTS = ("klines_1m", "funding_rate", "open_interest_hist")
@@ -94,6 +93,7 @@ def _validate_manifest_file(manifest_file: str) -> str:
         or "\\" in manifest_file
         or ":" in manifest_file
         or "\x00" in manifest_file
+        or manifest_file.rstrip(" .").lower() == _LOCK_FILE.parts[0]
     ):
         raise ValueError(f"Unsafe manifest_file: {manifest_file!r}")
     return manifest_file
