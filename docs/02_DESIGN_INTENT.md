@@ -128,7 +128,7 @@
 uv run python -m silos.worldquant.cli evolve --live --catalog-file <카탈로그.json> --campaign-id wq_evolve_first --account wq_rc_main --sims 3
 ```
 
-`--sims`는 최대 요청 수입니다. 오류가 끝없이 반복되지 않도록 거절된 요청도 한 번으로 셉니다(출력의 `attempts`). 실제로 쓴 시뮬레이션 수는 `sim_slots_consumed`입니다. W1 결과를 쓰려면 `w1 --out`으로 만든 파일을 `--seeds-file`로 넘깁니다. 기간이 없는 수식처럼 쓸 수 없는 시드는 이유와 함께 출력합니다. 난수는 `--seed`로 정하며, 카탈로그, 원장, 시뮬레이션 결과가 같으면 같은 후보가 나옵니다. 확인까지 통과한 후보의 보고서는 Zone C `reports` 폴더의 `wq_evolve_<campaign-id>-<해시>.md`에 쌓이고, 제출은 사용자가 BRAIN에서 직접 합니다. 이미 있는 보고서를 읽을 수 없으면 시뮬레이션 전에 멈춥니다. 보고서를 저장하지 못해도 통과한 후보는 화면 출력의 `submittable`과 원장에 남습니다. 도중에 오류가 나면 더 시뮬레이션하지 않고 그때까지의 결과를 `run_error`와 함께 출력합니다. 확인을 끝내지 못한 통과 후보는 `submittable`이 아니라 `trials`에 `NOT_FINISHED`로 나옵니다.
+`--sims`는 최대 요청 수입니다. 오류가 끝없이 반복되지 않도록 거절된 요청도 한 번으로 셉니다(출력의 `attempts`). 실제로 쓴 시뮬레이션 수는 `sim_slots_consumed`입니다. W1 결과를 쓰려면 `w1 --out`으로 만든 파일을 `--seeds-file`로 넘깁니다. 기간이 없는 수식처럼 쓸 수 없는 시드는 이유와 함께 출력합니다. 난수는 `--seed`로 정하며, 카탈로그, 원장, 시뮬레이션 결과가 같으면 같은 후보가 나옵니다. 확인까지 통과한 후보의 보고서는 Zone C `reports` 폴더의 `wq_evolve_<campaign-id>-<해시>.md`에 쌓이고, 제출은 사용자가 BRAIN에서 직접 합니다. 이미 있는 보고서를 읽을 수 없으면 시뮬레이션 전에 멈춥니다. 보고서를 저장하지 못해도 통과한 후보는 화면 출력의 `submittable`과 원장에 남습니다. 도중에 오류가 나면 더 시뮬레이션하지 않고 그때까지의 결과를 `run_error`와 함께 출력합니다. BRAIN이 이미 받아들인 시뮬레이션은 결과를 받지 못해도 쓴 횟수에 넣고, 수식과 위치(`locations`), 받은 지표를 `lost`로 보여 줍니다. 확인을 끝내지 못한 통과 후보는 `submittable`이 아니라 `trials`에 `NOT_FINISHED`로 나옵니다.
 
 필수 검사는 모두 통과했지만 뜻이 확인되지 않은 경고만 남은 알파(`CHECK_UNVERIFIED`)는 출력의 `unconfirmed`에 이유와 함께 보여 줍니다. 상관을 포함한 숫자는 모두 확인된 것이므로 같은 실행 안에서 변이의 부모로는 쓸 수 있습니다. 그러나 성공으로 세지 않고, 통과 후 확인도 하지 않으며, 후보 목록으로 저장하지 않습니다. 다른 이유의 `CHECK_UNVERIFIED`는 부모가 될 수 없습니다. 사용자가 BRAIN에서 경고의 뜻을 확인해 `policies/wq_required_checks.yaml`에 적으면 `correlation` 명령으로 시뮬레이션 없이 다시 판정할 수 있습니다.
 

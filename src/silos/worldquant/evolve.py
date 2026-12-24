@@ -209,7 +209,7 @@ class EvolveEngine:
         self._kinds: dict[str, list[dict[str, Any]]] = {kind: [] for kind in _KINDS}
         self._hypotheses: set[str] = set()
         self._limit = self._attempts = self._slots = self._robustness_slots = 0
-        self._record_error: str | None = None
+        self._stop_error: str | None = None
         self.trials: list[dict[str, Any]] = []
         self.reports: list[dict[str, Any]] = []
         # For the user to look up in BRAIN: never successes, and only in the output.
@@ -689,9 +689,15 @@ class EvolveEngine:
             family=str(self.niche(candidate.tree)),
             source_tag="evolve",
         )
-        (outcome,) = self._runner.run_batch(
+        outcomes = self._runner.iter_batch(
             [spec], campaign_id=self._campaign, check_account=self._account
         )
+        outcome = next(outcomes)
+        try:
+            next(outcomes, None)
+        # BRAIN accepted this simulation, so it is recorded as lost before run() stops.
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
+            self._stop_error = f"{type(exc).__name__}: {exc}"
         self._slots += outcome.sim_slots_consumed
         # The limit counts every request, so that errors cannot repeat forever.
         self._attempts += max(1, outcome.sim_slots_consumed)
@@ -711,7 +717,8 @@ class EvolveEngine:
             self._record(trial)
         # The result is paid for, so any error here must not lose it. run() stops instead.
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
-            self._record_error = f"{type(exc).__name__}: {exc}"
+            error = f"{type(exc).__name__}: {exc}"
+            self._stop_error = f"{self._stop_error}; {error}" if self._stop_error else error
         return outcome, m
 
     def _measure(self, outcome: WQSimOutcome) -> Measurement | None:
@@ -787,7 +794,7 @@ class EvolveEngine:
             return "NOT_RUN_BUDGET"
         floor = self._policy.min_neighbour_sharpe_ratio * center.metrics["Sharpe"]
         for tree in neighbours:
-            if self._record_error is not None:
+            if self._stop_error is not None:
                 return "NOT_FINISHED"
             try:
                 outcome, m = self._simulate(tree, candidate, "robustness")
@@ -796,7 +803,7 @@ class EvolveEngine:
             self._robustness_slots += outcome.sim_slots_consumed
             rows.append({"kind": "robustness", **self._result_row(outcome, m)})
             if m is None:
-                return "UNVERIFIED"
+                return "UNVERIFIED" if self._stop_error is None else "NOT_FINISHED"
             if m.metrics["Sharpe"] < floor:
                 return "LONE_SPIKE"
         return "PASSED"
@@ -829,6 +836,8 @@ class EvolveEngine:
                     row[key] = result.report_summary[key]
         if (problem := report.get("error") or report.get("lint_issues")) is not None:
             row["error"] = problem
+        if "locations" in report:
+            row["locations"] = report["locations"]
         return row
 
     def _lineage(self, candidate: Candidate) -> list[dict[str, Any]]:
@@ -942,7 +951,7 @@ class EvolveEngine:
             first = len(self.trials)
             try:
                 for candidate in batch:
-                    if self._attempts >= sims or self._record_error is not None:
+                    if self._attempts >= sims or self._stop_error is not None:
                         break
                     self._evaluate(candidate)
             except BudgetExceededError as exc:
@@ -951,7 +960,7 @@ class EvolveEngine:
                 if not self.trials:
                     raise
                 error = f"{type(exc).__name__}: {exc}"
-            error = error or self._record_error
+            error = error or self._stop_error
             stop = "ERROR" if error else stop
             niches = [row["niche"] for row in self.trials[first:] if row["accepted"]]
             rounds.append(

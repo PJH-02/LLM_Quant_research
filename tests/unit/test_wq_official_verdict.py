@@ -414,7 +414,9 @@ def test_only_a_known_final_status_is_trusted(status: Any) -> None:
 def test_metadata_of_other_things_does_not_block() -> None:
     extra = {
         "themes": [{"region": "GLB", "delay": 0, "status": "IN_PROGRESS"}],
-        "classifications": [{"source": "USER"}],
+        "classifications": [
+            {"source": "USER", "required_checks": ["NEW"], "requires_submit_only_check": True}
+        ],
     }
     assert judge({**official(), **extra}).lifecycle_state is S.SUBMITTABLE
 

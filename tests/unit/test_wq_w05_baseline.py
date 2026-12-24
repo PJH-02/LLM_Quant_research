@@ -338,6 +338,52 @@ def test_success_survives_an_error_on_a_later_candidate(
         env.engine.run_round(campaign_id="c1", round_num=2)
 
 
+@pytest.mark.parametrize("case", ["poll", "ledger", "budget"])
+def test_accepted_simulation_that_raises_is_counted_and_shown(
+    env: Env, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """The only candidate is lost, so there is no success that would keep the summary."""
+    env.brain.check = SUBMITTABLE_CHECK
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("disk full")
+
+    if case == "poll":
+        attach = env.brain.attach
+
+        def without_poll(*args: Any) -> SafeWqbSessionFacade:
+            client = attach(*args)
+            client._client.poll = fail
+            return client
+
+        monkeypatch.setattr(env.brain, "attach", without_poll)
+    elif case == "ledger":
+        monkeypatch.setattr(env.mirror, "record_evaluation", fail)
+    else:
+        reserve, calls = env.budget.reserve, []
+
+        def limited(*args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 2:  # the consultant's own simulation after Tier-1
+                raise BudgetExceededError("daily limit")
+            return reserve(*args, **kwargs)
+
+        monkeypatch.setattr(env.budget, "reserve", limited)
+    env.feed([spec(3), spec(4)])
+    summary = env.engine.run_round(campaign_id="c1", round_num=1)
+    slots = {"poll": 1, "ledger": 2, "budget": 1}[case]
+    assert summary["sim_slots_consumed"] == slots
+    accepted = env.ledger.query_events(filters={"event_type": "WQ_SIM_ACCEPTED"})
+    assert len(accepted) == slots
+    (lost,) = summary["lost"]
+    assert lost["expression"] == expr(3) and len(lost["locations"]) == slots
+    assert bool(lost["metrics"]) is (case != "poll")
+    text = "daily limit" if case == "budget" else "disk full"
+    assert text in lost["error"] and text in summary["run_error"]
+    assert summary["submittable"] == [] and summary["bandit_updates"] == 0
+    assert env.engine.elites == []
+
+
 def test_lint_failure_consumes_no_quota(env: Env) -> None:
     bad = WQCandidateSpec(
         "rank(ts_delta(close, 3)", {"region": "USA", "delay": 1}, None, "f", "w05_ga"

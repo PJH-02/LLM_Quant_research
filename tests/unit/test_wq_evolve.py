@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace as dc_replace
 from pathlib import Path
 from statistics import median
@@ -45,15 +45,15 @@ class SyntheticRunner:
         self.score = score
         self.calls: list[WQCandidateSpec] = []
 
-    def run_batch(
+    def iter_batch(
         self,
         candidates: list[WQCandidateSpec],
         *,
         campaign_id: str,
         check_account: str | None = None,
-    ) -> list[WQSimOutcome]:
+    ) -> Iterator[WQSimOutcome]:
         assert check_account == RC
-        return [self._one(spec) for spec in candidates]
+        yield from map(self._one, candidates)
 
     def _one(self, spec: WQCandidateSpec) -> WQSimOutcome:
         self.calls.append(spec)
@@ -580,19 +580,19 @@ def test_refused_requests_end_the_run_but_are_no_simulations(slots: int) -> None
 
 def test_lint_refusals_and_cache_hits_are_no_simulations() -> None:
     e = engine()
-    good = e._runner.run_batch
+    good = e._runner.iter_batch
     changes: list[dict[str, Any]] = [
         {"tier1_metrics": {"lint_issues": ["bad"]}, "tier2_result": None},
         {"cache_hit": True, "tier2_result": None},
         {},
     ]
 
-    def run_batch(*args: Any, **kwargs: Any) -> list[WQSimOutcome]:
+    def iter_batch(*args: Any, **kwargs: Any) -> Iterator[WQSimOutcome]:
         (outcome,) = good(*args, **kwargs)
         change = changes[len(e.trials)]
-        return [dc_replace(outcome, **change, sim_slots_consumed=0 if change else 1)]
+        yield dc_replace(outcome, **change, sim_slots_consumed=0 if change else 1)
 
-    e._runner.run_batch = run_batch  # type: ignore[method-assign]
+    e._runner.iter_batch = iter_batch  # type: ignore[method-assign]
     result = e.run(3)
     assert [t["error_kind"] for t in result["trials"]] == ["lint", "cached", None]
     assert (result["attempts"], result["by_kind"]["seed"]["trials"]) == (3, 1)
@@ -623,14 +623,14 @@ def test_result_survives_a_ledger_that_cannot_be_written(
 
 def test_finished_trials_survive_a_later_crash() -> None:
     e = engine(lambda _: {"sharpe": 1.6})
-    inner = e._runner.run_batch
+    inner = e._runner.iter_batch
 
     def crash(*args: Any, **kwargs: Any) -> Any:
         if len(e._runner.calls) == 2:  # type: ignore[attr-defined]
             raise RuntimeError("lost connection")
         return inner(*args, **kwargs)
 
-    e._runner.run_batch = crash  # type: ignore[method-assign]
+    e._runner.iter_batch = crash  # type: ignore[method-assign]
     result = e.run(9)
     (trial,) = result["trials"]
     assert "lost connection" in result["run_error"] and not e.reports
@@ -640,7 +640,7 @@ def test_finished_trials_survive_a_later_crash() -> None:
 
 def test_a_run_without_any_result_raises_its_error() -> None:
     e = engine()
-    e._runner.run_batch = lambda *a, **k: 1 / 0  # type: ignore[method-assign]
+    e._runner.iter_batch = lambda *a, **k: 1 / 0  # type: ignore[method-assign]
     with pytest.raises(ZeroDivisionError):
         e.run(3)
 
@@ -873,14 +873,14 @@ def test_front_keeps_trade_offs_only() -> None:
 
 def test_budget_exhaustion_keeps_the_finished_trials() -> None:
     e = engine()
-    inner = e._runner.run_batch
+    inner = e._runner.iter_batch
 
     def limited(*args: Any, **kwargs: Any) -> Any:
         if len(e.trials) == 2:
             raise BudgetExceededError("daily limit")
         return inner(*args, **kwargs)
 
-    e._runner.run_batch = limited  # type: ignore[method-assign]
+    e._runner.iter_batch = limited  # type: ignore[method-assign]
     result = e.run(10)
     assert result["stop_reason"] == "BUDGET: daily limit" and len(result["trials"]) == 2
 

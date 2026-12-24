@@ -275,6 +275,7 @@ class W05BaselineEngine:
         submittable: list[dict[str, Any]] = []
         learned = 0
         slots = 0
+        lost: list[dict[str, Any]] = []  # accepted by BRAIN, but without a complete result
         run_error: str | None = None
         try:
             for outcome in self._runner.iter_batch(candidates, campaign_id=campaign_id):
@@ -282,6 +283,15 @@ class W05BaselineEngine:
                 state = self._final_state(outcome)
                 counts[state.value] = counts.get(state.value, 0) + 1
                 slots += outcome.sim_slots_consumed
+                if "locations" in outcome.tier1_metrics:
+                    lost.append(
+                        {
+                            "expression": spec.expression,
+                            "metrics": outcome.tier1_metrics.get("metrics", {}),
+                            "locations": outcome.tier1_metrics["locations"],
+                            "error": outcome.tier1_metrics["error"],
+                        }
+                    )
                 if outcome.cache_hit:
                     continue
                 if "error" in outcome.tier1_metrics or (
@@ -300,7 +310,7 @@ class W05BaselineEngine:
                     if state in (WQLifecycleState.METRIC_CHECKED, WQLifecycleState.SUBMITTABLE):
                         self.elites.append(spec)
         except (Exception, KeyboardInterrupt) as exc:
-            if not submittable:
+            if not slots:
                 raise
             run_error = f"{type(exc).__name__}: {exc}"
         saved: dict[str, str | None] = {"report_path": None, "report_error": None}
@@ -313,6 +323,7 @@ class W05BaselineEngine:
             "candidates": len(candidates),
             "state_counts": counts,
             "sim_slots_consumed": slots,
+            "lost": lost,
             "bandit_updates": learned,
             "dormant_families": dict(self.dormant_families),
             "directed_queue": len(self.directed_queue),

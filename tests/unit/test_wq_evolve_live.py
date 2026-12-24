@@ -18,11 +18,13 @@ import pytest
 import requests
 
 from adapters.genomic_wqb import module_guard
+from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade
 from core.contracts import CliProvider, ZoneId
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant import cli
 from silos.worldquant.catalog import load_catalog
 from silos.worldquant.evolve import EvolveEngine
+from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 from tests.unit.test_wq_evolve import CATALOG
 from tests.unit.test_wq_live_transport import RC, REAL, SIM, Clock, Wire, clock, wire
 from tests.wq_official import correlation_body
@@ -331,3 +333,43 @@ def test_pass_above_its_own_correlation_limit_is_refused_live(brain: Any, warnin
     assert not any(t["measured"] or t["parents"] for t in output["trials"])
     assert output["submittable"] == [] and output["unconfirmed"] == []
     assert len(server.posted) == 3
+
+
+@pytest.mark.parametrize("lost_at", [1, 2])
+@pytest.mark.parametrize("failure", ["poll", "ledger"])
+def test_accepted_simulation_that_raises_is_counted_and_shown(
+    brain: Any, monkeypatch: pytest.MonkeyPatch, failure: str, lost_at: int
+) -> None:
+    server, run = brain(*[passing(warnings=False)] * 3)
+    collected = run("catalog", *LIVE)
+    calls: list[int] = []
+
+    def broken(real: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            if len(calls) == lost_at:
+                raise OSError("disk full")
+            return real(*args, **kwargs)
+
+        return wrapper
+
+    owner, name = (
+        (SafeWqbSessionFacade, "poll")
+        if failure == "poll"
+        else (WQZoneCLedgerMirror, "record_evaluation")
+    )
+    monkeypatch.setattr(owner, name, broken(getattr(owner, name)))
+    output = run(*evolve(collected), code=1)
+    assert len(server.posted) == lost_at
+    assert output["attempts"] == output["sim_slots_consumed"] == lost_at
+    assert sum(kind["trials"] for kind in output["by_kind"].values()) == lost_at
+    (trial,) = output["trials"]
+    lost = trial if lost_at == 1 else trial["robustness"]["neighbours"][0]
+    assert (lost["accepted"], lost["error_kind"], lost["measured"]) == (True, "lost", False)
+    assert lost["expression"] == server.posted[-1]["regular"]
+    assert lost["locations"] == [f"{SIM}/{lost_at}"] and "disk full" in lost["error"]
+    assert bool(lost["metrics"]) is (failure == "ledger")
+    if lost_at == 2:
+        assert trial["robustness"]["verdict"] == "NOT_FINISHED"
+    assert "disk full" in output["run_error"]
+    assert output["submittable"] == [] and output["unconfirmed"] == []

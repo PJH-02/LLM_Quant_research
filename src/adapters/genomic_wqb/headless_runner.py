@@ -13,7 +13,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -79,10 +79,6 @@ class WQSimOutcome:
 
 class _SimFailure(Exception):
     """A simulation that produced no usable result (kept distinct from policy errors)."""
-
-    def __init__(self, message: str, *, slots: int = 0) -> None:
-        super().__init__(message)
-        self.slots = slots
 
 
 def _assert_guarded(client: object) -> SafeWqbSessionFacade:
@@ -173,6 +169,8 @@ class HeadlessGenomicRunner:
         self._alpha_lint = module_guard.load_pure_module("alpha_lint", wqb_root=wqb_root)
         self._research_v2 = module_guard.load_pure_module("research_v2", wqb_root=wqb_root)
         self._cache: dict[str, WQSimOutcome] = {}
+        # Locations of every simulation that BRAIN accepted. All slot numbers come from here.
+        self._accepted: list[str] = []
         self._clients: dict[str, SafeWqbSessionFacade] = {}
 
     # ------------------------------------------------------------------ helpers
@@ -224,6 +222,7 @@ class HeadlessGenomicRunner:
                 self._budget.settle(reservation.reservation_id, BudgetDelta(), "CANCELLED")
         accepted_at = utc_now_iso()
         location = urlsplit(progress_url).path
+        self._accepted.append(location)
         note = f"(accepted by BRAIN as {location}, 1 slot used)"
         try:
             try:
@@ -238,7 +237,7 @@ class HeadlessGenomicRunner:
                 self._budget.settle(reservation.reservation_id, BudgetDelta(wq_sim_slots=1))
             return self._wait_for_alpha(client, progress_url)
         except _SimFailure as exc:
-            raise _SimFailure(f"{exc} {note}", slots=1) from exc
+            raise _SimFailure(f"{exc} {note}") from exc
         except Exception as exc:
             text = f"{type(exc).__name__}: {client.explain(str(exc))}"
             raise PolicyViolationError(f"{text} {note}") from exc
@@ -265,7 +264,7 @@ class HeadlessGenomicRunner:
 
     def _tier1(
         self, spec: WQCandidateSpec, campaign_id: str, account: str | None
-    ) -> tuple[str, str | None, WQLifecycleState, dict[str, Any], int, PoliteReader | None]:
+    ) -> tuple[str, str | None, WQLifecycleState, dict[str, Any], PoliteReader | None]:
         region = str(spec.settings.get("region", "USA"))
         delay = int(spec.settings.get("delay", 1))
         alias = self._router.pick_tier1_sim_account(region, delay, account=account)
@@ -273,10 +272,10 @@ class HeadlessGenomicRunner:
         try:
             alpha_id = self._simulate(client, spec, campaign_id)
         except _SimFailure as exc:
-            return alias, None, WQLifecycleState.SYNTAX_VALID, {"error": str(exc)}, exc.slots, None
+            return alias, None, WQLifecycleState.SYNTAX_VALID, {"error": str(exc)}, None
         reader = PoliteReader(client, wait_sec=_ALPHA_WAIT_SEC, shared=True)
         state, report = self._harvest(reader, alpha_id)
-        return alias, alpha_id, state, report, 1, reader
+        return alias, alpha_id, state, report, reader
 
     @staticmethod
     def _harvest(reader: PoliteReader, alpha_id: str) -> tuple[WQLifecycleState, dict[str, Any]]:
@@ -312,24 +311,22 @@ class HeadlessGenomicRunner:
         state: WQLifecycleState,
         report: dict[str, Any],
         reader: PoliteReader,
-    ) -> tuple[WQEvaluationResult, int]:
+    ) -> WQEvaluationResult:
         region = str(spec.settings.get("region", "USA"))
         rc_alias = self._router.pick_tier2_check_account(region)
         self._router.assert_tier2_allowed(rc_alias)
         client = self._client(rc_alias)
         if client.account_role != "research_consultant":
             raise PolicyViolationError(f"Tier-2 client {rc_alias!r} is not research_consultant")
-        extra_slots = 0
         if alias != rc_alias:
             try:
                 alpha_id = self._simulate(client, spec, campaign_id)
             except _SimFailure as exc:
                 report["error"] = str(exc)
                 unsimulated = f"rc-unsimulated-{uuid.uuid4().hex[:8]}"
-                return self._unverified(unsimulated, rc_alias), exc.slots
-            extra_slots = 1
+                return self._unverified(unsimulated, rc_alias)
             reader = PoliteReader(client, wait_sec=_ALPHA_WAIT_SEC, shared=True)
-        result = self._verdict(
+        return self._verdict(
             reader,
             alpha_id,
             _DEFAULT_GRID | spec.settings,
@@ -340,7 +337,6 @@ class HeadlessGenomicRunner:
             sim_slots=1,
             campaign_id=campaign_id,
         )
-        return result, extra_slots
 
     def _verdict(
         self,
@@ -497,7 +493,11 @@ class HeadlessGenomicRunner:
         campaign_id: str,
         check_account: str | None = None,
     ) -> Iterator[WQSimOutcome]:
-        """One outcome at a time, so that a later error cannot take an earlier one with it."""
+        """One outcome at a time, so that a later error cannot take an earlier one with it.
+
+        If an accepted simulation raises, its outcome comes first, with ``error`` and without a
+        verdict. The next step of the iterator raises the error itself.
+        """
         for spec in candidates:
             if check_account is not None:
                 self._assert_check_route(check_account, spec.settings.get("region", "USA"))
@@ -527,17 +527,27 @@ class HeadlessGenomicRunner:
                     sim_slots_consumed=0,
                 )
                 continue
-            alias, alpha_id, state, metrics, slots, reader = self._tier1(
-                spec, campaign_id, check_account
-            )
+            start = len(self._accepted)
+            alias, alpha_id = _NO_ACCOUNT, None
+            state, metrics = WQLifecycleState.SYNTAX_VALID, dict[str, Any]()
             tier2: WQEvaluationResult | None = None
-            # Diagnostic checks on a consultant's own simulation also show failed metrics.
-            judged = state is WQLifecycleState.METRIC_CHECKED or check_account is not None
-            if alpha_id and reader and judged:
-                tier2, tier2_slots = self._tier2(
-                    spec, campaign_id, alias, alpha_id, state, metrics, reader
+            failure: BaseException | None = None
+            try:
+                alias, alpha_id, state, metrics, reader = self._tier1(
+                    spec, campaign_id, check_account
                 )
-                slots += tier2_slots
+                # Diagnostic checks on a consultant's own simulation also show failed metrics.
+                judged = state is WQLifecycleState.METRIC_CHECKED or check_account is not None
+                if alpha_id and reader and judged:
+                    tier2 = self._tier2(spec, campaign_id, alias, alpha_id, state, metrics, reader)
+            except (Exception, KeyboardInterrupt) as exc:
+                if len(self._accepted) == start:
+                    raise
+                failure = exc
+                metrics["error"] = f"{type(exc).__name__}: {exc}"
+            locations = self._accepted[start:]
+            if "error" in metrics and locations:
+                metrics["locations"] = locations
             outcome = WQSimOutcome(
                 candidate=spec,
                 tier1_account=alias,
@@ -546,17 +556,12 @@ class HeadlessGenomicRunner:
                 tier1_metrics=metrics,
                 tier2_result=tier2,
                 cache_hit=False,
-                sim_slots_consumed=slots,
+                sim_slots_consumed=len(locations),
             )
             if "error" not in metrics:
-                self._cache[key] = WQSimOutcome(
-                    candidate=spec,
-                    tier1_account=alias,
-                    tier1_alpha_id=alpha_id,
-                    tier1_state=state,
-                    tier1_metrics=dict(metrics),
-                    tier2_result=None,
-                    cache_hit=False,
-                    sim_slots_consumed=0,
+                self._cache[key] = replace(
+                    outcome, tier1_metrics=dict(metrics), tier2_result=None, sim_slots_consumed=0
                 )
             yield outcome
+            if failure is not None:
+                raise failure
