@@ -224,6 +224,28 @@ def _utf8_safe(text: str) -> str:
     return text.encode("utf-8", errors="replace").decode("utf-8")
 
 
+_MAX_STREAM_ERROR_DETAIL = 500
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    return ("0" <= ch <= "9") or ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
+def _truncate_diagnostic(text: str, limit: int = _MAX_STREAM_ERROR_DETAIL) -> str:
+    """Truncate to at most ``limit`` chars without inventing a word boundary.
+
+    Because ``_pattern_regex`` checks ASCII ``[A-Za-z0-9]`` boundaries, stopping
+    only at a position where ``text[cut]`` is not ASCII alphanumeric guarantees
+    ``text[:cut]`` can never match a quota pattern that ``text`` did not match.
+    """
+    if len(text) <= limit:
+        return text
+    cut = limit
+    while cut > 0 and _is_ascii_alnum(text[cut]):
+        cut -= 1
+    return text[:cut]
+
+
 def _status_label(status: object) -> str:
     if isinstance(status, str) and status.strip():
         return status
@@ -276,12 +298,10 @@ def _unwrap_agy_stream_json_parts(stdout: str) -> tuple[str, str | None, str | N
         detail = json.dumps(raw_err, ensure_ascii=False)
     except (TypeError, ValueError, RecursionError):
         detail = str(raw_err)
-    prefix = f"AGY_STREAM_STATUS: {label}: "
-    return (
-        response,
-        _utf8_safe(prefix + detail[:500]),
-        _utf8_safe(prefix + detail),
-    )
+    head = f"AGY_STREAM_STATUS: {label}"
+    bounded = _truncate_diagnostic(detail)
+    bounded_text = f"{head}: {bounded}" if bounded else head
+    return response, _utf8_safe(bounded_text), _utf8_safe(f"{head}: {detail}")
 
 
 def _env_get(env: Mapping[str, str], key: str) -> str | None:

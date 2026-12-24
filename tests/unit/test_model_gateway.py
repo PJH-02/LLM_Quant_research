@@ -918,3 +918,83 @@ def test_agy_structured_error_quota_independent_of_field_order(tmp_path: Path, l
     assert result.exit_code == 1
     assert result.quota_exhausted is True
     assert len(result.raw_stderr) <= 600
+
+
+def _padded_error(word: str, start: int) -> dict[str, str]:
+    head = '{"m": "'
+    error = {"m": " " * (start - len(head)) + word}
+    detail = json.dumps(error, ensure_ascii=False)
+    assert detail.index(word.strip()) == start
+    return error
+
+
+class _AgyOnlyRunner:
+    def __init__(self, real: SubprocessCliRunner) -> None:
+        self.real = real
+        self.calls: list[CliProvider] = []
+        self.last: CliInvocationResult | None = None
+
+    def invoke(
+        self,
+        provider: CliProvider,
+        model_name: str,
+        prompt_text: str,
+        *,
+        timeout_sec: float,
+        work_dir: Path,
+        effort: str = "medium",
+    ) -> CliInvocationResult:
+        self.calls.append(provider)
+        assert provider is CliProvider.AGY, "unexpected fallback call"
+        self.last = self.real.invoke(
+            provider,
+            model_name,
+            prompt_text,
+            timeout_sec=timeout_sec,
+            work_dir=work_dir,
+            effort=effort,
+        )
+        return self.last
+
+
+def test_agy_truncated_split_429_token_does_not_trigger_gateway_cooldown(tmp_path: Path) -> None:
+    error = _padded_error("4290", 497)
+    line = _result_line("ERROR", "", error=error)
+    runner = _AgyOnlyRunner(_agy_runner(tmp_path, [line]))
+    budget = MockBudget()
+    result = gateway(tmp_path, runner, budget).execute_job(
+        make_job(role="RESEARCHER"),
+        "p",
+        SCHEMA,
+        work_dir=tmp_path,  # type: ignore[arg-type]
+    )
+    res = runner.last
+    assert res is not None
+    assert res.exit_code == 1 and res.quota_exhausted is False
+    assert not detect_quota_exhaustion(
+        "", res.raw_stderr, res.exit_code, cli_adapters.DEFAULT_QUOTA_PATTERNS
+    )
+    assert result.status is JobStatus.TECHNICAL_FAILURE
+    assert not budget.exhausted
+    assert runner.calls == [CliProvider.AGY]
+
+
+def test_agy_bare_long_integer_error_truncates_cleanly(tmp_path: Path) -> None:
+    line = _result_line("ERROR", "", error=int("4290" + "0" * 600))
+    assert unwrap_agy_stream_json(line) == ("", "AGY_STREAM_STATUS: ERROR")
+    result = _agy_runner(tmp_path, [line]).invoke(
+        CliProvider.AGY, "m", "p", timeout_sec=30, work_dir=tmp_path
+    )
+    assert result.exit_code == 1 and result.quota_exhausted is False
+    assert result.raw_stderr == "AGY_STREAM_STATUS: ERROR"
+
+
+def test_agy_truncated_split_rate_limit_word_is_not_quota(tmp_path: Path) -> None:
+    line = _result_line("ERROR", "", error=_padded_error("rate limited", 490))
+    result = _agy_runner(tmp_path, [line]).invoke(
+        CliProvider.AGY, "m", "p", timeout_sec=30, work_dir=tmp_path
+    )
+    assert result.exit_code == 1 and result.quota_exhausted is False
+    assert not detect_quota_exhaustion(
+        "", result.raw_stderr, result.exit_code, cli_adapters.DEFAULT_QUOTA_PATTERNS
+    )
