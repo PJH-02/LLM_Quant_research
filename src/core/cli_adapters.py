@@ -177,7 +177,13 @@ def build_command(
     return [binary, *args]
 
 
-def _cli_args(provider: CliProvider, model_name: str, effort: str) -> list[str]:
+def _uses_agy_stream_json(provider: CliProvider, binary: str) -> bool:
+    return provider is CliProvider.AGY and Path(binary).stem.lower() != "gemini"
+
+
+def _cli_args(
+    provider: CliProvider, model_name: str, effort: str, *, agy_stream: bool = True
+) -> list[str]:
     # Prompt text always travels on stdin, never in argv (no shell interpolation).
     if provider is CliProvider.CLAUDE:
         return ["-p", "--model", model_name, "--effort", effort, "--no-session-persistence"]
@@ -192,6 +198,8 @@ def _cli_args(provider: CliProvider, model_name: str, effort: str) -> list[str]:
             f'model_reasoning_effort="{effort}"',
             "-",
         ]
+    if provider is CliProvider.AGY and not agy_stream:
+        return ["--model", model_name, "-p", "Follow the instructions provided on stdin."]
     return [
         "--model",
         model_name,
@@ -205,22 +213,35 @@ def _cli_args(provider: CliProvider, model_name: str, effort: str) -> list[str]:
     ]
 
 
-def _stdin_payload(provider: CliProvider, prompt_text: str) -> bytes:
-    if provider is CliProvider.AGY:
+def _stdin_payload(provider: CliProvider, prompt_text: str, *, agy_stream: bool = True) -> bytes:
+    if provider is CliProvider.AGY and agy_stream:
         envelope = {"event": "user", "message": {"content": prompt_text}}
         return (json.dumps(envelope, ensure_ascii=False) + "\n").encode("utf-8")
     return prompt_text.encode("utf-8")
 
 
+def _utf8_safe(text: str) -> str:
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _status_label(status: object) -> str:
+    if isinstance(status, str) and status.strip():
+        return status
+    if isinstance(status, (int, float)) and not isinstance(status, bool):
+        return str(status)
+    return "UNKNOWN"
+
+
 def unwrap_agy_stream_json(stdout: str) -> tuple[str, str | None]:
     """Extract the final ``result`` event from agy stream-json NDJSON output."""
     final: dict[str, object] | None = None
-    for line in stdout.splitlines():
+    for raw_line in stdout.split("\n"):
+        line = raw_line.rstrip("\r")
         if not line.strip():
             continue
         try:
             obj = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
         if (
             isinstance(obj, dict)
@@ -234,16 +255,20 @@ def unwrap_agy_stream_json(stdout: str) -> tuple[str, str | None]:
     assert isinstance(res, dict)
     status = res.get("status")
     raw_response = res.get("response")
-    response = raw_response if isinstance(raw_response, str) else ""
+    response = _utf8_safe(raw_response) if isinstance(raw_response, str) else ""
     if status == "SUCCESS":
         return response, None
     raw_err = res.get("error")
-    err = (
-        raw_err
-        if isinstance(raw_err, str) and raw_err.strip()
-        else f"AGY_STREAM_STATUS: {status or 'UNKNOWN'}"
-    )
-    return response, err
+    label = _status_label(status)
+    if isinstance(raw_err, str) and raw_err.strip():
+        return response, _utf8_safe(raw_err)
+    if raw_err is None or isinstance(raw_err, str):
+        return response, f"AGY_STREAM_STATUS: {label}"
+    try:
+        detail = json.dumps(raw_err, ensure_ascii=False)[:500]
+    except (TypeError, ValueError, RecursionError):
+        detail = str(raw_err)[:500]
+    return response, f"AGY_STREAM_STATUS: {label}: {_utf8_safe(detail)}"
 
 
 def _env_get(env: Mapping[str, str], key: str) -> str | None:
@@ -386,7 +411,10 @@ class SubprocessCliRunner:
                 output_sha256=sha256_hex(""),
                 quota_exhausted=False,
             )
-        command = build_command(binary, _cli_args(provider, model_name, effort))
+        agy_stream = _uses_agy_stream_json(provider, binary)
+        command = build_command(
+            binary, _cli_args(provider, model_name, effort, agy_stream=agy_stream)
+        )
         started = time.monotonic()
         stdout: str
         stderr: str
@@ -406,9 +434,11 @@ class SubprocessCliRunner:
             wall = time.monotonic() - started
             return self._result(provider, model_name, stdout, stderr, code, wall, prompt_sha)
         try:
-            out, err = proc.communicate(_stdin_payload(provider, prompt_text), timeout=timeout_sec)
+            out, err = proc.communicate(
+                _stdin_payload(provider, prompt_text, agy_stream=agy_stream), timeout=timeout_sec
+            )
             stdout, stderr, code = _decode(out), _decode(err), proc.returncode
-            if provider is CliProvider.AGY:
+            if agy_stream:
                 stdout, stream_error = unwrap_agy_stream_json(stdout)
                 if stream_error is not None:
                     stderr = f"{stderr}\n{stream_error}".strip() if stderr else stream_error

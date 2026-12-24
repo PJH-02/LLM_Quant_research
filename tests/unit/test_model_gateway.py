@@ -770,3 +770,134 @@ def test_quota_detection_never_flags_healthy_json() -> None:
     assert detect_quota_exhaustion("", "Usage Limit reached", 1, patterns)
     assert detect_quota_exhaustion("not json", "Too Many Requests", 0, patterns)
     assert not detect_quota_exhaustion("", "pid 14290 failed", 1, patterns)
+
+
+def _agy_script(lines_expr: str, exit_code: int = 0, sleep: float = 0.0) -> str:
+    return (
+        "import sys,time\n"
+        "sys.stdin.buffer.read()\n"
+        f"for ln in {lines_expr}:\n"
+        "    sys.stdout.buffer.write(ln.encode('utf-8','surrogatepass')+b'\\n')\n"
+        "    sys.stdout.buffer.flush()\n"
+        f"time.sleep({sleep})\n"
+        f"sys.exit({exit_code})\n"
+    )
+
+
+def _result_line(status: object, response: object = "", **extra: object) -> str:
+    return json.dumps(
+        {"event": "result", "result": {"status": status, "response": response, **extra}},
+        ensure_ascii=False,
+    )
+
+
+def _agy_runner(tmp_path: Path, lines: list[str], **kw: Any) -> SubprocessCliRunner:
+    script = _agy_script(repr(lines), **kw)
+    wrapper = make_cli(tmp_path / "bin", script, "agy")
+    return SubprocessCliRunner(env=cli_env(AGY_CLI_BIN=str(wrapper)))
+
+
+def test_unwrap_agy_literal_unicode_separators_do_not_split_records() -> None:
+    sep = "\u0085\u2028\u2029"
+    stream = (
+        _result_line("ERROR", error="early") + "\n" + _result_line("SUCCESS", f"a{sep}b") + "\r\n"
+    )
+    assert unwrap_agy_stream_json(stream) == (f"a{sep}b", None)
+    err = _result_line("ERROR", "", error=f"429 quota exceeded{sep}x")
+    assert unwrap_agy_stream_json(err) == ("", f"429 quota exceeded{sep}x")
+
+
+def test_agy_invoke_error_with_separators_forces_quota(tmp_path: Path) -> None:
+    line = _result_line("ERROR", "", error="429 quota exceeded\u2028tail")
+    result = _agy_runner(tmp_path, [line]).invoke(
+        CliProvider.AGY, "m", "p", timeout_sec=30, work_dir=tmp_path
+    )
+    assert result.exit_code == 1 and result.quota_exhausted is True
+
+
+@pytest.mark.parametrize(
+    "bad", ["[" * 2000 + "]" * 2000, "[" * 2000, "9" * 4301], ids=["closed", "truncated", "bigint"]
+)
+def test_agy_pathological_lines_are_skipped(tmp_path: Path, bad: str) -> None:
+    good = _result_line("SUCCESS", "ok")
+    assert unwrap_agy_stream_json(bad + "\n" + good) == ("ok", None)
+    result = _agy_runner(tmp_path, [bad, good]).invoke(
+        CliProvider.AGY, "m", "p", timeout_sec=60, work_dir=tmp_path
+    )
+    assert result.exit_code == 0 and result.raw_stdout == "ok"
+
+
+def test_gemini_executable_keeps_plain_stdin_and_no_unwrap(tmp_path: Path) -> None:
+    wrapper = make_cli(tmp_path / "bin", ECHO_SCRIPT, "gemini")
+    runner = SubprocessCliRunner(env=cli_env(AGY_CLI_BIN=str(wrapper)))
+    result = runner.invoke(CliProvider.AGY, "m", "한글 p", timeout_sec=30, work_dir=tmp_path)
+    assert result.exit_code == 0, result.raw_stderr
+    payload = json.loads(result.raw_stdout)
+    assert payload["argv"] == ["--model", "m", "-p", "Follow the instructions provided on stdin."]
+    assert payload["stdin"] == "한글 p"
+
+
+def test_agy_escaped_lone_surrogate_is_hash_safe(tmp_path: Path) -> None:
+    line = '{"event":"result","result":{"status":"SUCCESS","response":"a\\ud800b"}}'
+    out, err = unwrap_agy_stream_json(line)
+    assert err is None
+    sha256_hex(out)
+    result = _agy_runner(tmp_path, [line]).invoke(
+        CliProvider.AGY, "m", "p", timeout_sec=30, work_dir=tmp_path
+    )
+    assert result.exit_code == 0
+    assert result.output_sha256 == sha256_hex(result.raw_stdout)
+
+
+def test_agy_non_string_error_preserved_and_quota(tmp_path: Path) -> None:
+    line = _result_line("ERROR", "", error={"message": "429 quota exceeded"})
+    _out, err = unwrap_agy_stream_json(line)
+    assert (
+        err is not None
+        and "429 quota exceeded" in err
+        and err.startswith("AGY_STREAM_STATUS: ERROR: ")
+    )
+    result = _agy_runner(tmp_path, [line]).invoke(
+        CliProvider.AGY, "m", "p", timeout_sec=30, work_dir=tmp_path
+    )
+    assert result.exit_code == 1
+    assert "429 quota exceeded" in result.raw_stderr
+    assert result.quota_exhausted is True
+
+
+def test_agy_timeout_preserves_partial_stream_without_unwrap(tmp_path: Path) -> None:
+    partial = _result_line("SUCCESS", "should-not-unwrap")
+    runner = _agy_runner(tmp_path, [partial], sleep=30.0)
+    result = runner.invoke(CliProvider.AGY, "m", "p", timeout_sec=3, work_dir=tmp_path)
+    assert result.exit_code == 124
+    assert '"event"' in result.raw_stdout and "CLI_TIMEOUT" in result.raw_stderr
+
+
+def test_agy_preexisting_exit_code_and_stderr_preserved(tmp_path: Path) -> None:
+    line = _result_line("ERROR", "", error="boom")
+    script = (
+        "import sys\nsys.stdin.buffer.read()\n"
+        f"print({line!r})\nsys.stderr.write('prior')\nsys.exit(7)\n"
+    )
+    wrapper = make_cli(tmp_path / "bin", script, "agy")
+    runner = SubprocessCliRunner(env=cli_env(AGY_CLI_BIN=str(wrapper)))
+    result = runner.invoke(CliProvider.AGY, "m", "p", timeout_sec=30, work_dir=tmp_path)
+    assert result.exit_code == 7
+    assert result.raw_stderr == "prior\nboom"
+
+
+def test_unwrap_agy_non_dict_lines_and_odd_status_types() -> None:
+    junk = '[]\n123\nnull\n"str"\n'
+    assert unwrap_agy_stream_json(junk + _result_line("SUCCESS", "ok")) == ("ok", None)
+    assert unwrap_agy_stream_json(_result_line(9)) == ("", "AGY_STREAM_STATUS: 9")
+    assert unwrap_agy_stream_json(_result_line(False)) == ("", "AGY_STREAM_STATUS: UNKNOWN")
+    assert unwrap_agy_stream_json(_result_line(None)) == ("", "AGY_STREAM_STATUS: UNKNOWN")
+    assert unwrap_agy_stream_json(_result_line("", 5)) == ("", "AGY_STREAM_STATUS: UNKNOWN")
+
+
+def test_agy_metacharacters_rejected(tmp_path: Path) -> None:
+    runner = _agy_runner(tmp_path, [])
+    with pytest.raises(PolicyViolationError):
+        runner.invoke(CliProvider.AGY, "m&x", "p", timeout_sec=5, work_dir=tmp_path)
+    with pytest.raises(PolicyViolationError):
+        runner.invoke(CliProvider.AGY, "m", "p", timeout_sec=5, work_dir=tmp_path, effort="a|b")
