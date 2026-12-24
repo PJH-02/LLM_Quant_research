@@ -15,6 +15,8 @@ import polars as pl
 import pytest
 
 from adapters.crypto_legacy.data_bridge import MissingPartitionError
+from core.clock import utc_iso
+from core.contracts import CliProvider
 from core.model_gateway import ModelGateway
 from core.schemas import HypothesisCard, PromptJob
 from evaluation.freeze import append_card_event
@@ -443,3 +445,39 @@ def test_a_report_shows_attempts_without_a_run_outside_the_signed_trials(
 def _attempts(controller: CycleController) -> list[dict[str, Any]]:
     rows = controller.ledger.query_events(filters={"event_type": "IS_ATTEMPT"})
     return [json.loads(row["payload_json"]) for row in rows]
+
+
+# --------------------------------------------------------------------------------------
+# AR-13: a reviewer from another family, before anything is spent
+# --------------------------------------------------------------------------------------
+
+
+def _only_openai_left(controller: CycleController) -> None:
+    until = utc_iso(datetime.now(UTC) + timedelta(hours=1))
+    for provider in (CliProvider.CLAUDE, CliProvider.AGY):
+        controller._skills.budget.mark_cli_quota_exhausted(provider, until)
+
+
+def test_a_cycle_without_a_possible_reviewer_pauses_before_any_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: list[str]
+) -> None:
+    controller, heights = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    _only_openai_left(controller)
+    assert controller.run_cycle(1)["status"] == "PAUSED_QUOTA"
+    assert jobs == [] and not heights
+
+
+def test_a_reviewer_lost_during_the_cycle_pauses_before_the_implementation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: list[str]
+) -> None:
+    controller, heights = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    capacity = controller._above_capacity
+
+    def exhausted(card: HypothesisCard) -> str | None:
+        _only_openai_left(controller)
+        return capacity(card)
+
+    monkeypatch.setattr(controller, "_above_capacity", exhausted)
+    result = _one_card_cycle(controller, monkeypatch)
+    assert result["status"] == "PAUSED_QUOTA"
+    assert "implement_and_debug" not in jobs and not heights

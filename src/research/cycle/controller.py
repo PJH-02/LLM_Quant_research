@@ -653,6 +653,7 @@ class CycleController:
         self._sandbox = sandbox_runner
         self._slots = slot_allocator if slot_allocator is not None else FixedSlotAllocator()
         self._map = map_updater if map_updater is not None else BasicEvrlLiteMapUpdater()
+        self._gateway = gateway
         self._skills = SkillRunner(
             mandate, budget_mgr, prompt_compiler, context_compiler, gateway, ledger
         )
@@ -2536,6 +2537,8 @@ class CycleController:
         use_sandbox: bool,
     ) -> dict[str, Any]:
         cycle_id: str = plan["cycle_id"]
+        # A paused cycle is lost, so pause before the first call and before each implementation.
+        self._gateway.require_reviewer()
         fixed = self._observe()
         for observation in fixed:
             staged.insert_record(
@@ -2588,6 +2591,7 @@ class CycleController:
                 self._event(staged, HOST_CAPACITY, card.card_id, {"reason": reason})
                 unregistered[card.card_id] = (HOST_CAPACITY, reason)
                 continue
+            self._gateway.require_reviewer()
             staged.hold()
             try:
                 spec_hash, lock_id = register_and_lock_spec(
