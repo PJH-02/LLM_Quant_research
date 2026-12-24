@@ -1,20 +1,20 @@
 """Typed expression trees built only from the operators and fields of one BRAIN catalogue.
 
-Argument kinds come from each operator's definition text. A definition that cannot be read with
-confidence excludes the operator (``Grammar.excluded``); nothing is guessed.
+Argument kinds come from each operator's definition text. The text does not state the result type
+or what the operator does to the sign of its input, so only operators with a role in the policy file
+are usable. Everything else is listed with a reason (``excluded``, ``excluded_fields``).
 """
 
 from __future__ import annotations
 
 import ast
 import keyword
-import math
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from silos.worldquant.catalog import CatalogOperator, WQCatalog
+from silos.worldquant.catalog import CatalogField, CatalogOperator, WQCatalog
 
 __all__ = ["Grammar", "GrammarError", "Node", "Param", "parse_signature", "replace", "walk"]
 
@@ -34,8 +34,13 @@ _INFIX: Final[dict[type[ast.operator], str]] = {
     ast.Div: "divide",
 }
 _MAX_TEXT: Final = 3000  # the platform's own expression limit, also applied by alpha_lint
+_MAX_READ_DEPTH: Final = 50  # keeps the recursive functions below far from Python's limit
+_MAX_NUMBER: Final = 10**9
+_RESERVED: Final = frozenset({"true", "false", "nan", "null", "none", "inf"})
+_ARITHMETIC_ROLES: Final = frozenset({"combine", "ratio", "arithmetic"})
 
-# The argument kinds an operator must have to play a role of the policy file.
+# The argument kinds an operator must have to play a role of the policy file. Every role returns
+# a MATRIX. All but dispersion pass a minus sign of their input on to their result.
 ROLE_SHAPES: Final[dict[str, tuple[ArgKind, ...]]] = {
     "cross_section": ("MATRIX",),
     "group_norm": ("MATRIX", "GROUP"),
@@ -48,6 +53,9 @@ ROLE_SHAPES: Final[dict[str, tuple[ArgKind, ...]]] = {
     "ratio": ("MATRIX", "MATRIX"),
     "combine": ("MATRIX", "MATRIX"),
     "reverse": ("MATRIX",),
+    "arithmetic": ("MATRIX", "MATRIX"),
+    "pointwise": ("MATRIX",),
+    "windowed": ("MATRIX", "WINDOW"),
 }
 
 
@@ -132,16 +140,21 @@ def parse_signature(operator: CatalogOperator) -> tuple[Param, ...]:
 
     is_vector = operator.name.startswith("vec_") or operator.category.casefold() == "vector"
     params: list[Param] = []
-    optional_seen = False
+    names: set[str] = set()
+    required_over = False  # after ``...`` or an optional argument
     for argument in _split_arguments(definition[head.end() : end]):
         if argument in _ELLIPSIS:
+            required_over = True
             continue
         name, has_default, default = (part.strip() for part in argument.partition("="))
+        if name in names:
+            raise GrammarError(f"repeated argument {name!r}")
+        names.add(name)
         if has_default and default not in _WINDOW_NAMES:
             quoted = len(default) >= 2 and default[0] in _QUOTES and default[-1] in _QUOTES
             if not name.isidentifier() or not (quoted or _LITERAL.fullmatch(default)):
                 raise GrammarError(f"unclear default in {argument!r}")
-            optional_seen = True
+            required_over = True
             continue
         kind: ArgKind
         if name in _WINDOW_NAMES:
@@ -152,26 +165,38 @@ def parse_signature(operator: CatalogOperator) -> tuple[Param, ...]:
             kind = "VECTOR" if is_vector else "MATRIX"
         else:
             raise GrammarError(f"unknown argument {argument!r}")
-        if optional_seen and not has_default:
-            raise GrammarError(f"required argument {name!r} after an optional one")
-        if any(param.name == name for param in params):
-            raise GrammarError(f"repeated argument {name!r}")
+        if required_over and not has_default:
+            raise GrammarError(f"required argument {name!r} after optional ones")
         params.append(Param(name, kind, by_keyword=bool(has_default)))
     if not params:
         raise GrammarError("no required argument")
     return tuple(params)
 
 
+def _times(left: int | None, right: int | None) -> int | None:
+    return None if left is None or right is None else left * right
+
+
 class Grammar:
-    def __init__(self, catalog: WQCatalog, roles: Mapping[str, tuple[str, ...]]) -> None:
-        self.fields = {
-            f.id: f
-            for f in catalog.fields
-            if f.type in ("MATRIX", "VECTOR", "GROUP")
-            and f.id.isascii()
-            and f.id.isidentifier()
-            and not keyword.iskeyword(f.id)
-        }
+    def __init__(
+        self,
+        catalog: WQCatalog,
+        roles: Mapping[str, tuple[str, ...]],
+        commutative: Collection[str] = (),
+    ) -> None:
+        self._commutative = frozenset(commutative)
+        operators = {operator.name for operator in catalog.operators}
+        self.fields: dict[str, CatalogField] = {}
+        self.excluded_fields: dict[str, str] = {}
+        for f in catalog.fields:
+            if f.type not in ("MATRIX", "VECTOR", "GROUP"):
+                self.excluded_fields[f.id] = f"type {f.type} has no place in an expression"
+            elif not (f.id.isascii() and f.id.isidentifier()):
+                self.excluded_fields[f.id] = "not a plain name"
+            elif keyword.iskeyword(f.id) or f.id.lower() in _RESERVED or f.id in operators:
+                self.excluded_fields[f.id] = "reserved name"
+            else:
+                self.fields[f.id] = f
         self.signatures: dict[str, tuple[Param, ...]] = {}
         self.excluded: dict[str, str] = {}
         self.role_of = {name: role for role, names in roles.items() for name in names}
@@ -180,8 +205,10 @@ class Grammar:
                 if "REGULAR" not in operator.scope:
                     raise GrammarError("not usable in a regular alpha")
                 signature = parse_signature(operator)
-                shape = ROLE_SHAPES.get(self.role_of.get(operator.name, ""))
-                if shape is not None and tuple(p.kind for p in signature) != shape:
+                if operator.name not in self.role_of:
+                    raise GrammarError("result type and sign unknown: no role in the policy")
+                shape = ROLE_SHAPES[self.role_of[operator.name]]
+                if tuple(p.kind for p in signature) != shape:
                     raise GrammarError(f"arguments differ from its role {shape}")
             except GrammarError as exc:
                 self.excluded[operator.name] = str(exc)
@@ -226,25 +253,97 @@ class Grammar:
         return params
 
     def parse(self, text: str) -> Node:
-        """Read one expression (W1 seed or ledger row) into a typed tree."""
+        """Read one expression (W1 seed or ledger row) into a checked tree."""
         if len(text) > _MAX_TEXT:
             raise GrammarError(f"expression longer than {_MAX_TEXT} characters")
         try:
-            root = self._read(ast.parse(text.strip(), mode="eval").body)
-        except (SyntaxError, RecursionError) as exc:
+            body = ast.parse(text.strip(), mode="eval").body
+        except (SyntaxError, RecursionError, MemoryError) as exc:
             raise GrammarError(f"malformed expression: {type(exc).__name__}") from None
-        self.render(root)
-        if root.kind != "op":
-            raise GrammarError("an expression needs at least one operator")
+        root = self._read(body)
+        self.check(root)
         return root
 
-    def _read(self, node: ast.expr) -> Node:
+    def check(self, tree: Node) -> None:
+        """Refuse anything outside the catalogue and any part that is constant by construction."""
+        self.render(tree)
+        if tree.kind != "op":
+            raise GrammarError("an expression needs at least one operator")
+        for _, node in walk(tree):
+            data = [
+                arg
+                for param, arg in zip(self.signatures.get(node.value, ()), node.args, strict=False)
+                if param.kind in ("MATRIX", "VECTOR")
+            ]
+            numbers = [float(arg.value) for arg in data if arg.kind == "number"]
+            if numbers:
+                role = self.role_of[node.value]
+                if role not in _ARITHMETIC_ROLES or len(numbers) == len(data):
+                    raise GrammarError(f"{node.value} works on a constant instead of data")
+                if 0 in numbers and (role == "ratio" or node.value == "multiply"):
+                    raise GrammarError(f"{node.value} with zero is constant or undefined")
+            elif len(data) == 2:
+                left, right = (self.shape(self.signed(arg)[1], windows=True) for arg in data)
+                if left == right:
+                    raise GrammarError(f"{node.value} gets the same input twice")
+
+    # ---------------------------------------------------------------- sign and shape
+
+    def signed(self, node: Node) -> tuple[int | None, Node]:
+        """Split a tree into its direction and the same tree without signs, factors and offsets.
+
+        The direction is None when it cannot be told, as for ``x - y`` or ``1 / x``. This is the
+        only place that knows how a minus sign can be written.
+        """
+        if node.kind != "op":
+            negative = node.kind == "number" and node.value.startswith("-")
+            return (-1, Node("number", node.value[1:])) if negative else (1, node)
+        signs, cores = zip(*(self.signed(arg) for arg in node.args), strict=True)
+        role = self.role_of[node.value]
+        numbers = [index for index, arg in enumerate(node.args) if arg.kind == "number"]
+        if role == "reverse":
+            return _times(-1, signs[0]), cores[0]
+        if role == "combine" or node.value == "subtract":
+            if node.value == "subtract":
+                signs = (signs[0], _times(-1, signs[1]))
+            if numbers:
+                kept = 1 - numbers[0]
+                return signs[kept], cores[kept]
+            return (signs[0] if signs[0] == signs[1] else None), Node("op", "add", cores)
+        sign: int | None = 1
+        for factor in signs:
+            sign = _times(sign, factor)
+        if numbers and (node.value == "multiply" or numbers == [1]):
+            return sign, cores[1 - numbers[0]]
+        if role == "dispersion":
+            sign = 1
+        elif numbers:  # a number divided by data falls when the data rise
+            sign = None
+        return sign, Node("op", node.value, cores)
+
+    def shape(self, core: Node, *, windows: bool = False) -> str:
+        """Text of a signless tree, without the order of commutative operands."""
+        if core.kind in ("window", "number"):
+            return core.value if windows else "#"
+        if core.kind == "field":
+            return core.value
+        args = [self.shape(arg, windows=windows) for arg in core.args]
+        if core.value in self._commutative:
+            args.sort()
+        return f"{core.value}({','.join(args)})"
+
+    # ---------------------------------------------------------------- reading
+
+    def _read(self, node: ast.expr, depth: int = 0) -> Node:
+        if depth > _MAX_READ_DEPTH:
+            raise GrammarError(f"nested deeper than {_MAX_READ_DEPTH}")
+        depth += 1
         if isinstance(node, ast.Name):
             return Node("field", node.id)
         if isinstance(node, ast.Constant):
             return self._number(node.value)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-            operand = self._read(node.operand)
+            operand = self._read(node.operand, depth)
             if isinstance(node.op, ast.UAdd):
                 return operand
             if operand.kind == "number":
@@ -254,13 +353,15 @@ class Grammar:
             return Node("op", "reverse", (operand,))
         if isinstance(node, ast.BinOp) and type(node.op) in _INFIX:
             return Node(
-                "op", _INFIX[type(node.op)], (self._read(node.left), self._read(node.right))
+                "op",
+                _INFIX[type(node.op)],
+                (self._read(node.left, depth), self._read(node.right, depth)),
             )
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            return self._read_call(node.func.id, node)
+            return self._read_call(node.func.id, node, depth)
         raise GrammarError(f"unsupported syntax {type(node).__name__}")
 
-    def _read_call(self, name: str, node: ast.Call) -> Node:
+    def _read_call(self, name: str, node: ast.Call, depth: int) -> Node:
         params = self.signatures.get(name)
         if params is None:
             raise GrammarError(
@@ -279,7 +380,7 @@ class Grammar:
         for param in params:
             if param.name not in given:
                 raise GrammarError(f"{name}: missing argument {param.name!r}")
-            arg = self._read(given[param.name])
+            arg = self._read(given[param.name], depth)
             if param.kind == "WINDOW" and arg.kind == "number":
                 if not arg.value.isdigit() or int(arg.value) < 1:
                     raise GrammarError(f"{name}: look-back must be a positive integer")
@@ -289,8 +390,12 @@ class Grammar:
 
     @staticmethod
     def _number(value: object) -> Node:
-        if type(value) not in (int, float) or not math.isfinite(value):  # type: ignore[arg-type]
-            raise GrammarError(f"unsupported constant {value!r}")
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not value <= _MAX_NUMBER  # also refuses inf; a literal is never negative
+        ):
+            raise GrammarError("unsupported constant")
         text = repr(value)
         if "e" in text:
             raise GrammarError("scientific notation is not allowed")

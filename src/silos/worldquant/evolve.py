@@ -7,6 +7,7 @@ one run and are never reported (UD-01). Nothing here can reach BRAIN except the 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -15,23 +16,22 @@ from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal, Protocol
+from typing import Any, Final
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-
-from adapters.genomic_wqb.headless_runner import WQCandidateSpec, WQSimOutcome
+from adapters.genomic_wqb.headless_runner import (
+    HeadlessGenomicRunner,
+    WQCandidateSpec,
+    WQSimOutcome,
+)
 from core.contracts import WQLifecycleState
 from core.exceptions import BudgetExceededError
-from core.paths import REPO_ROOT
 from silos.worldquant.catalog import CatalogField, WQCatalog
+from silos.worldquant.evolve_policy import EvolvePolicy, HypothesisTemplate
 from silos.worldquant.grammar import ROLE_SHAPES, Grammar, GrammarError, Node, replace, walk
 from silos.worldquant.reports import RunMode, write_report
 
-__all__ = ["EvolveEngine", "EvolvePolicy", "HypothesisTemplate", "load_policy", "load_templates"]
+__all__ = ["EvolveEngine", "write_reports"]
 
-_POLICY: Final = REPO_ROOT / "policies" / "wq_evolve.yaml"
-_TEMPLATES: Final = REPO_ROOT / "policies" / "wq_hypotheses.yaml"
 _SUB_UNIVERSE_CHECK: Final = "LOW_SUB_UNIVERSE_SHARPE"
 # Every other state (pending, unverified, error) says nothing about the expression.
 _MEASURED: Final = frozenset(
@@ -39,115 +39,7 @@ _MEASURED: Final = frozenset(
 )
 _MEASURES: Final = ("level", "change", "own_history", "dispersion", "comovement")
 _NORMALISERS: Final = frozenset({"cross_section", "group_norm"})
-
-Horizon = Literal["short", "medium", "long"]
-Measure = Literal["level", "change", "own_history", "dispersion", "comovement"]
-Share = Annotated[float, Field(ge=0, le=1)]
-Positive = Annotated[int, Field(ge=1)]
-
-
-class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
-
-
-class _Complexity(_Strict):
-    max_depth: Positive
-    max_nodes: Positive
-    max_fields: Positive
-    max_constants: Annotated[int, Field(ge=0)]
-
-
-class EvolvePolicy(_Strict):
-    schema_version: Literal[1]
-    settings: dict[str, str | int | float]
-    complexity: _Complexity
-    horizons: dict[Horizon, tuple[Positive, ...]]
-    min_coverage: Share
-    related_field_min: Share
-    max_similarity: Share
-    correlation_limit: Share
-    min_parent_sharpe: float
-    objectives: dict[str, Literal["higher", "lower"]]
-    generation_size: Positive
-    max_category_share: Share
-    max_structure_share: Share
-    min_seed_share: Share
-    max_seed_share: Share
-    seed_share_step: Share
-    min_niche_evenness: Share
-    max_lineage_depth: Annotated[int, Field(ge=0)]
-    crossover_share: Share
-    max_edits: Positive
-    max_draws: Positive
-    min_neighbour_sharpe_ratio: Share
-    roles: dict[str, tuple[str, ...]]
-    commutative: tuple[str, ...]
-    group_fields: tuple[str, ...]
-
-    @model_validator(mode="after")
-    def _consistent(self) -> EvolvePolicy:
-        names = [name for operators in self.roles.values() for name in operators]
-        if self.roles.keys() != ROLE_SHAPES.keys() or len(set(names)) != len(names):
-            raise ValueError("roles must cover every known role, each operator once")
-        if self.windows != sorted(set(self.windows)):
-            raise ValueError("horizons must hold distinct, increasing look-backs")
-        if not 0 < self.min_seed_share <= self.max_seed_share:
-            raise ValueError("min_seed_share must be positive and at most max_seed_share")
-        if "Sharpe" not in self.objectives:
-            raise ValueError("objectives must include Sharpe")
-        return self
-
-    @property
-    def windows(self) -> list[int]:
-        return [window for windows in self.horizons.values() for window in windows]
-
-
-class _FieldQuery(_Strict):
-    category: str = Field(min_length=1)
-    field: str = Field(min_length=1)
-    exclude: str | None = None
-
-
-class HypothesisTemplate(_Strict):
-    id: str = Field(min_length=1)
-    idea: str = Field(min_length=1)
-    direction: Literal[-1, 1]
-    horizon: Horizon
-    category: str = Field(min_length=1)
-    field: str = Field(min_length=1)
-    exclude: str | None = None
-    against: _FieldQuery | None = None
-    measures: tuple[Measure, ...] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def _partner(self) -> HypothesisTemplate:
-        if "comovement" in self.measures and (self.against is None or len(self.measures) > 1):
-            raise ValueError("comovement needs `against` and cannot be mixed with other measures")
-        return self
-
-
-class _TemplateFile(_Strict):
-    schema_version: Literal[1]
-    hypotheses: tuple[HypothesisTemplate, ...] = Field(min_length=1)
-
-
-def load_policy(path: Path = _POLICY) -> EvolvePolicy:
-    return EvolvePolicy.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
-
-
-def load_templates(path: Path = _TEMPLATES) -> tuple[HypothesisTemplate, ...]:
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    return _TemplateFile.model_validate(raw).hypotheses
-
-
-class BatchRunner(Protocol):
-    def run_batch(
-        self,
-        candidates: list[WQCandidateSpec],
-        *,
-        campaign_id: str,
-        check_account: str | None = ...,
-    ) -> list[WQSimOutcome]: ...
+_SWAPPABLE: Final = _NORMALISERS | {*_MEASURES, "vector_reduce", "ratio"}
 
 
 @dataclass(frozen=True)
@@ -162,6 +54,25 @@ class Hypothesis:
     source: str
     measures: tuple[str, ...]
     pools: tuple[frozenset[str], ...]
+
+    @classmethod
+    def create(
+        cls,
+        label: str,
+        idea: str,
+        direction: int,
+        niche: Niche,
+        *,
+        source: str,
+        measures: tuple[str, ...],
+        pools: Iterable[frozenset[str]],
+    ) -> Hypothesis:
+        """The id covers what is claimed, so one source can state several hypotheses."""
+        claim = json.dumps([idea, direction, niche.categories, niche.horizon])
+        name = f"{label}#{hashlib.sha256(claim.encode()).hexdigest()[:8]}"
+        return cls(
+            name, idea, direction, niche.horizon, niche.categories, source, measures, tuple(pools)
+        )
 
     def record(self) -> dict[str, Any]:
         return {
@@ -227,7 +138,7 @@ class _SeedOption:
 class EvolveEngine:
     def __init__(
         self,
-        runner: BatchRunner,
+        runner: HeadlessGenomicRunner,
         catalog: WQCatalog,
         *,
         account: str,
@@ -244,7 +155,7 @@ class EvolveEngine:
         self._campaign = campaign_id
         self._policy = policy
         self._rng = random.Random(seed)
-        self.grammar = Grammar(catalog, policy.roles)
+        self.grammar = Grammar(catalog, policy.roles, policy.commutative)
         self._words = {
             f.id: frozenset(
                 re.findall(r"[a-z]{3,}", f"{f.id} {f.description}".lower().replace("_", " "))
@@ -261,7 +172,6 @@ class EvolveEngine:
         self._tried: list[_Profile] = []
         self._category_draws: Counter[str] = Counter()  # tried in earlier runs, drawn in this one
         self._template_draws: Counter[str] = Counter()
-        self._structure_draws: Counter[str] = Counter()
         self.prior_checks = 0
         self.prior_unread = 0
         for text in prior_expressions:
@@ -275,30 +185,25 @@ class EvolveEngine:
             self._import_seed(spec)
 
         self._candidates: dict[str, Candidate] = {}
-        self._category_sims: Counter[str] = Counter()
-        self._structure_sims: Counter[str] = Counter()
+        self._category_trials: Counter[str] = Counter()
+        self._structure_trials: Counter[str] = Counter()
         self._category_cap = self._structure_cap = 0
         self._skipped: Counter[str] = Counter()
         self._fronts: dict[Niche, list[tuple[Candidate, Measurement]]] = {}
         self._parent_draws: Counter[Niche] = Counter()
         self._hypotheses: set[str] = set()
-        self._limit = self._spent = self._slots = 0
+        self._limit = self._spent = self._slots = self._robustness_sims = 0
         self.trials: list[dict[str, Any]] = []
         self.reports: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------ descriptions of a tree
 
     def niche(self, tree: Node) -> Niche:
-        fields = {n.value for _, n in walk(tree) if n.kind == "field"}
-        categories = {
-            self.grammar.fields[f].category
-            for f in fields
-            if self.grammar.fields[f].type != "GROUP"
-        }
-        body = tree.args[0] if tree.value == "reverse" else tree
-        roles = [self.grammar.role_of.get(n.value, "") for _, n in walk(tree) if n.kind == "op"]
+        core = self.grammar.signed(tree)[1]
+        categories = {self.grammar.fields[f].category for f in self._data_fields(tree)}
+        roles = [self.grammar.role_of[n.value] for _, n in walk(core) if n.kind == "op"]
         measures = [role for role in roles if role in _MEASURES]
-        if self.grammar.role_of.get(body.value) == "combine":
+        if roles and roles[0] == "combine":
             structure = "combination"
         else:
             # The outermost measure names the structure; plain smoothing only when nothing else does.
@@ -309,35 +214,21 @@ class EvolveEngine:
                 structure += "_ratio"
         return Niche(tuple(sorted(categories)), structure, self._horizon(tree))
 
+    def _data_fields(self, tree: Node) -> set[str]:
+        names = {n.value for _, n in walk(tree) if n.kind == "field"}
+        return {name for name in names if self.grammar.fields[name].type != "GROUP"}
+
     def _horizon(self, tree: Node) -> str:
         longest = max((int(n.value) for _, n in walk(tree) if n.kind == "window"), default=0)
         return next((h for h, w in self._policy.horizons.items() if longest in w), "none")
 
-    def _shape(self, node: Node) -> str:
-        """Text without look-backs, constants, sign and argument order of commutative operators."""
-        if node.kind in ("window", "number"):
-            return "#"
-        if node.kind == "field":
-            return node.value
-        args = [self._shape(arg) for arg in node.args]
-        if node.value == "reverse":
-            return args[0]
-        if node.value in self._policy.commutative:
-            args.sort()
-        return f"{node.value}({','.join(args)})"
-
     def profile(self, tree: Node) -> _Profile:
-        fields, operators = set(), set()
-        for _, node in walk(tree):
-            if node.kind == "field" and self.grammar.fields[node.value].type != "GROUP":
-                fields.add(node.value)
-            elif node.kind == "op" and node.value != "reverse":
-                # The role counts beside the name, so rank and zscore are half the same operator.
-                operators |= {
-                    node.value,
-                    f"role:{self.grammar.role_of.get(node.value, node.value)}",
-                }
-        return _Profile(self._shape(tree), tuple(sorted(fields)), frozenset(operators))
+        core = self.grammar.signed(tree)[1]
+        used = {n.value for _, n in walk(core) if n.kind == "op"}
+        # The role counts beside the name, so rank and zscore are half the same operator.
+        operators = used | {f"role:{self.grammar.role_of[name]}" for name in used}
+        fields = tuple(sorted(self._data_fields(tree)))
+        return _Profile(self.grammar.shape(core), fields, frozenset(operators))
 
     def _field_similarity(self, left: str, right: str) -> float:
         if left == right:
@@ -353,8 +244,6 @@ class EvolveEngine:
         """Mean of shared operators and best-matching fields, 1.0 for the same shape."""
         if a.shape == b.shape:
             return 1.0
-        if not a.fields or not b.fields:
-            return self._operator_similarity(a, b) / 2
         best = [max(self._field_similarity(f, g) for g in b.fields) for f in a.fields]
         best += [max(self._field_similarity(f, g) for f in a.fields) for g in b.fields]
         return (sum(best) / len(best) + self._operator_similarity(a, b)) / 2
@@ -381,9 +270,7 @@ class EvolveEngine:
             self.prior_unread += 1  # outside this grammar, so it cannot be generated again either
             return
         self._remember(tree)
-        niche = self.niche(tree)
-        self._category_draws.update(niche.categories)
-        self._structure_draws[niche.structure] += 1
+        self._category_draws.update(self.niche(tree).categories)
 
     # ------------------------------------------------------------------ hypotheses and seeds
 
@@ -392,11 +279,10 @@ class EvolveEngine:
         reducible = field.type == "MATRIX" or bool(self.grammar.by_role["vector_reduce"])
         return field.type != "GROUP" and covered and reducible
 
-    def _matching(
-        self, category: str, field: str, exclude: str | None = None
-    ) -> list[CatalogField]:
-        found = []
-        for f in self.grammar.fields.values():
+    def _matching(self, category: str, field: str, exclude: str | None) -> dict[str, list[str]]:
+        """Matching field ids by exact catalogue category."""
+        found: dict[str, list[str]] = {}
+        for f in sorted(self.grammar.fields.values(), key=lambda f: (f.category, f.id)):
             text = f"{f.id} {f.description}"
             if (
                 self._usable(f)
@@ -404,8 +290,8 @@ class EvolveEngine:
                 and re.search(field, text, re.IGNORECASE)
                 and not (exclude and re.search(exclude, text, re.IGNORECASE))
             ):
-                found.append(f)
-        return sorted(found, key=lambda f: f.id)
+                found.setdefault(f.category, []).append(f.id)
+        return found
 
     def _seed_options(self, template: HypothesisTemplate) -> list[_SeedOption]:
         needed = set(template.measures) | {"cross_section"}
@@ -417,35 +303,25 @@ class EvolveEngine:
         if missing:
             self.unusable_templates[template.id] = f"no catalogue operator for {', '.join(missing)}"
             return []
-        against: list[CatalogField] = []
+        partners: dict[str, list[str]] = {}
         if template.against:
             query = template.against
-            against = self._matching(query.category, query.field, query.exclude)
-        partner_ids = {f.id for f in against}
-        fields = [
-            f
-            for f in self._matching(template.category, template.field, template.exclude)
-            if f.id not in partner_ids  # a field must not end up on both sides
-        ]
-        if not fields or (template.against and not against):
+            partners = self._matching(query.category, query.field, query.exclude)
+        both_sides = {f for ids in partners.values() for f in ids}
+        fields = self._matching(template.category, template.field, template.exclude)
+        fields = {
+            c: left
+            for c, ids in fields.items()
+            if (left := [f for f in ids if f not in both_sides])
+        }
+        if not fields or (template.against and not partners):
             self.unusable_templates[template.id] = "no matching field in the catalogue"
             return []
-        by_category: dict[str, list[str]] = {}
-        for f in fields:
-            by_category.setdefault(f.category, []).append(f.id)
-        partners = tuple(f.id for f in against)
         return [
-            _SeedOption(template, category, tuple(ids), partners)
-            for category, ids in sorted(by_category.items())
+            _SeedOption(template, category, tuple(ids), tuple(against))
+            for category, ids in fields.items()
+            for against in (partners.values() if template.against else [()])
         ]
-
-    def _pick_field(self, ids: Sequence[str]) -> str:
-        """Of two random fields, take the one that fewer existing alphas use."""
-        pair = self._rng.sample(ids, min(2, len(ids)))
-        counts = [self.grammar.fields[f].alpha_count for f in pair]
-        if len(pair) == 2 and None not in counts and counts[1] < counts[0]:  # type: ignore[operator]
-            return pair[1]
-        return pair[0]
 
     def _operand(self, field: str) -> Node:
         leaf = Node("field", field)
@@ -467,15 +343,12 @@ class EvolveEngine:
         self._category_draws[option.category] += 1
         self._template_draws[option.template.id] += 1
         template = option.template
-        measure = min(
-            template.measures, key=lambda m: (self._structure_draws[m], self._rng.random())
-        )
-        self._structure_draws[measure] += 1
-        operand = self._operand(self._pick_field(option.fields))
+        measure = self._rng.choice(template.measures)
+        operand = self._operand(self._rng.choice(option.fields))
         window = Node("window", str(self._rng.choice(self._policy.horizons[template.horizon])))
         args: tuple[Node, ...] = (operand, window)
         if option.against:
-            partner = self._operand(self._pick_field(option.against))
+            partner = self._operand(self._rng.choice(option.against))
             if measure == "comovement":
                 args = (operand, partner, window)
             else:
@@ -488,15 +361,14 @@ class EvolveEngine:
         pools = [frozenset(option.fields)]
         if option.against:
             pools.append(frozenset(option.against))
-        hypothesis = Hypothesis(
-            id=template.id,
-            idea=template.idea,
-            direction=template.direction,
-            horizon=template.horizon,
-            categories=self.niche(tree).categories,
+        hypothesis = Hypothesis.create(
+            template.id,
+            template.idea,
+            template.direction,
+            self.niche(tree),
             source="policies/wq_hypotheses.yaml",
             measures=template.measures,
-            pools=tuple(pools),
+            pools=pools,
         )
         return Part(hypothesis, tree)
 
@@ -512,13 +384,14 @@ class EvolveEngine:
             raise GrammarError(f"settings must be exactly the catalogue grid {grid}")
         genome = spec.genome or {}
         atoms, idea = genome.get("source_atom_ids"), genome.get("economic_idea")
+        if not isinstance(idea, str) or not idea.strip():
+            raise GrammarError("a seed needs an economic idea")
         if (
-            not isinstance(idea, str)
-            or not idea.strip()
-            or not isinstance(atoms, list)
+            not isinstance(atoms, list)
             or not atoms
+            or not all(isinstance(atom, str) and atom.strip() for atom in atoms)
         ):
-            raise GrammarError("a seed needs an economic idea and its source atom ids")
+            raise GrammarError("a seed needs the ids of its source atoms, none of them blank")
         tree, changes = self.grammar.parse(spec.expression), []
         for path, node in list(walk(tree)):
             if node.kind == "window":
@@ -531,22 +404,22 @@ class EvolveEngine:
             raise GrammarError("no look-back: the horizon is not stated and cannot be varied")
         if (problem := self._too_complex(tree)) is not None:
             raise GrammarError(problem)
-        negated = tree.value == "multiply" and any(
-            arg.kind == "number" and arg.value.startswith("-") for arg in tree.args
-        )
+        direction = self.grammar.signed(tree)[0]
+        if direction is None:
+            raise GrammarError("the direction cannot be told from the expression")
         names = sorted({n.value for _, n in walk(tree) if n.kind == "field"})
         fields = [self.grammar.fields[name] for name in names]
         roles = {self.grammar.role_of.get(n.value) for _, n in walk(tree) if n.kind == "op"}
-        hypothesis = Hypothesis(
-            id=f"w1:{spec.family}:{'+'.join(sorted(map(str, atoms)))}",
-            idea=idea,
-            direction=-1 if tree.value == "reverse" or negated else 1,
-            horizon=niche.horizon,
-            categories=niche.categories,
-            source=", ".join(sorted(map(str, atoms))),
+        source = "+".join(sorted({atom.strip() for atom in atoms}))
+        hypothesis = Hypothesis.create(
+            f"w1:{spec.family}:{source}",
+            idea.strip(),
+            direction,
+            niche,
+            source=source,
             # A change may become scale-free, never the other way round.
             measures=("own_history",) if "change" in roles else (),
-            pools=tuple(self._related(f) for f in fields if f.type != "GROUP"),
+            pools=[self._related(f) for f in fields if f.type != "GROUP"],
         )
         return Part(hypothesis, tree), tuple(changes)
 
@@ -577,13 +450,15 @@ class EvolveEngine:
                 if same:
                     options.append((path, [Node("field", f) for f in same]))
             elif node.kind == "op":
-                role = self.grammar.role_of.get(node.value, "")
+                role = self.grammar.role_of[node.value]
+                if role not in _SWAPPABLE:
+                    continue
                 roles = {role} | (set(hypothesis.measures) if role in _MEASURES else set())
                 names = [
                     name
                     for r in sorted(roles)
-                    for name in self.grammar.by_role.get(r, ())
-                    if name != node.value and ROLE_SHAPES[r] == ROLE_SHAPES.get(role)
+                    for name in self.grammar.by_role[r]
+                    if name != node.value and ROLE_SHAPES[r] == ROLE_SHAPES[role]
                 ]
                 nodes = [Node("op", name, node.args) for name in names]
                 if role in _NORMALISERS:
@@ -642,15 +517,12 @@ class EvolveEngine:
             other = self._pick_parent(exclude=niche)
             if other is not None:
                 return self._crossover(parent, other[1])
-        parts, changes = list(parent.parts), []
-        for _ in range(self._rng.randint(1, self._policy.max_edits)):
-            index = self._rng.randrange(len(parts))
-            if (edited := self._edit(parts[index])) is not None:
-                parts[index], change = edited
-                changes.append(change)
-        if not changes:
+        parts = list(parent.parts)
+        index = self._rng.randrange(len(parts))
+        if (edited := self._edit(parts[index])) is None:
             return None
-        return self._new(parts, (parent.id,), tuple(changes), parent.depth + 1)
+        parts[index], change = edited
+        return self._new(parts, (parent.id,), (change,), parent.depth + 1)
 
     def _crossover(self, left: Candidate, right: Candidate) -> Candidate | None:
         parts = [self._rng.choice(left.parts), self._rng.choice(right.parts)]
@@ -684,35 +556,46 @@ class EvolveEngine:
         over = [name for name, count in counts.items() if count > getattr(limits, name)]
         return f"above {', '.join(over)}" if over else None
 
-    def _refusal(self, tree: Node) -> str | None:
-        if self._too_complex(tree) is not None:
+    def _broken(self, candidate: Candidate) -> bool:
+        """The one check that a finished candidate still is what its hypotheses say."""
+        try:
+            self.grammar.check(candidate.tree)
+        except GrammarError:
+            return True
+        for part in candidate.parts:
+            h, niche = part.hypothesis, self.niche(part.tree)
+            claim = (h.direction, h.categories, h.horizon)
+            if (self.grammar.signed(part.tree)[0], niche.categories, niche.horizon) != claim:
+                return True
+            if not self._data_fields(part.tree) <= {f for pool in h.pools for f in pool}:
+                return True
+        return False
+
+    def _refusal(self, candidate: Candidate) -> str | None:
+        if self._broken(candidate):
+            return "broken_hypothesis"
+        if self._too_complex(candidate.tree) is not None:
             return "too_complex"
-        for _, node in walk(tree):
-            shapes = [self._shape(arg) for arg in node.args if arg.kind in ("op", "field")]
-            if len(set(shapes)) < len(shapes):
-                return "same_input_twice"
-        niche = self.niche(tree)
-        if any(self._category_sims[c] >= self._category_cap for c in niche.categories):
+        niche = self.niche(candidate.tree)
+        if any(self._category_trials[c] >= self._category_cap for c in niche.categories):
             return "category_cap"
-        if self._structure_sims[niche.structure] >= self._structure_cap:
+        if self._structure_trials[niche.structure] >= self._structure_cap:
             return "structure_cap"
-        return "too_similar" if self._too_similar(tree) else None
+        return "too_similar" if self._too_similar(candidate.tree) else None
 
     def _admit(self, candidate: Candidate | None) -> Candidate | None:
         if candidate is None:
             return None
-        if (reason := self._refusal(candidate.tree)) is not None:
+        if (reason := self._refusal(candidate)) is not None:
             self._skipped[reason] += 1
             return None
         self._candidates[candidate.id] = candidate
-        self._count(candidate.tree)
+        # Robustness simulations never come here: the caps limit the search, not its checks.
+        niche = self.niche(candidate.tree)
+        self._category_trials.update(niche.categories)
+        self._structure_trials[niche.structure] += 1
         self._remember(candidate.tree)
         return candidate
-
-    def _count(self, tree: Node) -> None:
-        niche = self.niche(tree)
-        self._category_sims.update(niche.categories)
-        self._structure_sims[niche.structure] += 1
 
     def _set_caps(self) -> None:
         """A share of the budget, or an equal split when there are too few kinds to fill it."""
@@ -792,7 +675,7 @@ class EvolveEngine:
             [spec], campaign_id=self._campaign, check_account=self._account
         )
         self._slots += outcome.sim_slots_consumed
-        # A failed request also uses up the run's allowance; otherwise errors could repeat forever.
+        # A failed request is spent too: BRAIN may have run it, and errors must not repeat forever.
         self._spent += max(1, outcome.sim_slots_consumed)
         return outcome, self._measure(outcome)
 
@@ -858,15 +741,23 @@ class EvolveEngine:
 
     def _robustness(self, candidate: Candidate, center: Measurement) -> dict[str, Any]:
         neighbours = self._neighbours(candidate.tree)
-        if not neighbours or self._limit - self._spent < len(neighbours):
-            return {"verdict": "NOT_RUN_BUDGET" if neighbours else "NO_NEIGHBOUR", "neighbours": []}
+        if not neighbours:
+            return {"verdict": "NO_NEIGHBOUR", "neighbours": []}
+        if self._limit - self._spent < len(neighbours):
+            return {"verdict": "NOT_RUN_BUDGET", "neighbours": []}
         floor = self._policy.min_neighbour_sharpe_ratio * center.metrics["Sharpe"]
         rows: list[dict[str, Any]] = []
         for tree in neighbours:
-            self._count(tree)
-            outcome, m = self._simulate(
-                tree, str(self.niche(tree)), {"evolve_id": candidate.id, "origin": "robustness"}
+            family, genome = (
+                str(self.niche(tree)),
+                {"evolve_id": candidate.id, "origin": "robustness"},
             )
+            before = self._spent
+            try:
+                outcome, m = self._simulate(tree, family, genome)
+            except BudgetExceededError:
+                return {"verdict": "NOT_RUN_BUDGET", "neighbours": rows}
+            self._robustness_sims += self._spent - before
             rows.append(self._result_row(outcome, m))
             if m is None:
                 return {"verdict": "UNVERIFIED", "neighbours": rows}
@@ -911,7 +802,7 @@ class EvolveEngine:
         niche = self.niche(candidate.tree)
         hypotheses = [part.hypothesis for part in candidate.parts]
         self._hypotheses.update(h.id for h in hypotheses)
-        before = self._slots
+        before = self._spent
         outcome, m = self._simulate(
             candidate.tree,
             str(niche),
@@ -929,10 +820,8 @@ class EvolveEngine:
         if m is None:
             return
         if m.state is WQLifecycleState.SUBMITTABLE and not self._correlated(m):
-            row["robustness"] = {"verdict": "NOT_RUN_BUDGET", "neighbours": []}
-            robustness = self._robustness(candidate, m)
-            row["robustness"] = robustness
-            if robustness["verdict"] != "PASSED":
+            row["robustness"] = self._robustness(candidate, m)
+            if row["robustness"]["verdict"] != "PASSED":
                 return
             self._report(candidate, outcome, row, before)
         self._keep_as_parent(candidate, m)
@@ -959,7 +848,7 @@ class EvolveEngine:
                 ),
                 "selection": {
                     "simulations_before_in_run": before,
-                    "simulations_in_run_after_robustness": self._slots,
+                    "simulations_in_run_after_robustness": self._spent,
                     "distinct_hypotheses_tried_in_run": len(self._hypotheses),
                     "checks_in_ledger_before_run": self.prior_checks,
                 },
@@ -1008,9 +897,6 @@ class EvolveEngine:
                     "proposed_children": len(batch) - seeds,
                     "simulated": len(niches),
                     "effective_niches": round(effective, 3),
-                    "effective_niches_run": round(
-                        self._effective([str(row["niche"]) for row in self.trials]), 3
-                    ),
                     "seed_share": seed_share,
                 }
             )
@@ -1022,6 +908,9 @@ class EvolveEngine:
         return {
             "stop_reason": stop,
             "sims_requested": sims,
+            "sims_spent": self._spent,
+            "sims_for_search": self._spent - self._robustness_sims,
+            "sims_for_robustness": self._robustness_sims,
             "sim_slots_consumed": self._slots,
             "distinct_hypotheses": len(self._hypotheses),
             "distinct_niches": len({row["niche"] for row in self.trials}),
@@ -1033,6 +922,7 @@ class EvolveEngine:
             "prior_checks_outside_grammar": self.prior_unread,
             "rejected_w1_seeds": self.rejected_seeds,
             "excluded_operators": self.grammar.excluded,
+            "excluded_fields": self.grammar.excluded_fields,
             "unusable_templates": self.unusable_templates,
             "categories_without_template": sorted(
                 {f.category for f in self._catalog.fields if f.type in ("MATRIX", "VECTOR")}

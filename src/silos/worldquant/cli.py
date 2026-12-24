@@ -47,12 +47,8 @@ from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant.account_router import AccountRoleError, WQAccountRouter, _parse_accounts
 from silos.worldquant.catalog import WQCatalog, load_catalog
-from silos.worldquant.evolve import (
-    EvolveEngine,
-    load_policy,
-    load_templates,
-    write_reports,
-)
+from silos.worldquant.evolve import EvolveEngine, write_reports
+from silos.worldquant.evolve_policy import load_policy, load_templates
 from silos.worldquant.judge import WQEvaluationResult
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 from silos.worldquant.reports import RunMode, read_entries, report_path

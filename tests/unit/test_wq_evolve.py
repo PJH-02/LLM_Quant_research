@@ -21,7 +21,8 @@ from core.paths import REPO_ROOT
 from core.zones import load_zone_config
 from silos.worldquant import cli
 from silos.worldquant.catalog import CatalogOperator, WQCatalog, load_catalog
-from silos.worldquant.evolve import EvolveEngine, EvolvePolicy, load_policy, load_templates
+from silos.worldquant.evolve import Candidate, EvolveEngine, Part
+from silos.worldquant.evolve_policy import EvolvePolicy, load_policy, load_templates
 from silos.worldquant.grammar import Grammar, GrammarError, Node, parse_signature, walk
 from silos.worldquant.judge import evaluate_tier2_submission_checks
 from silos.worldquant.reports import read_entries, report_path, write_report
@@ -56,6 +57,11 @@ class SyntheticRunner:
         self.calls.append(spec)
         given = {"sharpe": 0.8, "turnover": 0.3, "drawdown": 0.1, "corr": 0.2, "result": None}
         given |= self.score(spec.expression)
+        if "accepted_then_lost" in given:  # as in AR-14: BRAIN took the job, the result is missing
+            lost = {"error": "poll timeout"}
+            slots = given["accepted_then_lost"]
+            state = WQLifecycleState.SYNTAX_VALID
+            return WQSimOutcome(spec, RC, None, state, lost, None, False, slots)
         if "error" in given:
             return WQSimOutcome(
                 spec,
@@ -177,6 +183,9 @@ def test_argument_kinds() -> None:
         ("rank", ""),
         ("rank", "rank(x, rate=2, y)"),
         ("rank", "rank(x, x)"),
+        ("rank", "rank(x, x=0)"),
+        ("ts_mean", "ts_mean(x, d, d=10)"),
+        ("ts_mean", "ts_mean(x, ..., d)"),
     ],
 )
 def test_unclear_definitions_are_refused(name: str, definition: str) -> None:
@@ -185,13 +194,107 @@ def test_unclear_definitions_are_refused(name: str, definition: str) -> None:
 
 
 def test_excluded_operators_are_listed_with_a_reason() -> None:
-    grammar = Grammar(CATALOG, POLICY.roles)
-    assert set(grammar.excluded) == {
-        "less", "if_else", "kth_element", "quantile", "bucket", "group_mean", "combo_a",
-    }  # fmt: skip
+    grammar = Grammar(CATALOG, POLICY.roles, POLICY.commutative)
+    unclear = {"less", "if_else", "kth_element", "quantile", "bucket", "group_mean", "combo_a"}
+    no_role = {"abs", "max", "signed_power"}
+    assert set(grammar.excluded) == unclear | no_role
+    assert all("no role" in grammar.excluded[name] for name in no_role)
     assert "regular" in grammar.excluded["combo_a"]
     assert all(grammar.excluded.values())
-    assert "ticker" not in grammar.fields  # SYMBOL has no place in an expression
+    assert "SYMBOL" in grammar.excluded_fields["ticker"]
+
+
+def with_fields(*extra: dict[str, Any]) -> WQCatalog:
+    raw = CATALOG.model_dump()
+    base = next(f for f in raw["fields"] if f["id"] == "cap")
+    return WQCatalog.model_validate(raw | {"fields": [*raw["fields"], *(base | e for e in extra)]})
+
+
+def test_unknown_result_types_and_unusable_names_are_listed() -> None:
+    raw = with_fields(
+        *({"id": name} for name in ("a-b", "true", "NaN", "class", "rank"))
+    ).model_dump()
+    bucket = next(o for o in raw["operators"] if o["name"] == "bucket")
+    bucket["definition"] = "bucket(x)"  # readable, but the result is a GROUP
+    e = engine(catalog=WQCatalog.model_validate(raw))
+    result = e.run(1)
+    assert "result type" in result["excluded_operators"]["bucket"]
+    names = {"a-b", "true", "NaN", "class", "rank", "ticker"}
+    assert set(result["excluded_fields"]) == names and not names & e.grammar.fields.keys()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rank(ts_mean(returns, 5) / 0)",
+        "rank(ts_mean(returns, 5) * 0)",
+        "rank(0 / ts_mean(returns, 5))",
+        "ts_mean(1, 5)",
+        "rank(1 - 1)",
+        "rank(returns + (2 * 3))",
+        "rank(ts_mean(returns - returns, 5))",
+        "rank(ts_mean(returns / (2 * returns), 5))",
+        "ts_corr(returns, -returns, 21)",
+        "rank(multiply(close, volume) - multiply(volume, close))",
+        "rank(sector)",
+    ],
+)
+def test_constant_parts_are_refused(text: str) -> None:
+    with pytest.raises(GrammarError):
+        engine().grammar.parse(text)
+
+
+def test_different_look_backs_of_one_field_are_data() -> None:
+    engine().grammar.parse("rank(ts_mean(close, 5) / ts_mean(close, 21))")
+
+
+@pytest.mark.parametrize("window", ["9" * 400, "0" * 5 + "1", "10000000000"])
+def test_absurd_look_back_is_a_rejected_seed(window: str) -> None:
+    e = engine(w1_seeds=[seed_spec(f"rank(ts_mean(close, {window}))")])
+    assert len(e.rejected_seeds) == 1
+
+
+def test_deep_expression_is_a_rejected_seed() -> None:
+    e = engine(w1_seeds=[seed_spec("rank(ts_mean(" + "close + " * 300 + "close, 5))")])
+    assert "nested" in e.rejected_seeds[0]["reason"]
+
+
+@pytest.mark.parametrize(
+    ("text", "direction"),
+    [
+        ("rank(ts_mean(close, 5))", 1),
+        ("-rank(ts_mean(close, 5))", -1),
+        ("reverse(rank(ts_mean(close, 5)))", -1),
+        ("-1 * rank(ts_mean(close, 5))", -1),
+        ("rank(ts_mean(close, 5)) / -1", -1),
+        ("0 - rank(ts_mean(close, 5))", -1),
+        ("1 - rank(ts_mean(close, 5))", -1),
+        ("rank(ts_mean(-close, 5))", -1),
+        ("-rank(-2 * ts_mean(close, 5))", 1),
+    ],
+)
+def test_every_way_to_write_a_sign_is_one_alpha(text: str, direction: int) -> None:
+    e = engine(prior_expressions=["ts_mean(close, 63)", "rank(ts_mean(close, 63))"])
+    tree = e.grammar.parse(text)
+    assert e.grammar.signed(tree)[0] == direction
+    assert e.profile(tree).shape == "rank(ts_mean(close,#))" and e._too_similar(tree)
+    short = e.grammar.parse(text.replace("rank(", "add(0, "))  # also with one operator only
+    assert e.grammar.signed(short)[0] == direction and e._too_similar(short)
+    (part, _), *_ = engine(w1_seeds=[seed_spec(text)])._w1
+    assert part.hypothesis.direction == direction
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rank(ts_mean(vwap - close, 5))",
+        "rank(1 / ts_mean(close, 5))",
+        "rank(ts_mean(close, 5)) - rank(cap)",
+    ],
+)
+def test_seed_with_unclear_direction_is_rejected(text: str) -> None:
+    (rejected,) = engine(w1_seeds=[seed_spec(text)]).rejected_seeds
+    assert "direction" in rejected["reason"]
 
 
 @pytest.mark.parametrize(
@@ -209,7 +312,7 @@ def test_excluded_operators_are_listed_with_a_reason() -> None:
     ],
 )
 def test_parse_and_render(text: str, written: str) -> None:
-    grammar = Grammar(CATALOG, POLICY.roles)
+    grammar = Grammar(CATALOG, POLICY.roles, POLICY.commutative)
     tree = grammar.parse(text)
     assert grammar.render(tree) == written
     assert grammar.parse(written) == tree
@@ -243,7 +346,7 @@ def test_parse_and_render(text: str, written: str) -> None:
 )
 def test_expressions_outside_the_catalogue_are_refused(text: str) -> None:
     with pytest.raises(GrammarError):
-        Grammar(CATALOG, POLICY.roles).parse(text)
+        Grammar(CATALOG, POLICY.roles, POLICY.commutative).parse(text)
 
 
 def test_role_shape_mismatch_excludes_the_operator() -> None:
@@ -316,11 +419,10 @@ def test_variation_stays_inside_the_hypothesis() -> None:
             assert e.grammar.parse(e.grammar.render(candidate.tree)) == candidate.tree
             joined += len(candidate.parts) == 2
             mutated += bool(candidate.parents)
-            assert bool(candidate.changes) == bool(candidate.parents)
+            assert len(candidate.changes) == bool(candidate.parents)
             for part in candidate.parts:
                 h = part.hypothesis
-                signs = sum(n.value == "reverse" for _, n in walk(part.tree))
-                assert signs == (h.direction < 0)
+                assert e.grammar.signed(part.tree)[0] == h.direction
                 assert e.niche(part.tree).horizon == h.horizon
                 assert e.niche(part.tree).categories == h.categories
                 allowed = set().union(*h.pools) | set(POLICY.group_fields)
@@ -344,19 +446,68 @@ def test_a_field_never_meets_itself() -> None:
     e = engine()
     for option in e._options:
         assert not set(option.fields) & set(option.against)
+        assert len({e.grammar.fields[f].category for f in option.against}) <= 1
     assert "vwap" not in {f for o in e._options for f in o.against}
-    e.run(6)
-    for text in (
-        "rank(ts_corr(vwap, vwap, 63))",
-        "rank(divide(ts_mean(cap, 5), ts_mean(cap, 21)))",
-    ):
-        assert e._refusal(e.grammar.parse(text)) == "same_input_twice"
+
+
+def rebuilt(e: EvolveEngine, candidate: Candidate, expression: str) -> Candidate:
+    tree = e.grammar.parse(expression)
+    return dc_replace(candidate, tree=tree, parts=(Part(candidate.parts[0].hypothesis, tree),))
+
+
+def test_partner_field_of_another_category_breaks_the_hypothesis() -> None:
+    catalog = with_fields({"id": "cap2", "category": "Price Other"})
+    for seed in range(12):
+        e = engine(lambda x: {"sharpe": 0.5 + len(x) % 7 / 10}, catalog=catalog, seed=seed)
+        e.run(40)
+        for candidate in e._candidates.values():
+            for part in candidate.parts:
+                assert e.niche(part.tree).categories == part.hypothesis.categories
+        assert "broken_hypothesis" not in e._skipped  # the pools already prevent it
+
+
+@pytest.mark.parametrize(
+    ("expression", "broken"),
+    [
+        ("-rank(ts_mean(returns, 21))", False),
+        ("rank(ts_mean(returns, 21))", True),  # sign
+        ("-rank(ts_mean(returns, 63))", True),  # horizon
+        ("-rank(ts_mean(close, 21))", True),  # field outside the pool
+        ("-rank(ts_mean(scl_sentiment, 21))", True),  # category
+    ],
+)
+def test_final_check_compares_a_candidate_with_its_hypothesis(
+    expression: str, broken: bool
+) -> None:
+    e = engine(w1_seeds=[seed_spec("-rank(ts_mean(returns, 5))")])
+    candidate = e._new([e._w1[0][0]], (), (), 0)
+    assert not e._broken(candidate)
+    assert e._broken(rebuilt(e, candidate, expression)) is broken
+
+
+def test_robustness_is_outside_the_caps_but_inside_the_budget() -> None:
+    e = engine(lambda _: {"sharpe": 1.6})
+    result = e.run(60)
+    searched, checked = result["sims_for_search"], result["sims_for_robustness"]
+    assert searched + checked == result["sims_spent"] == len(e._runner.calls) <= 60  # type: ignore[attr-defined]
+    assert checked > searched == len(result["trials"])
+    assert sum(r["simulated"] for r in result["rounds"]) == searched
+    assert max(e._category_trials.values()) <= 20 and max(e._structure_trials.values()) <= 20
+
+
+@pytest.mark.parametrize("slots", [0, 1])
+def test_accepted_but_lost_simulation_is_a_spent_trial(slots: int) -> None:
+    e = engine(lambda _: {"accepted_then_lost": slots})
+    result = e.run(4)
+    assert result["sims_spent"] == len(result["trials"]) == 4
+    assert result["sim_slots_consumed"] == 4 * slots
+    assert not any(t["measured"] for t in result["trials"])
 
 
 def test_caps_and_seed_share() -> None:
     e = engine(lambda x: {"sharpe": 0.9})
     result = e.run(60)
-    for counts in (e._category_sims, e._structure_sims):
+    for counts in (e._category_trials, e._structure_trials):
         assert max(counts.values()) <= 20  # ceil(60 * 0.33)
     for r in result["rounds"][1:]:
         proposed = r["proposed_seeds"] + r["proposed_children"]
@@ -371,7 +522,8 @@ def test_low_diversity_raises_the_seed_share() -> None:
     raised = 0
     for now, following in pairwise(rounds):
         if now["effective_niches"] / now["simulated"] < POLICY.min_niche_evenness:
-            assert following["seed_share"] > now["seed_share"]
+            higher = min(now["seed_share"] + POLICY.seed_share_step, POLICY.max_seed_share)
+            assert following["seed_share"] == pytest.approx(higher)
             raised += 1
         else:
             assert following["seed_share"] == POLICY.min_seed_share or raised
@@ -444,9 +596,24 @@ def test_unusable_w1_seeds_are_listed(seed: WQCandidateSpec) -> None:
     assert rejected["expression"] == seed.expression and rejected["reason"]
 
 
-def test_negative_factor_is_recorded_as_direction() -> None:
-    e = engine(w1_seeds=[seed_spec("-1 * rank(ts_delta(close, 5))")])
-    assert e._w1[0][0].hypothesis.direction == -1
+def test_hypothesis_identity_covers_what_is_claimed() -> None:
+    seeds = [
+        seed_spec("rank(ts_delta(close, 5))"),
+        seed_spec("-rank(ts_delta(close, 5))"),
+        seed_spec("rank(ts_delta(close, 252))"),
+        seed_spec("rank(ts_delta(anl4_eps_mean, 5))"),
+    ]
+    other = seeds[0].genome | {"economic_idea": "another idea"}  # type: ignore[operator]
+    e = engine(w1_seeds=[*seeds, dc_replace(seeds[0], genome=other), seeds[0]])
+    ids = [part.hypothesis.id for part, _ in e._w1]
+    assert len(ids) == 6 and len(set(ids)) == 5 and ids[0] == ids[5]
+
+
+@pytest.mark.parametrize("atoms", [[None], [""], ["  "], ["A", None], [], "A"])
+def test_blank_atom_ids_are_refused(atoms: Any) -> None:
+    genome = {"source_atom_ids": atoms, "economic_idea": "idea"}
+    e = engine(w1_seeds=[seed_spec("rank(ts_delta(close, 5))", genome=genome)])
+    assert "atoms" in e.rejected_seeds[0]["reason"]
 
 
 # ------------------------------------------------------------------ learning
@@ -542,7 +709,7 @@ def test_success_is_reported_only_after_its_neighbours() -> None:
     assert report["selection"]["simulations_before_in_run"] == 0
     assert report["selection"]["simulations_in_run_after_robustness"] == 3
     assert report["sub_universe_check"] == "NOT_PROVIDED"
-    assert report["hypotheses"][0]["id"] == "estimate_revision"
+    assert report["hypotheses"][0]["id"].startswith("estimate_revision#")
     assert [c["id"] for c in report["lineage"]] == ["c1"]
 
 

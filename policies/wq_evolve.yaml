@@ -29,6 +29,7 @@ objectives:                     # Pareto dominance, no weights. Correlation is a
   Turnover: lower               # Cheaper to hold; also stops high turnover from buying Sharpe.
   Drawdown: lower               # Separates steady results from one lucky period.
 
+# The shares limit what is searched. Robustness simulations of a pass count towards --sims only.
 generation_size: 6              # Small, so that results steer the next step within a daily budget.
 max_category_share: 0.33        # At least three field categories in every run that has them.
 max_structure_share: 0.33       # At least three expression structures in every run that has them.
@@ -38,11 +39,13 @@ seed_share_step: 0.17           # One candidate of six per adjustment.
 min_niche_evenness: 0.6         # Effective niches per candidate of a generation; below it seeds are raised.
 max_lineage_depth: 3            # After three changes little of the first hypothesis is left.
 crossover_share: 0.25           # Mostly one idea at a time; a joined idea is harder to explain.
-max_edits: 2                    # One or two changes per mutation, so the lineage stays readable.
-max_draws: 200                  # Failed proposals before a generation is called exhausted (costs no simulation).
+max_draws: 200                  # Failed proposals before a generation is called exhausted (no simulation).
 min_neighbour_sharpe_ratio: 0.7 # A real effect loses little when its look-back moves one step.
 
-roles:                          # Which operators may play which part. Listed operators keep the sign of x.
+# Which operators may be used, and as what. The catalogue does not say what an operator returns or
+# what it does to a minus sign, so an operator without a role here is excluded and listed. Every
+# listed operator returns a MATRIX and passes the sign of x on; only dispersion ignores the sign.
+roles:
   cross_section: [rank, zscore]            # Bounded scale, so two ideas can be added.
   group_norm: [group_rank, group_zscore]   # The same inside a group.
   level: [ts_mean, ts_decay_linear]        # Smoothed level.
@@ -54,5 +57,9 @@ roles:                          # Which operators may play which part. Listed op
   ratio: [divide]
   combine: [add]                           # Not multiply: the product of two reversed ideas flips the sign.
   reverse: [reverse]
-commutative: [add, multiply, max, min, ts_corr, ts_covariance]
+  # The last three are only read in W1 seeds and earlier checks, never generated.
+  arithmetic: [subtract, multiply]
+  pointwise: [winsorize, normalize, scale]
+  windowed: [ts_backfill, ts_sum]
+commutative: [add, multiply, ts_corr]
 group_fields: [sector, industry, subindustry]
