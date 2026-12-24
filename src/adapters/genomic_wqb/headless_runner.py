@@ -9,19 +9,35 @@ submission endpoint (UD-04 / D-16 / R-28), and a Tier-2 result is never cached i
 from __future__ import annotations
 
 import math
+import re
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from adapters.genomic_wqb import module_guard
+from adapters.genomic_wqb.brain_reads import (
+    BrainReadError,
+    BrainStopError,
+    Correlation,
+    PoliteReader,
+    parse_correlation,
+)
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade
 from core.budget import BudgetManager
+from core.clock import utc_now_iso
 from core.contracts import WQLifecycleState
 from core.exceptions import PolicyViolationError
 from core.schemas import BudgetDelta, BudgetRequest
 from silos.worldquant.account_router import WQAccountRouter
+from silos.worldquant.check_response import (
+    has_fallback_marker,
+    identifier,
+    read_check_response,
+)
 from silos.worldquant.judge import (
     WQEvaluationResult,
     evaluate_tier1_metrics,
@@ -32,6 +48,12 @@ from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 __all__ = ["HeadlessGenomicRunner", "WQCandidateSpec", "WQSimOutcome"]
 
 _NO_ACCOUNT = "-"
+_DEFAULT_GRID: dict[str, Any] = {"region": "USA", "delay": 1}
+_ALPHA_ID = re.compile(r"[A-Za-z0-9]{1,32}", re.ASCII)
+_ALPHA_WAIT_SEC = 240.0  # every read of one alpha together
+_CORRELATION_WAIT_SEC = 120.0  # part of it that both correlations may take to calculate
+_RECHECK_INTERVAL_SEC = 15.0
+_PEERS_SHOWN = 5
 
 
 @dataclass(frozen=True)
@@ -58,6 +80,10 @@ class WQSimOutcome:
 class _SimFailure(Exception):
     """A simulation that produced no usable result (kept distinct from policy errors)."""
 
+    def __init__(self, message: str, *, slots: int = 0) -> None:
+        super().__init__(message)
+        self.slots = slots
+
 
 def _assert_guarded(client: object) -> SafeWqbSessionFacade:
     """Reject every client that is not the allowlisted no-submit facade."""
@@ -77,9 +103,7 @@ def _alpha_id_of(poll_result: object) -> str | None:
     alpha = poll_result.get("alpha")
     if isinstance(alpha, dict):
         alpha = alpha.get("id")
-    if isinstance(alpha, str) and alpha.strip():
-        return alpha
-    return None
+    return alpha if isinstance(alpha, str) and _ALPHA_ID.fullmatch(alpha) else None
 
 
 _METRIC_KEYS = frozenset(
@@ -104,56 +128,6 @@ def _normalize_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
     return {k: (_parse_numeric_string(v) if k in _METRIC_KEYS else v) for k, v in metrics.items()}
 
 
-_FALLBACK_FLAG_KEYS = frozenset({"is_summary_fallback", "summary_fallback", "fallback"})
-_FALLBACK_FALSE_LITERALS = frozenset({"false", "0", "no", "off", "none", "null", ""})
-
-
-def _flag_is_explicitly_false(value: object) -> bool:
-    if value is None or value is False:
-        return True
-    if isinstance(value, int | float) and not isinstance(value, bool):
-        return value == 0
-    return isinstance(value, str) and value.strip().lower() in _FALLBACK_FALSE_LITERALS
-
-
-def _has_fallback_marker(node: object) -> bool:
-    """Fail-closed UD-04 scan: any embedded summary-fallback marker, at any depth, wins.
-
-    Only an explicit false-like literal clears a flag; truthy or ambiguous encodings
-    (``"true"``, ``1``, objects, lists) count as fallback. The walk is iterative with a
-    visited-container set, so cyclic payloads and arbitrarily deep nesting terminate
-    without growing the Python call stack.
-    """
-    stack: list[object] = [node]
-    visited: set[int] = set()
-    while stack:
-        current = stack.pop()
-        if isinstance(current, dict):
-            if id(current) in visited:
-                continue
-            visited.add(id(current))
-            for key, value in current.items():
-                name = str(key).strip().lower()
-                if name in _FALLBACK_FLAG_KEYS and not _flag_is_explicitly_false(value):
-                    return True
-                if name == "fallback_reason" and not _flag_is_explicitly_false(value):
-                    return True
-                if (
-                    name == "source"
-                    and isinstance(value, str)
-                    and value.strip().upper() == "FALLBACK"
-                ):
-                    return True
-                if isinstance(value, dict | list | tuple):
-                    stack.append(value)
-        elif isinstance(current, list | tuple):
-            if id(current) in visited:
-                continue
-            visited.add(id(current))
-            stack.extend(item for item in current if isinstance(item, dict | list | tuple))
-    return False
-
-
 def _bucket(harvest: dict[str, Any], name: str) -> list[Any]:
     status = harvest.get("is_status")
     items = status.get(name) if isinstance(status, dict) else None
@@ -164,8 +138,8 @@ def _check_names(items: list[Any]) -> list[str]:
     names: list[str] = []
     for item in items:
         name = item.get("name") if isinstance(item, dict) else item
-        if isinstance(name, str) and name.strip():
-            names.append(name.strip().upper())
+        if isinstance(name, str) and (usable := identifier(name.strip().upper())):
+            names.append(usable)
     return names
 
 
@@ -194,6 +168,7 @@ class HeadlessGenomicRunner:
         self._client_factory = client_factory
         self._budget = budget_mgr
         self._mirror = mirror
+        router.read_usage_from(mirror.simulations_today)
         self._wqb_root = wqb_root
         self._alpha_lint = module_guard.load_pure_module("alpha_lint", wqb_root=wqb_root)
         self._research_v2 = module_guard.load_pure_module("research_v2", wqb_root=wqb_root)
@@ -223,42 +198,74 @@ class HeadlessGenomicRunner:
     def _simulate(
         self, client: SafeWqbSessionFacade, spec: WQCandidateSpec, campaign_id: str
     ) -> str:
-        """Reserve one slot, run the simulation and settle the lease in every outcome."""
+        """Reserve one slot, run the simulation and settle the lease in every outcome.
+
+        A returned Location means the simulation exists on BRAIN: the slot is used and the
+        location is recorded before polling, whatever happens afterwards.
+        """
         alias = client.account_alias
+        if self._router.remaining_sim_quota(alias) <= 0:
+            raise _SimFailure(f"Account {alias} has used its daily simulations")
         reservation = self._budget.reserve(
             BudgetRequest(request_id=f"wqsim-{uuid.uuid4().hex}", wq_sim_slots=1),
             campaign_id=campaign_id,
         )
-        settled = False
+        accepted = False
         try:
-            settings = dict(spec.settings)
-            settings.setdefault("region", "USA")
-            settings.setdefault("delay", 1)
+            settings = _DEFAULT_GRID | spec.settings
             progress_url = client.submit_simulation(spec.expression, settings)
             if progress_url == "RATE_LIMITED":
                 raise _SimFailure("BRAIN concurrency or rate limit (HTTP 429). Retry later.")
             if not isinstance(progress_url, str) or not progress_url.strip():
                 raise _SimFailure(client.request_error or "BRAIN returned no simulation Location")
-            poll = client.poll(progress_url)
-            alpha_id = _alpha_id_of(poll)
-            if alpha_id is None:
-                if not isinstance(poll, dict):
-                    raise _SimFailure("Invalid simulation poll response")
-                detail = poll.get("message") or client.request_error or "no alpha id"
-                if "auth dead" in str(detail):
-                    detail = "Session expired. Run login again."
-                raise _SimFailure(f"Simulation {poll.get('status')}: {detail}")
-            self._budget.settle(reservation.reservation_id, BudgetDelta(wq_sim_slots=1))
-            settled = True
-            self._router.record_sim_usage(alias, 1)
-            return alpha_id
+            accepted = True
         finally:
-            if not settled:
+            if not accepted:
                 self._budget.settle(reservation.reservation_id, BudgetDelta(), "CANCELLED")
+        accepted_at = utc_now_iso()
+        location = urlsplit(progress_url).path
+        note = f"(accepted by BRAIN as {location}, 1 slot used)"
+        try:
+            try:
+                self._mirror.record_simulation(
+                    alias,
+                    location,
+                    accepted_at_utc=accepted_at,
+                    reservation_id=reservation.reservation_id,
+                    campaign_id=campaign_id,
+                )
+            finally:
+                self._budget.settle(reservation.reservation_id, BudgetDelta(wq_sim_slots=1))
+            return self._wait_for_alpha(client, progress_url)
+        except _SimFailure as exc:
+            raise _SimFailure(f"{exc} {note}", slots=1) from exc
+        except Exception as exc:
+            text = f"{type(exc).__name__}: {client.explain(str(exc))}"
+            raise PolicyViolationError(f"{text} {note}") from exc
+        except BaseException as exc:
+            exc.add_note(note)
+            raise
+
+    @staticmethod
+    def _wait_for_alpha(client: SafeWqbSessionFacade, progress_url: str) -> str:
+        poll = client.poll(progress_url)
+        alpha_id = _alpha_id_of(poll)
+        if alpha_id is not None:
+            return alpha_id
+        if not isinstance(poll, dict):
+            raise _SimFailure("Invalid simulation poll response")
+        detail = poll.get("message") or client.request_error
+        if not detail and poll.get("status") in ("FAIL", "ERROR"):
+            detail = client.simulation_details(progress_url)
+        detail = detail or "no usable alpha id"
+        if "auth dead" in str(detail):
+            detail = "Session expired. Run login again."
+        status = identifier(poll.get("status")) or "without a status"
+        raise _SimFailure(f"Simulation {status}: {detail}")
 
     def _tier1(
         self, spec: WQCandidateSpec, campaign_id: str, account: str | None
-    ) -> tuple[str, str | None, WQLifecycleState, dict[str, Any], int]:
+    ) -> tuple[str, str | None, WQLifecycleState, dict[str, Any], int, PoliteReader | None]:
         region = str(spec.settings.get("region", "USA"))
         delay = int(spec.settings.get("delay", 1))
         alias = self._router.pick_tier1_sim_account(region, delay, account=account)
@@ -266,30 +273,35 @@ class HeadlessGenomicRunner:
         try:
             alpha_id = self._simulate(client, spec, campaign_id)
         except _SimFailure as exc:
-            return alias, None, WQLifecycleState.SYNTAX_VALID, {"error": str(exc)}, 0
-        harvest = client.harvest_alpha(alpha_id)
+            return alias, None, WQLifecycleState.SYNTAX_VALID, {"error": str(exc)}, exc.slots, None
+        reader = PoliteReader(client, wait_sec=_ALPHA_WAIT_SEC, shared=True)
+        state, report = self._harvest(reader, alpha_id)
+        return alias, alpha_id, state, report, 1, reader
+
+    @staticmethod
+    def _harvest(reader: PoliteReader, alpha_id: str) -> tuple[WQLifecycleState, dict[str, Any]]:
+        client = reader.client
+        try:
+            harvest = reader.read(lambda guarded: guarded.harvest_alpha(alpha_id))
+        except BrainStopError as exc:
+            return WQLifecycleState.SIMULATED, {"error": str(exc)}
         if not isinstance(harvest, dict) or not isinstance(harvest.get("metrics"), dict):
-            return (
-                alias,
-                alpha_id,
-                WQLifecycleState.SIMULATED,
-                {"error": client.request_error or "harvest returned no metrics"},
-                1,
-            )
+            error = client.request_error or "harvest returned no metrics"
+            return WQLifecycleState.SIMULATED, {"error": error}
         errored = _bucket(harvest, "error")
-        pending = _bucket(harvest, "pending")
         failed = _failed_check_names(harvest)
         payload: dict[str, Any] = _normalize_metrics(dict(harvest["metrics"]))
-        if failed or errored or pending or _has_fallback_marker(harvest) or client.request_error:
+        if failed or errored or has_fallback_marker(harvest) or client.request_error:
             payload["passed"] = False
-        state, report = evaluate_tier1_metrics(alpha_id, alias, payload)
+        state, report = evaluate_tier1_metrics(alpha_id, client.account_alias, payload)
         if client.request_error:
             report["error"] = client.request_error
-        elif errored or pending:
-            kind = "error" if errored else "pending"
-            report["error"] = f"harvest is_status {kind} checks: {_check_names(errored or pending)}"
+        elif errored:
+            report["error"] = f"harvest is_status error checks: {_check_names(errored)}"
         report["failed_checks"] = failed
-        return alias, alpha_id, state, report, 1
+        # Always provisional right after a simulation. Only /check decides about them.
+        report["pending_checks"] = _check_names(_bucket(harvest, "pending"))
+        return state, report
 
     def _tier2(
         self,
@@ -299,6 +311,7 @@ class HeadlessGenomicRunner:
         alpha_id: str,
         state: WQLifecycleState,
         report: dict[str, Any],
+        reader: PoliteReader,
     ) -> tuple[WQEvaluationResult, int]:
         region = str(spec.settings.get("region", "USA"))
         rc_alias = self._router.pick_tier2_check_account(region)
@@ -312,56 +325,152 @@ class HeadlessGenomicRunner:
                 alpha_id = self._simulate(client, spec, campaign_id)
             except _SimFailure as exc:
                 report["error"] = str(exc)
-                return self._unverified(f"rc-unsimulated-{uuid.uuid4().hex[:8]}", rc_alias), 0
+                unsimulated = f"rc-unsimulated-{uuid.uuid4().hex[:8]}"
+                return self._unverified(unsimulated, rc_alias), exc.slots
             extra_slots = 1
-        errors = []
-        if state is not WQLifecycleState.METRIC_CHECKED:
-            errors.append(report.get("error") or f"Tier-1: {state.value}")
-        check = client.check_alpha(alpha_id)
-        if not isinstance(check, dict):
-            errors.append(client.request_error or "No official check response")
-            check = {}
-        correlations: dict[str, float | None] = {}
-        for name, read in (
-            ("self", client.read_self_correlation),
-            ("prod", client.read_prod_correlation),
-        ):
-            value = read(alpha_id)
-            if (
-                client.request_error
-                or type(value) not in (float, int)
-                or not math.isfinite(value)
-                or not -1 <= value <= 1
-            ):
-                errors.append(f"{name} correlation: {client.request_error or 'unverified'}")
-                value = None
-            elif value >= 0.70:
-                errors.append(f"{name} correlation requires review (>= 0.70)")
-            correlations[name] = value
-        # Never manufacture required_checks or replace /check with provisional harvest checks.
-        context = {key: spec.settings.get(key) for key in ("region", "universe", "delay")}
-        if alias == rc_alias:
-            context.update({k.lower(): v for k, v in report.get("metrics", {}).items()})
-            context["returns"] = context.pop("return", None)
-        evidence = {**check, **context, "settings": check.get("settings", spec.settings)}
-        result = evaluate_tier2_submission_checks(
+            reader = PoliteReader(client, wait_sec=_ALPHA_WAIT_SEC, shared=True)
+        result = self._verdict(
+            reader,
             alpha_id,
-            rc_alias,
-            "research_consultant",
-            evidence,
-            is_summary_fallback=_has_fallback_marker(check),
-            self_corr=correlations["self"],
-            prod_corr=correlations["prod"],
-            verification_errors=tuple(errors),
-        )
-        result.report_summary["expression"] = spec.expression
-        self._mirror.record_evaluation(
-            result,
-            cost_calls=5 + int(alias == rc_alias),
-            sim_slots_used=1,
+            _DEFAULT_GRID | spec.settings,
+            state,
+            report,
+            expression=spec.expression,
+            own_metrics=alias == rc_alias,
+            sim_slots=1,
             campaign_id=campaign_id,
         )
         return result, extra_slots
+
+    def _verdict(
+        self,
+        reader: PoliteReader,
+        alpha_id: str,
+        settings: dict[str, Any],
+        state: WQLifecycleState,
+        report: dict[str, Any],
+        *,
+        expression: str | None,
+        own_metrics: bool,
+        sim_slots: int,
+        campaign_id: str,
+    ) -> WQEvaluationResult:
+        """Read the correlations and the official checks, judge them and record one new row."""
+        errors: list[str] = []
+        if state is not WQLifecycleState.METRIC_CHECKED:
+            errors.append(report.get("error") or f"Tier-1: {state.value}")
+        # Correlations come first: asking for them starts the calculation that /check reports.
+        client = reader.client
+        correlations: dict[str, Correlation] = {}
+        until = time.monotonic() + _CORRELATION_WAIT_SEC
+        check: Any = None
+        try:
+            for kind in ("self", "prod"):
+                try:
+                    body = reader.get(
+                        f"/alphas/{alpha_id}/correlations/{kind}", pending_until=until
+                    )
+                    correlations[kind] = parse_correlation(kind, body, alpha_id, client.explain)
+                except BrainStopError:
+                    raise
+                except BrainReadError as exc:
+                    errors.append(f"{kind} correlation: {exc}")
+            check = self._read_checks(reader, alpha_id, settings, errors)
+        except BrainStopError as exc:
+            errors.append(f"Stopped reading: {exc}")
+        except BrainReadError as exc:
+            errors.append(f"official checks: {exc}")
+        # The raw body goes to the judge, which compares it with the requested simulation.
+        metrics = None
+        if own_metrics:
+            metrics = {k.lower(): v for k, v in report.get("metrics", {}).items()}
+            metrics["returns"] = metrics.pop("return", None)
+        own, prod = correlations.get("self"), correlations.get("prod")
+        result = evaluate_tier2_submission_checks(
+            alpha_id,
+            client.account_alias,
+            "research_consultant",
+            check,
+            requested=settings,
+            metrics=metrics,
+            self_corr=own.value if own else None,
+            prod_corr=prod.value if prod else None,
+            self_peers=own.peers if own else (),
+            verification_errors=tuple(errors),
+        )
+        result.report_summary["expression"] = expression
+        result.report_summary["most_correlated"] = [
+            {"alpha_id": peer, "correlation": value}
+            for peer, value in (own.peers if own else ())[:_PEERS_SHOWN]
+        ]
+        if own and own.note:
+            result.report_summary["self_corr_note"] = own.note
+        self._mirror.record_evaluation(
+            result,
+            cost_calls=reader.requests + 2 * sim_slots,
+            sim_slots_used=sim_slots,
+            campaign_id=campaign_id,
+        )
+        return result
+
+    @staticmethod
+    def _read_checks(
+        reader: PoliteReader, alpha_id: str, settings: dict[str, Any], errors: list[str]
+    ) -> Any:
+        """/check, read again within the time of this alpha while only a correlation is open."""
+        path = f"/alphas/{alpha_id}/check"
+        check = reader.get(path)
+        while (
+            read_check_response(check, alpha_id, settings).waits_for_correlation
+            and reader.remaining() > _RECHECK_INTERVAL_SEC
+        ):
+            time.sleep(_RECHECK_INTERVAL_SEC)
+            try:
+                check = reader.get(path)
+            except BrainReadError as exc:
+                errors.append(f"repeated check: {exc}")
+                break  # still PENDING, which can never become SUBMITTABLE
+        return check
+
+    def check_existing(
+        self, alpha_id: str, *, account: str, settings: dict[str, Any], campaign_id: str
+    ) -> tuple[WQEvaluationResult, dict[str, Any]]:
+        """Judge an alpha that is already on BRAIN. Uses no simulation slot."""
+        if not _ALPHA_ID.fullmatch(alpha_id):
+            raise PolicyViolationError("alpha id must be 1 to 32 ASCII letters or digits")
+        self._assert_check_route(account, str(settings["region"]))
+        client = self._client(account)
+        reader = PoliteReader(client, wait_sec=_ALPHA_WAIT_SEC, shared=True)
+        alpha = reader.get(f"/alphas/{alpha_id}")
+        actual = alpha.get("settings") if isinstance(alpha, dict) else None
+        if not isinstance(actual, dict) or alpha.get("id") != alpha_id:
+            raise PolicyViolationError(f"BRAIN returned no settings for alpha {alpha_id}")
+        if alpha.get("type") != "REGULAR":
+            raise PolicyViolationError("Only REGULAR alphas are judged, and this is another type")
+        # The policy depends on the grid, so a wrong option must not pick another grid's rules.
+        for key, wanted in settings.items():
+            if type(actual.get(key)) is not type(wanted) or actual[key] != wanted:
+                raise PolicyViolationError(f"Alpha {alpha_id} has another {key} than {wanted!r}")
+        code = alpha.get("regular")
+        code = code.get("code") if isinstance(code, dict) else code
+        state, report = self._harvest(reader, alpha_id)
+        result = self._verdict(
+            reader,
+            alpha_id,
+            settings,
+            state,
+            report,
+            expression=client.explain(code) if isinstance(code, str) else None,
+            own_metrics=True,
+            sim_slots=0,
+            campaign_id=campaign_id,
+        )
+        return result, report
+
+    def _assert_check_route(self, account: str, region: str) -> None:
+        self._router.assert_tier2_allowed(account)
+        if account != self._router.pick_tier2_check_account(region):
+            raise PolicyViolationError("Account is not the configured Tier-2 route")
 
     @staticmethod
     def _unverified(alpha_id: str, alias: str) -> WQEvaluationResult:
@@ -380,11 +489,7 @@ class HeadlessGenomicRunner:
         outcomes: list[WQSimOutcome] = []
         for spec in candidates:
             if check_account is not None:
-                self._router.assert_tier2_allowed(check_account)
-                if check_account != self._router.pick_tier2_check_account(
-                    spec.settings.get("region", "USA")
-                ):
-                    raise PolicyViolationError("Account is not the configured Tier-2 route")
+                self._assert_check_route(check_account, spec.settings.get("region", "USA"))
             ok, issues, key = self.lint_and_canonicalize(spec)
             if not ok:
                 outcomes.append(
@@ -415,11 +520,16 @@ class HeadlessGenomicRunner:
                     )
                 )
                 continue
-            alias, alpha_id, state, metrics, slots = self._tier1(spec, campaign_id, check_account)
+            alias, alpha_id, state, metrics, slots, reader = self._tier1(
+                spec, campaign_id, check_account
+            )
             tier2: WQEvaluationResult | None = None
             # Diagnostic checks on a consultant's own simulation also show failed metrics.
-            if alpha_id and (state is WQLifecycleState.METRIC_CHECKED or check_account is not None):
-                tier2, tier2_slots = self._tier2(spec, campaign_id, alias, alpha_id, state, metrics)
+            judged = state is WQLifecycleState.METRIC_CHECKED or check_account is not None
+            if alpha_id and reader and judged:
+                tier2, tier2_slots = self._tier2(
+                    spec, campaign_id, alias, alpha_id, state, metrics, reader
+                )
                 slots += tier2_slots
             outcome = WQSimOutcome(
                 candidate=spec,

@@ -27,7 +27,7 @@ from core.paths import REPO_ROOT
 from core.zones import ZonePaths, load_zone_config
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant import cli
-from silos.worldquant.judge import evaluate_tier2_submission_checks
+from tests.wq_official import evaluate_completed as evaluate_tier2_submission_checks
 
 _ZONES = REPO_ROOT / "policies" / "zones.yaml"
 _FIXTURES = REPO_ROOT / "tests" / "fixtures" / "wq"
@@ -377,13 +377,13 @@ def baseline_args(tmp_path: Path, wqb_root: Path) -> list[str]:
         {
             "simulations": [{"progress_url": "progress:std"}, {"progress_url": "progress:rc"}],
             "polls": {
-                "progress:std": {"status": "COMPLETE", "alpha": {"id": "alpha-std"}},
-                "progress:rc": {"status": "COMPLETE", "alpha": {"id": "alpha-rc"}},
+                "progress:std": {"status": "COMPLETE", "alpha": {"id": "alphastd"}},
+                "progress:rc": {"status": "COMPLETE", "alpha": {"id": "alpharc"}},
             },
-            "harvests": {"alpha-std": responses["tier1_passing"]["harvest"]},
-            "checks": {"alpha-rc": responses["submittable"]},
-            "self_correlations": {"alpha-rc": 0.24},
-            "prod_correlations": {"alpha-rc": 0.35},
+            "harvests": {"alphastd": responses["tier1_passing"]["harvest"]},
+            "checks": {"alpharc": responses["submittable"]},
+            "self_correlations": {"alpharc": 0.24},
+            "prod_correlations": {"alpharc": 0.35},
         },
     )
     account_path = tmp_path / "accounts.yaml"
@@ -443,7 +443,7 @@ def test_w05_offline_full_rounds(
     assert "OFFLINE TEST" in text and not re.search("submit(?!table)", text, re.IGNORECASE)
     report = json.loads(report_path.with_suffix(".json").read_text(encoding="utf-8"))
     assert [(x["account_alias"], x["alpha_id"]) for x in report["submittable"]] == [
-        (_RC, "alpha-rc")
+        (_RC, "alpharc")
     ]
 
     # Nothing of an offline run reaches the files that a live run reads.
@@ -454,7 +454,7 @@ def test_w05_offline_full_rounds(
     (row,) = ledger.query_events(table="wq_checks")
     assert (row["account"], row["alpha_id"], row["status"], row["source"]) == (
         _RC,
-        "alpha-rc",
+        "alpharc",
         "SUBMITTABLE",
         "OFFICIAL",
     )
@@ -489,7 +489,7 @@ def test_w05_stops_spending_when_its_report_cannot_be_saved(
     assert cli.main(_args("w05", zone_root, *baseline_args, "--rounds", "2")) == 1
     captured = capsys.readouterr()
     (only,) = json.loads(captured.out)["rounds"]
-    assert only["submittable"][0]["alpha_id"] == "alpha-rc" and "disk full" in captured.err
+    assert only["submittable"][0]["alpha_id"] == "alpharc" and "disk full" in captured.err
 
 
 def test_live_never_opens_an_offline_directory(
@@ -751,7 +751,7 @@ def _benchmark_spec() -> dict[str, Any]:
         "time_block_id": "TB1",
     }
     eval_result = evaluate_tier2_submission_checks(
-        "alpha-rc",
+        "alpharc",
         _RC,
         "research_consultant",
         {
@@ -766,7 +766,7 @@ def _benchmark_spec() -> dict[str, Any]:
                 {
                     "candidate": _seed(),
                     "tier1_account": _STD,
-                    "tier1_alpha_id": "alpha-std",
+                    "tier1_alpha_id": "alphastd",
                     "tier1_state": "METRIC_CHECKED",
                     "tier1_metrics": {"Sharpe": 1.8},
                     "tier2_result": {

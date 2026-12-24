@@ -16,7 +16,6 @@ from adapters.genomic_wqb.headless_runner import (
     HeadlessGenomicRunner,
     WQCandidateSpec,
     WQSimOutcome,
-    _has_fallback_marker,
 )
 from adapters.genomic_wqb.module_guard import load_pure_module
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
@@ -25,9 +24,11 @@ from core.contracts import WQLifecycleState, ZoneId
 from core.exceptions import PolicyViolationError
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant.account_router import WQAccountRouter
+from silos.worldquant.check_response import has_fallback_marker
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 from silos.worldquant.reports import report_path
 from silos.worldquant.w05_baseline import W05BaselineEngine
+from tests.wq_official import correlation_body, with_required_checks
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 POLICY = REPO_ROOT / "policies" / "wq_accounts.yaml"
@@ -89,7 +90,7 @@ class FakeBrain:
             if code in self.progress:
                 return self.progress[code]
             self.counter += 1
-            alpha_id = f"{alias}-{self.counter}"
+            alpha_id = f"{alias}{self.counter}".replace("_", "")
             self.alpha_expr[alpha_id] = code
             return f"progress:{alpha_id}"
 
@@ -115,27 +116,30 @@ class FakeBrain:
                 return {"metrics": metrics, "is_status": status}
             return {"metrics": metrics, "fail": status["fail"], "is_status": status}
 
-        def check_alpha(alpha_id: str, *a: Any, **k: Any) -> Any:
-            self.calls.append((alias, "check_alpha"))
-            return self.check
+        def get_json(path: str, *a: Any) -> Any:
+            if path.endswith("/check"):
+                self.calls.append((alias, "check_alpha"))
+                return self.check
+            return correlation_body(0.24 if "self" in path else 0.35)
 
         client.submit_simulation = submit_simulation
         client.poll = poll
         client.harvest_alpha = harvest_alpha
-        client.check_alpha = check_alpha
-        client.read_self_correlation = lambda alpha_id: 0.24
-        client.read_prod_correlation = lambda alpha_id: 0.35
+        client.get_json = get_json
         return SafeWqbSessionFacade(client, alias, role)
 
 
-SUBMITTABLE_CHECK: dict[str, Any] = {
-    "checks": [{"name": "LOW_SHARPE", "result": "PASS"}, {"name": "SELF_CORR", "result": "PASS"}],
-    "required_checks": ["LOW_SHARPE", "SELF_CORR"],
-    "region": "USA",
-    "universe": "TOP3000",
-    "delay": 1,
-    "sharpe": 1.8,
-}
+SUBMITTABLE_CHECK: dict[str, Any] = with_required_checks(
+    {
+        "checks": [
+            {"name": "LOW_SHARPE", "result": "PASS"},
+            {"name": "SELF_CORR", "result": "PASS"},
+        ],
+        "required_checks": ["LOW_SHARPE", "SELF_CORR"],
+        "universe": "TOP3000",
+        "sharpe": 1.8,
+    }
+)
 
 
 class Env:
@@ -403,10 +407,18 @@ def test_is_status_fail_blocks_tier1(env: Env, string_metrics: bool) -> None:
     assert out.tier2_result is None and _tier2_calls(env) == 0
 
 
-@pytest.mark.parametrize("bucket", ["error", "pending"])
-def test_is_status_error_or_pending_blocks_tier1_and_is_unlearnable(env: Env, bucket: str) -> None:
+def test_provisional_pending_harvest_reaches_the_official_check(env: Env) -> None:
+    env.brain.is_status[expr(3)] = {"pending": [{"name": "SELF_CORRELATION"}]}
+    env.brain.check = SUBMITTABLE_CHECK
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert out.tier1_state is WQLifecycleState.METRIC_CHECKED
+    assert out.tier1_metrics["pending_checks"] == ["SELF_CORRELATION"]
+    assert "error" not in out.tier1_metrics and _tier2_calls(env) == 1
+
+
+def test_is_status_error_blocks_tier1_and_is_unlearnable(env: Env) -> None:
     env.brain.string_metrics = True
-    env.brain.is_status[expr(3)] = {bucket: [{"name": "SELF_CORRELATION"}]}
+    env.brain.is_status[expr(3)] = {"error": [{"name": "SELF_CORRELATION"}]}
     [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
     assert out.tier1_state is WQLifecycleState.CHECKS_FAIL
     assert "error" in out.tier1_metrics
@@ -458,7 +470,7 @@ def test_undetermined_checks_do_not_train_or_wipe_streak(
     streak_before = dict(env.engine._streak)
     env.engine.bandit_means.clear()
     env.engine.bandit_counts.clear()
-    env.brain.check = tier2_check
+    env.brain.check = with_required_checks(tier2_check)
     env.feed([spec(3)])
     summary = env.engine.run_round(campaign_id="c1", round_num=2)
     assert set(summary["state_counts"]) <= {
@@ -626,22 +638,22 @@ def _cyclic_list(marker: bool) -> list[Any]:
 
 
 def test_marker_scan_cycles_terminate_and_detect() -> None:
-    assert _has_fallback_marker(_cyclic_dict(False)) is False
-    assert _has_fallback_marker(_cyclic_dict(True)) is True
-    assert _has_fallback_marker({"meta": _cyclic_list(False)}) is False
-    assert _has_fallback_marker({"meta": _cyclic_list(True)}) is True
+    assert has_fallback_marker(_cyclic_dict(False)) is False
+    assert has_fallback_marker(_cyclic_dict(True)) is True
+    assert has_fallback_marker({"meta": _cyclic_list(False)}) is False
+    assert has_fallback_marker({"meta": _cyclic_list(True)}) is True
     a: dict[str, Any] = {}
     b: dict[str, Any] = {"a": a}
     a["b"] = b
     a["z"] = {"fallback": "maybe"}
-    assert _has_fallback_marker(b) is True
+    assert has_fallback_marker(b) is True
 
 
 def test_marker_scan_shared_reference_not_mistaken_for_cycle() -> None:
     shared = {"fallback": True}
-    assert _has_fallback_marker({"x": [shared, shared], "y": shared}) is True
+    assert has_fallback_marker({"x": [shared, shared], "y": shared}) is True
     clean = {"fallback": False}
-    assert _has_fallback_marker({"x": [clean, clean], "y": clean}) is False
+    assert has_fallback_marker({"x": [clean, clean], "y": clean}) is False
 
 
 @pytest.mark.parametrize(
@@ -657,7 +669,7 @@ def test_marker_scan_shared_reference_not_mistaken_for_cycle() -> None:
     ],
 )
 def test_marker_scan_deep_nesting_no_recursion_error(payload: object, expected: bool) -> None:
-    assert _has_fallback_marker(payload) is expected
+    assert has_fallback_marker(payload) is expected
 
 
 @pytest.mark.parametrize(
@@ -688,3 +700,15 @@ def test_run_batch_deep_clean_official_payload_stays_submittable(env: Env) -> No
     [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
     assert out.tier2_result is not None
     assert out.tier2_result.lifecycle_state is WQLifecycleState.SUBMITTABLE
+
+
+def test_an_exhausted_consultant_gets_no_extra_simulation(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.brain.check = SUBMITTABLE_CHECK
+    env.router.read_usage_from(lambda alias: 100 if alias == RC else 0)
+    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert [a for a, m in env.brain.calls if m == "submit_simulation"] == [STD]
+    assert out.sim_slots_consumed == 1 and out.tier2_result is not None
+    assert out.tier2_result.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
+    assert "daily simulations" in out.tier1_metrics["error"]

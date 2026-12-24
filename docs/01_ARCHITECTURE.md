@@ -108,8 +108,11 @@ flowchart LR
   - 1차 시뮬레이션 및 핵심 지표(`METRIC_CHECKED`): 다계정 풀(`standard` + `research_consultant`).
   - 2차 공식 검사·상관 검증(`SUBMISSION_CHECKED` ~ `SUBMITTABLE`): `research_consultant` 계정 전용.
   - `PENDING`/`ERROR`/미확인/summary fallback 응답은 절대 `SUBMITTABLE`로 승격하지 않습니다.
+  - 필수 검사 이름은 `policies/wq_required_checks.yaml`에 있습니다. 실제 응답을 확인한 USA/delay 1만 등록되어 있고, 다른 지역이나 delay는 `SUBMITTABLE`이 될 수 없습니다.
 - **모듈 구성 (`src/silos/worldquant/` 및 `src/adapters/genomic_wqb/`)**:
-  - `cli.py`: Zone C 통합 실행 CLI (`status`, `login`, `check`, `w05`, `evolve`, `w1`, `w2` — 무제출·Zone C 경계 강제).
+  - `cli.py`: Zone C 통합 실행 CLI (`status`, `login`, `check`, `correlation`, `catalog`, `w05`, `evolve`, `w1`, `w2` — 무제출·Zone C 경계 강제).
+  - `check_response.py`: `/check` 응답을 한 번에 검증하고, 애매하면 이유와 함께 거부합니다. `judge.py`는 검증된 결과만 보고 판정합니다.
+  - `catalog_collect.py`: 계정에서 쓸 수 있는 연산자와 데이터 필드 수집(`catalog.py` 형식).
   - `w05_baseline.py`: 0-LLM GA 베이스라인(W2 비교의 대조군이므로 탐색 방식을 바꾸지 않음).
   - `reports.py`: `w05`와 `evolve`의 후보 보고서 이름·형식, campaign과 실행 방식(live/offline) 확인.
   - `grammar.py`, `evolve_policy.py`, `evolve.py`: 수집한 카탈로그만으로 수식을 만드는 가설 기반 다양성 탐색. 설계 이유와 한계, 실행법은 `02_DESIGN_INTENT.md` 4절.
@@ -149,7 +152,7 @@ flowchart LR
 | `evaluation.freeze` | `uv run python -m evaluation.freeze sign --request ... --key ... --out ...` | 인간 오프라인 Ed25519 동결 요청 서명(TTY + 암호화된 개인키 필수) |
 | `evaluation.trust_setup` | `uv run python -m evaluation.trust_setup --approver-id human:... --display-name ...` | Zone B 핸드오프 키와 암호화된 인간 승인자 키를 1회 생성하고 `policies/trust_anchors.yaml`에 등록(관리자 셸 + TTY 필수, 실패 시 롤백) |
 | `evaluation.sandbox.entrypoint` | Docker Tier A 컨테이너 `ENTRYPOINT` | 샌드박스 내부 전략 격리 실행 |
-| `silos.worldquant.cli` | `uv run python -m silos.worldquant.cli {status, login, check, w05, evolve, w1, w2} [...]` | Zone C 상태 진단, Persona 로그인, 단일 수식 검사, W0.5 GA, 가설 기반 다양성 탐색, W1 공개 문헌 시딩, W2 비교 벤치마크 |
+| `silos.worldquant.cli` | `uv run python -m silos.worldquant.cli {status, login, check, correlation, catalog, w05, evolve, w1, w2} [...]` | Zone C 상태와 수집된 카탈로그 확인, Persona 로그인, 단일 수식 검사, 기존 알파 상관·판정 재확인(시뮬레이션 0회), 연산자·필드 카탈로그 수집, W0.5 GA, 가설 기반 다양성 탐색, W1 공개 문헌 시딩, W2 비교 벤치마크 |
 | `adapters.genomic_wqb.vault` | `uv run python -m adapters.genomic_wqb.vault {init-key, add-account, list-accounts, verify} [...]` | Zone C Fernet 자격증명 볼트 초기화·계정 등록(`getpass`/`--password-stdin` 전용, argv 비밀번호 금지)·목록·검증 |
 | `silos.worldquant.manual_submit_cli` | `uv run python -m silos.worldquant.manual_submit_cli ...` | 수동 BRAIN 제출 결과 Zone C 원장 기록 |
 | `tools.dev_gate` | `uv run python tools/dev_gate.py --repo-check [--skip-docker]` | 정적 분석·금지 AST 스캔·전체 테스트 게이트 |
@@ -170,3 +173,18 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-a
 등록 시 이메일과 비밀번호를 숨김 프롬프트에 입력한다. Persona 요청 시 터미널에 표시된 비공개 링크를 직접 열고 얼굴 인증을 마친 뒤 같은 터미널에서 Enter를 누른다. 인증 중 링크를 다시 발급하거나 화면을 공유하지 않는다. 세션이 만료되면 `login`부터 다시 실행한다.
 
 `check`는 `rank(-returns)`(USA/TOP3000, delay 1)를 한 번 시뮬레이션한다. 다른 수식은 같은 명령에 `--expression 'rank(ts_delta(close, 5))'`를 추가한다. 마지막 명령을 실행하기 전에 `policies/model_routing.yaml`의 `RESEARCHER` 경로에 지정된 구독 CLI에 로그인한다. 이 명령은 기본 공개 문헌·카탈로그를 사용하고 첫 후보 한 건만 추가 검사한다. `--check-account`를 빼면 후보만 생성한다. 지표·공식 검사·상관 결과는 Zone C 원장에 기록하며 제출은 항상 BRAIN UI에서 사용자가 직접 한다.
+
+이미 만든 알파를 다시 판정하거나 카탈로그를 수집할 때는 다음 명령을 쓴다. 결과는 표준 출력에 JSON으로, 진행 상황은 표준 오류에 나온다. 실패하면 종료 코드가 0이 아니다.
+
+```powershell
+uv run python -m silos.worldquant.cli correlation --live --account wq_rc_main --alpha-id <알파 ID>
+uv run python -m silos.worldquant.cli catalog --live --account wq_rc_main
+```
+
+| 판정 | 뜻 |
+|---|---|
+| `SUBMITTABLE` | 필수 검사가 모두 공식 `PASS`다. |
+| `CHECKS_FAIL` | 공식 `FAIL`이 있다. 다른 검사가 계산 중이어도 바뀌지 않는다. `failed_names`에 이름이 모두 나온다. |
+| `CORR_BLOCKED` | 상관 검사가 `FAIL`이다. 또는 `/check`는 아직 계산 중인데 상관 조회값이 기준 이상이다. 어느 쪽인지 `reason`에 나온다. |
+| `CHECKS_PENDING` | `FAIL`은 없지만 BRAIN이 계산을 끝내지 않았다. 나중에 `correlation`으로 다시 확인한다. |
+| `CHECK_UNVERIFIED` | 필수 검사가 빠졌거나, 응답의 지역·유니버스·delay가 요청과 다르거나, 값의 형식이 이상하거나, 응답끼리 모순된다. 필수 검사는 모두 통과했지만 뜻이 확인되지 않은 경고가 남은 경우도 여기에 속한다. 이유는 `reason`에 나온다. |

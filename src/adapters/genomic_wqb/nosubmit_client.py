@@ -11,6 +11,7 @@ is sent. :class:`SafeWqbSessionFacade` exposes only an explicit allowlist of res
 from __future__ import annotations
 
 import functools
+import json
 import os
 import re
 import threading
@@ -21,7 +22,7 @@ from types import ModuleType
 from typing import Any, NoReturn, cast
 from urllib.parse import unquote, urljoin, urlsplit
 
-from adapters.genomic_wqb.live_session import BrainSession
+from adapters.genomic_wqb.live_session import BrainSession, safe_text
 from core.exceptions import PolicyViolationError, SubmitForbiddenError
 
 __all__ = [
@@ -318,6 +319,21 @@ class SafeWqbSessionFacade:
         session = self._client.session
         return session.error if isinstance(session, BrainSession) else None
 
+    @property
+    def http_status(self) -> int | None:
+        session = self._client.session
+        return session.status if isinstance(session, BrainSession) else None
+
+    @property
+    def retry_after(self) -> str | None:
+        session = self._client.session
+        return session.retry_after if isinstance(session, BrainSession) else None
+
+    def explain(self, value: object) -> str:
+        """BRAIN text through the secret filter. The only way it may reach a message."""
+        session = self._client.session
+        return session.explain(value) if isinstance(session, BrainSession) else safe_text(value)
+
     def authenticate(self, *args: Any, **kwargs: Any) -> Any:
         return self._client.authenticate(*args, **kwargs)
 
@@ -357,8 +373,26 @@ class SafeWqbSessionFacade:
     def poll(self, *args: Any, **kwargs: Any) -> Any:
         result = self._client.poll(*args, **kwargs)
         if isinstance(self._client.session, BrainSession) and isinstance(result, dict):
-            result["message"] = self._client.session.message(result.get("message"))
+            result["message"] = self._client.session.explain(result.get("message"))
         return result
+
+    def simulation_details(self, progress_url: str) -> str:
+        """Why a finished simulation failed, from one more read of its own progress URL."""
+        session = self._client.session
+        if not isinstance(session, BrainSession):
+            return ""
+        body = self.get_json(urlsplit(progress_url).path, 0)
+        if not isinstance(body, dict):
+            return f"reason could not be read: {session.error or 'no JSON object'}"
+        found = []
+        for key in ("message", "detail", "error", "errors", "reason", "location"):
+            value = body.get(key)
+            if value not in (None, "", [], {}):
+                text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                found.append(f"{key}: {session.explain(text)}")
+        # Field names only: they show where BRAIN put a reason that is not read here yet.
+        names = session.explain(", ".join(sorted(map(str, body))))
+        return "; ".join(found) or f"BRAIN gave no reason (response fields: {names})"
 
     def cancel(self, *args: Any, **kwargs: Any) -> Any:
         return self._client.cancel(*args, **kwargs)

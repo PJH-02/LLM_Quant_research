@@ -27,7 +27,14 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-a
 ```
 
 - 최초 등록 시 이메일과 비밀번호는 숨김 프롬프트에 입력한다. Persona가 필요하면 브라우저에서 터미널의 비공개 링크를 열고 얼굴 인증 후 Enter를 누른다. 인증 중 다른 로그인을 시작하지 않는다. 세션 만료 시 `login`부터 다시 실행한다.
-- `check`는 `rank(-returns)`(USA/TOP3000, delay 1)를 한 번 실행한다. `--expression 'rank(ts_delta(close, 5))'`로 교체할 수 있다. `check_details`의 값·기준·판정과 self/prod 상관을 확인한다. 예제 전략의 검사 실패는 정상적인 결과일 수 있다. 필수 검사 목록이 없거나 검증이 불완전하면 제출 가능으로 판정하지 않는다.
+- `check`는 `rank(-returns)`(USA/TOP3000, delay 1)를 한 번 실행한다. `--expression 'rank(ts_delta(close, 5))'`로 교체할 수 있다. `check_details`의 값·기준·판정과 self/prod 상관을 확인한다. 예제 전략의 검사 실패는 정상적인 결과일 수 있다. 필수 검사가 빠졌거나 검증이 불완전하면 제출 가능으로 판정하지 않는다. 이유는 `reason`에 나온다.
+- 판정이 `CHECKS_PENDING`이면 잠시 뒤 `uv run python -m silos.worldquant.cli correlation --live --account wq_rc_main --alpha-id <알파 ID>`로 다시 확인한다. 시뮬레이션 횟수를 쓰지 않는다.
+- 연산자와 데이터 필드 목록은 `uv run python -m silos.worldquant.cli catalog --live --account wq_rc_main`으로 수집한다. 데이터셋이 약 297개라 오래 걸리며, 처음 3개를 받은 뒤 예상 시간이 나온다. 세션이 끊기면 `login` 후 같은 명령을 다시 실행한다. 받은 데이터셋은 다시 받지 않는다. 안내된 필드 수와 받은 수가 다른 데이터셋은 빠진 것으로 기록한다. 결과는 Zone C의 `catalogs/`에 저장되고 `status`에서 볼 수 있다.
+- 수집한 파일을 W1에 쓰려면 `w1`에 `--catalog-file <경로>`를 추가한다. 프롬프트에는 카테고리별로 고르게 뽑은 MATRIX 필드 120개만 들어간다.
+- BRAIN이 시뮬레이션을 받아들이면 그 위치(`/simulations/...`)와 사용한 1회를 바로 Zone C 원장에 기록한다. 이후 세션이 끊겨도 1회를 쓴 것으로 센다. 오류 문구에 위치가 나온다. 이어서 조회하는 기능은 없으므로 같은 `check`를 다시 실행하면 1회를 더 쓴다. 429처럼 받아들이기 전에 거절되면 세지 않는다. 계정별 하루 사용량은 UTC 날짜 기준이다. 사용자 한 명이 쓰는 것을 전제로 하므로, 명령 두 개를 동시에 실행하면 마지막 1회를 둘 다 쓸 수 있다.
+- [ ] **실연동으로 확인할 것**: 상관 조회 응답의 열 이름(`id`, `correlation`)과 prod의 `max`, 카탈로그 응답 형식, 실패한 시뮬레이션의 이유 문구. 이 항목들은 합성 응답으로만 테스트했다. 형식이 다르면 추정하지 않고 오류를 낸다.
+- [ ] **경고 세 개의 뜻 확인하기**: `POOL_ORTHOGONAL`, `POWER_POOL_DESCRIPTION_LENGTH`, `POWER_POOL_DESCRIPTION_FORMAT`의 `WARNING`이 제출을 막는지 근거가 없다. 그래서 이 경고가 있는 알파는 필수 검사를 모두 통과해도 `CHECK_UNVERIFIED`이고, `reason`에 경고 이름이 나온다. BRAIN 화면에서 확인한 뒤 막지 않는다면 `policies/wq_required_checks.yaml`의 `informational`에 추가한다. 실제 응답 두 개에 모두 `POOL_ORTHOGONAL` 경고가 있었다.
+- [ ] **필수 검사 목록 넓히기**: 여러 데이터셋을 함께 쓰는 알파는 `LOW_2Y_SHARPE` 대신 `IS_LADDER_SHARPE`를 받는다고 알려져 있다. 실제 응답을 확인해 `policies/wq_required_checks.yaml`에 넣기 전까지 이런 알파는 `CHECK_UNVERIFIED`로 남는다. 다른 지역과 delay 0도 같다.
 - 마지막 명령을 실행하기 전에 `policies/model_routing.yaml`의 `RESEARCHER` 경로에 지정된 구독 CLI에 로그인한다. 이 명령은 공개 문헌 `knowledge/atoms/pool_a_initial.yaml`과 `policies/wq_starter_catalog.json`으로 후보를 만들고 첫 후보 한 건만 검사한다. `--check-account`를 생략하면 생성만 한다. 실계정 권한, Persona, 실제 응답 형식과 가용 필드는 위 실연동으로 확인해야 한다.
 
 ### 3. [PARTIALLY RESOLVED] Own Crypto Full EVRL + Zone B 통합 실행 CLI & 지식 자동 시딩 (`12f88da`, `aa2853b`)
@@ -61,7 +68,7 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-a
 | 2 | **Zone A/B/C 디렉토리 및 NTFS ACL 구축** | 관리자 PowerShell에서 `scripts/bootstrap_zones_windows.ps1 -ApplyDeny -GeneratePassword` 실행. 기존 Zone이 있어도 다시 실행하면 `zone_b/sealed_vault` 등 누락된 디렉토리를 만들고 ACL을 재설정한 뒤 하위 파일까지 검증한다. 실행 전 Zone 계정의 프로세스를 종료한다. |
 | 3 | **Ed25519 신뢰 앵커(Trust Anchors) 등록** | #2 이후 관리자 대화형 셸에서 `uv run python -m evaluation.trust_setup --approver-id human:<id> --display-name <이름>` 1회 실행. ACL 확인 후 승인자 키 비밀번호를 두 번 입력한다. 핸드오프 키 생성 후 ACL을 다시 검증하고 공개키를 등록한다. 실패 시 새 키를 삭제하며 기존 등록은 덮어쓰지 않는다. |
 | 4 | **구독 CLI 1회 로그인 (standalone `claude`)** | `codex`·`agy` 실호출 스모크 통과(`exit 0`, JSON 정상). standalone `claude` 런타임(`%APPDATA%\orca\agent-runtimes\claude\2.1.357\claude.exe`) 1회 `/login` 필요. |
-| 5 | **WQ 계정 등록 및 Persona 인증** | 위 P0 2번 순서로 본인이 로그인하고 단일 시뮬레이션과 W1 검사 결과를 Zone C 원장에서 확인한다. 실제 알파 제출은 `UD-04`에 따라 BRAIN UI에서만 수동으로 진행한다. |
+| 5 | **WQ 계정 등록 및 Persona 인증** | 위 P0 2번 순서로 본인이 로그인하고 단일 시뮬레이션과 W1 검사 결과를 Zone C 원장에서 확인한다. 2026-12-25 첫 실행에서 로그인과 `check`는 성공했다. 다음은 `correlation`과 `catalog`다. 실제 알파 제출은 `UD-04`에 따라 BRAIN UI에서만 수동으로 진행한다. |
 
 ---
 

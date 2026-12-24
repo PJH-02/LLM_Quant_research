@@ -27,6 +27,7 @@ from silos.worldquant.evolve_policy import EvolvePolicy, load_policy, load_templ
 from silos.worldquant.grammar import Grammar, GrammarError, Node, parse_signature, walk
 from silos.worldquant.judge import evaluate_tier2_submission_checks
 from silos.worldquant.reports import append_report, read_entries, report_path
+from tests.wq_official import with_required_checks
 
 CATALOG_PATH = REPO_ROOT / "tests" / "fixtures" / "wq" / "catalog_test_fixture.json"
 CATALOG = load_catalog(CATALOG_PATH)
@@ -85,7 +86,7 @@ class SyntheticRunner:
             alpha,
             RC,
             "research_consultant",
-            {"checks": checks, "required_checks": [c["name"] for c in checks], **GRID},
+            with_required_checks({"checks": checks, **GRID}),
             self_corr=corr,
             prod_corr=corr / 2,
         )
@@ -800,7 +801,7 @@ def test_success_is_reported_only_after_its_neighbours() -> None:
     assert (center, windows) in [("63", ["21", "126"]), ("126", ["63", "252"])]
     assert report["selection"]["simulations_before_in_run"] == 0
     assert report["selection"]["simulations_in_run_after_robustness"] == 3
-    assert report["sub_universe_check"] == "NOT_PROVIDED"
+    assert report["sub_universe_check"] == "PASS"
     assert report["hypotheses"][0]["id"].startswith("estimate_revision#")
     assert [c["id"] for c in report["lineage"]] == ["c1"]
 
@@ -891,14 +892,11 @@ def command(tmp_path: Path) -> list[str]:
     (server / "research_v2.py").write_text(
         "def canonicalize(e, s, d): return {'canonical_key': e}\n", encoding="utf-8"
     )
-    passing = {
-        "checks": [{"name": "LOW_SHARPE", "result": "PASS"}],
-        "required_checks": ["LOW_SHARPE"],
-    }
+    passing = with_required_checks({"checks": [{"name": "LOW_SHARPE", "result": "PASS"}]})
     metrics = {"Sharpe": "1.8", "Turnover": "0.3", "Return": "0.1", "Fitness": "1.2"}
     responses = {
         "simulations": {"default": {"progress_url": "progress"}},
-        "polls": [{"status": "COMPLETE", "alpha": {"id": f"alpha-{n}"}} for n in range(9)],
+        "polls": [{"status": "COMPLETE", "alpha": {"id": f"alpha{n}"}} for n in range(9)],
         "harvests": {"default": {"metrics": metrics | {"Drawdown": "0.05"}, "is_status": {}}},
         "checks": {"default": passing},
         "self_correlations": {"default": 0.2},
@@ -1053,7 +1051,7 @@ def test_paid_success_reaches_stdout(
     assert cli.main([*command, "--account", RC]) == 1
     captured = capsys.readouterr()
     output = json.loads(captured.out)
-    assert output["submittable"][0]["alpha_id"].startswith("alpha-")
+    assert output["submittable"][0]["alpha_id"].startswith("alpha")
     assert ("disk full" in captured.err) is (failure != "run")
     assert ("lost connection" in captured.err) is (failure != "write")
     assert (output["report_path"] is None) is (failure != "run")
