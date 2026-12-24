@@ -15,7 +15,6 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Final
 
 from adapters.genomic_wqb.headless_runner import (
@@ -28,9 +27,8 @@ from core.exceptions import BudgetExceededError
 from silos.worldquant.catalog import CatalogField, WQCatalog
 from silos.worldquant.evolve_policy import EvolvePolicy, HypothesisTemplate
 from silos.worldquant.grammar import ROLE_SHAPES, Grammar, GrammarError, Node, replace, walk
-from silos.worldquant.reports import RunMode, write_report
 
-__all__ = ["EvolveEngine", "write_reports"]
+__all__ = ["EvolveEngine", "report_lines"]
 
 _SUB_UNIVERSE_CHECK: Final = "LOW_SUB_UNIVERSE_SHARPE"
 # Every other state (pending, unverified, error) says nothing about the expression.
@@ -155,7 +153,7 @@ class EvolveEngine:
         self._campaign = campaign_id
         self._policy = policy
         self._rng = random.Random(seed)
-        self.grammar = Grammar(catalog, policy.roles, policy.commutative)
+        self.grammar = Grammar(catalog, policy.roles, policy.commutative, policy.min_coverage)
         self._words = {
             f.id: frozenset(
                 re.findall(r"[a-z]{3,}", f"{f.id} {f.description}".lower().replace("_", " "))
@@ -274,18 +272,13 @@ class EvolveEngine:
 
     # ------------------------------------------------------------------ hypotheses and seeds
 
-    def _usable(self, field: CatalogField) -> bool:
-        covered = field.coverage is None or field.coverage >= self._policy.min_coverage
-        reducible = field.type == "MATRIX" or bool(self.grammar.by_role["vector_reduce"])
-        return field.type != "GROUP" and covered and reducible
-
     def _matching(self, category: str, field: str, exclude: str | None) -> dict[str, list[str]]:
         """Matching field ids by exact catalogue category."""
         found: dict[str, list[str]] = {}
         for f in sorted(self.grammar.fields.values(), key=lambda f: (f.category, f.id)):
             text = f"{f.id} {f.description}"
             if (
-                self._usable(f)
+                f.type != "GROUP"
                 and re.search(category, f.category, re.IGNORECASE)
                 and re.search(field, text, re.IGNORECASE)
                 and not (exclude and re.search(exclude, text, re.IGNORECASE))
@@ -402,7 +395,7 @@ class EvolveEngine:
         niche = self.niche(tree)
         if niche.horizon == "none":
             raise GrammarError("no look-back: the horizon is not stated and cannot be varied")
-        if (problem := self._too_complex(tree)) is not None:
+        if (problem := self._invalid(tree)) is not None:  # moved look-backs can make inputs equal
             raise GrammarError(problem)
         direction = self.grammar.signed(tree)[0]
         if direction is None:
@@ -429,7 +422,6 @@ class EvolveEngine:
             for f in self.grammar.fields.values()
             if f.category == field.category
             and f.type == field.type
-            and self._usable(f)
             and self._field_similarity(f.id, field.id) >= self._policy.related_field_min
         }
         return frozenset(related | {field.id})
@@ -489,11 +481,6 @@ class EvolveEngine:
             for group in self._groups
         ]
 
-    def _join(self, parts: Sequence[Part]) -> Node:
-        if len(parts) == 1:
-            return parts[0].tree
-        return Node("op", self.grammar.by_role["combine"][0], tuple(p.tree for p in parts))
-
     def _pick_parent(self, exclude: Niche | None = None) -> tuple[Niche, Candidate] | None:
         """Take the least used niche first, then any member of its front."""
         open_niches = {
@@ -540,7 +527,10 @@ class EvolveEngine:
         self, parts: Sequence[Part], parents: tuple[str, ...], changes: tuple[str, ...], depth: int
     ) -> Candidate:
         name = f"c{len(self._candidates) + 1}"
-        return Candidate(name, tuple(parts), self._join(parts), parents, changes, depth)
+        tree = parts[0].tree
+        if len(parts) > 1:
+            tree = Node("op", self.grammar.by_role["combine"][0], tuple(p.tree for p in parts))
+        return Candidate(name, tuple(parts), tree, parents, changes, depth)
 
     # ------------------------------------------------------------------ admission
 
@@ -556,12 +546,16 @@ class EvolveEngine:
         over = [name for name, count in counts.items() if count > getattr(limits, name)]
         return f"above {', '.join(over)}" if over else None
 
+    def _invalid(self, tree: Node) -> str | None:
+        """Why this tree must not be simulated. Seeds, children and robustness checks all pass it."""
+        try:
+            self.grammar.check(tree)
+        except GrammarError as exc:
+            return str(exc)
+        return self._too_complex(tree)
+
     def _broken(self, candidate: Candidate) -> bool:
         """The one check that a finished candidate still is what its hypotheses say."""
-        try:
-            self.grammar.check(candidate.tree)
-        except GrammarError:
-            return True
         for part in candidate.parts:
             h, niche = part.hypothesis, self.niche(part.tree)
             claim = (h.direction, h.categories, h.horizon)
@@ -572,10 +566,10 @@ class EvolveEngine:
         return False
 
     def _refusal(self, candidate: Candidate) -> str | None:
+        if self._invalid(candidate.tree) is not None:
+            return "invalid"
         if self._broken(candidate):
             return "broken_hypothesis"
-        if self._too_complex(candidate.tree) is not None:
-            return "too_complex"
         niche = self.niche(candidate.tree)
         if any(self._category_trials[c] >= self._category_cap for c in niche.categories):
             return "category_cap"
@@ -727,31 +721,29 @@ class EvolveEngine:
         front.append((candidate, m))
 
     def _neighbours(self, tree: Node) -> list[Node]:
-        """All look-backs one step down, and all one step up on the fixed list."""
-        windows, found = self._policy.windows, []
+        """All look-backs one step down, and all one step up."""
+        low, high = self._policy.outer_windows  # only here, so the edges of the list are tested too
+        ladder, found = [low, *self._policy.windows, high], []
         for step in (-1, 1):
             moved = tree
             for path, node in walk(tree):
                 if node.kind == "window":
-                    index = min(max(windows.index(int(node.value)) + step, 0), len(windows) - 1)
-                    moved = replace(moved, path, Node("window", str(windows[index])))
-            if moved != tree:
-                found.append(moved)
+                    window = ladder[ladder.index(int(node.value)) + step]
+                    moved = replace(moved, path, Node("window", str(window)))
+            found.append(moved)
         return found
 
     def _robustness(self, candidate: Candidate, center: Measurement) -> dict[str, Any]:
         neighbours = self._neighbours(candidate.tree)
-        if not neighbours:
-            return {"verdict": "NO_NEIGHBOUR", "neighbours": []}
+        if any(tree == candidate.tree or self._invalid(tree) for tree in neighbours):
+            return {"verdict": "UNVERIFIED", "neighbours": []}
         if self._limit - self._spent < len(neighbours):
             return {"verdict": "NOT_RUN_BUDGET", "neighbours": []}
         floor = self._policy.min_neighbour_sharpe_ratio * center.metrics["Sharpe"]
         rows: list[dict[str, Any]] = []
+        family = str(self.niche(candidate.tree))
+        genome = {"evolve_id": candidate.id, "origin": "robustness"}
         for tree in neighbours:
-            family, genome = (
-                str(self.niche(tree)),
-                {"evolve_id": candidate.id, "origin": "robustness"},
-            )
             before = self._spent
             try:
                 outcome, m = self._simulate(tree, family, genome)
@@ -905,6 +897,9 @@ class EvolveEngine:
             )
             if stop != "SIMS_USED":
                 break
+        unused: dict[str, list[str]] = {}
+        for name, reason in self.grammar.excluded_fields.items():
+            unused.setdefault(reason, []).append(name)
         return {
             "stop_reason": stop,
             "sims_requested": sims,
@@ -922,7 +917,10 @@ class EvolveEngine:
             "prior_checks_outside_grammar": self.prior_unread,
             "rejected_w1_seeds": self.rejected_seeds,
             "excluded_operators": self.grammar.excluded,
-            "excluded_fields": self.grammar.excluded_fields,
+            "excluded_fields": {
+                reason: {"count": len(names), "fields": names}
+                for reason, names in sorted(unused.items())
+            },
             "unusable_templates": self.unusable_templates,
             "categories_without_template": sorted(
                 {f.category for f in self._catalog.fields if f.type in ("MATRIX", "VECTOR")}
@@ -931,33 +929,28 @@ class EvolveEngine:
         }
 
 
-def write_reports(
-    path: Path, campaign_id: str, mode: RunMode, entries: list[dict[str, Any]]
-) -> None:
-    lines: list[str] = []
-    for number, e in enumerate(entries, 1):
-        selection = e["selection"]
-        lines += [
-            f"## {number}. {e['alpha_id']}",
-            f"- account_alias: `{e['account_alias']}`",
-            f"- checked_at_utc: `{e['checked_at_utc']}`",
-            f"- expression: `{e['expression']}`",
-            f"- settings: `{json.dumps(e['settings'], sort_keys=True)}`",
-            f"- metrics: `{json.dumps(e['metrics'], sort_keys=True)}`",
-            f"- highest self/prod correlation: `{e['correlation']}`",
-            f"- simulations before this one in the run: {selection['simulations_before_in_run']}",
-            f"- hypotheses tried in the run: {selection['distinct_hypotheses_tried_in_run']}",
-            f"- checks in the ledger before the run: {selection['checks_in_ledger_before_run']}",
-            f"- sub-universe check: {e['sub_universe_check']}",
-        ]
-        lines += [f"- hypothesis `{h['id']}` ({h['source']}): {h['idea']}" for h in e["hypotheses"]]
-        lines += [
-            f"- robustness: `{n['expression']}` Sharpe {n['metrics']['Sharpe']}"
-            for n in e["robustness"]["neighbours"]
-        ]
-        lines += [
-            f"- lineage {c['id']} from {c['parents'] or 'seed'}: {c['changes']} `{c['expression']}`"
-            for c in e["lineage"]
-        ]
-        lines.append("")
-    write_report(path, campaign_id, mode, entries, lines)
+def report_lines(number: int, e: dict[str, Any]) -> list[str]:
+    selection = e["selection"]
+    lines = [
+        f"## {number}. {e['alpha_id']}",
+        f"- account_alias: `{e['account_alias']}`",
+        f"- checked_at_utc: `{e['checked_at_utc']}`",
+        f"- expression: `{e['expression']}`",
+        f"- settings: `{json.dumps(e['settings'], sort_keys=True)}`",
+        f"- metrics: `{json.dumps(e['metrics'], sort_keys=True)}`",
+        f"- highest self/prod correlation: `{e['correlation']}`",
+        f"- simulations before this one in the run: {selection['simulations_before_in_run']}",
+        f"- hypotheses tried in the run: {selection['distinct_hypotheses_tried_in_run']}",
+        f"- checks in the ledger before the run: {selection['checks_in_ledger_before_run']}",
+        f"- sub-universe check: {e['sub_universe_check']}",
+    ]
+    lines += [f"- hypothesis `{h['id']}` ({h['source']}): {h['idea']}" for h in e["hypotheses"]]
+    lines += [
+        f"- robustness: `{n['expression']}` Sharpe {n['metrics']['Sharpe']}"
+        for n in e["robustness"]["neighbours"]
+    ]
+    lines += [
+        f"- lineage {c['id']} from {c['parents'] or 'seed'}: {c['changes']} `{c['expression']}`"
+        for c in e["lineage"]
+    ]
+    return [*lines, ""]

@@ -21,11 +21,11 @@ from core.paths import REPO_ROOT
 from core.zones import load_zone_config
 from silos.worldquant import cli
 from silos.worldquant.catalog import CatalogOperator, WQCatalog, load_catalog
-from silos.worldquant.evolve import Candidate, EvolveEngine, Part
+from silos.worldquant.evolve import Candidate, EvolveEngine, Part, report_lines
 from silos.worldquant.evolve_policy import EvolvePolicy, load_policy, load_templates
 from silos.worldquant.grammar import Grammar, GrammarError, Node, parse_signature, walk
 from silos.worldquant.judge import evaluate_tier2_submission_checks
-from silos.worldquant.reports import read_entries, report_path, write_report
+from silos.worldquant.reports import append_report, read_entries, report_path
 
 CATALOG_PATH = REPO_ROOT / "tests" / "fixtures" / "wq" / "catalog_test_fixture.json"
 CATALOG = load_catalog(CATALOG_PATH)
@@ -186,6 +186,10 @@ def test_argument_kinds() -> None:
         ("rank", "rank(x, x=0)"),
         ("ts_mean", "ts_mean(x, d, d=10)"),
         ("ts_mean", "ts_mean(x, ..., d)"),
+        ("divide", "divide(x,y), x * y"),
+        ("divide", "divide(x,y), y / x"),
+        ("rank", "rank(x), a != b"),
+        ("rank", "rank(x, ..., ...)"),
     ],
 )
 def test_unclear_definitions_are_refused(name: str, definition: str) -> None:
@@ -219,8 +223,25 @@ def test_unknown_result_types_and_unusable_names_are_listed() -> None:
     e = engine(catalog=WQCatalog.model_validate(raw))
     result = e.run(1)
     assert "result type" in result["excluded_operators"]["bucket"]
-    names = {"a-b", "true", "NaN", "class", "rank", "ticker"}
-    assert set(result["excluded_fields"]) == names and not names & e.grammar.fields.keys()
+    names = {"a-b", "true", "NaN", "class", "rank", "ticker", "rare_income"}
+    listed = result["excluded_fields"]
+    assert {name for row in listed.values() for name in row["fields"]} == names
+    assert listed["coverage below 0.5"] == {"count": 1, "fields": ["rare_income"]}
+    assert sum(row["count"] for row in listed.values()) == 7
+    assert not names & e.grammar.fields.keys()
+
+
+def test_thin_field_is_refused_in_a_seed_too() -> None:
+    e = engine(w1_seeds=[seed_spec("rank(ts_mean(rare_income, 63))")])
+    assert "coverage below 0.5" in e.rejected_seeds[0]["reason"]
+
+
+def test_vector_fields_need_a_reducing_operator() -> None:
+    raw = CATALOG.model_dump()
+    raw["operators"] = [o for o in raw["operators"] if not o["name"].startswith("vec_")]
+    e = engine(catalog=WQCatalog.model_validate(raw))
+    assert e.run(20)["trials"]
+    assert e.grammar.excluded_fields["nws_sentiment"] == "no usable operator reads a VECTOR"
 
 
 @pytest.mark.parametrize(
@@ -244,8 +265,35 @@ def test_constant_parts_are_refused(text: str) -> None:
         engine().grammar.parse(text)
 
 
-def test_different_look_backs_of_one_field_are_data() -> None:
-    engine().grammar.parse("rank(ts_mean(close, 5) / ts_mean(close, 21))")
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rank(ts_mean(close, 5) / ts_mean(close, 21))",
+        "rank((ts_mean(close, 5) + 1) / ts_mean(close, 5))",
+        "rank((close - vwap) / (close + vwap))",
+        "ts_corr(close / vwap, vwap, 21)",
+        "rank(ts_mean(close + 1, 5) / ts_mean(close, 5))",
+        "rank(close * close)",
+    ],
+)
+def test_related_inputs_are_not_identical(text: str) -> None:
+    engine().grammar.parse(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rank(ts_mean(-2 * close, 5) / ts_mean(close, 5))",
+        "rank((close - vwap) / (vwap - close))",
+        "rank((close + 1) - close)",
+        "ts_corr(close + 1, -close, 21)",
+        "rank(ts_std_dev(-close, 5) / ts_std_dev(close, 5))",
+        "rank(rank(2 * close) - rank(close))",
+    ],
+)
+def test_rewritten_constants_are_refused(text: str) -> None:
+    with pytest.raises(GrammarError):
+        engine().grammar.parse(text)
 
 
 @pytest.mark.parametrize("window", ["9" * 400, "0" * 5 + "1", "10000000000"])
@@ -289,6 +337,8 @@ def test_every_way_to_write_a_sign_is_one_alpha(text: str, direction: int) -> No
     [
         "rank(ts_mean(vwap - close, 5))",
         "rank(1 / ts_mean(close, 5))",
+        "rank((ts_mean(close, 5) + 1) / ts_mean(close, 5))",
+        "rank(ts_mean(close, 5) * ts_mean(close, 5))",
         "rank(ts_mean(close, 5)) - rank(cap)",
     ],
 )
@@ -370,6 +420,7 @@ def test_role_shape_mismatch_excludes_the_operator() -> None:
         {"objectives": {"Turnover": "lower"}},
         {"horizons": {"short": [21, 5], "medium": [63], "long": [252]}},
         {"roles": {"cross_section": ["rank"]}},
+        {"outer_windows": [5, 504]},
     ],
 )
 def test_policy_is_validated(change: dict[str, Any]) -> None:
@@ -699,7 +750,7 @@ def test_success_is_reported_only_after_its_neighbours() -> None:
     e = engine(lambda _: {"sharpe": 1.6}, templates=TEMPLATES[:1])
     result = e.run(3)
     (report,) = e.reports
-    assert result["sim_slots_consumed"] == 2 + ("126" not in report["expression"] or 1)
+    assert result["sim_slots_consumed"] == 3
     assert report["robustness"]["verdict"] == "PASSED"
     windows = [
         n["expression"].split(", ")[-1].rstrip(")") for n in report["robustness"]["neighbours"]
@@ -711,6 +762,41 @@ def test_success_is_reported_only_after_its_neighbours() -> None:
     assert report["sub_universe_check"] == "NOT_PROVIDED"
     assert report["hypotheses"][0]["id"].startswith("estimate_revision#")
     assert [c["id"] for c in report["lineage"]] == ["c1"]
+
+
+@pytest.mark.parametrize(("short", "long"), [(5, 21), (126, 252), (21, 126)])
+def test_neighbours_of_a_ratio_stay_ratios(short: int, long: int) -> None:
+    e = engine(
+        lambda _: {"sharpe": 1.6},
+        w1_seeds=[seed_spec(f"rank(ts_mean(returns, {short}) / ts_mean(returns, {long}))")],
+    )
+    e.run(3)
+    ladder = [3, 5, 21, 63, 126, 252, 504]
+    sent = [c.expression for c in e._runner.calls]  # type: ignore[attr-defined]
+    assert sent == [
+        "rank(divide(ts_mean(returns, {}), ts_mean(returns, {})))".format(
+            *(ladder[ladder.index(window) + step] for window in (short, long))
+        )
+        for step in (0, -1, 1)
+    ]
+    assert len(e.reports) == 1
+
+
+def test_moved_look_backs_that_become_equal_reject_the_seed() -> None:
+    e = engine(w1_seeds=[seed_spec("rank(ts_mean(returns, 5) / ts_mean(returns, 7))")])
+    assert "same input twice" in e.rejected_seeds[0]["reason"]
+
+
+@pytest.mark.parametrize("bad", ["rank(divide(X, X))", "center"])
+def test_invalid_neighbour_costs_nothing_and_blocks_the_report(bad: str) -> None:
+    e = engine(lambda _: {"sharpe": 1.6})
+    x = Node("op", "ts_mean", (Node("field", "returns"), Node("window", "5")))
+    same = Node("op", "rank", (Node("op", "divide", (x, x)),))
+    real = e._neighbours
+    e._neighbours = lambda tree: [real(tree)[0], tree if bad == "center" else same]  # type: ignore[method-assign]
+    result = e.run(3)
+    assert result["trials"][0]["robustness"] == {"verdict": "UNVERIFIED", "neighbours": []}
+    assert result["sims_for_robustness"] == 0 and not e.reports
 
 
 def test_lone_spike_is_rejected_and_does_not_breed() -> None:
@@ -818,23 +904,107 @@ def test_command_refuses_an_account_without_official_checks(
     assert "forbidden from Tier-2" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("change", [{"mode": "offline"}, {"campaign_id": "other"}, {"mode": None}])
-def test_live_run_refuses_a_foreign_report(tmp_path: Path, change: dict[str, Any]) -> None:
+def lines(number: int, entry: dict[str, Any]) -> list[str]:
+    return [f"{number} {entry['alpha_id']}"]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"mode": "offline"}, "belongs to"),
+        ({"campaign_id": "other"}, "belongs to"),
+        ({"mode": None}, "belongs to"),
+        ({"submittable": [{}]}, "entry 1"),
+        ({"submittable": [None]}, "entry 1"),
+        ({"submittable": {}}, "unexpected"),
+    ],
+)
+def test_foreign_or_broken_report_is_refused(
+    tmp_path: Path, change: dict[str, Any], message: str
+) -> None:
     path = report_path(tmp_path, "wq_evolve", "camp")
-    write_report(path, "camp", "live", [{"alpha_id": "a"}], [])
-    assert read_entries(path, "camp", "live") == [{"alpha_id": "a"}]
-    content = json.loads(path.read_text(encoding="utf-8")) | change
+    assert append_report(path, "camp", "live", [{"alpha_id": "a"}], lines)["report_error"] is None
+    assert read_entries(path, "camp", "live", lines) == [{"alpha_id": "a"}]
+    text = json.dumps(json.loads(path.read_text(encoding="utf-8")) | change)
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(PolicyViolationError, match=message):
+        read_entries(path, "camp", "live", lines)
+    assert append_report(path, "camp", "live", [{"alpha_id": "b"}], lines)["report_error"]
+    assert path.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize("entry", [{}, None, {"alpha_id": "a"}])
+def test_evolve_entries_are_checked_with_their_own_text(tmp_path: Path, entry: Any) -> None:
+    path = report_path(tmp_path, "wq_evolve", "camp")
+    content = {"campaign_id": "camp", "mode": "live", "submittable": [entry]}
     path.write_text(json.dumps(content), encoding="utf-8")
-    with pytest.raises(PolicyViolationError, match="belongs to"):
-        read_entries(path, "camp", "live")
+    with pytest.raises(PolicyViolationError, match="entry 1"):
+        read_entries(path, "camp", "live", report_lines)
 
 
 def test_report_names_do_not_collide(tmp_path: Path) -> None:
-    ids = ["시험", "실험", "_", "a/b", "a b", "a_b"]
-    assert len({report_path(tmp_path, "wq_evolve", i).name.lower() for i in ids}) == len(ids)
-    assert report_path(tmp_path, "wq_evolve", "wq_first-1.0").name == "wq_evolve_wq_first-1.0.json"
+    ids = ["시험", "실험", "_", "a/b", "a b", "a_b", "Camp", "camp"]
+    ids += [report_path(tmp_path, "k", "camp").stem.removeprefix("k_")]
+    assert len({report_path(tmp_path, "k", i).name.lower() for i in ids}) == len(ids)
+
+
+def test_old_plain_name_is_read_and_continued(tmp_path: Path) -> None:
+    old = tmp_path / "wq_evolve_camp.json"
+    content = {"campaign_id": "camp", "mode": "live", "submittable": [{"alpha_id": "a"}]}
+    old.write_text(json.dumps(content), encoding="utf-8")
+    before = old.read_bytes()
+    path = report_path(tmp_path, "wq_evolve", "camp")
+    append_report(path, "camp", "live", [{"alpha_id": "b"}], lines)
+    assert [e["alpha_id"] for e in read_entries(path, "camp", "live", lines)] == ["a", "b"]
+    assert old.read_bytes() == before
+    # On Windows this id finds the file of "camp", which is not its own.
+    assert read_entries(report_path(tmp_path, "wq_evolve", "CAMP"), "CAMP", "live", lines) == []
 
 
 def test_live_text_asks_for_manual_submission(tmp_path: Path) -> None:
-    markdown = write_report(report_path(tmp_path, "wq_evolve", "c"), "c", "live", [], [])
-    assert "Manual submission only" in markdown.read_text(encoding="utf-8")
+    path = report_path(tmp_path, "wq_evolve", "c")
+    append_report(path, "c", "live", [], lines)
+    assert "Manual submission only" in path.with_suffix(".md").read_text(encoding="utf-8")
+
+
+def test_broken_report_stops_the_command_before_spending(
+    command: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main([*command, "--account", RC]) == 0
+    first = json.loads(capsys.readouterr().out)
+    path = Path(first["report_path"]).with_suffix(".json")
+    content = json.loads(path.read_text(encoding="utf-8")) | {"submittable": [{}]}
+    path.write_text(json.dumps(content), encoding="utf-8")
+    ledger = Path(first["ledger_db"])
+    before = ledger.read_bytes()
+    assert cli.main([*command, "--account", RC]) == 1
+    assert "entry 1" in capsys.readouterr().err and ledger.read_bytes() == before
+
+
+@pytest.mark.parametrize("failure", ["write", "run", "both"])
+def test_paid_success_reaches_stdout(
+    command: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+) -> None:
+    def no_disk(*_: Any) -> None:
+        raise OSError("disk full")
+
+    real = EvolveEngine.run
+
+    def crash(self: EvolveEngine, sims: int) -> dict[str, Any]:
+        real(self, sims)
+        raise RuntimeError("lost connection")
+
+    if failure in ("write", "both"):
+        monkeypatch.setattr("silos.worldquant.reports._replace", no_disk)
+    if failure in ("run", "both"):
+        monkeypatch.setattr(EvolveEngine, "run", crash)
+    assert cli.main([*command, "--account", RC]) == 1
+    captured = capsys.readouterr()
+    output = json.loads(captured.out)
+    assert output["submittable"][0]["alpha_id"].startswith("alpha-")
+    assert ("disk full" in captured.err) is (failure != "run")
+    assert ("lost connection" in captured.err) is (failure != "write")
+    assert (output["report_path"] is None) is (failure != "run")

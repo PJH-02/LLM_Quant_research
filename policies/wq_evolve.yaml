@@ -18,6 +18,7 @@ horizons:                       # Week, month, quarter, half-year, year: no othe
   medium: [63, 126]
   long: [252]
 
+outer_windows: [3, 504]         # Used only to test the robustness of 5 and 252; never searched or reported.
 min_coverage: 0.5               # Below half the universe the result describes the coverage, not the idea.
 related_field_min: 0.3          # Shared description words that make a W1 seed's field replaceable by another.
 max_similarity: 0.8             # Swapping rank for zscore scores exactly 0.8 and is not a new idea.

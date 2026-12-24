@@ -38,6 +38,7 @@ class EvolvePolicy(_Strict):
     settings: dict[str, str | int | float]
     complexity: _Complexity
     horizons: dict[Horizon, tuple[Positive, ...]]
+    outer_windows: tuple[Positive, Positive]
     min_coverage: Share
     related_field_min: Share
     max_similarity: Share
@@ -66,6 +67,8 @@ class EvolvePolicy(_Strict):
             raise ValueError("roles must cover every known role, each operator once")
         if self.windows != sorted(set(self.windows)):
             raise ValueError("horizons must hold distinct, increasing look-backs")
+        if not self.outer_windows[0] < self.windows[0] <= self.windows[-1] < self.outer_windows[1]:
+            raise ValueError("outer_windows must lie outside the look-backs of the horizons")
         if not 0 < self.min_seed_share <= self.max_seed_share:
             raise ValueError("min_seed_share must be positive and at most max_seed_share")
         if "Sharpe" not in self.objectives:

@@ -14,7 +14,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Final
 
 import requests
 import yaml
@@ -47,12 +47,14 @@ from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant.account_router import AccountRoleError, WQAccountRouter, _parse_accounts
 from silos.worldquant.catalog import WQCatalog, load_catalog
-from silos.worldquant.evolve import EvolveEngine, write_reports
+from silos.worldquant.evolve import EvolveEngine
+from silos.worldquant.evolve import report_lines as evolve_lines
 from silos.worldquant.evolve_policy import load_policy, load_templates
 from silos.worldquant.judge import WQEvaluationResult
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
-from silos.worldquant.reports import RunMode, read_entries, report_path
+from silos.worldquant.reports import RunMode, append_report, read_entries, report_path
 from silos.worldquant.w05_baseline import W05BaselineEngine
+from silos.worldquant.w05_baseline import report_lines as w05_lines
 from silos.worldquant.w1_seeder import (
     W1KnowledgeSeeder,
     ZoneIsolationFilterError,
@@ -173,6 +175,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_OFFLINE: Final = "offline"
+
+
 @dataclass(frozen=True)
 class _ZoneC:
     zone_map: dict[ZoneId, ZonePaths]
@@ -185,12 +190,15 @@ class _ZoneC:
 
     def check_mode(self, *paths: Path) -> None:
         """Keep the invented results of a simulation fixture apart from everything real."""
-        offline = (self.paths.root / "offline").resolve()
-        for path in paths:
-            if path.resolve().is_relative_to(offline) is not (self.mode == "offline"):
+        for path in map(Path.resolve, paths):
+            if self.mode == "offline":
+                allowed = path.is_relative_to(self.home.resolve())
+            else:  # any directory of that name, or a nested root could reach offline files
+                allowed = _OFFLINE not in (part.lower() for part in path.parts)
+            if not allowed:
                 raise PolicyViolationError(
-                    f"{path} is not usable in {self.mode} mode: only offline fixture runs "
-                    f"use {offline}, and they use nothing else"
+                    f"{path} is not usable in {self.mode} mode: offline fixture runs use only the "
+                    f"directory {_OFFLINE!r} of Zone C, and nothing else uses it"
                 )
 
     def check(self, *paths: Path) -> None:
@@ -232,7 +240,7 @@ def _zone_context(args: argparse.Namespace) -> _ZoneC:
     if not (wqb_root / "server").resolve().is_relative_to(wqb_root):
         raise PolicyViolationError("GenomicWQB server directory escapes its checkout")
     offline = getattr(args, "offline_fixture", None) is not None
-    home = zone_c.root / "offline" if offline else zone_c.root
+    home = zone_c.root / _OFFLINE if offline else zone_c.root
     context = _ZoneC(
         zone_map,
         zone_c,
@@ -243,7 +251,7 @@ def _zone_context(args: argparse.Namespace) -> _ZoneC:
         home,
     )
     context.check(context.ledger_db, context.budget_db)
-    context.check_mode(context.ledger_db, context.budget_db)
+    context.check_mode(home, context.ledger_db, context.budget_db)
     return context
 
 
@@ -562,7 +570,7 @@ def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     zone.check_mode(reports)
     report = report_path(reports, "wq_submittable", campaign)
     zone.check_db_paths(budget=True, outputs=[report, report.with_suffix(".md")])
-    read_entries(report, campaign, zone.mode, unmarked=zone.mode)  # never replace another campaign
+    read_entries(report, campaign, zone.mode, w05_lines)  # refuse a bad file before any spending
     seeds = (
         [_candidate(row) for row in _list(_read_json(args.seeds_file), "seeds")]
         if args.seeds_file is not None
@@ -570,14 +578,17 @@ def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     )
     runner = _runner(args, zone)
     engine = W05BaselineEngine(runner, wqb_root=zone.wqb_root, reports_dir=reports, mode=zone.mode)
-    rounds = [
-        engine.run_round(
-            campaign_id=campaign,
-            round_num=num,
-            extra_seeds=seeds if num == args.start_round else None,
+    rounds: list[dict[str, Any]] = []
+    for num in range(args.start_round, args.start_round + args.rounds):
+        rounds.append(
+            engine.run_round(
+                campaign_id=campaign,
+                round_num=num,
+                extra_seeds=seeds if num == args.start_round else None,
+            )
         )
-        for num in range(args.start_round, args.start_round + args.rounds)
-    ]
+        if rounds[-1]["report_error"]:
+            break  # spend nothing more while successes cannot be saved
     states: Counter[str] = Counter()
     for result in rounds:
         states.update(result["state_counts"])
@@ -591,6 +602,7 @@ def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         "submittable_reports": list(
             dict.fromkeys(path for result in rounds for path in result["submittable_reports"])
         ),
+        "report_error": rounds[-1]["report_error"],
         "ledger_db": str(zone.ledger_db),
     }
 
@@ -618,7 +630,7 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         if args.seeds_file is not None
         else []
     )
-    earlier = read_entries(report, campaign, zone.mode)
+    read_entries(report, campaign, zone.mode, evolve_lines)  # refuse a bad file before any spending
     policy, templates = load_policy(), load_templates()
     ledger, budget = _ledger_and_budget(args, zone)
     WQAccountRouter(args.accounts_config, budget).assert_tier2_allowed(args.account)
@@ -633,20 +645,23 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         w1_seeds=seeds,
         prior_expressions=_tried_expressions(ledger, catalog),
     )
-    try:
-        result = engine.run(args.sims)
-    finally:
-        # A confirmed success must not be lost when a later simulation stops the run.
-        if engine.reports:
-            write_reports(report, campaign, zone.mode, [*earlier, *engine.reports])
-    return {
+    output = {
         "mode": zone.mode,
         "campaign_id": campaign,
         "random_seed": args.seed,
-        **result,
-        "report_path": str(report.with_suffix(".md")) if engine.reports else None,
+        "submittable": engine.reports,
+        "report_path": None,
         "ledger_db": str(zone.ledger_db),
     }
+    try:
+        output |= engine.run(args.sims)
+    except (Exception, KeyboardInterrupt) as exc:
+        if not engine.reports:
+            raise
+        output["run_error"] = f"{type(exc).__name__}: {exc}"  # main still exits with 1
+    if engine.reports:
+        output |= append_report(report, campaign, zone.mode, engine.reports, evolve_lines)
+    return output
 
 
 @dataclass(frozen=True)
@@ -967,6 +982,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 logger.disabled = disabled
         sys.stdout.buffer.write((json.dumps(output, ensure_ascii=False) + "\n").encode("utf-8"))
         sys.stdout.flush()
+        errors = [output[key] for key in ("run_error", "report_error") if output.get(key)]
+        if errors:
+            raise QuantOSException("; ".join(errors))
     except (
         QuantOSException,
         ZoneAccessDeniedError,

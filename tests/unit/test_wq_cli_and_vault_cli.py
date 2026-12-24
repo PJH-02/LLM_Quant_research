@@ -476,6 +476,30 @@ def test_w05_offline_refuses_live_files(
     assert not zone_root.exists()
 
 
+def test_w05_stops_spending_when_its_report_cannot_be_saved(
+    baseline_args: list[str],
+    zone_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def no_disk(*_: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("silos.worldquant.reports._replace", no_disk)
+    assert cli.main(_args("w05", zone_root, *baseline_args, "--rounds", "2")) == 1
+    captured = capsys.readouterr()
+    (only,) = json.loads(captured.out)["rounds"]
+    assert only["submittable"][0]["alpha_id"] == "alpha-rc" and "disk full" in captured.err
+
+
+def test_live_never_opens_an_offline_directory(
+    zone_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for root in (zone_root / "zone_c" / "offline", zone_root / "Offline" / "nested"):
+        assert cli.main(_args("status", root)) == 1
+        _error(capsys, "is not usable in live mode")
+
+
 @pytest.mark.parametrize("option", ["--ledger-db", "--reports-dir", "--budget-db"])
 def test_w05_rejects_out_of_zone_paths_before_writing(
     option: str, baseline_args: list[str], zone_root: Path, capsys: pytest.CaptureFixture[str]

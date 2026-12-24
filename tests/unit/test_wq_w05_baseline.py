@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -280,7 +281,8 @@ def test_submittable_generates_report_without_any_submit_call(env: Env) -> None:
     assert summary["state_counts"] == {WQLifecycleState.SUBMITTABLE.value: 2}  # no halt
     js = report_path(env.reports, "wq_submittable", "camp/1")
     md = js.with_suffix(".md")
-    assert summary["submittable_reports"] == [str(md), str(md)]
+    assert summary["submittable_reports"] == [str(md)] and summary["report_error"] is None
+    assert len(summary["submittable"]) == 2
     text = md.read_text(encoding="utf-8")
     assert expr(3) in text and expr(4) in text and RC in text and "snapshot" in text
     assert '"account_alias": "wq_rc_main"' in js.read_text(encoding="utf-8")
@@ -291,6 +293,17 @@ def test_submittable_generates_report_without_any_submit_call(env: Env) -> None:
         "harvest_alpha",
         "check_alpha",
     }
+
+
+def test_a_later_run_of_the_campaign_keeps_earlier_successes(env: Env) -> None:
+    env.brain.check = SUBMITTABLE_CHECK
+    path = report_path(env.reports, "wq_submittable", "c1")
+    for number in (3, 4):
+        env.engine = W05BaselineEngine(env.runner, wqb_root=WQB_ROOT, reports_dir=env.reports)
+        env.feed([spec(number)])
+        env.engine.run_round(campaign_id="c1", round_num=number)
+    found = json.loads(path.read_text(encoding="utf-8"))["submittable"]
+    assert [entry["expression"] for entry in found] == [expr(3), expr(4)]
 
 
 # ------------------------------------------------------------------ edge cases
@@ -348,7 +361,7 @@ def test_tier2_pending_check_is_not_submittable(env: Env) -> None:
     env.feed([spec(3)])
     summary = env.engine.run_round(campaign_id="c1", round_num=1)
     assert WQLifecycleState.SUBMITTABLE.value not in summary["state_counts"]
-    assert not (env.reports / "wq_submittable_c1.md").exists()
+    assert not list(env.reports.glob("*"))
 
 
 def test_generate_candidates_merges_seeds_and_runs_offline(env: Env) -> None:
@@ -549,11 +562,11 @@ def test_run_round_fallback_marker_never_submittable_nor_trains(
     summary = env.engine.run_round(campaign_id="c1", round_num=2)
     assert summary["state_counts"] == {WQLifecycleState.CHECK_UNVERIFIED.value: 1}
     assert WQLifecycleState.SUBMITTABLE.value not in summary["state_counts"]
-    assert summary["submittable_reports"] == []
+    assert summary["submittable"] == [] and summary["submittable_reports"] == []
     assert summary["bandit_updates"] == 0
     assert env.engine.bandit_means == {} and env.engine.elites == []
     assert env.engine._streak == streak_before
-    assert not (env.reports / "wq_submittable_c1.md").exists()
+    assert not list(env.reports.glob("*"))
     last = _wq_check_rows(env)[-1]
     assert last["source"] == "FALLBACK"
     assert last["status"] == WQLifecycleState.CHECK_UNVERIFIED.value

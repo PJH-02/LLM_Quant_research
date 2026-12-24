@@ -12,6 +12,7 @@ import keyword
 import re
 from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Final, Literal
 
 from silos.worldquant.catalog import CatalogField, CatalogOperator, WQCatalog
@@ -25,7 +26,7 @@ _MATRIX_NAMES: Final = frozenset({"x", "y"})
 _ELLIPSIS: Final = frozenset({"...", "..", "…"})
 _QUOTES: Final = "\"'“”"
 _LITERAL: Final = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)|true|false", re.IGNORECASE)
-_INFIX_ALIAS: Final = re.compile(r"\s*,\s*[a-z]\w*\s*(?:[-+*/^]|[<>=!]=?)\s*[a-z]\w*\s*")
+_SYMBOL: Final = {"add": "+", "subtract": "-", "multiply": "*", "divide": "/"}
 _NEGATION: Final = re.compile(r"\s*-\s*x\s*")
 _INFIX: Final[dict[type[ast.operator], str]] = {
     ast.Add: "add",
@@ -38,6 +39,8 @@ _MAX_READ_DEPTH: Final = 50  # keeps the recursive functions below far from Pyth
 _MAX_NUMBER: Final = 10**9
 _RESERVED: Final = frozenset({"true", "false", "nan", "null", "none", "inf"})
 _ARITHMETIC_ROLES: Final = frozenset({"combine", "ratio", "arithmetic"})
+# The size of the input does not change the result, only its sign does.
+_SCALE_FREE: Final = frozenset({"cross_section", "group_norm", "own_history", "comovement"})
 
 # The argument kinds an operator must have to play a role of the policy file. Every role returns
 # a MATRIX. All but dispersion pass a minus sign of their input on to their result.
@@ -134,17 +137,19 @@ def parse_signature(operator: CatalogOperator) -> tuple[Param, ...]:
     if head is None:
         raise GrammarError("definition does not start with a call of the operator")
     end = _closing_parenthesis(definition, head.end() - 1)
-    rest = definition[end + 1 :]
-    if rest.strip() and not _INFIX_ALIAS.fullmatch(rest):
-        raise GrammarError(f"unread text after the call: {rest.strip()!r}")
+    rest = "".join(definition[end + 1 :].split())
+    if rest and rest != f",x{_SYMBOL.get(operator.name)}y":
+        raise GrammarError(f"text after the call is not its infix form: {rest!r}")
 
     is_vector = operator.name.startswith("vec_") or operator.category.casefold() == "vector"
     params: list[Param] = []
     names: set[str] = set()
-    required_over = False  # after ``...`` or an optional argument
+    ellipsis_seen = required_over = False  # after ``...`` or an optional argument
     for argument in _split_arguments(definition[head.end() : end]):
         if argument in _ELLIPSIS:
-            required_over = True
+            if ellipsis_seen:
+                raise GrammarError("repeated ellipsis")
+            ellipsis_seen = required_over = True
             continue
         name, has_default, default = (part.strip() for part in argument.partition("="))
         if name in names:
@@ -173,6 +178,15 @@ def parse_signature(operator: CatalogOperator) -> tuple[Param, ...]:
     return tuple(params)
 
 
+def _lead(terms: Mapping[str, Fraction]) -> Fraction:
+    return terms[min(filter(None, terms), default="")]
+
+
+def _text(terms: Mapping[str, Fraction]) -> str:
+    """The same text for inputs that differ only by a factor."""
+    return "+".join(f"{factor / _lead(terms)}*{term}" for term, factor in sorted(terms.items()))
+
+
 def _times(left: int | None, right: int | None) -> int | None:
     return None if left is None or right is None else left * right
 
@@ -183,6 +197,7 @@ class Grammar:
         catalog: WQCatalog,
         roles: Mapping[str, tuple[str, ...]],
         commutative: Collection[str] = (),
+        min_coverage: float = 0.0,
     ) -> None:
         self._commutative = frozenset(commutative)
         operators = {operator.name for operator in catalog.operators}
@@ -195,6 +210,8 @@ class Grammar:
                 self.excluded_fields[f.id] = "not a plain name"
             elif keyword.iskeyword(f.id) or f.id.lower() in _RESERVED or f.id in operators:
                 self.excluded_fields[f.id] = "reserved name"
+            elif f.coverage is not None and f.coverage < min_coverage:
+                self.excluded_fields[f.id] = f"coverage below {min_coverage}"
             else:
                 self.fields[f.id] = f
         self.signatures: dict[str, tuple[Param, ...]] = {}
@@ -218,6 +235,10 @@ class Grammar:
             role: tuple(name for name in names if name in self.signatures)
             for role, names in roles.items()
         }
+        if not self.by_role.get("vector_reduce"):
+            for name in [f.id for f in self.fields.values() if f.type == "VECTOR"]:
+                del self.fields[name]
+                self.excluded_fields[name] = "no usable operator reads a VECTOR"
 
     # ---------------------------------------------------------------- text
 
@@ -247,7 +268,9 @@ class Grammar:
         for param, arg in zip(params, node.args, strict=True):
             kind = "WINDOW" if arg.kind == "window" else "MATRIX"
             if arg.kind == "field":
-                kind = self.fields[arg.value].type if arg.value in self.fields else "unknown field"
+                known = self.fields.get(arg.value)
+                missing = self.excluded_fields.get(arg.value, "not in the catalogue")
+                kind = known.type if known else f"unusable field {arg.value!r}: {missing}"
             if kind != param.kind:
                 raise GrammarError(f"{node.value}: {param.name} must be {param.kind}, got {kind}")
         return params
@@ -269,23 +292,54 @@ class Grammar:
         self.render(tree)
         if tree.kind != "op":
             raise GrammarError("an expression needs at least one operator")
-        for _, node in walk(tree):
-            data = [
-                arg
-                for param, arg in zip(self.signatures.get(node.value, ()), node.args, strict=False)
-                if param.kind in ("MATRIX", "VECTOR")
-            ]
-            numbers = [float(arg.value) for arg in data if arg.kind == "number"]
-            if numbers:
-                role = self.role_of[node.value]
-                if role not in _ARITHMETIC_ROLES or len(numbers) == len(data):
-                    raise GrammarError(f"{node.value} works on a constant instead of data")
-                if 0 in numbers and (role == "ratio" or node.value == "multiply"):
-                    raise GrammarError(f"{node.value} with zero is constant or undefined")
-            elif len(data) == 2:
-                left, right = (self.shape(self.signed(arg)[1], windows=True) for arg in data)
-                if left == right:
-                    raise GrammarError(f"{node.value} gets the same input twice")
+        self._terms(tree)
+
+    def _terms(self, node: Node) -> dict[str, Fraction]:
+        """``node`` as a sum of factor * term, where the term "" is a plain number.
+
+        Unlike ``signed``, which groups similar ideas, this keeps every number, so ``(x + 1) / x``
+        passes and ``2 * x / x`` does not. Every part that needs no data to compute is refused.
+        """
+        if node.kind == "number":
+            return {"": Fraction(node.value)}
+        if node.kind != "op":
+            return {node.value: Fraction(1)}
+        role = self.role_of[node.value]
+        args = [self._terms(arg) for arg in node.args]
+        numbers = [arg[""] for arg in args if not any(arg)]
+        if numbers and (role not in _ARITHMETIC_ROLES or len(numbers) == len(args)):
+            raise GrammarError(f"{node.value} works on a constant instead of data")
+        if 0 in numbers and (role == "ratio" or node.value == "multiply"):
+            raise GrammarError(f"{node.value} with zero is constant or undefined")
+        if role == "reverse":
+            return {term: -factor for term, factor in args[0].items()}
+        if role == "combine" or node.value == "subtract":
+            left, right = args
+            sign = -1 if node.value == "subtract" else 1
+            total = {t: left.get(t, 0) + sign * right.get(t, Fraction(0)) for t in left | right}
+            total = {term: factor for term, factor in total.items() if factor}
+            if not any(total):
+                raise GrammarError(f"{node.value} cancels its inputs")
+            return total
+        if numbers and (node.value == "multiply" or not any(args[1])):
+            factor = numbers[0] if node.value == "multiply" else 1 / numbers[0]
+            data = next(arg for arg in args if any(arg))
+            return {term: value * factor for term, value in data.items()}
+        if role == "comovement":  # a constant offset does not change a correlation
+            args = [{term: value for term, value in arg.items() if term} for arg in args]
+        texts = [_text(arg) for arg in args]
+        if role in ("ratio", "comovement") and texts[0] == texts[1]:
+            raise GrammarError(f"{node.value} gets the same input twice")
+        factor = Fraction(1)
+        for index, arg in enumerate(args):
+            factor *= 1 / _lead(arg) if role == "ratio" and index == 1 else _lead(arg)
+        if role in _SCALE_FREE:
+            factor = Fraction(1 if factor > 0 else -1)
+        if role == "dispersion":
+            factor = abs(factor)
+        if node.value in self._commutative:
+            texts.sort()
+        return {f"{node.value}({','.join(texts)})": factor}
 
     # ---------------------------------------------------------------- sign and shape
 
@@ -317,17 +371,17 @@ class Grammar:
             return sign, cores[1 - numbers[0]]
         if role == "dispersion":
             sign = 1
-        elif numbers:  # a number divided by data falls when the data rise
-            sign = None
+        elif numbers or (len(cores) > 1 and cores[0] == cores[1]):
+            sign = None  # 1 / x falls when x rises; (x + 1) / x and x * x follow no single input
         return sign, Node("op", node.value, cores)
 
-    def shape(self, core: Node, *, windows: bool = False) -> str:
-        """Text of a signless tree, without the order of commutative operands."""
+    def shape(self, core: Node) -> str:
+        """Text of a signless tree, without its numbers and the order of commutative operands."""
         if core.kind in ("window", "number"):
-            return core.value if windows else "#"
+            return "#"
         if core.kind == "field":
             return core.value
-        args = [self.shape(arg, windows=windows) for arg in core.args]
+        args = [self.shape(arg) for arg in core.args]
         if core.value in self._commutative:
             args.sort()
         return f"{core.value}({','.join(args)})"
