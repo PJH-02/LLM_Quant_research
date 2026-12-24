@@ -1,0 +1,5 @@
+{
+  "allowed_fields": ["close", "returns", "volume"],
+  "allowed_ops": ["rank", "reverse", "ts_delta", "ts_mean", "ts_std_dev", "add", "subtract", "multiply"],
+  "field_categories": {"close": "price", "returns": "price", "volume": "liquidity"}
+}

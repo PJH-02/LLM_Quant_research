@@ -7,7 +7,7 @@
 
 ## 1. 전체 시스템 구조 (3개 권한 Zone + 외부 고정 자산)
 
-본 시스템은 **권한이 분리된 3개의 로컬 Zone**과 **읽기 전용 외부 고정 저장소 2개**로 구성됩니다. 코드 저장소(`LLM_Quant_research`)는 팀원과 공유하는 순수 소스·정책·스킬 저장소이며, 런타임 원장·비밀키·데이터 캐시는 OS 계정 및 NTFS ACL로 격리된 `C:/QuantResearchOS/zones` 및 `G:/QuantResearch_ZoneB_Vault`에 둡니다.
+본 시스템은 **권한이 분리된 3개의 로컬 Zone**과 **읽기 전용 외부 고정 저장소 2개**로 구성됩니다. 코드 저장소(`LLM_Quant_research`)는 팀원과 공유하는 순수 소스·정책·스킬 저장소이며, 런타임 원장·비밀키·데이터 캐시는 OS 계정 및 NTFS ACL로 격리된 `C:/QuantResearchOS/zones` 아래에 둡니다. Zone B의 OOS 평가용 봉인 디렉토리는 `zone_b/sealed_vault`입니다.
 
 ```mermaid
 flowchart TB
@@ -33,7 +33,6 @@ flowchart TB
     TR["Trusted Simulation Runner"]
     TJ["Trusted Judge"]
     RF["Release Filter"]
-    PV[("Prospective Vault<br/>Binance 1m · funding · OI 매일 수집")]
   end
 
   subgraph ZC["Zone C — WQ 전용 (wq_user)"]
@@ -56,7 +55,6 @@ flowchart TB
   CR -->|"src/adapters/crypto_legacy"| OBS
   CR -->|"alpha.bt · alpha.stats"| JDG
   JDG -->|"IS 통과 후보 · 인간 Ed25519 동결 승인"| TR --> TJ --> RF
-  PV --> TR
   RF -->|"허용된 집계 정보만"| KN
   RF --> REP1["Candidate Report<br/>LIVE_PILOT_READY"]
   GW_REPO -->|"src/adapters/genomic_wqb"| NS
@@ -97,7 +95,6 @@ flowchart LR
   - `src/research/cycle/controller.py` + `src/research/map/research_map.py`: 적응형 슬롯 할당, 반증 조건 재개방(reopen), 노출·시행 횟수 추적.
   - `src/research/diagnosis/`: OOS 격리 절차 회고(`retrospective.py`), `IMPL_DEFECT` 핸드오프(`procedural_handoff.py`), 단일 파일 무-퍼즈 패치(`skill_patch.py`), Ed25519 서명 기반 스킬 승인/롤백 및 원장 마이그레이션(`skill_authorization.py`, `skill_lifecycle.py`, `002_skill_proposals_append_only.sql`).
   - `src/evaluation/freeze.py` + `src/evaluation/zone_b/`: Ed25519 동결 승인, `TrustedRunner`, `TrustedJudge`, `ReleaseFilter`, 서명 핸드오프, `Candidate Report`.
-  - `src/evaluation/prospective/binance_ingestor.py`: Binance 1m·funding·OI 일일 수집(Prospective Vault).
   - `src/evaluation/synthetic/full_pipeline_replay.py`: 합성 DGP 기반 전체 파이프라인 재현 및 회귀 픽스처 검증.
 
 ---
@@ -112,7 +109,7 @@ flowchart LR
   - 2차 공식 검사·상관 검증(`SUBMISSION_CHECKED` ~ `SUBMITTABLE`): `research_consultant` 계정 전용.
   - `PENDING`/`ERROR`/미확인/summary fallback 응답은 절대 `SUBMITTABLE`로 승격하지 않습니다.
 - **모듈 구성 (`src/silos/worldquant/` 및 `src/adapters/genomic_wqb/`)**:
-  - `cli.py`: Zone C 통합 실행 CLI (`status`, `w05`, `w1`, `w2` — 오프라인 픽스처/라이브 명시 선택, 무제출·Zone C 경계 강제).
+  - `cli.py`: Zone C 통합 실행 CLI (`status`, `login`, `check`, `w05`, `w1`, `w2` — 무제출·Zone C 경계 강제).
   - `w05_baseline.py`: 0-LLM GA 베이스라인.
   - `w1_seeder.py`: 공개 문헌(Pool A)만 허용하는 지식 시딩 및 실패 진단.
   - `w2_benchmark.py`: GA vs LLM 비교 벤치마크.
@@ -130,15 +127,15 @@ flowchart LR
 | `src/registry/` | Append-only SQLite 원장(`ledger.py`) 및 스키마 마이그레이션(`migrations/001_init.sql`, `002_skill_proposals_append_only.sql`) |
 | `src/adapters/` | `crypto_legacy/` (읽기 전용 데이터 브리지, O0 인벤토리, 기존 노출 임포터), `genomic_wqb/` (no-submit 가드, 모듈 허용목록, Fernet 볼트, headless runner) |
 | `src/research/` | `knowledge/` (FTS5 + 원자 로더 + 자동 시딩 `seed_default_atoms()`), `observation/` (고정 패널 `observation_kind`/`secondary_cells`, Bounded EDA), `hypothesis/` (카드 검증, triage 우선순위 완화, 행동 중복 `behavioral_overlap.py`, spec lock), `map/` (Research Map), `cycle/` (Controller, 구간 분할 실행 `pieces.py`, Autopsy, Full EVRL + Zone B 통합 CLI), `diagnosis/` (절차 회고, 스킬 패치/서명/라이프사이클) |
-| `src/evaluation/` | `sandbox/` (Docker Tier A 이미지·러너·누수 점검), `simulator.py` (IS/OOS 통합 `A1`/`A3` + funding 시뮬레이터), `statistics/` (`mvs.py` `CheckStatus`, `walk_forward.py`, `sample_sufficiency.py`, `bootstrap.py`, `hac_ablation.py`, `cost_models.py` 1.5x/2.0x·`cost_margin`, `nav_accounting.py`, `same_spec_placebo.py`), `own_judge.py` (`required_checks` 게이팅), `cohort.py`, `exposure.py`, `freeze.py`, `freeze_trust.py` (`evidence_grade` H/P), `candidate_report.py`, `zone_b/` (CSPRNG 컷 무작위화·노출 원장 고정·`A1`/`A3` 실행), `prospective/`, `synthetic/` |
+| `src/evaluation/` | `sandbox/` (Docker Tier A 이미지·러너·누수 점검), `simulator.py` (IS/OOS 통합 `A1`/`A3` + funding 시뮬레이터), `statistics/` (`mvs.py` `CheckStatus`, `walk_forward.py`, `sample_sufficiency.py`, `bootstrap.py`, `hac_ablation.py`, `cost_models.py` 1.5x/2.0x·`cost_margin`, `nav_accounting.py`, `same_spec_placebo.py`), `own_judge.py` (`required_checks` 게이팅), `cohort.py`, `exposure.py`, `freeze.py`, `freeze_trust.py` (`evidence_grade` H/P), `candidate_report.py`, `zone_b/` (CSPRNG 컷 무작위화·노출 원장 고정·`A1`/`A3` 실행), `synthetic/` |
 | `src/silos/` | `crypto/factsheet.yaml`, `worldquant/` (2계층 Judge·라우터·W0.5/W1/W2·수동 제출 CLI), `korea/` (PIT 감사·활성화 대기) |
-| `src/collaboration/` | `schema/` (Export/Import 스키마), `export/` (commit-reveal), `ingest/` (검증·격리·매처), `storage/` (Windows rclone Drive 클라이언트·SSD 캐시·G: 볼트 오프로드 — 실연동 보류) |
+| `src/collaboration/` | `schema/` (Export/Import 스키마), `export/` (commit-reveal), `ingest/` (검증·격리·매처), `storage/` (Windows rclone Drive 클라이언트·SSD 캐시·Zone B 원격 백업 — 실연동 보류) |
 | `skills/` | 런타임 프롬프트 템플릿(20개 `.md`, `policies/skill_manifest.yaml`로 SHA-256 고정 — 위치 변경 금지) |
 | `policies/` | 런타임 정책 YAML (`model_routing.yaml`, `zones.yaml`, `doc_manifest.yaml`, `trust_anchors.yaml`, `wq_accounts.yaml`, `peer_acl.yaml`, `silo_backlog.yaml`, `drive_storage.yaml`, `mandates/*.yaml` 등) |
 | `knowledge/` | Pool A/B/C 지식 원자(`knowledge/atoms/*.yaml`) 및 코퍼스 매니페스트(`knowledge/corpus/`) |
-| `scripts/` | Windows 부트스트랩/운영 스크립트 (`bootstrap_zones_windows.ps1`, `verify_zone_acl.ps1`, `register_prospective_task.ps1`, `setup_rclone_zones.ps1`) |
+| `scripts/` | Windows 부트스트랩/운영 스크립트 (`bootstrap_zones_windows.ps1`, `verify_zone_acl.ps1`, `setup_rclone_zones.ps1`) |
 | `tools/` | 개발 품질 게이트 (`dev_gate.py`, `review_attest.py`, `validate_dag.py`) |
-| `tests/` | `unit/`, `invariants/`, `security/`, `pipeline/`, `prompt_fixtures/` (`test_*.py` 46개 테스트 파일) |
+| `tests/` | `unit/`, `invariants/`, `security/`, `pipeline/`, `prompt_fixtures/` (`test_*.py` 테스트 파일) |
 
 ---
 
@@ -149,9 +146,25 @@ flowchart LR
 | `research.cycle.cli` | `uv run python -m research.cycle.cli {run --mode lite\|full --memory-mode split\|parallel, retrospective, reopen-audit, freeze-request, freeze-approve, zone-b-eval, finalize-report} [...]` | Own Zone A EVRL-Lite/Full 실행(시작 시 `knowledge/atoms/*.yaml` 자동 시딩, 메모리 모드는 실행 전 필수 선택 — `docs/04` 2.1절), 동결 요청/승인, Zone B 보호 평가(`exposure_ledger` 고정·`funding` 지원), `Candidate Report`(`Evidence grade: H\|P`) 발행 |
 | `evaluation.freeze` | `uv run python -m evaluation.freeze sign --request ... --key ... --out ...` | 인간 오프라인 Ed25519 동결 요청 서명(TTY + 암호화된 개인키 필수) |
 | `evaluation.trust_setup` | `uv run python -m evaluation.trust_setup --approver-id human:... --display-name ...` | Zone B 핸드오프 키와 암호화된 인간 승인자 키를 1회 생성하고 `policies/trust_anchors.yaml`에 등록(관리자 셸 + TTY 필수, 실패 시 롤백) |
-| `evaluation.prospective.binance_ingestor` | `uv run python -m evaluation.prospective.binance_ingestor ...` | Zone B Prospective Vault 일일 수집 |
 | `evaluation.sandbox.entrypoint` | Docker Tier A 컨테이너 `ENTRYPOINT` | 샌드박스 내부 전략 격리 실행 |
-| `silos.worldquant.cli` | `uv run python -m silos.worldquant.cli {status, w05, w1, w2} [...]` | Zone C 상태 진단(읽기 전용), W0.5 0-LLM GA, W1 공개 문헌 시딩, W2 비교 벤치마크 실행(오프라인 픽스처/라이브 명시 선택, 무제출·Zone C 경계 강제) |
+| `silos.worldquant.cli` | `uv run python -m silos.worldquant.cli {status, login, check, w05, w1, w2} [...]` | Zone C 상태 진단, Persona 로그인, 단일 수식 검사, W0.5 GA, W1 공개 문헌 시딩, W2 비교 벤치마크 |
 | `adapters.genomic_wqb.vault` | `uv run python -m adapters.genomic_wqb.vault {init-key, add-account, list-accounts, verify} [...]` | Zone C Fernet 자격증명 볼트 초기화·계정 등록(`getpass`/`--password-stdin` 전용, argv 비밀번호 금지)·목록·검증 |
 | `silos.worldquant.manual_submit_cli` | `uv run python -m silos.worldquant.manual_submit_cli ...` | 수동 BRAIN 제출 결과 Zone C 원장 기록 |
 | `tools.dev_gate` | `uv run python tools/dev_gate.py --repo-check [--skip-docker]` | 정적 분석·금지 AST 스캔·전체 테스트 게이트 |
+
+### BRAIN 최초 실행
+
+Zone C 구축 후 저장소와 구독 CLI 로그인이 있는 **본인 계정의 관리자 권한 PowerShell 5.1**에서 저장소 루트를 연다. `wq_user`로 전환하거나 ACL을 변경하지 않는다. 실제 Research Consultant 계정에만 `wq_rc_main`을 사용한다. 한 줄씩 실행하고 오류가 나면 중단한다.
+
+```powershell
+$env:PYTHONUTF8 = "1"
+uv run python -m adapters.genomic_wqb.vault init-key
+uv run python -m adapters.genomic_wqb.vault add-account --alias wq_rc_main
+uv run python -m silos.worldquant.cli login --account wq_rc_main
+uv run python -m silos.worldquant.cli check --live --account wq_rc_main
+uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-account wq_rc_main
+```
+
+등록 시 이메일과 비밀번호를 숨김 프롬프트에 입력한다. Persona 요청 시 터미널에 표시된 비공개 링크를 직접 열고 얼굴 인증을 마친 뒤 같은 터미널에서 Enter를 누른다. 인증 중 링크를 다시 발급하거나 화면을 공유하지 않는다. 세션이 만료되면 `login`부터 다시 실행한다.
+
+`check`는 `rank(-returns)`(USA/TOP3000, delay 1)를 한 번 시뮬레이션한다. 다른 수식은 같은 명령에 `--expression 'rank(ts_delta(close, 5))'`를 추가한다. 마지막 명령을 실행하기 전에 `policies/model_routing.yaml`의 `RESEARCHER` 경로에 지정된 구독 CLI에 로그인한다. 이 명령은 기본 공개 문헌·카탈로그를 사용하고 첫 후보 한 건만 추가 검사한다. `--check-account`를 빼면 후보만 생성한다. 지표·공식 검사·상관 결과는 Zone C 원장에 기록하며 제출은 항상 BRAIN UI에서 사용자가 직접 한다.

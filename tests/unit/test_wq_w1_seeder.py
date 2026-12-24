@@ -402,6 +402,21 @@ def test_w1_seeder_validates_and_expands_template_slots(gateway: MagicMock) -> N
     assert job.budget_reservation_id == "w1-test-reservation"
     assert gateway.budget.reserve.call_args.args[0].session_wall_sec == 137.0
     assert "A-001" in prompt and "old_family" in prompt
+    for rule in (
+        "reverse",
+        "0.00000001",
+        "not_equal",
+        "uncategorized",
+        "trailing",
+        "5-3000",
+        "제출",
+        "scientific notation",
+        "max(abs(x)",
+        "add(abs(x)",
+    ):
+        assert rule in prompt
+    gateway.select_route.assert_called_once_with("RESEARCHER")
+    assert "exclude_family" not in gateway.execute_job.call_args.kwargs
     response = json.dumps({"status": "OK", "artifact": {"templates": [draft()]}})
     parsed, error = ModelGateway._parse(job, response, schema, "test-sha")
     assert not error and parsed is not None and parsed.status is JobStatus.OK

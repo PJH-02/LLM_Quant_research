@@ -8,12 +8,12 @@
   SYSTEM, Administrators or that zone's account, because an owner can rewrite the ACL.
   The directories above the zones must not be writable by anyone but administrators.
   With -Recurse, verify the required rights on every child directory and file.
-  Inherited entries are accepted on descendants only.
+  Inherited entries are accepted on descendants only. The sealed directory must
+  also pass the required grants on to its children.
 #>
 [CmdletBinding()]
 param(
     [string]$BaseRoot = "C:\QuantResearchOS\zones",
-    [string]$VaultRoot = "G:\QuantResearch_ZoneB_Vault",
     [string]$ComputerName = $env:COMPUTERNAME,
     [switch]$Recurse
 )
@@ -25,6 +25,7 @@ function Test-ZoneAcl {
         [string]$Path,
         [string]$Owner,
         [switch]$Root,
+        [switch]$RequireInheritable,
         [switch]$IsFile,
         [System.Collections.Generic.List[string]]$Failures
     )
@@ -46,6 +47,16 @@ function Test-ZoneAcl {
     $otherAccounts = @(foreach ($account in @("quant_dev", "quant_eval", "wq_user")) {
         if ($account -ine $Owner) { "$ComputerName\$account" }
     })
+    # icacls ends with a blank line and one summary. Windows translates its words; only the
+    # counts are stable (1 processed, 0 failed). Undecodable text shows as ? or
+    # U+FFFD. The summary is read here and nowhere else, so any other line that is not an
+    # access entry fails below.
+    if ($lines.Count -lt 2 -or ([string]$lines[-2]).Trim() -or
+        [string]$lines[-1] -notmatch '^(?=.*\p{L})[^\d:()?\uFFFD]*1[^\d:()?\uFFFD]+0[^\d:()?\uFFFD]*$') {
+        $Failures.Add("$Path has no verifiable icacls summary: $($lines | Select-Object -Last 1)")
+        return
+    }
+    $lines = @($lines | Select-Object -First ($lines.Count - 1))
     $expected = @{ SYSTEM = "F"; ADMIN = "F"; OWNER = "M" }
     $seen = @{}
     foreach ($line in $lines) {
@@ -55,11 +66,7 @@ function Test-ZoneAcl {
             [char]::IsWhiteSpace($text[$Path.Length])) {
             $text = $text.Substring($Path.Length).Trim()
         }
-        # The closing summary is translated by Windows; only its counts are stable (1 processed,
-        # 0 failed). An access entry always contains a colon, so it can never look like this.
-        if (-not $text -or ($text -notmatch '[:()]' -and $text -match '^\D*1\D+0\D*$')) {
-            continue
-        }
+        if (-not $text) { continue }
         if ($text -notmatch '^(?<id>[^:]+):(?<flags>(?:\((?:OI|CI|I|DENY)\))*)\((?<right>F|M|N)\)$') {
             $Failures.Add("$Path has unverifiable icacls output: $text")
             continue
@@ -92,7 +99,7 @@ function Test-ZoneAcl {
         if (-not $kind) {
             $Failures.Add("$Path grants access to an unexpected principal: $text")
         } elseif ($right -ne $expected[$kind] -or
-            ($Root -and (-not $flags.ContainsKey("OI") -or -not $flags.ContainsKey("CI")))) {
+            ($RequireInheritable -and (-not $flags.ContainsKey("OI") -or -not $flags.ContainsKey("CI")))) {
             $Failures.Add("$Path grant for $kind has unexpected rights or flags: $text")
         } else {
             $seen[$kind] = $true
@@ -125,11 +132,12 @@ if ([string]::IsNullOrWhiteSpace($ComputerName) -or $ComputerName -match '[\\/:]
     exit 1
 }
 
+$sealedDir = Join-Path $BaseRoot "zone_b\sealed_vault"
 $targets = @(
     @{ Path = (Join-Path $BaseRoot "zone_a"); Owner = "quant_dev" },
     @{ Path = (Join-Path $BaseRoot "zone_b"); Owner = "quant_eval" },
     @{ Path = (Join-Path $BaseRoot "zone_c"); Owner = "wq_user" },
-    @{ Path = $VaultRoot; Owner = "quant_eval" }
+    @{ Path = $sealedDir; Owner = "quant_eval"; Child = $true }
 )
 $failures = New-Object System.Collections.Generic.List[string]
 
@@ -147,9 +155,11 @@ foreach ($target in $targets) {
             $failures.Add("missing or not a directory: $dir")
             continue
         }
-        Test-ZoneAcl -Path $dir -Owner $target.Owner -Root -Failures $failures
-        if ($Recurse) {
+        Test-ZoneAcl -Path $dir -Owner $target.Owner -Root:(-not $target.Child) -RequireInheritable -Failures $failures
+        if ($Recurse -and -not $target.Child) {
             foreach ($child in (Get-ChildItem -LiteralPath $dir -Recurse -Force)) {
+                # The sealed directory is checked separately even without -Recurse.
+                if ($child.FullName -eq $sealedDir) { continue }
                 $leaf = -not $child.PSIsContainer
                 Test-ZoneAcl -Path $child.FullName -Owner $target.Owner -IsFile:$leaf -Failures $failures
             }

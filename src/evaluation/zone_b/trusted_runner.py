@@ -70,6 +70,7 @@ from core.exceptions import (
 from core.schemas import CohortContract, LedgerEvent
 from core.zones import ZonePaths, assert_zone_boundary
 from evaluation.exposure import known_scope_terms, scope_time
+from evaluation.funding_coverage import missing_funding
 from evaluation.sandbox.docker_runner import (
     STDERR_SNIPPET_CHARS,
     DockerTierARunner,
@@ -121,6 +122,7 @@ __all__ = [
     "exposure_scope_covers_run",
     "frozen_terms",
     "load_registration",
+    "recorded_result",
     "register_frozen_cohort",
     "require_registration",
     "require_zone_b_ledger",
@@ -955,10 +957,14 @@ def _claim_attempt(
             )
         )
     except AppendOnlyViolationError:
-        raise PolicyViolationError(
-            f"candidate {candidate_id!r} of cohort {terms.cohort.cohort_id!r} already used its "
-            "single evaluation attempt; a re-run needs a new cohort"
-        ) from None
+        raise _attempt_used(terms.cohort.cohort_id, candidate_id) from None
+
+
+def _attempt_used(cohort_id: str, candidate_id: str) -> PolicyViolationError:
+    return PolicyViolationError(
+        f"candidate {candidate_id!r} of cohort {cohort_id!r} already used its "
+        "single evaluation attempt; a re-run needs a new cohort"
+    )
 
 
 def claimed_run_id(ledger: AppendOnlyLedger, cohort_id: str, candidate_id: str) -> str | None:
@@ -975,6 +981,23 @@ def claimed_run_id(ledger: AppendOnlyLedger, cohort_id: str, candidate_id: str) 
     return run_id if isinstance(run_id, str) else None
 
 
+def recorded_result(
+    ledger: AppendOnlyLedger, cohort_id: str, candidate_id: str
+) -> dict[str, Any] | None:
+    """The result of the candidate's finished run; ``None`` if there is none on record.
+
+    Runs recorded before results were kept have only its hash. The judge checks that hash.
+    """
+    run_id = claimed_run_id(ledger, cohort_id, candidate_id)
+    if run_id is None:
+        return None
+    rows = ledger.query_events(
+        table="events", filters={"event_type": RUN_EVENT_TYPE, "node_id": run_id}
+    )
+    result = json.loads(rows[0]["payload_json"]).get("result") if len(rows) == 1 else None
+    return result if isinstance(result, dict) else None
+
+
 def _simulation_event(result: Mapping[str, Any], *, audit_sha256: str | None = None) -> LedgerEvent:
     """The append-only record binding a run id to the hash of its full result."""
     payload: dict[str, Any] = {
@@ -989,6 +1012,8 @@ def _simulation_event(result: Mapping[str, Any], *, audit_sha256: str | None = N
         "leakage_coverage": result["leakage_coverage"],
         "audit_ref": result["audit_ref"],
         "audit_sha256": audit_sha256,
+        # The run is never repeated, so a judge interrupted after it needs the result itself.
+        "result": dict(result),
     }
     return zone_b_event(
         RUN_EVENT_TYPE,
@@ -1594,6 +1619,21 @@ class ZoneBTrustedRunner:
         return source
 
     # ------------------------------------------------------------------ run
+    @staticmethod
+    def _check_funding(funding: pl.DataFrame, terms: FrozenTerms, grid: _DeclaredGrid) -> None:
+        try:
+            rows = validate_funding(funding, terms.symbols)
+        except (ValueError, pl.exceptions.PolarsError) as exc:
+            raise PolicyViolationError(f"invalid funding rows: {exc}") from None
+        if not grid.contains_all(rows["ts_ms"].to_numpy().astype(np.int64, copy=False)):
+            raise PolicyViolationError(
+                "invalid funding rows: a funding timestamp is not on the bar grid"
+            )
+        missing = missing_funding(funding, terms.symbols, grid.start, grid.end)
+        if missing:
+            gaps = {s: f"{len(g)} gaps, first {g[0]} ms" for s, g in missing.items()}
+            raise PolicyViolationError(f"DATA_GAP: funding lacks settlements: {gaps}")
+
     def run_isolated_strategy(
         self,
         *,
@@ -1602,8 +1642,9 @@ class ZoneBTrustedRunner:
         cohort_contract: CohortContract,
         oos_bars_loader: Callable[[], pl.DataFrame],
         candidate_id: str | None = None,
-        funding: pl.DataFrame | None = None,
+        funding: pl.DataFrame | Callable[[], pl.DataFrame] | None = None,
         bar_interval_ms: int | None = None,
+        admit: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """4계층 실행:
         1. Strategy Code는 Docker(--network none --read-only) 안에서 승인된 view 데이터만 받아
@@ -1612,11 +1653,17 @@ class ZoneBTrustedRunner:
            /NAV 회계 직접 계산.
         3. 전략 코드의 예외/로그/stdout은 Zone B 내부 감사 로그에만 남기고 호출자에게 원문 미반환.
 
-        ``funding`` (optional, host-supplied ``ts``/``symbol``/``funding_rate`` rows) adds
-        realized funding cash flows through ``evaluation.simulator``. It requires the trusted
-        ``bar_interval_ms``: before the attempt is claimed (and before any OOS byte is read)
-        the rows are checked against the frozen instruments and the declared grid
+        ``funding`` (optional, host-supplied ``ts``/``symbol``/``funding_rate`` rows or their
+        loader) adds realized funding cash flows through ``evaluation.simulator``. A loader is
+        called only after ``evaluation_at`` and only while the attempt is unused. Funding
+        requires the trusted ``bar_interval_ms``: before the attempt is claimed (and before any
+        OOS bar is read) the rows are checked against the frozen instruments and the declared grid
         ``window_start + k * bar_interval_ms``; the loaded bars must then lie on that grid.
+        A feed that lacks settlements (``evaluation.funding_coverage``) is refused there too:
+        the simulator would count each one as zero.
+
+        ``admit`` runs once every check has passed, right before the attempt is claimed; if it
+        raises, the attempt stays unused.
         """
         if not isinstance(cohort_contract, CohortContract):
             raise TypeError("cohort_contract must be a CohortContract")
@@ -1625,15 +1672,6 @@ class ZoneBTrustedRunner:
         funding_grid: _DeclaredGrid | None = None
         if funding is not None:
             funding_grid = _declared_grid(terms, bar_interval_ms)
-            try:
-                rows = validate_funding(funding, terms.symbols)
-            except (ValueError, pl.exceptions.PolarsError) as exc:
-                raise PolicyViolationError(f"invalid funding rows: {exc}") from None
-            settled = rows["ts_ms"].to_numpy().astype(np.int64, copy=False)
-            if not funding_grid.contains_all(settled):
-                raise PolicyViolationError(
-                    "invalid funding rows: a funding timestamp is not on the bar grid"
-                )
         elif bar_interval_ms is not None:
             raise PolicyViolationError("bar_interval_ms is only used to align funding rows")
         candidate = _resolve_candidate(terms.cohort, candidate_id)
@@ -1642,12 +1680,18 @@ class ZoneBTrustedRunner:
             raise CodeHashMismatchError(
                 "expected_sha256 is not the frozen digest registered for this candidate"
             )
-        source = self._frozen_source(strategy_file, frozen_sha)
         now = self._clock()
         if now < terms.evaluation_at:
             raise PolicyViolationError(
                 "protected data may not be read before the cohort's evaluation_at"
             )
+        if claimed_run_id(self._ledger, terms.cohort.cohort_id, candidate) is not None:
+            raise _attempt_used(terms.cohort.cohort_id, candidate)
+        rows: pl.DataFrame | None = None
+        if funding is not None and funding_grid is not None:
+            rows = funding() if callable(funding) else funding
+            self._check_funding(rows, terms, funding_grid)
+        source = self._frozen_source(strategy_file, frozen_sha)
         run_id = f"zbrun_{uuid.uuid4().hex}"
         # Secret per-run replay randomness, drawn before the attempt is claimed. Neither seed
         # is ever placed in the result, the coverage, the ledger or the audit record.
@@ -1657,6 +1701,8 @@ class ZoneBTrustedRunner:
         perturb_seed = int(
             hashlib.sha256(f"{run_id}:{raw_seed}:perturb".encode()).hexdigest()[:16], 16
         ) & ((1 << 63) - 1)
+        if admit is not None:
+            admit()
         _claim_attempt(self._ledger, registration, candidate, run_id, now)
 
         # The private stage is created and verified before any OOS byte is read; the bars are
@@ -1723,7 +1769,7 @@ class ZoneBTrustedRunner:
         if positions is not None and coverage["covered"] is not True:
             result["error"] = LOOKAHEAD_COVERAGE_INSUFFICIENT
         elif positions is not None and causal is True:
-            result.update(self._simulate(approved, positions, terms, funding))
+            result.update(self._simulate(approved, positions, terms, rows))
             result["execution_status"] = "VALID"
             result["error"] = None
         elif positions is not None:

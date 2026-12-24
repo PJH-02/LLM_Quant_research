@@ -2634,7 +2634,7 @@ def test_release_filter_strips_unapproved_fields_and_records_release_event(
         ("candidate_id", "cand-sealed-7", True),
         ("cohort_id", "cohort-traceback-1", True),
         ("decision", "ADVANCE Traceback (most recent call last)", False),
-        ("decision", "G:\\QuantResearch_ZoneB_Vault\\btc", False),
+        ("decision", "C:\\QuantResearchOS\\zones\\zone_b\\sealed_vault\\btc", False),
         ("evidence_class", "see STDERR", False),
     ],
 )

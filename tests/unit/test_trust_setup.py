@@ -235,6 +235,7 @@ def test_verified_directory_must_be_the_one_that_gets_the_key(
     for changes in (
         {"root": renamed, "secrets_dir": renamed / "secrets"},
         {"secrets_dir": zone_b.root / "other"},
+        {"sealed_vault": zone_b.root / "other"},
     ):
         with pytest.raises(TrustSetupError, match="unsupported Zone B layout"):
             trust_setup._verify_zone_acls(replace(zone_b, **changes))
@@ -254,10 +255,8 @@ def test_unverified_zone_acls_stop_the_command(
     with pytest.raises(TrustSetupError, match="broad grant"):
         trust_setup._verify_zone_acls(zone_b)
     # The configured directories are checked, not the script's defaults.
-    assert commands[0][-5:] == [
+    assert commands[0][-3:] == [
         "-BaseRoot",
         str(zone_b.root.parent),
-        "-VaultRoot",
-        str(zone_b.sealed_vault),
         "-Recurse",
     ]

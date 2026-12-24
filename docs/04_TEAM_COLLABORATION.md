@@ -125,7 +125,7 @@ uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-ro
 |---|---|---|---|
 | 하네스 소스·정책 스키마·스킬 프롬프트·지식 원자·테스트 | `LLM_Quant_research/` | ✅ 공유 | 팀 전체가 동일한 규칙·코드로 연구/개발 |
 | 런타임 SQLite 원장, 캐시, 세션 쿠키, WQ Fernet 볼트 | `C:/QuantResearchOS/zones/{zone_a,zone_b,zone_c}` | ❌ 로컬 전용 | `UD-02` 로컬 평가 원칙 + 비밀/쿠키 유출 차단 + NTFS ACL 격리 |
-| Binance Prospective Vault 및 대용량 데이터 | `G:/QuantResearch_ZoneB_Vault`, `G:/ALPHA_DATA` | ❌ 로컬 전용 | 대용량 바이너리 및 OOS 봉인 데이터 격리 |
+| OOS 평가용 봉인 디렉토리 및 외부 대용량 데이터 | `C:/QuantResearchOS/zones/zone_b/sealed_vault`, `G:/ALPHA_DATA` | ❌ 로컬 전용 | OOS 평가 입력은 Zone B에 격리하고 대용량 파일은 Git 공유에서 제외 |
 | Ed25519 동결 승인 개인키 | 저장소·Zone **외부** 안전한 경로 | ❌ 개인 전용 | 공개키만 `policies/trust_anchors.yaml`에 등록 |
 | 팀원 간 연구 아이디어·Lesson·요약 공유 | 별도 비공개 Git 교환 저장소 (`own-research-exchange`, `wq-research-exchange`) | ✅ 헌장 서명 후 교환 | 코드 저장소 히스토리를 오염시키지 않고 검증된 Export 레코드만 교환 |
 

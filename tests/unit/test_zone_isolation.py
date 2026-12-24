@@ -48,7 +48,6 @@ def test_zone_config_loads_three_distinct_paths(
     assert zone_map[ZoneId.ZONE_A].os_account == "quant_dev"
     assert zone_map[ZoneId.ZONE_B].os_account == "quant_eval"
     assert zone_map[ZoneId.ZONE_C].os_account == "wq_user"
-    # override_root remaps everything, including out-of-root vaults.
     b = zone_map[ZoneId.ZONE_B]
     c = zone_map[ZoneId.ZONE_C]
     assert b.sealed_vault == tmp_path / "zone_b" / "sealed_vault"
@@ -58,10 +57,10 @@ def test_zone_config_loads_three_distinct_paths(
 
 
 def test_default_config_literal_yaml_defaults() -> None:
-    """Production defaults are checked as literal YAML: no Path.resolve on host C:/G:."""
+    """Production defaults are checked as literal YAML: no Path.resolve on host paths."""
     raw = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
     zones = raw["zones"]
-    assert zones["ZONE_B"]["sealed_vault"] == "G:/QuantResearch_ZoneB_Vault"
+    assert zones["ZONE_B"]["sealed_vault"] == "C:/QuantResearchOS/zones/zone_b/sealed_vault"
     assert zones["ZONE_A"]["secrets_dir"] is None
     assert zones["ZONE_A"]["cache_dir"] == "C:/QuantResearchOS/zones/zone_a/cache"
     assert zones["ZONE_C"]["sessions_dir"] == "C:/QuantResearchOS/zones/zone_c/wqb_sessions"
@@ -87,7 +86,7 @@ def _tmp_config(tmp_path: Path, **patch: dict[str, Any]) -> Path:
             "os_account": "quant_eval",
             "root": f"{base}/zone_b",
             "ledger_db": f"{base}/zone_b/zone_b_ledger.sqlite",
-            "sealed_vault": (tmp_path / "vault_b").as_posix(),
+            "sealed_vault": f"{base}/zone_b/sealed_vault",
             "secrets_dir": f"{base}/zone_b/secrets",
         },
         "ZONE_C": {
@@ -115,7 +114,7 @@ def _prod_config_with(tmp_path: Path, old: str, new: str) -> Path:
 
 def test_tmp_config_baseline_loads(tmp_path: Path) -> None:
     zmap = load_zone_config(_tmp_config(tmp_path))
-    assert zmap[ZoneId.ZONE_B].sealed_vault == tmp_path / "vault_b"
+    assert zmap[ZoneId.ZONE_B].sealed_vault == tmp_path / "zones" / "zone_b" / "sealed_vault"
 
 
 def test_zone_a_secrets_dir_must_be_null(tmp_path: Path) -> None:
@@ -168,29 +167,22 @@ def test_sibling_cache_dir_rejected(tmp_path: Path, use_override: bool) -> None:
 
 
 @pytest.mark.parametrize("use_override", [False, True])
-def test_external_vault_is_confined(tmp_path: Path, use_override: bool) -> None:
+@pytest.mark.parametrize(
+    "relative", ["outside", "zones/zone_a/vault", "zones/zone_b", "zones/zone_b/../other"]
+)
+def test_sealed_vault_must_be_a_zone_b_child(
+    tmp_path: Path, use_override: bool, relative: str
+) -> None:
     override = tmp_path / "ov" if use_override else None
-    base = (tmp_path / "zones").as_posix()
-    if use_override:
-        traversal = _prod_config_with(
-            tmp_path,
-            'sealed_vault: "G:/QuantResearch_ZoneB_Vault"',
-            'sealed_vault: "G:/QuantResearch_ZoneB_Vault/../elsewhere"',
-        )
-    else:
-        traversal = _tmp_config(
-            tmp_path, ZONE_B={"sealed_vault": (tmp_path / "v" / ".." / "w").as_posix()}
-        )
+    config = _tmp_config(tmp_path, ZONE_B={"sealed_vault": (tmp_path / relative).as_posix()})
+    with pytest.raises(PolicyViolationError, match=r"ZONE_B\.sealed_vault"):
+        load_zone_config(config, override_root=override)
+
+
+def test_zone_a_cannot_grant_an_outside_path(tmp_path: Path) -> None:
+    config = _tmp_config(tmp_path, ZONE_A={"sealed_vault": (tmp_path / "ext_a").as_posix()})
     with pytest.raises(PolicyViolationError):
-        load_zone_config(traversal, override_root=override)
-    # Only Zone B may hold an external grant.
-    not_b = _tmp_config(tmp_path, ZONE_A={"sealed_vault": (tmp_path / "ext_a").as_posix()})
-    with pytest.raises(PolicyViolationError):
-        load_zone_config(not_b)
-    # The vault may not overlap any other zone's paths.
-    overlap = _tmp_config(tmp_path, ZONE_B={"sealed_vault": f"{base}/zone_a/vault"})
-    with pytest.raises(PolicyViolationError):
-        load_zone_config(overlap)
+        load_zone_config(config)
 
 
 def test_vault_remapped_inside_zone_b_root_with_override(tmp_path: Path) -> None:
@@ -303,8 +295,8 @@ def test_boundary_rejects_post_load_junction(tmp_path: Path, relative_path: str)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows directory junctions")
-@pytest.mark.parametrize("relative_path", ["outside", "zones/zone_a", "zones/zone_b"])
-def test_boundary_rejects_redirected_external_vault(tmp_path: Path, relative_path: str) -> None:
+@pytest.mark.parametrize("relative_path", ["outside", "zones/zone_a", "zones/zone_c"])
+def test_boundary_rejects_redirected_sealed_vault(tmp_path: Path, relative_path: str) -> None:
     import _winapi
 
     zmap = load_zone_config(_tmp_config(tmp_path))
@@ -313,6 +305,7 @@ def test_boundary_rejects_redirected_external_vault(tmp_path: Path, relative_pat
     assert_zone_boundary(ZoneId.ZONE_B, vault / "probe", zmap)
     destination = tmp_path / relative_path
     destination.mkdir(parents=True)
+    vault.parent.mkdir(parents=True)
     _winapi.CreateJunction(str(destination), str(vault))
     with pytest.raises(ZoneAccessDeniedError):
         assert_zone_boundary(ZoneId.ZONE_B, vault / "probe", zmap)
@@ -496,7 +489,7 @@ def test_scripts_contain_required_acl_controls() -> None:
     ):
         assert needle in boot, needle
     verify = SCRIPTS[1].read_text(encoding="utf-8")
-    assert "icacls" in verify and "QuantResearch_ZoneB_Vault" in verify
+    assert "icacls" in verify and "sealed_vault" in verify
 
 
 def test_loading_config_does_not_touch_host(
@@ -546,7 +539,6 @@ foreach ($p in $sc.dirs.PSObject.Properties) {
     }
 }
 foreach ($f in @($sc.files)) { if ($f) { $global:FxFiles[[string]$f] = $true } }
-foreach ($m in @($sc.missing_drives)) { if ($m) { $global:FxMissingDrive = [string]$m } }
 
 function Get-FxEffective {
     param([string]$Dir)
@@ -582,7 +574,6 @@ function Test-Path {
     param([string]$Path, [string]$LiteralPath, [string]$PathType)
     $p = $LiteralPath
     if (-not $p) { $p = $Path }
-    if ($global:FxMissingDrive -and $p.StartsWith($global:FxMissingDrive, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
     if ($global:FxDirs.ContainsKey($p)) {
         return (-not $global:FxDirs[$p].IsFile -or $PathType -ne "Container")
     }
@@ -694,7 +685,7 @@ $code = 0
 if ($Mode -eq "verify") {
     $extra = @{ Recurse = [bool]$sc.recurse }
     if ($sc.computer_name) { $extra.ComputerName = $sc.computer_name }
-    & $Script -BaseRoot $sc.base_root -VaultRoot $sc.vault_root @extra
+    & $Script -BaseRoot $sc.base_root @extra
     $code = $LASTEXITCODE
 } elseif ($Mode -eq "bootstrap") {
     $tok = $null; $err = $null
@@ -706,8 +697,13 @@ if ($Mode -eq "verify") {
         foreach ($act in @($sc.actions)) {
             if ($act.op -eq "set_acl") {
                 Set-ZoneAcl -Dir $act.dir -Account $act.account -OtherAccounts @($act.others)
-            } elseif ($act.op -eq "vault") {
-                Assert-RequiredVault -Vault $act.dir
+            } elseif ($act.op -eq "zone_dirs") {
+                $BaseRoot = $sc.base_root
+                $layout = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$zones' }, $true)
+                . ([scriptblock]::Create($layout.Extent.Text))
+                $tree = $funcs | Where-Object { $_.Name -eq "Set-ZoneTree" }
+                $loop = $tree.Find({ param($n) $n -is [System.Management.Automation.Language.ForEachStatementAst] }, $true)
+                . ([scriptblock]::Create($loop.Extent.Text))
             }
         }
     } catch {
@@ -716,7 +712,7 @@ if ($Mode -eq "verify") {
     }
     if ($code -eq 0 -and $sc.verify_after) {
         $verify = Join-Path (Split-Path -Parent $Script) "verify_zone_acl.ps1"
-        & $verify -BaseRoot $sc.base_root -VaultRoot $sc.vault_root -Recurse
+        & $verify -BaseRoot $sc.base_root -Recurse
         $code = $LASTEXITCODE
     }
 }
@@ -725,7 +721,7 @@ exit $code
 """
 
 FX_BASE = "C:\\FxZones"
-FX_VAULT = "X:\\FxVault"
+FX_VAULT = f"{FX_BASE}\\zone_b\\sealed_vault"
 SYSTEM_ACE = "NT AUTHORITY\\SYSTEM:(OI)(CI)(F)"
 ADMIN_ACE = "BUILTIN\\Administrators:(OI)(CI)(F)"
 ZONE_OWNERS = {"zone_a": "quant_dev", "zone_b": "quant_eval", "zone_c": "wq_user"}
@@ -756,6 +752,7 @@ def _verify_scenario(overrides: dict[str, dict[str, Any]] | None = None) -> dict
     owners = {**ZONE_OWNERS, "vault": "quant_eval"}
     for key, path in _fx_dirs().items():
         dirs[path] = {"raw": _good_raw(path, owners[key]), "exit": 0}
+    dirs[FX_VAULT]["parent"] = _fx_dirs()["zone_b"]
     for path, change in (overrides or {}).items():
         dirs.setdefault(path, {"exit": 0}).update(change)
     return {
@@ -763,7 +760,6 @@ def _verify_scenario(overrides: dict[str, dict[str, Any]] | None = None) -> dict
         "files": [],
         "baseline": [],
         "base_root": FX_BASE,
-        "vault_root": FX_VAULT,
         "recurse": False,
     }
 
@@ -820,7 +816,10 @@ def test_verify_baseline_passes(tmp_path: Path) -> None:
     ("summary", "accepted"),
     [
         ("1 파일을 처리했으며 0 파일은 처리하지 못했습니다.", True),
-        ("1 \ufffd\ufffd\ufffd ó\ufffd\ufffd 0 \ufffd\ufffd.", True),
+        ("1 \ufffd\ufffd\ufffd ó\ufffd\ufffd 0 \ufffd\ufffd.", False),
+        ("??? 1 ??? 0", False),
+        ("1 0", False),
+        ("", False),
         ("1 파일을 처리했으며 1 파일은 처리하지 못했습니다.", False),
         ("0 파일을 처리했으며 1 파일은 처리하지 못했습니다.", False),
         ("HOST\\intruder1:(OI)(CI)(RX) 0", False),
@@ -837,15 +836,32 @@ def test_verify_accepts_only_a_clean_summary_in_any_language(
 
 
 @needs_ps
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["??? 1 ??? 0", *TRAILER],  # An unreadable extra line is not a second summary.
+        [*TRAILER, *TRAILER],
+        [TRAILER[-1]],  # No blank line before it.
+    ],
+)
+def test_verify_accepts_one_summary_at_the_end_only(tmp_path: Path, lines: list[str]) -> None:
+    scenario = _verify_scenario()
+    zone_a = scenario["dirs"][_fx_dirs()["zone_a"]]
+    zone_a["raw"] = [*zone_a["raw"][: -len(TRAILER)], *lines]
+    code, out = _run_ps(tmp_path, "verify", VERIFY, scenario)
+    assert code == 1, out
+
+
+@needs_ps
 def test_verify_reads_the_real_icacls_summary_of_this_windows(tmp_path: Path) -> None:
     base = tmp_path / "base"
-    for name in ("zone_a", "zone_b", "zone_c", "vault"):
+    for name in ("zone_a", "zone_b", "zone_c", "zone_b/sealed_vault"):
         (base / name).mkdir(parents=True)
     ps = _powershell()
     assert ps is not None
     proc = subprocess.run(
         [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(VERIFY)]
-        + ["-BaseRoot", str(base), "-VaultRoot", str(base / "vault")],
+        + ["-BaseRoot", str(base)],
         capture_output=True,
         encoding="utf-8",
         errors="replace",
@@ -854,6 +870,7 @@ def test_verify_reads_the_real_icacls_summary_of_this_windows(tmp_path: Path) ->
     )
     # An ordinary directory must fail, but only because of its entries, which contain ":(".
     assert proc.returncode == 1
+    assert "no verifiable icacls summary" not in proc.stdout
     unreadable = [x for x in proc.stdout.splitlines() if "unverifiable icacls output" in x]
     assert all(":(" in x for x in unreadable), unreadable
 
@@ -1036,6 +1053,21 @@ def test_verify_accepts_explicit_cross_zone_deny(tmp_path: Path, deny_ace: str) 
 
 
 @needs_ps
+@pytest.mark.parametrize("recurse", [False, True])
+@pytest.mark.parametrize("inheritable", [False, True])
+def test_sealed_directory_must_pass_on_inherited_grants(
+    tmp_path: Path, recurse: bool, inheritable: bool
+) -> None:
+    owner = r"HOST\quant_eval:(I)(OI)(CI)(M)" if inheritable else r"HOST\quant_eval:(I)(M)"
+    raw = _good_raw(FX_VAULT, "quant_eval", [SYSTEM_ACE, ADMIN_ACE, owner])
+    scenario = _verify_scenario({FX_VAULT: {"raw": raw}})
+    scenario["recurse"] = recurse
+    code, out = _run_ps(tmp_path, "verify", VERIFY, scenario)
+    assert code == (0 if inheritable else 1), out
+    assert out.count(f"CALL|icacls {FX_VAULT}") == 1
+
+
+@needs_ps
 def test_verify_requires_sealed_vault_and_directories(tmp_path: Path) -> None:
     # Missing vault must fail (never warn and exit 0).
     scenario = _verify_scenario()
@@ -1181,7 +1213,6 @@ def _bootstrap_state() -> dict[str, Any]:
         "files": [],
         "baseline": ["BUILTIN\\Users:(OI)(CI)(RX)"],
         "base_root": FX_BASE,
-        "vault_root": FX_VAULT,
         "apply_deny": False,
         "verify_after": False,
         "actions": [
@@ -1206,11 +1237,7 @@ def test_bootstrap_rerun_strips_stale_grants_and_protected_children(tmp_path: Pa
             "protected": True,
             "explicit": [SYSTEM_ACE, ADMIN_ACE, _owner_ace(ZONE_OWNERS[other])],
         }
-    pre["dirs"][FX_VAULT] = {
-        "parent": None,
-        "protected": True,
-        "explicit": [SYSTEM_ACE, ADMIN_ACE, _owner_ace("quant_eval")],
-    }
+    pre["dirs"][FX_VAULT] = {"parent": _fx_dirs()["zone_b"], "protected": False}
     pre["actions"] = []
     pre["verify_after"] = True
     code, out = _run_ps(tmp_path, "bootstrap", BOOTSTRAP, pre)
@@ -1241,15 +1268,8 @@ def test_bootstrap_apply_deny_writes_explicit_cross_zone_denies(tmp_path: Path) 
 @needs_ps
 def test_bootstrap_requires_vault_and_directories(tmp_path: Path) -> None:
     state = _bootstrap_state()
-    # Missing vault drive is a hard failure.
-    state["missing_drives"] = ["X:\\"]
-    state["actions"] = [{"op": "vault", "dir": FX_VAULT}]
-    code, out = _run_ps(tmp_path, "bootstrap", BOOTSTRAP, state)
-    assert code == 1 and any(line.startswith("ERROR|") for line in out), out
-    # Vault path that is a file.
-    state = _bootstrap_state()
     state["files"] = [FX_VAULT]
-    state["actions"] = [{"op": "vault", "dir": FX_VAULT}]
+    state["actions"] = [{"op": "zone_dirs"}]
     code, out = _run_ps(tmp_path, "bootstrap", BOOTSTRAP, state)
     assert code == 1 and any("not a directory" in line for line in out), out
     # Zone path that is a file is never ACL'd.
@@ -1260,11 +1280,22 @@ def test_bootstrap_requires_vault_and_directories(tmp_path: Path) -> None:
     code, out = _run_ps(tmp_path, "bootstrap", BOOTSTRAP, state)
     assert code == 1, out
     assert not any(line.startswith("CALL|icacls") for line in out), out
-    # Vault drive present, directory absent: created and recognised as a container.
+
+
+@needs_ps
+def test_bootstrap_adds_sealed_directory_once_to_existing_zones(tmp_path: Path) -> None:
     state = _bootstrap_state()
-    state["actions"] = [{"op": "vault", "dir": FX_VAULT}]
+    zone_b = _fx_dirs()["zone_b"]
+    state["dirs"][zone_b] = {"parent": FX_BASE, "protected": True}
+    state["dirs"][f"{zone_b}\\secrets"] = {"parent": zone_b}
+    state["dirs"][_fx_dirs()["zone_c"]] = {"parent": FX_BASE, "protected": True}
+    state["actions"] = [{"op": "zone_dirs"}, {"op": "zone_dirs"}]
+    state["verify_after"] = True
     code, out = _run_ps(tmp_path, "bootstrap", BOOTSTRAP, state)
-    assert code == 0 and any("New-Item" in line for line in out), out
+    assert code == 0, out
+    assert out.count(f"CALL|New-Item {FX_VAULT}") == 1
+    assert out.count(f"CALL|icacls {FX_VAULT}") == 1
+    assert f"CALL|New-Item {zone_b}\\secrets" not in out
 
 
 @needs_ps
@@ -1273,6 +1304,8 @@ def test_bootstrap_requires_vault_and_directories(tmp_path: Path) -> None:
     [
         (None, ""),
         ("zones/zone_a/cache", ""),
+        ("zones/zone_b/sealed_vault", ""),
+        ("link:zones/zone_b/sealed_vault", "junction"),
         ("notes.txt", "unexpected content"),
         ("zones/zone_d", "unexpected content"),
         ("link:zones", "junction"),
@@ -1308,7 +1341,7 @@ def test_bootstrap_touches_only_dedicated_directories(
         "| ForEach-Object { Invoke-Expression $_.Extent.Text }; "
         f"$BaseRoot = '{base}\\zones'; "
         "$zones = @(@{ Name = 'zone_a' }, @{ Name = 'zone_b' }, @{ Name = 'zone_c' }); "
-        f"try {{ Assert-DedicatedTree -Vault '{tmp_path}\\vault'; 'accepted' }} "
+        "try { Assert-DedicatedTree; 'accepted' } "
         "catch { ($_.Exception.Message -split ':')[0] }"
     )
     proc = subprocess.run(
@@ -1323,7 +1356,7 @@ def test_bootstrap_touches_only_dedicated_directories(
 
 def test_bootstrap_checks_everything_before_changing_anything() -> None:
     boot = BOOTSTRAP.read_text(encoding="utf-8")
-    assert "[string]$BaseRoot" not in boot and "[string]$VaultRoot" not in boot
+    assert "[string]$BaseRoot" not in boot
     flow = boot[boot.index("function Invoke-ZoneBootstrap") :]
     steps = [
         "Ensure-ZoneAccount",

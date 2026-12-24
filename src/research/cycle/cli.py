@@ -19,6 +19,7 @@ import os
 import re
 import sys
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -40,7 +41,7 @@ from core.host_memory import MemoryMode, MemoryPlan, detect_memory_gb, plan_memo
 from core.model_gateway import ModelGateway
 from core.paths import REPO_ROOT as _ROOT
 from core.prompt_compiler import EvrlMode, PromptCompiler
-from core.schemas import CohortContract, HypothesisCard, LedgerEvent
+from core.schemas import BudgetDelta, CohortContract, HypothesisCard, LedgerEvent
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from evaluation.candidate_report import (
     GRADE_PREFIX,
@@ -56,20 +57,26 @@ from evaluation.freeze import (
     bundle_digest,
     bundle_plain,
     read_frozen,
+    require_oos_cohort,
     require_zone_a,
 )
-from evaluation.freeze_trust import HANDOFF_PURPOSE, HANDOFF_RECIPIENT, load_trust_anchors
+from evaluation.freeze_trust import load_trust_anchors
 from evaluation.own_judge import OwnStage0To3Judge
 from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
 from evaluation.zone_b.freeze_handoff import issue_freeze_handoff
-from evaluation.zone_b.release_filter import ReleaseFilter
-from evaluation.zone_b.trusted_judge import ZoneBTrustedJudge
+from evaluation.zone_b.trusted_judge import (
+    ZoneBTrustedJudge,
+    completion_event,
+    recorded_verdict,
+)
 from evaluation.zone_b.trusted_runner import (
     RestrictedSubprocessRunner,
     ZoneBTrustedRunner,
     load_registration,
+    recorded_result,
     register_frozen_cohort,
     require_registration,
+    system_clock,
 )
 from registry.ledger import AppendOnlyLedger
 from research.diagnosis.retrospective import ProceduralRetrospectiveEngine
@@ -657,13 +664,39 @@ def _card(ledger: AppendOnlyLedger, card_id: str, version: int) -> HypothesisCar
     return HypothesisCard.model_validate(json.loads(rows[0]["payload_json"])["card"])
 
 
-def _cohort_manager(ledger: AppendOnlyLedger) -> LocalCohortManager:
-    budget = BudgetManager(
+def _budget(ledger: AppendOnlyLedger) -> BudgetManager:
+    return BudgetManager(
         ledger.db_path.with_suffix(".budget.sqlite"),
         _ROOT / "policies" / "budget_defaults.yaml",
         ledger,
     )
-    return LocalCohortManager(ledger, budget)
+
+
+def _cohort_manager(ledger: AppendOnlyLedger) -> LocalCohortManager:
+    return LocalCohortManager(ledger, _budget(ledger))
+
+
+def _admit_once(ledger: AppendOnlyLedger, cohort: CohortContract, card_id: str) -> None:
+    """Admit the candidate and charge one cohort query, or finish an interrupted admission.
+
+    Only the runner calls this, right before it claims the attempt. An admission that is
+    already there therefore belongs to a call that stopped before its claim.
+    """
+    admitted = [
+        payload
+        for row in ledger.query_events(
+            table="exposures",
+            filters={"cohort_id": cohort.cohort_id, "source": "COHORT_CANDIDATE_ACCESS"},
+        )
+        if (payload := json.loads(row["payload_json"])).get("card_id") == card_id
+    ]
+    if not admitted:
+        _cohort_manager(ledger).assert_candidate_in_locked_cohort(
+            cohort.cohort_id, card_id, canonical_json_hash(cohort)
+        )
+        return
+    with suppress(ValueError):  # already settled: the usual case
+        _budget(ledger).settle(admitted[0]["budget_reservation_id"], BudgetDelta(cohort_queries=1))
 
 
 def _lock_cohort(ledger: AppendOnlyLedger, cohort: CohortContract) -> str:
@@ -775,6 +808,7 @@ def _cmd_freeze_request(args: argparse.Namespace) -> dict[str, Any]:
     cohort = _cohort(args.cohort_json)
     if card.card_id not in cohort.candidate_ids:
         raise _CommandError(f"card {card.card_id!r} is not a candidate of the cohort")
+    require_oos_cohort(card, cohort)
     # Everything that can fail is checked before the first write or cohort lock.
     require_zone_a(ledger, args.strategy_out, args.request_out)
     _require_inputs(args.release_policy)
@@ -843,6 +877,12 @@ def _cmd_freeze_approve(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
+    """Register, evaluate once, then release and hand off; each call continues where one stopped.
+
+    The strategy runs at most once. Whatever is already recorded (the run, the verdict, the
+    release, the handoff) is taken from the Zone B ledger, not made again. An attempt whose run
+    never finished stays used: it may have read protected bars.
+    """
     zones = _zones(args.zone_root)
     paths = zones[ZoneId.ZONE_B]
     if paths.sealed_vault is None:
@@ -850,22 +890,14 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
     zone_a = _existing_ledger(args.ledger_path)
     cohort = _cohort(args.cohort_json)
     frozen = _frozen_record(zone_a, args.card_id, args.card_version)
+    require_oos_cohort(HypothesisCard.model_validate(frozen.get("card")), cohort)
     # The single evaluation attempt is claimed only after every input and output is checked.
-    _require_inputs(
-        args.strategy,
-        args.release_policy,
-        args.trust_anchors,
-        args.bars_parquet,
-        args.funding_parquet,
-    )
+    _require_inputs(args.strategy, args.release_policy, args.trust_anchors)
     code_sha = _sha256_file(args.strategy)
     bundle = frozen.get("bundle")
     if not isinstance(bundle, dict) or bundle.get("code_hash") != code_sha:
         raise _CommandError("the strategy file is not the frozen code")
     if not args.register_only:
-        for path in (args.bars_parquet, args.funding_parquet):
-            if path is not None:
-                assert_zone_boundary(ZoneId.ZONE_B, path, zones)
         handoff_out: Path = args.handoff_out
         target = handoff_out.resolve()
         if any(
@@ -877,6 +909,14 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
     paths.root.mkdir(parents=True, exist_ok=True)
     zone_b = AppendOnlyLedger(paths.ledger_db, ZoneId.ZONE_B)
     zone_b.initialize()
+    completed = completion_event(zone_b, cohort.cohort_id)
+    result = recorded_result(zone_b, cohort.cohort_id, args.card_id)
+    if completed is None and result is None and not args.register_only:
+        _require_inputs(args.bars_parquet, args.funding_parquet)
+        if args.funding_parquet is None:
+            raise _CommandError("--funding-parquet is required: absent funding is not zero funding")
+        for path in (args.bars_parquet, args.funding_parquet):
+            assert_zone_boundary(ZoneId.ZONE_B, path, zones)
     registration = load_registration(zone_b, cohort.cohort_id)
     if registration is None:
         registration = register_frozen_cohort(
@@ -898,36 +938,43 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
     }
     if args.register_only:
         return {**summary, "status": "REGISTERED"}
-    sandbox: DockerTierARunner | RestrictedSubprocessRunner = (
-        RestrictedSubprocessRunner()
-        if args.isolation == "restricted-subprocess"
-        else DockerTierARunner(zone_map=zones)
-    )
-    runner = ZoneBTrustedRunner(paths, paths.sealed_vault, sandbox, zone_b, zone_map=zones)
-    bars_path: Path = args.bars_parquet
-    result = runner.run_isolated_strategy(
-        strategy_file=args.strategy,
-        expected_sha256=code_sha,
-        cohort_contract=cohort,
-        oos_bars_loader=lambda: pl.read_parquet(bars_path),
-        candidate_id=args.card_id,
-        funding=None if args.funding_parquet is None else pl.read_parquet(args.funding_parquet),
-        bar_interval_ms=args.bar_interval_ms,
-    )
-    verdicts = ZoneBTrustedJudge().evaluate_cohort(
-        cohort=cohort,
-        sim_results={args.card_id: result},
-        zone_b_ledger=zone_b,
-        exposure_ledger=zone_a,
-    )
-    verdict = verdicts[args.card_id]
-    released = ReleaseFilter(
-        args.release_policy, zone_b, zone_b_paths=paths, zone_map=zones
-    ).filter_and_record_release(
-        verdict_id=verdict.verdict_id or "",
-        recipient=HANDOFF_RECIPIENT,
-        purpose=HANDOFF_PURPOSE,
-    )
+    if completed is None:
+        if result is None:
+            sandbox: DockerTierARunner | RestrictedSubprocessRunner = (
+                RestrictedSubprocessRunner()
+                if args.isolation == "restricted-subprocess"
+                else DockerTierARunner(zone_map=zones)
+            )
+            runner = ZoneBTrustedRunner(paths, paths.sealed_vault, sandbox, zone_b, zone_map=zones)
+            bars_path: Path = args.bars_parquet
+            funding_path: Path = args.funding_parquet
+            result = runner.run_isolated_strategy(
+                strategy_file=args.strategy,
+                expected_sha256=code_sha,
+                cohort_contract=cohort,
+                oos_bars_loader=lambda: pl.read_parquet(bars_path),
+                candidate_id=args.card_id,
+                funding=lambda: pl.read_parquet(funding_path),
+                bar_interval_ms=args.bar_interval_ms,
+                admit=lambda: _admit_once(zone_a, cohort, args.card_id),
+            )
+        ZoneBTrustedJudge().evaluate_cohort(
+            cohort=cohort,
+            sim_results={args.card_id: result},
+            zone_b_ledger=zone_b,
+            exposure_ledger=zone_a,
+        )
+        completed = completion_event(zone_b, cohort.cohort_id)
+    release_at = registration.terms.release_at
+    if release_at is not None and system_clock() < release_at:
+        # Nothing about the outcome may leave Zone B yet, so only the waiting is reported.
+        return {
+            **summary,
+            "status": "RELEASE_PENDING",
+            "release_at_utc": release_at.isoformat(),
+            "next_step": "run the same command again after release_at",
+        }
+    # Releases and signs in one step, and returns the recorded handoff if there is one.
     handoff = issue_freeze_handoff(
         zone_b_ledger=zone_b,
         zone_b_paths=paths,
@@ -939,14 +986,16 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
         candidate_id=args.card_id,
     )
     _write_new(args.handoff_out, _json_bytes(handoff))
+    released = handoff["payload"]
+    verdict = recorded_verdict(zone_b, (completed or {})["verdict_ids"][args.card_id])
     return {
         **summary,
         "status": "EVALUATED",
-        "isolation": result["isolation"],
-        "execution_status": verdict.execution_status.value,
-        "decision": None if verdict.decision is None else verdict.decision.value,
-        "evidence_class": verdict.evidence_class.value,
-        "released_fields": sorted(released),
+        "isolation": None if verdict is None else verdict.uncertainty.get("isolation"),
+        "execution_status": released["execution_status"],
+        "decision": released["decision"],
+        "evidence_class": released["evidence_class"],
+        "released_fields": sorted(released["released_projection"]),
         "handoff_out": str(args.handoff_out),
     }
 

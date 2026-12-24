@@ -44,7 +44,12 @@ class WQZoneCLedgerMirror:
         self._ledger = zone_c_ledger
 
     def record_evaluation(
-        self, result: WQEvaluationResult, *, cost_calls: int, sim_slots_used: int
+        self,
+        result: WQEvaluationResult,
+        *,
+        cost_calls: int,
+        sim_slots_used: int,
+        campaign_id: str = "wq_commercial",
     ) -> str:
         """Persist WQ evaluation snapshot in wq_checks and append a Zone C LedgerEvent."""
         _require_nonneg_int(cost_calls, "cost_calls")
@@ -118,7 +123,7 @@ class WQZoneCLedgerMirror:
             timestamp=result.checked_at_utc,
             actor="wq_judge",
             node_id="local",
-            campaign_id="wq_commercial",
+            campaign_id=campaign_id,
             silo=SiloId.WQ,
             spec_hash=spec_hash,
             policy_version=snap.policy_version or "wqb-live-policy",

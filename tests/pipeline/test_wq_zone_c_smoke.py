@@ -243,6 +243,8 @@ class _ScriptedBrain:
         }
         client.harvest_alpha = lambda alpha_id: self.metrics
         client.check_alpha = lambda alpha_id: self._check(alias, alpha_id)
+        client.read_self_correlation = lambda alpha_id: 0.24
+        client.read_prod_correlation = lambda alpha_id: 0.35
         return client
 
     def _simulate(self, alias: str) -> str:
