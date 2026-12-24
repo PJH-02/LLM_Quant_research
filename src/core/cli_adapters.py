@@ -28,6 +28,7 @@ __all__ = [
     "detect_quota_exhaustion",
     "extract_json_text",
     "sha256_hex",
+    "unwrap_agy_stream_json",
     "validate_cli_value",
 ]
 
@@ -176,13 +177,131 @@ def build_command(
     return [binary, *args]
 
 
-def _cli_args(provider: CliProvider, model_name: str, effort: str) -> list[str]:
+def _uses_agy_stream_json(provider: CliProvider, binary: str) -> bool:
+    return provider is CliProvider.AGY and Path(binary).stem.lower() != "gemini"
+
+
+def _cli_args(
+    provider: CliProvider, model_name: str, effort: str, *, agy_stream: bool = True
+) -> list[str]:
     # Prompt text always travels on stdin, never in argv (no shell interpolation).
     if provider is CliProvider.CLAUDE:
         return ["-p", "--model", model_name, "--effort", effort, "--no-session-persistence"]
     if provider is CliProvider.CODEX:
-        return ["exec", "--model", model_name, "-c", f'model_reasoning_effort="{effort}"', "-"]
-    return ["--model", model_name, "-p", "Follow the instructions provided on stdin."]
+        return [
+            "exec",
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "--model",
+            model_name,
+            "-c",
+            f'model_reasoning_effort="{effort}"',
+            "-",
+        ]
+    if provider is CliProvider.AGY and not agy_stream:
+        return ["--model", model_name, "-p", "Follow the instructions provided on stdin."]
+    return [
+        "--model",
+        model_name,
+        "--effort",
+        effort,
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
+    ]
+
+
+def _stdin_payload(provider: CliProvider, prompt_text: str, *, agy_stream: bool = True) -> bytes:
+    if provider is CliProvider.AGY and agy_stream:
+        envelope = {"event": "user", "message": {"content": prompt_text}}
+        return (json.dumps(envelope, ensure_ascii=False) + "\n").encode("utf-8")
+    return prompt_text.encode("utf-8")
+
+
+def _utf8_safe(text: str) -> str:
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+_MAX_STREAM_ERROR_DETAIL = 500
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    return ("0" <= ch <= "9") or ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
+def _truncate_diagnostic(text: str, limit: int = _MAX_STREAM_ERROR_DETAIL) -> str:
+    """Truncate to at most ``limit`` chars without inventing a word boundary.
+
+    Because ``_pattern_regex`` checks ASCII ``[A-Za-z0-9]`` boundaries, stopping
+    only at a position where ``text[cut]`` is not ASCII alphanumeric guarantees
+    ``text[:cut]`` can never match a quota pattern that ``text`` did not match.
+    """
+    if len(text) <= limit:
+        return text
+    cut = limit
+    while cut > 0 and _is_ascii_alnum(text[cut]):
+        cut -= 1
+    return text[:cut]
+
+
+def _status_label(status: object) -> str:
+    if isinstance(status, str) and status.strip():
+        return status
+    if isinstance(status, (int, float)) and not isinstance(status, bool):
+        return str(status)
+    return "UNKNOWN"
+
+
+def unwrap_agy_stream_json(stdout: str) -> tuple[str, str | None]:
+    """Extract the final ``result`` event from agy stream-json NDJSON output."""
+    response, bounded, _full = _unwrap_agy_stream_json_parts(stdout)
+    return response, bounded
+
+
+def _unwrap_agy_stream_json_parts(stdout: str) -> tuple[str, str | None, str | None]:
+    """Return ``(response, bounded_error, full_error)``; full is un-sliced for quota checks."""
+    final: dict[str, object] | None = None
+    for raw_line in stdout.split("\n"):
+        line = raw_line.rstrip("\r")
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if (
+            isinstance(obj, dict)
+            and obj.get("event") == "result"
+            and isinstance(obj.get("result"), dict)
+        ):
+            final = obj
+    if final is None:
+        return stdout, None, None
+    res = final["result"]
+    assert isinstance(res, dict)
+    status = res.get("status")
+    raw_response = res.get("response")
+    response = _utf8_safe(raw_response) if isinstance(raw_response, str) else ""
+    if status == "SUCCESS":
+        return response, None, None
+    raw_err = res.get("error")
+    label = _status_label(status)
+    if isinstance(raw_err, str) and raw_err.strip():
+        text = _utf8_safe(raw_err)
+        return response, text, text
+    if raw_err is None or isinstance(raw_err, str):
+        text = f"AGY_STREAM_STATUS: {label}"
+        return response, text, text
+    try:
+        detail = json.dumps(raw_err, ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        detail = str(raw_err)
+    head = f"AGY_STREAM_STATUS: {label}"
+    bounded = _truncate_diagnostic(detail)
+    bounded_text = f"{head}: {bounded}" if bounded else head
+    return response, _utf8_safe(bounded_text), _utf8_safe(f"{head}: {detail}")
 
 
 def _env_get(env: Mapping[str, str], key: str) -> str | None:
@@ -284,6 +403,8 @@ class SubprocessCliRunner:
         exit_code: int,
         wall: float,
         prompt_sha: str,
+        *,
+        quota_stderr: str | None = None,
     ) -> CliInvocationResult:
         return CliInvocationResult(
             cli_provider=provider,
@@ -294,7 +415,9 @@ class SubprocessCliRunner:
             wall_time_sec=wall,
             prompt_sha256=prompt_sha,
             output_sha256=sha256_hex(stdout),
-            quota_exhausted=detect_quota_exhaustion(stdout, stderr, exit_code, self._patterns),
+            quota_exhausted=detect_quota_exhaustion(
+                stdout, stderr if quota_stderr is None else quota_stderr, exit_code, self._patterns
+            ),
         )
 
     def invoke(
@@ -325,7 +448,10 @@ class SubprocessCliRunner:
                 output_sha256=sha256_hex(""),
                 quota_exhausted=False,
             )
-        command = build_command(binary, _cli_args(provider, model_name, effort))
+        agy_stream = _uses_agy_stream_json(provider, binary)
+        command = build_command(
+            binary, _cli_args(provider, model_name, effort, agy_stream=agy_stream)
+        )
         started = time.monotonic()
         stdout: str
         stderr: str
@@ -344,9 +470,23 @@ class SubprocessCliRunner:
             stdout, stderr, code = "", f"CLI_LAUNCH_FAILED: {exc}", BINARY_NOT_FOUND_EXIT_CODE
             wall = time.monotonic() - started
             return self._result(provider, model_name, stdout, stderr, code, wall, prompt_sha)
+        quota_stderr: str | None = None
         try:
-            out, err = proc.communicate(prompt_text.encode("utf-8"), timeout=timeout_sec)
+            out, err = proc.communicate(
+                _stdin_payload(provider, prompt_text, agy_stream=agy_stream), timeout=timeout_sec
+            )
             stdout, stderr, code = _decode(out), _decode(err), proc.returncode
+            if agy_stream:
+                stdout, bounded_error, full_error = _unwrap_agy_stream_json_parts(stdout)
+                if bounded_error is not None:
+                    quota_stderr = (
+                        f"{stderr}\n{full_error}".strip()
+                        if stderr
+                        else (full_error or bounded_error)
+                    )
+                    stderr = f"{stderr}\n{bounded_error}".strip() if stderr else bounded_error
+                    if code == 0:
+                        code = 1
         except subprocess.TimeoutExpired:
             _kill_tree(proc)
             try:
@@ -357,4 +497,6 @@ class SubprocessCliRunner:
             stderr = _decode(err) + f"\nCLI_TIMEOUT: exceeded {timeout_sec}s"
             code = TIMEOUT_EXIT_CODE
         wall = time.monotonic() - started
-        return self._result(provider, model_name, stdout, stderr, code, wall, prompt_sha)
+        return self._result(
+            provider, model_name, stdout, stderr, code, wall, prompt_sha, quota_stderr=quota_stderr
+        )
