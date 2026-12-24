@@ -5,7 +5,7 @@ Offline: synthetic hourly bars over the whole window and the fake CLI of ``test_
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -188,3 +188,61 @@ def _cards_cycle(
 
     monkeypatch.setattr(controller, "_generate", generate)
     return controller.run_cycle(1)
+
+
+# --------------------------------------------------------------------------------------
+# AR-07: bars that became available too late
+# --------------------------------------------------------------------------------------
+
+CLOSE = 59_999  # a one-minute bar closes this long after its timestamp
+
+
+@BOTH
+def test_a_bar_available_after_its_execution_is_a_data_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    controller, heights = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    late = (pl.col("symbol") == "B") & pl.col("ts").is_in([LATE, LATE + timedelta(days=200)])
+    delay = pl.when(late).then(3 * 60_000).otherwise(0)
+    _change(controller, monkeypatch, "bars_1m", lambda f: f.with_columns(_available(delay)))
+    reason = _gap_reason(controller, _one_card_cycle(controller, monkeypatch))
+    assert "B has 2 bars" in reason and "first 2022-02-01T00:00:00" in reason and not heights
+    assert len(controller.ledger.query_events(table="exposures")) == 1
+
+
+@BOTH
+@pytest.mark.parametrize(
+    ("delay", "accepted"), [(0, True), (59_999, True), (60_000, False), (None, False)]
+)
+def test_the_execution_at_the_next_close_decides_what_is_late(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, delay: int | None, accepted: bool
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    _change(controller, monkeypatch, "bars_1m", lambda f: f.with_columns(_available(pl.lit(delay))))
+    metadata = _implement(controller, tmp_path).metadata
+    assert ("not_run" not in metadata) is accepted, metadata.get("not_run_reason")
+    if accepted:
+        assert metadata["bar_availability"] == "recorded"
+
+
+@BOTH
+def test_an_absent_availability_is_recorded_as_assumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    assert _implement(controller, tmp_path).metadata["bar_availability"] == "assumed at bar close"
+
+
+LATE = datetime(2022, 2, 1, tzinfo=UTC)
+
+
+def _available(delay: pl.Expr) -> pl.Expr:
+    return (pl.col("ts").dt.epoch("ms") + CLOSE + delay).cast(pl.Int64).alias("available_ms")
+
+
+def _implement(controller: CycleController, tmp_path: Path) -> Any:
+    store = tmp_path / "store"
+    store.mkdir()
+    return controller._implement(
+        _hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True, store=store
+    )

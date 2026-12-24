@@ -537,6 +537,44 @@ class _Statistics:
     bootstrap: BootstrapSummary | None
 
 
+class _BarsRead:
+    """What a loader has read: rows for the exposure, and bars that arrived too late.
+
+    A signal at bar t fills at the close of bar t+1, so bar t must be available before that.
+    """
+
+    def __init__(self) -> None:
+        self.rows = 0
+        self._assumed = False
+        self._late: dict[str, tuple[int, datetime]] = {}
+
+    def add(self, bars: pl.DataFrame) -> None:
+        self.rows += bars.height
+        if "available_ms" not in bars.columns:
+            # The rule of the orders path: a bar without the column was known at its close.
+            self._assumed = self._assumed or bars.height > 0
+            return
+        execution_ms = pl.col("ts").dt.epoch("ms") + 2 * _MINUTE_MS - 1
+        late = bars.filter((pl.col("available_ms") >= execution_ms).fill_null(True))
+        for symbol, count, first in (
+            late.group_by("symbol").agg(pl.len(), pl.col("ts").min()).iter_rows()
+        ):
+            known, earliest = self._late.get(symbol, (0, first))
+            self._late[symbol] = (known + count, min(earliest, first))
+
+    def availability(self) -> str:
+        """Where the availability of the bars comes from, once none of them is late."""
+        if self._late:
+            raise _DataGapError(
+                "; ".join(
+                    f"{symbol} has {count} bars without an availability before their execution, "
+                    f"first {first.isoformat()}"
+                    for symbol, (count, first) in sorted(self._late.items())
+                )
+            )
+        return "assumed at bar close" if self._assumed else "recorded"
+
+
 class _DataGapError(ValueError):
     """The archive does not hold the bars a Card needs; nothing about the Card itself."""
 
@@ -1248,7 +1286,7 @@ class CycleController:
             "not run"
         )
 
-    def _bars(self, card: HypothesisCard, entry: str) -> pl.DataFrame:
+    def _bars(self, card: HypothesisCard, entry: str, metadata: dict[str, Any]) -> pl.DataFrame:
         """The whole window in memory."""
         window = self._window("is")
         # One symbol at a time: a dozen symbols of the whole archive table, sorted together,
@@ -1264,15 +1302,18 @@ class CycleController:
                     end_utc=window["end_utc"],
                     symbols=[symbol],
                 )
-                read.append(part.height)
+                read.add(part)
                 if entry == FORECAST_ENTRY:
                     # Exactly the columns of its contract. Orders keep every column: the host
                     # checks their clock against the bars' own ``available_ms``.
                     part = part.select(_BAR_COLUMNS)
                 parts.append(part.sort("ts"))
+        metadata["bar_availability"] = read.availability()
         return pl.concat(parts, rechunk=False)
 
-    def _stored_bars(self, card: HypothesisCard, store: Path) -> list[pl.LazyFrame]:
+    def _stored_bars(
+        self, card: HypothesisCard, store: Path, metadata: dict[str, Any]
+    ) -> list[pl.LazyFrame]:
         """The window as one parquet file per piece, for a forecast; only one is in memory."""
         universe = self._universe(card)
         stored: list[pl.LazyFrame] = []
@@ -1287,10 +1328,11 @@ class CycleController:
                     end_utc=end,
                     symbols=universe,
                 )
-                read.append(piece.height)
+                read.add(piece)
                 path = store / f"bars-{number:03d}.parquet"
                 piece.select(_BAR_COLUMNS).sort("symbol", "ts").write_parquet(path)
                 stored.append(pl.scan_parquet(path))
+        metadata["bar_availability"] = read.availability()
         return stored
 
     def _missing_minutes(self, card: HypothesisCard, stored: list[pl.LazyFrame]) -> dict[str, int]:
@@ -1362,15 +1404,15 @@ class CycleController:
             )
 
     @contextmanager
-    def _exposing(self, card: HypothesisCard) -> Iterator[list[int]]:
-        """Record the bars whose counts the caller appends, also when reading then fails."""
+    def _exposing(self, card: HypothesisCard) -> Iterator[_BarsRead]:
+        """Record the bars that the caller adds, also when reading then fails."""
         _, data_version = self._bridge._data_root()  # of what is read, and known to be readable
-        read: list[int] = []
+        read = _BarsRead()
         try:
             yield read
         finally:
-            if sum(read):
-                self._expose(card, sum(read), data_version)
+            if read.rows:
+                self._expose(card, read.rows, data_version)
 
     def _expose(self, card: HypothesisCard, bars_observed: int, data_version: str) -> None:
         scope = {
@@ -1588,9 +1630,9 @@ class CycleController:
             lookback = 0
             if self._splits:
                 lookback = self._split_lookback(code, entry)
-                stored = self._stored_bars(card, store)
+                stored = self._stored_bars(card, store, metadata)
             else:
-                bars = self._bars(card, entry)
+                bars = self._bars(card, entry, metadata)
                 stored = [bars.lazy()]
             metadata["missing_minutes"] = self._missing_minutes(card, stored)
             with process_work_dir("evrl-strategy-") as directory:

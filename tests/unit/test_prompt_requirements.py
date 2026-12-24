@@ -834,7 +834,7 @@ def test_orders_are_checked_against_the_availability_of_the_bars_themselves(
     )
     for unified in (True, False):
         controller._unified_contract = unified
-        loaded = controller._bars(card, ORDERS_ENTRY)
+        loaded = controller._bars(card, ORDERS_ENTRY, {})
         impl = _Implementation(card, "s", "l", "", "", {}, loaded, orders, True)
         if late:
             with pytest.raises(ValueError, match="next-bar execution contract"):
@@ -843,7 +843,7 @@ def test_orders_are_checked_against_the_availability_of_the_bars_themselves(
             assert controller._orders(impl).height == 1
         # A forecast claims no clock: the host itself executes it at the close of bar t+1,
         # after that availability. It gets exactly the columns of its contract.
-        assert controller._bars(card, FORECAST_ENTRY).columns == list(_BAR_COLUMNS)
+        assert controller._bars(card, FORECAST_ENTRY, {}).columns == list(_BAR_COLUMNS)
 
 
 def _measured_with_funding(
