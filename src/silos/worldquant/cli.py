@@ -26,6 +26,7 @@ from adapters.genomic_wqb.headless_runner import (
     WQCandidateSpec,
     WQSimOutcome,
 )
+from adapters.genomic_wqb.live_session import BrainSession, authenticate
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
 from adapters.genomic_wqb.vault import WqbCredentialVault, _git_work_tree, _is_reparse_point
 from core.budget import BudgetManager
@@ -38,6 +39,7 @@ from core.exceptions import (
     QuantOSException,
     ZoneAccessDeniedError,
 )
+from core.file_lock import exclusive_file_lock
 from core.model_gateway import ModelGateway
 from core.paths import REPO_ROOT
 from core.schemas import JobResult, PromptJob, WQCheckSnapshot
@@ -92,6 +94,25 @@ def build_parser() -> argparse.ArgumentParser:
     subcommands.add_parser(
         "status", parents=[config], allow_abbrev=False, help="Inspect Zone C configuration."
     )
+    login = subcommands.add_parser(
+        "login",
+        parents=[config],
+        allow_abbrev=False,
+        help="Log in interactively and complete Persona if required.",
+    )
+    login.add_argument("--account", required=True)
+    check = subcommands.add_parser(
+        "check",
+        parents=[config],
+        allow_abbrev=False,
+        help="Simulate one expression and read official checks on a consultant account.",
+    )
+    check.add_argument("--live", action="store_true", required=True)
+    check.add_argument("--account", required=True)
+    check.add_argument("--expression", default="rank(-returns)")
+    check.add_argument("--region", default="USA")
+    check.add_argument("--universe", default="TOP3000")
+    check.add_argument("--delay", type=int, default=1)
     w05 = subcommands.add_parser(
         "w05", parents=[config], allow_abbrev=False, help="Run baseline rounds."
     )
@@ -111,8 +132,13 @@ def build_parser() -> argparse.ArgumentParser:
     w1_mode.add_argument("--offline-response-file", type=Path)
     w1_mode.add_argument("--live", action="store_true")
     w1.add_argument("--campaign-id", required=True)
-    w1.add_argument("--atoms-file", type=Path, required=True)
-    w1.add_argument("--catalog-file", type=Path, required=True)
+    w1.add_argument(
+        "--atoms-file", type=Path, default=REPO_ROOT / "knowledge/atoms/pool_a_initial.yaml"
+    )
+    w1.add_argument("--catalog-file", type=Path, default=_POLICIES / "wq_starter_catalog.json")
+    w1.add_argument(
+        "--check-account", help="With --live, simulate and check the first valid proposal."
+    )
     w1.add_argument("--region", default="USA")
     w1.add_argument("--universe", default="TOP3000")
     w1.add_argument("--delay", type=int, default=1)
@@ -277,22 +303,28 @@ class _SimulationFixture:
         self._responses: dict[str, dict[str, Any] | deque[Any]] = {}
         for section, responses in raw.items():
             if isinstance(responses, list):
-                self._responses[section] = deque(_mapping(row, section) for row in responses)
+                self._responses[section] = deque(responses)
             else:
-                keyed = _mapping(responses, section)
-                self._responses[section] = {
-                    key: _mapping(row, section) for key, row in keyed.items()
-                }
+                self._responses[section] = _mapping(responses, section)
 
-    def read(self, section: str, key: str) -> dict[str, Any]:
+    def _lookup(self, section: str, key: str) -> Any:
         responses = self._responses.get(section)
         if isinstance(responses, dict):
             result = responses.get(key, responses.get("default"))
         else:
             result = responses.popleft() if responses else None
-        if result is None:
+        if result is None and section not in ("self_correlations", "prod_correlations"):
             raise ValueError(f"offline fixture has no {section} response for {key!r}")
-        return deepcopy(_mapping(result, section))
+        return result
+
+    def read(self, section: str, key: str) -> dict[str, Any]:
+        return deepcopy(_mapping(self._lookup(section, key), section))
+
+    def correlation(self, section: str, key: str) -> float | None:
+        value = self._lookup(section, key)
+        if value is not None and type(value) not in (float, int):
+            raise ValueError(f"Expected numeric {section} value or null")
+        return None if value is None else float(value)
 
 
 def _offline_client_type(fixture: _SimulationFixture) -> type:
@@ -337,11 +369,11 @@ def _offline_client_type(fixture: _SimulationFixture) -> type:
         def check_alpha(self, alpha_id: str) -> dict[str, Any]:
             return fixture.read("checks", alpha_id)
 
-        def read_self_correlation(self, alpha_id: str) -> dict[str, Any]:
-            return fixture.read("self_correlations", alpha_id)
+        def read_self_correlation(self, alpha_id: str) -> float | None:
+            return fixture.correlation("self_correlations", alpha_id)
 
-        def read_prod_correlation(self, alpha_id: str) -> dict[str, Any]:
-            return fixture.read("prod_correlations", alpha_id)
+        def read_prod_correlation(self, alpha_id: str) -> float | None:
+            return fixture.correlation("prod_correlations", alpha_id)
 
         def get_json(self, path: str) -> dict[str, Any]:
             return fixture.read("json", path)
@@ -366,7 +398,15 @@ def _live_client_factory(args: argparse.Namespace, zone: _ZoneC) -> Callable[[st
         zone.check(
             *(
                 Path(f"{session}{suffix}")
-                for suffix in ("", ".tmp", ".meta", ".meta.tmp", ".pending", ".pending.tmp")
+                for suffix in (
+                    "",
+                    ".tmp",
+                    ".meta",
+                    ".meta.tmp",
+                    ".pending",
+                    ".pending.tmp",
+                    ".lock",
+                )
             )
         )
 
@@ -374,24 +414,27 @@ def _live_client_factory(args: argparse.Namespace, zone: _ZoneC) -> Callable[[st
     client_type = make_nosubmit_client_class(module)
 
     def connect(alias: str) -> Any:
+        if alias not in session_paths:
+            raise AccountRoleError(f"Unknown WQ account {alias!r}")
+        login = args.command == "login"
         credential = vault.load_credentials(alias)
         sessions.mkdir(parents=True, exist_ok=True)
         client = client_type(
-            credential.email, credential.password, session_file=session_paths[alias]
+            credential.email,
+            credential.password,
+            session=BrainSession(login=login),
+            session_file=session_paths[alias],
         )
-        # Upstream authentication may log a private challenge URL.
-        logger = logging.getLogger("genomicwqb.wqb_api")
-        was_disabled = logger.disabled
-        logger.disabled = True
-        try:
-            authenticated = client.authenticate()
-        finally:
-            logger.disabled = was_disabled
-        if not authenticated:
-            raise PolicyViolationError(f"BRAIN authentication failed for account {alias!r}")
+        with exclusive_file_lock(Path(f"{session_paths[alias]}.lock"), timeout_sec=0):
+            authenticate(client, alias, login=login)
         return client
 
     return connect
+
+
+def _login(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
+    _live_client_factory(args, zone)(args.account)
+    return {"account": args.account, "status": "authenticated"}
 
 
 def _ledger_and_budget(
@@ -402,6 +445,75 @@ def _ledger_and_budget(
     zone.budget_db.parent.mkdir(parents=True, exist_ok=True)
     ledger.initialize()
     return ledger, BudgetManager(zone.budget_db, args.budget_defaults, ledger=ledger)
+
+
+def _runner(
+    args: argparse.Namespace,
+    zone: _ZoneC,
+    state: tuple[AppendOnlyLedger, BudgetManager] | None = None,
+) -> HeadlessGenomicRunner:
+    if args.live:
+        connect = _live_client_factory(args, zone)
+    else:
+        client_type = _offline_client_type(_SimulationFixture(args.offline_fixture))
+
+        def connect(alias: str) -> Any:
+            return client_type(f"{alias}@example.invalid", "offline", session_file=False)
+
+    ledger, budget = state or _ledger_and_budget(args, zone)
+    router = WQAccountRouter(args.accounts_config, budget)
+
+    def client_factory(alias: str) -> SafeWqbSessionFacade:
+        return SafeWqbSessionFacade(connect(alias), alias, router.get_account(alias).role)
+
+    return HeadlessGenomicRunner(
+        router, client_factory, budget, WQZoneCLedgerMirror(ledger), wqb_root=zone.wqb_root
+    )
+
+
+def _check_one(
+    runner: HeadlessGenomicRunner, candidate: WQCandidateSpec, campaign: str, account: str
+) -> dict[str, Any]:
+    (outcome,) = runner.run_batch([candidate], campaign_id=campaign, check_account=account)
+    result = outcome.tier2_result
+    if result is None:
+        detail = outcome.tier1_metrics
+        raise PolicyViolationError(str(detail.get("error") or detail.get("lint_issues")))
+    if not result.report_summary["check_details"]:
+        errors = result.report_summary.get("verification_errors", [])
+        raise PolicyViolationError(
+            f"No official checks for {result.alpha_id}. Recorded as unverified. " + " ".join(errors)
+        )
+    return {
+        **result.report_summary,
+        "check_details": [
+            {"value": None, "limit": None, **detail}
+            for detail in result.report_summary["check_details"]
+        ],
+        "metrics": outcome.tier1_metrics.get("metrics", {}),
+        "settings": result.check_snapshot.settings,
+        "sim_slots_consumed": outcome.sim_slots_consumed,
+    }
+
+
+def _check(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
+    zone.check_db_paths(budget=True, outputs=[])
+    candidate = WQCandidateSpec(
+        _text(args.expression, "expression"),
+        {
+            "region": _text(args.region, "region"),
+            "universe": _text(args.universe, "universe"),
+            "delay": args.delay,
+        },
+        None,
+        "smoke",
+        "manual",
+    )
+    runner = _runner(args, zone)
+    return {
+        **_check_one(runner, candidate, "wq_smoke", args.account),
+        "ledger_db": str(zone.ledger_db),
+    }
 
 
 def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
@@ -417,22 +529,7 @@ def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         if args.seeds_file is not None
         else None
     )
-    if args.live:
-        connect = _live_client_factory(args, zone)
-    else:
-        client_type = _offline_client_type(_SimulationFixture(args.offline_fixture))
-
-        def connect(alias: str) -> Any:
-            return client_type(f"{alias}@example.invalid", "offline", session_file=False)
-
-    ledger, budget = _ledger_and_budget(args, zone)
-    router = WQAccountRouter(args.accounts_config, budget)
-
-    def client_factory(alias: str) -> SafeWqbSessionFacade:
-        return SafeWqbSessionFacade(connect(alias), alias, router.get_account(alias).role)
-
-    mirror = WQZoneCLedgerMirror(ledger)
-    runner = HeadlessGenomicRunner(router, client_factory, budget, mirror, wqb_root=zone.wqb_root)
+    runner = _runner(args, zone)
     engine = W05BaselineEngine(runner, wqb_root=zone.wqb_root, reports_dir=reports)
     rounds = [
         engine.run_round(
@@ -527,6 +624,8 @@ class _ObservingModelGateway(ModelGateway):
 
 def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     campaign = _text(args.campaign_id, "campaign-id")
+    if args.check_account is not None and not args.live:
+        raise ValueError("--check-account requires --live")
     if args.delay < 0:
         raise ValueError("delay must be non-negative")
     transcript_dir = zone.paths.root / "transcripts"
@@ -561,6 +660,8 @@ def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     else:
         runner = _FixtureCliRunner(args.offline_response_file.read_text(encoding="utf-8"))
     ledger, budget = _ledger_and_budget(args, zone)
+    if args.check_account is not None:
+        WQAccountRouter(args.accounts_config, budget).assert_tier2_allowed(args.check_account)
     gateway = _ObservingModelGateway(
         args.routing_config, runner, budget, ledger, transcript_dir=transcript_dir, silo=SiloId.WQ
     )
@@ -593,7 +694,17 @@ def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    checked = {}
+    if args.check_account is not None:
+        if not candidates:
+            raise PolicyViolationError(
+                "WQ_TEMPLATE returned no valid proposals. No simulation run."
+            )
+        checked["check"] = _check_one(
+            _runner(args, zone, (ledger, budget)), candidates[0], campaign, args.check_account
+        )
     return {
+        **checked,
         "mode": "live" if args.live else "offline",
         "skill_status": result.status.value,
         "campaign_id": campaign,
@@ -740,8 +851,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         module_guard.install_import_guard()
         zone = _zone_context(args)
-        commands = {"status": _status, "w05": _w05, "w1": _w1, "w2": _w2}
-        output = commands[args.command](args, zone)
+        commands = {
+            "status": _status,
+            "login": _login,
+            "check": _check,
+            "w05": _w05,
+            "w1": _w1,
+            "w2": _w2,
+        }
+        # The pinned client logs private challenge URLs and HTTP bodies on failures.
+        loggers = [
+            logging.getLogger(name) for name in ("genomicwqb.wqb_api", "urllib3.connectionpool")
+        ]
+        previous = {logger: logger.disabled for logger in loggers}
+        for logger in loggers:
+            logger.disabled = True
+        try:
+            output = commands[args.command](args, zone)
+        finally:
+            for logger, disabled in previous.items():
+                logger.disabled = disabled
         sys.stdout.buffer.write((json.dumps(output, ensure_ascii=False) + "\n").encode("utf-8"))
         sys.stdout.flush()
     except (

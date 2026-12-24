@@ -135,7 +135,7 @@ class WQAccountRouter:
                     f"WQ_SIM budget throttled ({status.level} at {status.usage_pct:.1f}%)"
                 )
 
-    def pick_tier1_sim_account(self, region: str, delay: int) -> str:
+    def pick_tier1_sim_account(self, region: str, delay: int, *, account: str | None = None) -> str:
         """Pick an enabled Tier-1 sim account matching region & delay with largest remaining quota."""
         if not isinstance(region, str) or not region.strip():
             raise ValueError("region must be a non-blank string")
@@ -147,7 +147,10 @@ class WQAccountRouter:
         matching = [
             cfg
             for cfg in self._accounts.values()
-            if cfg.tier1_sim_enabled and region in cfg.regions and cfg.default_delay == delay
+            if cfg.tier1_sim_enabled
+            and region in cfg.regions
+            and cfg.default_delay == delay
+            and (account is None or cfg.alias == account)
         ]
         if not matching:
             raise PolicyViolationError(

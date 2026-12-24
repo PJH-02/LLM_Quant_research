@@ -293,7 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
     subcommands.add_parser("list-accounts", parents=[config], allow_abbrev=False)
     add = subcommands.add_parser("add-account", parents=[config], allow_abbrev=False)
     add.add_argument("--alias", required=True)
-    add.add_argument("--email", required=True)
+    add.add_argument("--email", help="Omit to enter the account email privately at the terminal.")
     add.add_argument("--password-stdin", action="store_true")
     verify = subcommands.add_parser("verify", parents=[config], allow_abbrev=False)
     verify.add_argument("--alias", required=True)
@@ -316,24 +316,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stderr.flush()
                 return 2
             vault.credential_path(args.alias)
-            if not args.email.strip():
+            if args.email is None and args.password_stdin:
+                raise ValueError("--password-stdin requires --email")
+            if args.email is not None and not args.email.strip():
                 raise ValueError("email must be a non-empty string")
             vault._fernet()
+            email = args.email
             if args.password_stdin:
                 password = sys.stdin.read().rstrip("\r\n")
             else:
                 with warnings.catch_warnings():
                     warnings.simplefilter("error", getpass.GetPassWarning)
+                    if email is None:
+                        email = getpass.getpass("WorldQuant BRAIN email: ").strip()
+                        if not email:
+                            raise ValueError("email must be a non-empty string")
                     password = getpass.getpass("WorldQuant BRAIN password: ")
             if not password:
                 raise ValueError("password must be a non-empty string")
-            path = vault.store_credentials(args.alias, args.email, password)
+            path = vault.store_credentials(args.alias, email, password)
             output = {
                 "status": "OK",
                 "alias": args.alias,
-                "email": args.email,
                 "credential_path": str(path),
             }
+            if args.email is not None:
+                output["email"] = args.email
         elif args.command == "list-accounts":
             aliases = vault.list_aliases()
             output = {

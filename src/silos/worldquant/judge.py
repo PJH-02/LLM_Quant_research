@@ -278,7 +278,7 @@ def _extract_checks(
 
             if name not in parsed_checks:
                 parsed_checks[name] = norm_res
-            detail: dict[str, Any] = {"name": name, "result": norm_res}
+            detail: dict[str, Any] = {"name": name, "result": raw_res or "UNVERIFIED"}
             for num_key in ("value", "limit"):
                 if num_key in item:
                     sanitized, is_nonfinite = _sanitize_check_numeric(item[num_key])
@@ -328,7 +328,7 @@ def _extract_checks(
             if norm_res == "ERROR":
                 has_unrecognized_or_error = True
             parsed_checks[name] = norm_res
-            check_details.append({"name": name, "result": norm_res})
+            check_details.append({"name": name, "result": raw_res or "UNVERIFIED"})
             upper_name = name.upper()
             if raw_res == "CORR_TOO_HIGH" or (
                 norm_res == "FAIL"
@@ -361,7 +361,9 @@ def _extract_checks(
         corr_blocked_ids,
         has_unrecognized_or_error,
         has_submit_only,
-        [str(c["name"]) for c in check_details if c["result"] == "FAIL"] if corr_failed else [],
+        [str(c["name"]) for c in check_details if c["result"] in ("FAIL", "CORR_TOO_HIGH")]
+        if corr_failed
+        else [],
         check_details,
     )
 
@@ -375,6 +377,7 @@ def evaluate_tier2_submission_checks(
     is_summary_fallback: bool = False,
     self_corr: float | None = None,
     prod_corr: float | None = None,
+    verification_errors: tuple[str, ...] = (),
     policy_version: str = "wqb-live-policy",
 ) -> WQEvaluationResult:
     """UD-04 Fail-Closed Tier-2 evaluation; only research_consultant accounts may run it."""
@@ -392,30 +395,9 @@ def evaluate_tier2_submission_checks(
         check_response, is_summary_fallback
     )
 
-    if check_response is None or not isinstance(check_response, dict):
-        snapshot = WQCheckSnapshot(
-            alpha_id=alpha_id,
-            account=account_alias,
-            account_role=account_role,
-            source="FALLBACK" if effective_is_summary_fallback else "UNVERIFIED",
-            status=WQLifecycleState.CHECK_UNVERIFIED,
-            checked_at=checked_at_utc,
-            policy_version=policy_version,
-        )
-        return WQEvaluationResult(
-            alpha_id=alpha_id,
-            account_alias=account_alias,
-            account_role=account_role,
-            checked_at_utc=checked_at_utc,
-            lifecycle_state=WQLifecycleState.CHECK_UNVERIFIED,
-            check_snapshot=snapshot,
-            corr_blocked_ids=(),
-            report_summary={
-                "reason": "missing_check_response",
-                "self_corr": _finite_float_or_none(self_corr),
-                "prod_corr": _finite_float_or_none(prod_corr),
-            },
-        )
+    missing_response = not isinstance(check_response, dict)
+    if not isinstance(check_response, dict):
+        check_response = {}
 
     (
         parsed_checks,
@@ -440,6 +422,21 @@ def evaluate_tier2_submission_checks(
     )
 
     has_non_official_source = _has_non_official_source(check_response)
+    nested = check_response.get("is")
+    if isinstance(nested, dict) and "checks" in nested and "checks" in check_response:
+        has_unrecognized_or_error |= nested["checks"] != check_response["checks"]
+    if isinstance(required_raw, list) and len(required_checks) != len(required_raw):
+        has_unrecognized_or_error = True
+    if (
+        check_response.get("id", alpha_id) != alpha_id
+        or check_response.get("alpha_id", alpha_id) != alpha_id
+    ):
+        has_unrecognized_or_error = True
+    if any(
+        str(ctx.get("status", "")).strip().upper() in {"ERROR", "PENDING", "FAIL", "UNVERIFIED"}
+        for ctx in _iter_payload_dicts(check_response)
+    ):
+        has_unrecognized_or_error = True
 
     source: Literal["OFFICIAL", "FALLBACK", "UNVERIFIED"]
     lifecycle_state: _SnapshotStatus
@@ -463,6 +460,7 @@ def evaluate_tier2_submission_checks(
         lifecycle_state = WQLifecycleState.CHECKS_FAIL
     elif (
         required_checks
+        and not verification_errors
         and set(required_checks).issubset(parsed_checks)
         and all(res == "PASS" for res in parsed_checks.values())
     ):
@@ -525,6 +523,12 @@ def evaluate_tier2_submission_checks(
         "corr_blocked_ids": corr_blocked_ids,
         "check_details": check_details,
     }
+    if missing_response:
+        report_summary["reason"] = "missing_check_response"
+    elif not required_checks:
+        report_summary["reason"] = "missing_required_checks"
+    if verification_errors:
+        report_summary["verification_errors"] = list(verification_errors)
     return WQEvaluationResult(
         alpha_id=alpha_id,
         account_alias=account_alias,

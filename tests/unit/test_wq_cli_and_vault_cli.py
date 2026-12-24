@@ -381,6 +381,8 @@ def baseline_args(tmp_path: Path, wqb_root: Path) -> list[str]:
             },
             "harvests": {"alpha-std": responses["tier1_passing"]["harvest"]},
             "checks": {"alpha-rc": responses["submittable"]},
+            "self_correlations": {"alpha-rc": 0.24},
+            "prod_correlations": {"alpha-rc": 0.35},
         },
     )
     account_path = tmp_path / "accounts.yaml"
@@ -493,8 +495,11 @@ def test_w05_live_factory_builds_guarded_client_in_zone_c(
             session_file: str,
         ) -> None:
             assert email == _EMAIL and password == _PASSWORD
-            self.session = requests.Session()
+            self.session = session
             self.session_path = Path(session_file)
+
+        def pending_persona(self, *, resolve: bool) -> None:
+            assert not resolve
 
         def authenticate(self) -> bool:
             authenticated.append(self)

@@ -121,6 +121,8 @@ class FakeBrain:
         client.poll = poll
         client.harvest_alpha = harvest_alpha
         client.check_alpha = check_alpha
+        client.read_self_correlation = lambda alpha_id: 0.24
+        client.read_prod_correlation = lambda alpha_id: 0.35
         return SafeWqbSessionFacade(client, alias, role)
 
 

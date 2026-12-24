@@ -32,7 +32,6 @@ from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 __all__ = ["HeadlessGenomicRunner", "WQCandidateSpec", "WQSimOutcome"]
 
 _NO_ACCOUNT = "-"
-_TIER2_CALLS = 3  # simulate + poll/harvest + check
 
 
 @dataclass(frozen=True)
@@ -70,7 +69,10 @@ def _assert_guarded(client: object) -> SafeWqbSessionFacade:
 
 
 def _alpha_id_of(poll_result: object) -> str | None:
-    if not isinstance(poll_result, dict) or poll_result.get("status") != "COMPLETE":
+    if not isinstance(poll_result, dict) or poll_result.get("status") not in (
+        "COMPLETE",
+        "WARNING",
+    ):
         return None
     alpha = poll_result.get("alpha")
     if isinstance(alpha, dict):
@@ -233,15 +235,19 @@ class HeadlessGenomicRunner:
             settings.setdefault("region", "USA")
             settings.setdefault("delay", 1)
             progress_url = client.submit_simulation(spec.expression, settings)
-            if (
-                not isinstance(progress_url, str)
-                or not progress_url.strip()
-                or progress_url == "RATE_LIMITED"
-            ):
-                raise _SimFailure(f"simulation not accepted: {progress_url!r}")
-            alpha_id = _alpha_id_of(client.poll(progress_url))
+            if progress_url == "RATE_LIMITED":
+                raise _SimFailure("BRAIN concurrency or rate limit (HTTP 429). Retry later.")
+            if not isinstance(progress_url, str) or not progress_url.strip():
+                raise _SimFailure(client.request_error or "BRAIN returned no simulation Location")
+            poll = client.poll(progress_url)
+            alpha_id = _alpha_id_of(poll)
             if alpha_id is None:
-                raise _SimFailure("simulation did not complete with an alpha id")
+                if not isinstance(poll, dict):
+                    raise _SimFailure("Invalid simulation poll response")
+                detail = poll.get("message") or client.request_error or "no alpha id"
+                if "auth dead" in str(detail):
+                    detail = "Session expired. Run login again."
+                raise _SimFailure(f"Simulation {poll.get('status')}: {detail}")
             self._budget.settle(reservation.reservation_id, BudgetDelta(wq_sim_slots=1))
             settled = True
             self._router.record_sim_usage(alias, 1)
@@ -251,11 +257,11 @@ class HeadlessGenomicRunner:
                 self._budget.settle(reservation.reservation_id, BudgetDelta(), "CANCELLED")
 
     def _tier1(
-        self, spec: WQCandidateSpec, campaign_id: str
+        self, spec: WQCandidateSpec, campaign_id: str, account: str | None
     ) -> tuple[str, str | None, WQLifecycleState, dict[str, Any], int]:
         region = str(spec.settings.get("region", "USA"))
         delay = int(spec.settings.get("delay", 1))
-        alias = self._router.pick_tier1_sim_account(region, delay)
+        alias = self._router.pick_tier1_sim_account(region, delay, account=account)
         client = self._client(alias)
         try:
             alpha_id = self._simulate(client, spec, campaign_id)
@@ -267,52 +273,95 @@ class HeadlessGenomicRunner:
                 alias,
                 alpha_id,
                 WQLifecycleState.SIMULATED,
-                {"error": "harvest returned no metrics"},
+                {"error": client.request_error or "harvest returned no metrics"},
                 1,
             )
         errored = _bucket(harvest, "error")
         pending = _bucket(harvest, "pending")
         failed = _failed_check_names(harvest)
-        if errored or pending:
-            kind = "error" if errored else "pending"
-            names = _check_names(errored or pending)
-            return (
-                alias,
-                alpha_id,
-                WQLifecycleState.CHECKS_FAIL,
-                {"error": f"harvest is_status {kind} checks: {names}", "failed_checks": failed},
-                1,
-            )
         payload: dict[str, Any] = _normalize_metrics(dict(harvest["metrics"]))
-        if failed:
+        if failed or errored or pending or _has_fallback_marker(harvest) or client.request_error:
             payload["passed"] = False
         state, report = evaluate_tier1_metrics(alpha_id, alias, payload)
+        if client.request_error:
+            report["error"] = client.request_error
+        elif errored or pending:
+            kind = "error" if errored else "pending"
+            report["error"] = f"harvest is_status {kind} checks: {_check_names(errored or pending)}"
         report["failed_checks"] = failed
         return alias, alpha_id, state, report, 1
 
-    def _tier2(self, spec: WQCandidateSpec, campaign_id: str) -> tuple[WQEvaluationResult, int]:
+    def _tier2(
+        self,
+        spec: WQCandidateSpec,
+        campaign_id: str,
+        alias: str,
+        alpha_id: str,
+        state: WQLifecycleState,
+        report: dict[str, Any],
+    ) -> tuple[WQEvaluationResult, int]:
         region = str(spec.settings.get("region", "USA"))
         rc_alias = self._router.pick_tier2_check_account(region)
         self._router.assert_tier2_allowed(rc_alias)
         client = self._client(rc_alias)
         if client.account_role != "research_consultant":
             raise PolicyViolationError(f"Tier-2 client {rc_alias!r} is not research_consultant")
-        try:
-            rc_alpha_id = self._simulate(client, spec, campaign_id)
-        except _SimFailure:
-            rc_alpha_id = None
-        if rc_alpha_id is None:
-            return self._unverified(f"rc-unsimulated-{uuid.uuid4().hex[:8]}", rc_alias), 0
-        check = client.check_alpha(rc_alpha_id)
+        extra_slots = 0
+        if alias != rc_alias:
+            try:
+                alpha_id = self._simulate(client, spec, campaign_id)
+            except _SimFailure as exc:
+                report["error"] = str(exc)
+                return self._unverified(f"rc-unsimulated-{uuid.uuid4().hex[:8]}", rc_alias), 0
+            extra_slots = 1
+        errors = []
+        if state is not WQLifecycleState.METRIC_CHECKED:
+            errors.append(report.get("error") or f"Tier-1: {state.value}")
+        check = client.check_alpha(alpha_id)
+        if not isinstance(check, dict):
+            errors.append(client.request_error or "No official check response")
+            check = {}
+        correlations: dict[str, float | None] = {}
+        for name, read in (
+            ("self", client.read_self_correlation),
+            ("prod", client.read_prod_correlation),
+        ):
+            value = read(alpha_id)
+            if (
+                client.request_error
+                or type(value) not in (float, int)
+                or not math.isfinite(value)
+                or not -1 <= value <= 1
+            ):
+                errors.append(f"{name} correlation: {client.request_error or 'unverified'}")
+                value = None
+            elif value >= 0.70:
+                errors.append(f"{name} correlation requires review (>= 0.70)")
+            correlations[name] = value
+        # Never manufacture required_checks or replace /check with provisional harvest checks.
+        context = {key: spec.settings.get(key) for key in ("region", "universe", "delay")}
+        if alias == rc_alias:
+            context.update({k.lower(): v for k, v in report.get("metrics", {}).items()})
+            context["returns"] = context.pop("return", None)
+        evidence = {**check, **context, "settings": check.get("settings", spec.settings)}
         result = evaluate_tier2_submission_checks(
-            rc_alpha_id,
+            alpha_id,
             rc_alias,
             "research_consultant",
-            check if isinstance(check, dict) else None,
+            evidence,
             is_summary_fallback=_has_fallback_marker(check),
+            self_corr=correlations["self"],
+            prod_corr=correlations["prod"],
+            verification_errors=tuple(errors),
         )
-        self._mirror.record_evaluation(result, cost_calls=_TIER2_CALLS, sim_slots_used=1)
-        return result, 1
+        result.report_summary["expression"] = spec.expression
+        self._mirror.record_evaluation(
+            result,
+            cost_calls=5 + int(alias == rc_alias),
+            sim_slots_used=1,
+            campaign_id=campaign_id,
+        )
+        return result, extra_slots
 
     @staticmethod
     def _unverified(alpha_id: str, alias: str) -> WQEvaluationResult:
@@ -322,10 +371,20 @@ class HeadlessGenomicRunner:
     # ------------------------------------------------------------------ batch
 
     def run_batch(
-        self, candidates: list[WQCandidateSpec], *, campaign_id: str
+        self,
+        candidates: list[WQCandidateSpec],
+        *,
+        campaign_id: str,
+        check_account: str | None = None,
     ) -> list[WQSimOutcome]:
         outcomes: list[WQSimOutcome] = []
         for spec in candidates:
+            if check_account is not None:
+                self._router.assert_tier2_allowed(check_account)
+                if check_account != self._router.pick_tier2_check_account(
+                    spec.settings.get("region", "USA")
+                ):
+                    raise PolicyViolationError("Account is not the configured Tier-2 route")
             ok, issues, key = self.lint_and_canonicalize(spec)
             if not ok:
                 outcomes.append(
@@ -356,10 +415,11 @@ class HeadlessGenomicRunner:
                     )
                 )
                 continue
-            alias, alpha_id, state, metrics, slots = self._tier1(spec, campaign_id)
+            alias, alpha_id, state, metrics, slots = self._tier1(spec, campaign_id, check_account)
             tier2: WQEvaluationResult | None = None
-            if state is WQLifecycleState.METRIC_CHECKED:
-                tier2, tier2_slots = self._tier2(spec, campaign_id)
+            # Diagnostic checks on a consultant's own simulation also show failed metrics.
+            if alpha_id and (state is WQLifecycleState.METRIC_CHECKED or check_account is not None):
+                tier2, tier2_slots = self._tier2(spec, campaign_id, alias, alpha_id, state, metrics)
                 slots += tier2_slots
             outcome = WQSimOutcome(
                 candidate=spec,
