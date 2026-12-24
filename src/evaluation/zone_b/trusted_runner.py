@@ -1621,6 +1621,9 @@ class ZoneBTrustedRunner:
     # ------------------------------------------------------------------ run
     @staticmethod
     def _check_funding(funding: pl.DataFrame, terms: FrozenTerms, grid: _DeclaredGrid) -> None:
+        if isinstance(funding, pl.DataFrame) and funding.is_empty():
+            window = (grid.start, grid.end)
+            raise PolicyViolationError(f"DATA_GAP: the funding feed is empty over {window} ms")
         try:
             rows = validate_funding(funding, terms.symbols)
         except (ValueError, pl.exceptions.PolarsError) as exc:

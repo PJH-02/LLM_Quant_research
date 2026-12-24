@@ -213,7 +213,7 @@ def test_incomplete_funding_is_refused_and_a_complete_feed_still_runs(bench: Ben
     bench.register()
     bench.now = ISSUED
     refusals = {
-        range(0): "must not be empty",
+        range(0): "DATA_GAP",
         range(1): "DATA_GAP",
         range(0, HOURS, 16): "DATA_GAP",
         range(0, HOURS - 1, 8): "DATA_GAP",  # only the settlement on the last bar is lost
@@ -332,6 +332,21 @@ def test_a_stopped_evaluation_is_finished_by_the_next_call(
     assert result["isolation"] == "DOCKER_TIER_A"
     assert ran == 0 or len(bench.runs) == ran
     bench.assert_done_once()
+
+
+def test_an_admission_without_its_budget_record_is_not_taken_as_paid(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench.register()
+    bench.now = ISSUED
+    with monkeypatch.context() as patch:
+        STOPS["admitted-not-claimed"](patch)
+        with pytest.raises(Crash):
+            bench.zone_b_eval()
+    bench.case.a.db_path.with_suffix(".budget.sqlite").unlink()
+    code, _, err = bench.zone_b_eval()
+    assert code == 2 and "budget reservation" in err
+    assert bench.count("ZONE_B_ATTEMPT_CLAIMED") == 0
 
 
 def test_early_evaluation_waits_for_release_and_a_lost_handoff_is_issued_again(

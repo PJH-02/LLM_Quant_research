@@ -19,7 +19,6 @@ import os
 import re
 import sys
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -689,8 +688,15 @@ def _admit_once(ledger: AppendOnlyLedger, cohort: CohortContract, card_id: str) 
             cohort.cohort_id, card_id, canonical_json_hash(cohort)
         )
         return
-    with suppress(ValueError):  # already settled: the usual case
-        _budget(ledger).settle(admitted[0]["budget_reservation_id"], BudgetDelta(cohort_queries=1))
+    budget, reservation = _budget(ledger), admitted[0]["budget_reservation_id"]
+    status = budget.reservation_status(reservation)
+    if status is None:
+        raise _CommandError(
+            f"the cohort admission names budget reservation {reservation!r}, which "
+            f"{ledger.db_path.with_suffix('.budget.sqlite')} does not hold"
+        )
+    if status == "RESERVED":
+        budget.settle(reservation, BudgetDelta(cohort_queries=1))
 
 
 def _lock_cohort(ledger: AppendOnlyLedger, cohort: CohortContract) -> str:
