@@ -427,7 +427,7 @@ def test_cli_quota_exhaustion_settles_budget_and_pauses_cleanly(
     original = ModelGateway.execute_job
 
     def exhaust(self: ModelGateway, job: PromptJob, *args: object, **kwargs: object) -> JobResult:
-        if job.task_id == "symmetric_autopsy":
+        if job.task_id == "falsification_audit":
             raise CliQuotaExhaustedError("all")
         return original(self, job, *args, **kwargs)  # type: ignore[arg-type]
 
