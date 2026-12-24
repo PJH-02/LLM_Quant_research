@@ -158,8 +158,14 @@ def _verify_zone_acls(zone_b: ZonePaths) -> None:
     if zone_b.sealed_vault is None:
         raise TrustSetupError("Zone B has no sealed vault configured")
     # The script checks <base>/zone_b: it must be the very directory that receives the key.
-    if zone_b.root.name != "zone_b" or zone_b.secrets_dir != zone_b.root / "secrets":
-        raise TrustSetupError(f"unsupported Zone B layout: {zone_b.root}, {zone_b.secrets_dir}")
+    if (
+        zone_b.root.name != "zone_b"
+        or zone_b.secrets_dir != zone_b.root / "secrets"
+        or zone_b.sealed_vault != zone_b.root / "sealed_vault"
+    ):
+        raise TrustSetupError(
+            f"unsupported Zone B layout: {zone_b.root}, {zone_b.secrets_dir}, {zone_b.sealed_vault}"
+        )
     script = REPO_ROOT / "scripts" / "verify_zone_acl.ps1"
     result = subprocess.run(
         [
@@ -171,8 +177,6 @@ def _verify_zone_acls(zone_b: ZonePaths) -> None:
             str(script),
             "-BaseRoot",
             str(zone_b.root.parent),
-            "-VaultRoot",
-            str(zone_b.sealed_vault),
             "-Recurse",
         ],
         capture_output=True,

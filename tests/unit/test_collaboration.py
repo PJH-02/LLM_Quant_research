@@ -494,7 +494,7 @@ def test_export_new_version_requires_its_superseded_file(env: Env) -> None:
         ("AKIAABCDEFGHIJKLMNOP", "aws_access_key"),
         ("sk-abcdefghijklmnopqrstuvwx", "api_token"),
         ("C:\\data\\sealed\\btc.parquet", "sealed"),
-        ("G:/QuantResearch_ZoneB_Vault/cohort.json", "vault"),
+        ("C:/private/vault/cohort.json", "vault"),
         ("read sealed_2025 bars", "sealed"),
     ],
 )

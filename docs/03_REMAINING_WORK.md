@@ -33,7 +33,7 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-a
 ### 3. [PARTIALLY RESOLVED] Own Crypto Full EVRL + Zone B 통합 실행 CLI & 지식 자동 시딩 (`12f88da`, `aa2853b`)
 - [x] `FTSKnowledgeStore.seed_default_atoms()`(manifest 게이트·`BEGIN IMMEDIATE` 멱등) 및 실운영 `build_controller()` 자동 시딩 완료.
 - [x] `src/research/cycle/cli.py`: `--mode {lite,full}`, `retrospective`, `reopen-audit`, `freeze-request`, `freeze-approve`, `zone-b-eval`(P0-1B 노출 원장 고정·`funding`/`--bar-interval-ms`), `finalize-report`(`Evidence grade: H|P`) 통합 완료.
-- [ ] 실데이터 `G:\ALPHA_DATA`에 대한 1회성 `o0_inventory` 및 기존 `crypto_research_ag` 노출 이력(`src/adapters/crypto_legacy/exposure_importer.py`) 이관은 데이터 수집 완료 이후 수행(사용자 명시 보류).
+- [ ] 실데이터 `G:\ALPHA_DATA`에 대한 1회성 `o0_inventory` 및 기존 `crypto_research_ag` 노출 이력(`src/adapters/crypto_legacy/exposure_importer.py`) 이관은 외부 데이터 준비 이후 수행(사용자 명시 보류).
 
 ### 4. [RESOLVED] Zone B `ADVANCE` 판정 신뢰 전 필수 보안 하드닝 (`f73a930`, `4607098`)
 - [x] **`T2_01 MINOR-1`**: `secrets.randbits(64)` 기반 런타임 컷 무작위화 및 `perturb_seed` 파생(시드 비노출), `_claim_attempt` 이전 사전 검증 완료.
@@ -58,11 +58,10 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-a
 | 순서 | 작업 | 현황 / 비고 |
 |---|---|---|
 | 1 | **Docker Desktop 기동 및 Tier A 이미지 빌드** | **[완료]** Docker Desktop `29.7.2` 기동 확인, `quant-os-tier-a:latest` 빌드 및 라벨(`196f2c3e...`) 검증 완료. Docker 포함 `dev_gate.py --repo-check` 검증(표준 `%LOCALAPPDATA%\Temp` 사용). |
-| 2 | **Zone A/B/C 디렉토리 및 NTFS ACL 구축** | **관리자 PowerShell 1회 실행 대기**: `scripts/bootstrap_zones_windows.ps1 -ApplyDeny -GeneratePassword`. 실행 후 일반(비관리자) 셸은 Zone 폴더에 접근할 수 없다. |
-| 3 | **Ed25519 신뢰 앵커(Trust Anchors) 등록** | #2 이후 **관리자 셸**에서 `uv run python -m evaluation.trust_setup --approver-id human:<id> --display-name <이름>` 1회 실행 대기(비밀번호 2회 입력, 실패 시 롤백). |
+| 2 | **Zone A/B/C 디렉토리 및 NTFS ACL 구축** | 관리자 PowerShell에서 `scripts/bootstrap_zones_windows.ps1 -ApplyDeny -GeneratePassword` 실행. 기존 Zone이 있어도 다시 실행하면 `zone_b/sealed_vault` 등 누락된 디렉토리를 만들고 ACL을 재설정한 뒤 하위 파일까지 검증한다. 실행 전 Zone 계정의 프로세스를 종료한다. |
+| 3 | **Ed25519 신뢰 앵커(Trust Anchors) 등록** | #2 이후 관리자 대화형 셸에서 `uv run python -m evaluation.trust_setup --approver-id human:<id> --display-name <이름>` 1회 실행. ACL 확인 후 승인자 키 비밀번호를 두 번 입력한다. 핸드오프 키 생성 후 ACL을 다시 검증하고 공개키를 등록한다. 실패 시 새 키를 삭제하며 기존 등록은 덮어쓰지 않는다. |
 | 4 | **구독 CLI 1회 로그인 (standalone `claude`)** | `codex`·`agy` 실호출 스모크 통과(`exit 0`, JSON 정상). standalone `claude` 런타임(`%APPDATA%\orca\agent-runtimes\claude\2.1.357\claude.exe`) 1회 `/login` 필요. |
 | 5 | **WQ 계정 등록 및 Persona 인증** | 위 P0 2번 순서로 본인이 로그인하고 단일 시뮬레이션과 W1 검사 결과를 Zone C 원장에서 확인한다. 실제 알파 제출은 `UD-04`에 따라 BRAIN UI에서만 수동으로 진행한다. |
-| 6 | **Prospective Vault 스케줄러 등록** | #2 이후 **관리자 셸**에서 `scripts/register_prospective_task.ps1` 실행 대기. `quant_eval`은 개발자 프로필을 읽을 수 없으므로 `C:\Program Files\QuantResearchOS\runtime-*`에 코드·Python·의존성을 배포(관리자만 쓰기)하고, 일회용 작업으로 금고의 `first-run-*` 폴더에 먼저 1회 수집해 `0`으로 끝나야 일일 작업을 등록하고 어제 자료 수집까지 확인한다(실패 시 기존 작업을 유지하거나 되돌린다). 수집기 변경 시 재실행(이전 배포는 자동 삭제하지 않는다). OI는 바이낸스가 최근 약 30일만 제공하므로 지연분은 복구할 수 없다. |
 
 ---
 
@@ -92,7 +91,7 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-a
 - [ ] `tests/unit/test_model_gateway.py`: 부하 시 타임아웃 단언(`1.875s` vs `1.8s`) 간헐 플레이크 확인
 - [ ] `P0-2` 후속(`MINOR-4`, `NIT-1`, `NIT-A2-1`): `w2_benchmark.py` `wq_checks` 교차 확인 및 `spec_sha256` 원장 기록, `adapters/genomic_wqb/__init__.py` eager import `runpy` 경고 제거, `vault.py` private helper 가시성 및 observing gateway 결합 정비
 
-### 선택 확장 · 데이터 수집 이후 과제
+### 선택 확장 · 외부 데이터 준비 이후 과제
 - [ ] **Korea 사일로(`KR`) 활성화**: `policies/silo_backlog.yaml`에서 로컬 데이터 PIT 감사(`pit_audit_passed: true`) 및 외부 실행 확인(`external_execution_confirmed: true`) 완료 후 전환.
 - [ ] **팀원 간 연구 공유 협업 활성화**: `policies/peer_acl.yaml`의 헌장 서명 완료 후 `mode: MULTI_RESEARCHER` 전환, `own_artifact_dir` / `wq_artifact_dir` 및 비공개 Git 교환 저장소 구축.
-- [ ] **rclone / Google Drive 실연동 (데이터 수집 완료 후 보류)**: Windows `rclone` 설치(`winget install Rclone.Rclone`), `scripts/setup_rclone_zones.ps1`로 Zone A/B/C OAuth 설정, `--immutable`/`sha256sum`/`size --json` 실드라이브 스모크 테스트, `A3-n2`(`local_ssd_cache_max_gb` 배선)·`A3-n6`(설정 파일 symlink 사전 검사) 필요 시 보완.
+- [ ] **rclone / Google Drive 실연동 (외부 데이터 준비까지 보류)**: Windows `rclone` 설치(`winget install Rclone.Rclone`), `scripts/setup_rclone_zones.ps1`로 Zone A/B/C OAuth 설정, `--immutable`/`sha256sum`/`size --json` 실드라이브 스모크 테스트, `A3-n2`(`local_ssd_cache_max_gb` 배선)·`A3-n6`(설정 파일 symlink 사전 검사) 필요 시 보완.

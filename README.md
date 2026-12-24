@@ -1,6 +1,6 @@
 # LLM Quant Research OS (V4.3.1-E1)
 
-AI 모델이 직접 시장을 관측하고, 가설을 세우고, 코드를 구현·검증해 **거래 가능한 전략 후보(`LIVE_PILOT_READY`)** 또는 **WorldQuant BRAIN 제출 가능 알파(`SUBMITTABLE`)**를 보고하는 로컬 연구 시스템입니다.
+AI 모델이 직접 시장을 관측하고, 가설을 세우고, 코드를 구현·검증해 **거래 가능한 전략 후보(`LIVE_PILOT_READY`)** 또는 **WorldQuant BRAIN 제출 가능 알파(`SUBMITTABLE`)**를 보고하는 로컬 연구 시스템입니다. 시장 데이터 수집과 보관은 별도 프로그램이 담당하며, 이 시스템은 제공된 데이터를 연구와 평가에 사용합니다.
 
 > 이 저장소의 어떤 결과도 수익을 보장하지 않습니다. 실거래 주문, 자동 배포, BRAIN 자동 제출은 **의도적으로 구현하지 않습니다**.
 
@@ -37,13 +37,13 @@ LLM_Quant_research/
     registry/                 # append-only SQLite 원장 + 마이그레이션
     adapters/                 # crypto_legacy (read-only) · genomic_wqb (no-submit)
     research/                 # knowledge · observation · hypothesis · map · cycle · diagnosis
-    evaluation/               # sandbox(Docker Tier A) · statistics · own_judge · zone_b · freeze · prospective
+    evaluation/               # sandbox(Docker Tier A) · statistics · own_judge · zone_b · freeze
     silos/                    # crypto · worldquant · korea(대기)
     collaboration/            # commit-reveal export · import/quarantine · storage(rclone 보류)
   skills/                     # 런타임 프롬프트 템플릿 20종 (SHA-256 고정 — 수정/이동 금지)
   policies/                   # 런타임 정책 YAML
   knowledge/                  # Pool A/B/C 지식 원자 및 코퍼스 매니페스트
-  scripts/                    # Windows Zone 부트스트랩·ACL·Task Scheduler·rclone 스크립트
+  scripts/                    # Windows Zone 부트스트랩·ACL·rclone 스크립트
   tools/                      # dev_gate.py · review_attest.py · validate_dag.py
   tests/                      # unit · invariants · security · pipeline · prompt_fixtures
 ```

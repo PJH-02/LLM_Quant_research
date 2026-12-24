@@ -4,15 +4,14 @@
 .DESCRIPTION
   Idempotent. The zone accounts are disabled while the directories are checked and changed;
   the script stops if one of their processes is running. Accounts: quant_dev (Zone A), quant_eval (Zone B), wq_user (Zone C).
-  Each zone directory (and the Zone B sealed vault, which is REQUIRED) is reset with
+  Each zone directory is reset with
   icacls /reset /T so pre-existing explicit grants and protected child ACLs are dropped,
   then inheritance is removed and only SYSTEM, Administrators and its own account are
   granted. -ApplyDeny additionally writes explicit Deny ACEs for the other zones'
   accounts. The run ends with verify_zone_acl.ps1 -Recurse and exits 1 on any leftover. Passwords are read interactively (Read-Host -AsSecureString) unless
-  -GeneratePassword is given (random, discarded after account creation). The scheduled
-  task needs no password; to sign in as an account later, an Administrator can set a new one
-  with Set-LocalUser. Afterwards run the remaining setup from an elevated shell as well:
-  python -m evaluation.trust_setup, then register_prospective_task.ps1.
+  -GeneratePassword is given (random, discarded after account creation). To sign in later,
+  an Administrator can set a new password with Set-LocalUser. Afterwards, run
+  python -m evaluation.trust_setup from an elevated shell.
 #>
 [CmdletBinding()]
 param(
@@ -22,7 +21,6 @@ param(
 
 # Fixed, as in policies/zones.yaml: ownership and ACLs below these directories are replaced.
 $BaseRoot = "C:\QuantResearchOS\zones"
-$VaultRoot = "G:\QuantResearch_ZoneB_Vault"
 
 $ErrorActionPreference = "Stop"
 $env:PYTHONUTF8 = "1"
@@ -36,7 +34,7 @@ if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Adm
 
 $zones = @(
     @{ Name = "zone_a"; Account = "quant_dev";  Extra = @("cache") },
-    @{ Name = "zone_b"; Account = "quant_eval"; Extra = @("secrets") },
+    @{ Name = "zone_b"; Account = "quant_eval"; Extra = @("secrets", "sealed_vault") },
     @{ Name = "zone_c"; Account = "wq_user";    Extra = @("vault", "wqb_sessions") }
 )
 
@@ -80,16 +78,6 @@ function Assert-ZoneDirectory {
     }
 }
 
-function Assert-RequiredVault {
-    param([string]$Vault)
-    $driveRoot = [System.IO.Path]::GetPathRoot($Vault)
-    if ([string]::IsNullOrEmpty($driveRoot) -or
-        -not (Test-Path -LiteralPath $driveRoot -PathType Container)) {
-        throw "required Zone B sealed vault drive is not present: $Vault"
-    }
-    Assert-ZoneDirectory -Dir $Vault
-}
-
 function Invoke-Icacls {
     param([string[]]$IcaclsArgs)
     & icacls @IcaclsArgs | Out-Null
@@ -117,15 +105,12 @@ function Set-ZoneAcl {
 }
 
 function Assert-DedicatedTree {
-    param([string]$Vault)
     # Nothing is changed unless every existing directory is a real one and holds only zones.
     $parent = Split-Path -Parent $BaseRoot
     # Walked by hand: a link is reported before anything below it is listed.
     $pending = New-Object System.Collections.Generic.Stack[object]
-    foreach ($dir in @($parent, $Vault)) {
-        $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
-        if ($null -ne $item) { $pending.Push($item) }
-    }
+    $item = Get-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue
+    if ($null -ne $item) { $pending.Push($item) }
     while ($pending.Count -gt 0) {
         $item = $pending.Pop()
         if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
@@ -187,8 +172,7 @@ function Invoke-ZoneBootstrap {
 }
 
 function Set-ZoneTree {
-    Assert-DedicatedTree -Vault $VaultRoot
-    Assert-RequiredVault -Vault $VaultRoot
+    Assert-DedicatedTree
     Protect-ZoneBase
 
     foreach ($z in $zones) {
@@ -200,13 +184,9 @@ function Set-ZoneTree {
         }
     }
 
-    $zoneB = $zones | Where-Object { $_.Name -eq "zone_b" }
-    $others = @($zones | Where-Object { $_.Account -ne $zoneB.Account } | ForEach-Object { $_.Account })
-    Set-ZoneAcl -Dir $VaultRoot -Account $zoneB.Account -OtherAccounts $others
-
     # Fail closed: re-read every ACL, including descendant directories and files.
     $verify = Join-Path $PSScriptRoot "verify_zone_acl.ps1"
-    & $verify -BaseRoot $BaseRoot -VaultRoot $VaultRoot -Recurse
+    & $verify -BaseRoot $BaseRoot -Recurse
     if ($LASTEXITCODE -ne 0) { throw "post-bootstrap ACL verification failed" }
 }
 

@@ -18,4 +18,4 @@ forbidden_patterns:
   - "sealed"
   - "stdout"
   - "stderr"
-  - "G:/QuantResearch_ZoneB_Vault"
+  - "vault"

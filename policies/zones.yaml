@@ -1,6 +1,5 @@
 schema_version: "1.0"
 base_root: "C:/QuantResearchOS/zones"
-prospective_vault_root: "G:/QuantResearch_ZoneB_Vault"
 zones:
   ZONE_A:
     os_account: "quant_dev"
@@ -12,7 +11,7 @@ zones:
     os_account: "quant_eval"
     root: "C:/QuantResearchOS/zones/zone_b"
     ledger_db: "C:/QuantResearchOS/zones/zone_b/zone_b_ledger.sqlite"
-    sealed_vault: "G:/QuantResearch_ZoneB_Vault"
+    sealed_vault: "C:/QuantResearchOS/zones/zone_b/sealed_vault"
     secrets_dir: "C:/QuantResearchOS/zones/zone_b/secrets"
   ZONE_C:
     os_account: "wq_user"

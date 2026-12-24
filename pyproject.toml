@@ -9,7 +9,6 @@ dependencies = [
     "pyyaml>=6.0.4",
     "jsonschema>=4.26.0",
     "polars>=2.2.0",
-    "pyarrow>=26.0.1",
     "numpy>=2.4.6",
     "scipy>=1.17.1",
     "statsmodels>=0.15.0",
