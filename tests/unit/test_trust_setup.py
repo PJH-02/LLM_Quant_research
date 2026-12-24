@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,12 @@ from cryptography.hazmat.primitives import serialization
 from core.contracts import ZoneId
 from core.zones import ZonePaths, load_zone_config
 from evaluation import trust_setup
-from evaluation.freeze_trust import TrustAnchorError, load_trust_anchors, public_key_b64
+from evaluation.freeze_trust import (
+    TrustAnchorError,
+    handoff_key_id,
+    load_trust_anchors,
+    public_key_b64,
+)
 from evaluation.trust_setup import TrustSetupError, register_trust_anchors
 
 REPO = Path(__file__).resolve().parents[2]
@@ -65,8 +71,15 @@ def test_registration_pins_both_public_keys(
     assert public_key_b64(pinned.human_approvers["human:tester"]) == public_key_b64(
         private.public_key()  # type: ignore[arg-type]
     )
-    assert len(pinned.zone_b_handoff_keys) == 1
     assert _leftovers(zones) == ["freeze_handoff_ed25519.pem"]
+    secrets = zones[ZoneId.ZONE_B].secrets_dir
+    assert secrets is not None
+    handoff = serialization.load_pem_private_key(
+        (secrets / "freeze_handoff_ed25519.pem").read_bytes(), password=None
+    ).public_key()
+    assert {key: public_key_b64(value) for key, value in pinned.zone_b_handoff_keys.items()} == {
+        handoff_key_id(handoff): public_key_b64(handoff)  # type: ignore[arg-type]
+    }
     # A second registration must neither replace the pins nor write another key.
     before = anchors.read_bytes()
     with pytest.raises(TrustSetupError, match="already pins"):
@@ -78,11 +91,14 @@ def test_failed_registration_rolls_back_and_can_be_repeated(
     zones: dict[ZoneId, ZonePaths], anchors: Path, tmp_path: Path
 ) -> None:
     key = tmp_path / "human.pem"
+    foreign = anchors.with_name("trust_anchors.yaml.new")
+    foreign.write_text("someone else's draft", encoding="utf-8")
     with pytest.raises(TrustAnchorError):
         _register(zones, anchors, key, approver_id="not-a-human-id")
     assert anchors.read_text(encoding="utf-8") == EMPTY
     assert not key.exists() and _leftovers(zones) == []
-    assert not anchors.with_name("trust_anchors.yaml.new").exists()
+    assert foreign.read_text(encoding="utf-8") == "someone else's draft"
+    assert list(anchors.parent.glob("trust_anchors.yaml.*")) == [foreign]
     _register(zones, anchors, key)
 
 
@@ -114,3 +130,32 @@ def test_mismatched_passwords_are_refused() -> None:
     answers = iter(["one", "two"])
     with pytest.raises(TrustSetupError, match="do not match"):
         trust_setup._new_password(lambda _: next(answers))
+
+
+def test_concurrent_anchor_edit_is_not_overwritten(
+    zones: dict[ZoneId, ZonePaths],
+    anchors: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provision = trust_setup.provision_handoff_key
+
+    def edit_meanwhile(paths: ZonePaths) -> str:
+        anchors.write_text(EMPTY + "# operator edit\n", encoding="utf-8")
+        return provision(paths)
+
+    monkeypatch.setattr(trust_setup, "provision_handoff_key", edit_meanwhile)
+    with pytest.raises(TrustSetupError, match="changed during"):
+        _register(zones, anchors, tmp_path / "human.pem")
+    assert anchors.read_text(encoding="utf-8").endswith("# operator edit\n")
+    assert not (tmp_path / "human.pem").exists() and _leftovers(zones) == []
+
+
+def test_unverified_zone_acls_stop_the_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        trust_setup.subprocess,
+        "run",
+        lambda *_, **__: subprocess.CompletedProcess([], 1, "FAIL: broad grant", ""),
+    )
+    with pytest.raises(TrustSetupError, match="broad grant"):
+        trust_setup._verify_zone_acls()

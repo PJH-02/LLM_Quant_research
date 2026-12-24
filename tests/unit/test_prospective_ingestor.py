@@ -407,11 +407,10 @@ def test_register_prospective_task_ps1_parses_cleanly_in_powershell_5_1() -> Non
     assert proc.returncode == 0, f"PowerShell parse errors: {proc.stderr}"
 
 
-def test_register_prospective_task_ps1_file_dryrun_and_wrapped_cmd() -> None:
-    """M1 + m3 + B1 + n1: -File DryRun works on PS 5.1, computes 00:15 UTC, and cmd.exe runs cleanly."""
+def test_register_prospective_task_ps1_file_dryrun_and_action() -> None:
+    """-File DryRun works on PS 5.1, computes 00:15 UTC, and its action arguments run."""
     # ASCII like the production default: PS 5.1 prints other paths in the OEM code page.
-    runtime = Path("C:/") / f"qros runtime {uuid4().hex}"
-    ps1_path = Path("scripts/register_prospective_task.ps1").resolve()
+    root = Path("C:/") / f"qros %TEMP% {uuid4().hex}"
     proc = subprocess.run(
         [
             "powershell",
@@ -419,9 +418,9 @@ def test_register_prospective_task_ps1_file_dryrun_and_wrapped_cmd() -> None:
             "-ExecutionPolicy",
             "Bypass",
             "-File",
-            str(ps1_path),
-            "-RuntimeRoot",
-            str(runtime),
+            str(Path("scripts/register_prospective_task.ps1").resolve()),
+            "-DeployRoot",
+            str(root),
             "-DryRun",
         ],
         capture_output=True,
@@ -431,35 +430,24 @@ def test_register_prospective_task_ps1_file_dryrun_and_wrapped_cmd() -> None:
     )
     assert proc.returncode == 0, f"DryRun -File failed: {proc.stderr}\n{proc.stdout}"
     stdout = proc.stdout.strip()
-    assert "DryRun:" in stdout
-
-    # m3: verify Time= matches UTC 00:15 converted to local time
     utc_0015 = datetime.now(UTC).replace(hour=0, minute=15, second=0, microsecond=0)
-    expected_local_hhmm = utc_0015.astimezone().strftime("%H:%M")
-    assert f"Time={expected_local_hhmm} (00:15 UTC)" in stdout
+    assert f"Time={utc_0015.astimezone().strftime('%H:%M')} (00:15 UTC)" in stdout
+    assert not root.exists(), "DryRun must not deploy anything"
 
-    # B1 + n1: extract wrapped command, replace --date yesterday with --help, run via cmd.exe /c
-    match = re.search(r"Command=(.+)$", stdout)
-    assert match is not None, f"Command= missing from DryRun output: {stdout}"
-    wrapped_cmd = match.group(1).strip().replace("--date yesterday", "--help")
-    # Zone B cannot read the developer profile: only the deployed runtime may be referenced.
-    assert str(Path.home()) not in wrapped_cmd.replace(str(runtime), "")
-    assert not runtime.exists(), "DryRun must not deploy anything"
-    python, source = runtime / "venv/Scripts/python.exe", runtime / "app" / "src"
-    assert f'"{python}"' in wrapped_cmd and f"PYTHONPATH={source}" in wrapped_cmd
-    wrapped_cmd = wrapped_cmd.replace(str(python), sys.executable).replace(
-        str(source), str(Path("src").resolve())
-    )
-    cmd_proc = subprocess.run(
-        f'cmd.exe /d /s /c "{wrapped_cmd}"',
+    match = re.search(r"Dir=(.+) Execute=(.+) Arguments=(.+)$", stdout)
+    assert match is not None, stdout
+    app, python, arguments = Path(match[1]), Path(match[2]), match[3].strip()
+    # Zone B cannot read the developer profile: only the versioned deployment is referenced.
+    assert app.parent.parent == root and app.parent.name.startswith("runtime-")
+    assert python == app.parent / "venv/Scripts/python.exe"
+    run = subprocess.run(
+        [sys.executable, *arguments.replace("--date yesterday", "--help").split()],
         capture_output=True,
         text=True,
         encoding="utf-8",
         check=False,
     )
-    assert cmd_proc.returncode == 0, f"cmd.exe failed: {cmd_proc.stderr}\n{cmd_proc.stdout}"
-    assert "Fatal Python error" not in cmd_proc.stderr
-    assert "RuntimeWarning" not in cmd_proc.stderr
+    assert run.returncode == 0 and "RuntimeWarning" not in run.stderr, run.stderr
 
 
 def _run_script_functions(body: str) -> subprocess.CompletedProcess[str]:
@@ -481,36 +469,67 @@ def _run_script_functions(body: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_register_task_keeps_existing_batch_logon_holders() -> None:
-    proc = _run_script_functions(
-        "$h = Get-BatchLogonHolders -Lines @('[Privilege Rights]', "
-        "'SeBatchLogonRight = *S-1-5-32-544,*S-1-5-32-551'); Write-Output ($h -join '|')"
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "*S-1-5-32-544|*S-1-5-32-551"
-    # An unknown list must never be replaced by one that only names the new account.
-    proc = _run_script_functions("Get-BatchLogonHolders -Lines @('[Privilege Rights]')")
-    assert proc.returncode != 0
-
-
 def test_register_task_native_failures_are_fatal() -> None:
     proc = _run_script_functions(
         "Invoke-Native 'cmd.exe' @('/c', 'echo progress 1>&2 & exit 7') -MaxOkExit 7; "
-        "Write-Output 'tolerated'; Invoke-Native 'cmd.exe' @('/c', 'exit 3')"
+        "Write-Output 'tolerated'; "
+        "foreach ($code in @(8, -1073741819)) { "
+        "try { Invoke-Native 'cmd.exe' @('/c', \"exit $code\") -MaxOkExit 7; Write-Output 'missed' } "
+        "catch { Write-Output 'caught' } }"
     )
-    assert "tolerated" in proc.stdout and proc.returncode != 0
+    assert proc.stdout.split() == ["tolerated", "caught", "caught"], proc.stdout
 
 
-def test_register_task_requires_the_first_run_to_succeed() -> None:
-    fakes = (
-        "$TaskName = 'x'; $FirstRunTimeoutSec = 5; function Start-ScheduledTask {{}}; "
-        "function Get-ScheduledTask {{ [pscustomobject]@{{ State = 'Ready' }} }}; "
-        "function Get-ScheduledTaskInfo {{ [pscustomobject]@{{ "
-        "LastRunTime = (Get-Date); LastTaskResult = {code} }} }}; Invoke-FirstRun; Write-Output 'ok'"
+def test_register_task_grants_the_right_without_rewriting_other_holders() -> None:
+    script = Path("scripts/register_prospective_task.ps1").read_text(encoding="ascii")
+    assert "secedit" not in script and "LsaAddAccountRights" in script
+    # The interop type must compile; a malformed SID is rejected before any policy is opened.
+    proc = _run_script_functions(
+        "try { Grant-BatchLogonRight -Sid 'not-a-sid'; Write-Output 'missed' } "
+        "catch { Write-Output $_.Exception.InnerException.GetType().Name }"
     )
-    good, bad = (_run_script_functions(fakes.format(code=code)) for code in (0, 1))
-    assert good.returncode == 0 and "ok" in good.stdout, good.stderr
-    assert bad.returncode != 0 and "ok" not in bad.stdout
+    assert proc.stdout.split() == ["ArgumentException"], proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("launched", "result", "accepted"),
+    [(True, 0, True), (True, 1, False), (False, 0, False), (True, 0x41301, False)],
+)
+def test_register_task_requires_its_own_first_run_to_succeed(
+    launched: bool, result: int, accepted: bool
+) -> None:
+    """A previous successful run must not be mistaken for the requested one."""
+    proc = _run_script_functions(
+        "$TaskName = 'x'; $FirstRunTimeoutSec = 3; $last = (Get-Date).AddSeconds(-1); "
+        f"function Start-ScheduledTask {{ if (${launched}) {{ $script:last = Get-Date }} }}; "
+        "function Get-ScheduledTask { [pscustomobject]@{ State = 'Ready' } }; "
+        "function Get-ScheduledTaskInfo { [pscustomobject]@{ "
+        f"LastRunTime = $script:last; LastTaskResult = {result} }} }}; "
+        "try { Invoke-FirstRun; Write-Output 'accepted' } catch { Write-Output 'refused' }"
+    )
+    assert proc.stdout.split() == ["accepted" if accepted else "refused"], proc.stderr
+
+
+@pytest.mark.parametrize("previous", ["'<Task/>'", "''"])
+def test_register_task_restores_the_previous_definition(previous: str) -> None:
+    proc = _run_script_functions(
+        "$TaskName = 'x'; function Stop-ScheduledTask {}; "
+        'function Register-ScheduledTask { param($TaskName, $Xml, [switch]$Force) Write-Host "put $Xml" }; '
+        "function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName) "
+        f"Write-Host 'removed' }}; Restore-PreviousTask -Xml {previous}"
+    )
+    assert proc.stdout.strip() == ("put <Task/>" if "Task" in previous else "removed"), proc.stderr
+
+
+def test_register_task_refuses_a_redirected_deploy_root(tmp_path: Path) -> None:
+    target, link = tmp_path / "target", tmp_path / "link"
+    target.mkdir()
+    subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target)], check=True)
+    proc = _run_script_functions(
+        f"foreach ($d in @('{target}', '{link}')) {{ "
+        "try { Assert-PlainDirectory -Dir $d; Write-Output 'plain' } catch { Write-Output 'refused' } }"
+    )
+    assert proc.stdout.split() == ["plain", "refused"], proc.stderr
 
 
 def test_http_fetcher_rejects_non_finite_timeout_and_disables_netrc_auth() -> None:

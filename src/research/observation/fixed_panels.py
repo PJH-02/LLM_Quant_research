@@ -129,22 +129,22 @@ def _split_by_symbol(
     for month in months:
         frame = month.select(column for column in month.columns if column in _PANEL_COLUMNS)
         schemas.append(frame.clear().drop("symbol"))
-        if "available_ms" in frame.columns:
-            available = pl.col("available_ms")
-            frame = frame.filter(available <= end_ms, available >= pl.col("ts").dt.epoch("ms"))
         parts = frame.partition_by("symbol", as_dict=True, include_key=False)
         for key, part in parts.items():
             pieces.setdefault(cast(str, key[0]), []).append(part)
     empty = pl.concat(schemas, how="diagonal_relaxed")
     close = pl.col("close").cast(pl.Float64)
     change = (close / close.shift(1) - 1).alias("_return")
-    by_symbol = {
+    by_symbol: dict[str, pl.DataFrame] = {}
+    for symbol in sorted(pieces):
         # Each symbol's monthly pieces are released as soon as they are joined.
-        symbol: pl.concat([empty, *pieces.pop(symbol)], how="diagonal_relaxed")
-        .sort("ts")
-        .with_columns(change)
-        for symbol in sorted(pieces)
-    }
+        bars = pl.concat([empty, *pieces.pop(symbol)], how="diagonal_relaxed").sort("ts")
+        if "available_ms" in empty.columns:
+            # After the join: rows of a month without the column count as unavailable.
+            available = pl.col("available_ms")
+            bars = bars.filter(available <= end_ms, available >= pl.col("ts").dt.epoch("ms"))
+        if bars.height:
+            by_symbol[symbol] = bars.with_columns(change)
     return empty.with_columns(change), by_symbol
 
 

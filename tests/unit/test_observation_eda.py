@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -25,6 +25,7 @@ from research.observation import (
     run_fixed_monitoring,
     scan_response,
 )
+from research.observation.fixed_panels import _split_by_symbol
 
 ROOT = Path(__file__).resolve().parents[2]
 LEGACY = Path.home() / "Desktop" / "crypto_research"
@@ -972,3 +973,28 @@ def test_lossless_utc_timestamp_aliases_pass_preflight_and_execution(
     assert runner.validate_request(req, mandate=mandate, current_question_attempts=0) == (True, "")
     result = runner.execute_request(req, mandate=mandate, current_question_attempts=0)
     assert result["sample_count"] > 0
+
+
+def test_symbol_split_matches_one_sorted_table_across_mixed_months() -> None:
+    """A month without ``available_ms`` counts as unavailable, and unused columns are dropped."""
+    stamp = pl.Series("ts", [0, 60_000, 120_000]).cast(pl.Datetime("ms", "UTC"))
+    first = pl.DataFrame(
+        {
+            "symbol": ["B", "A", "A"],
+            "ts": stamp,
+            "close": [1.0, 2.0, 3.0],
+            "available_ms": [0, 60_000, 10**15],
+            "trades": [1, 1, 1],
+        }
+    )
+    second = pl.DataFrame({"symbol": ["A"], "ts": stamp[2:] + timedelta(1), "close": [4]})
+    end = datetime(2021, 1, 1, tzinfo=UTC)
+    empty, split = _split_by_symbol(iter([first, second]), end)
+    assert {symbol: frame["close"].to_list() for symbol, frame in split.items()} == {
+        "A": [2.0],
+        "B": [1.0],
+    }
+    assert empty.is_empty() and "trades" not in empty.columns
+    _, both = _split_by_symbol(iter([second, first.drop("available_ms")]), end)
+    assert both["A"]["close"].to_list() == [2.0, 3.0, 4.0]
+    assert both["A"]["_return"].to_list() == [None, 0.5, 4.0 / 3.0 - 1]

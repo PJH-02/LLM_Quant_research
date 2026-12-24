@@ -95,7 +95,8 @@ def data_root(tmp_path: Path) -> Path:
     ).write_parquet(partition)
     derived = root / "derived" / "tick_size"
     derived.mkdir(parents=True)
-    pl.DataFrame({"symbol": ["BTCUSDT"], "tick_bp": [2.0]}).write_parquet(
+    # The archive prices a symbol it has no snapshot for as null ("unavailable").
+    pl.DataFrame({"symbol": ["BTCUSDT", "GONEUSDT"], "tick_bp": [2.0, None]}).write_parquet(
         derived / "tick_bp.parquet"
     )
     return root

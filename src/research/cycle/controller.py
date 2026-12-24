@@ -1412,6 +1412,9 @@ class CycleController:
             symbols=symbols,
         )
         table = self._bridge.load_tick_bp_table()
+        unpriced = [symbol for symbol in symbols if symbol not in table]
+        if unpriced:
+            raise _ExecutionError(f"No tick size for {unpriced}: slippage cannot be costed")
         ticks = {symbol: float(table[symbol]) for symbol in symbols}
         order_type = str(impl.card.cost_feasibility.basis["order_type"])
         simulation = simulate_target_positions(

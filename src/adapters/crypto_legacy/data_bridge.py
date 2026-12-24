@@ -240,13 +240,23 @@ class CryptoLegacyDataBridge:
         )
 
     def load_tick_bp_table(self) -> dict[str, float]:
+        """Tick cost per symbol; a symbol the archive marks unavailable (null) is absent."""
         root, _ = self._data_root()
         path = _checked_path(root / "derived" / "tick_size" / "tick_bp.parquet", within=root)
         rows = pl.read_parquet(path, columns=["symbol", "tick_bp"]).iter_rows()
         ticks: dict[str, float] = {}
+        unavailable: set[str] = set()
         for symbol, tick in rows:
-            if not isinstance(symbol, str) or not symbol or symbol in ticks:
+            if (
+                not isinstance(symbol, str)
+                or not symbol
+                or symbol in ticks
+                or symbol in unavailable
+            ):
                 raise ValueError(f"Missing or duplicate tick symbol: {symbol!r}")
+            if tick is None:
+                unavailable.add(symbol)
+                continue
             if not isinstance(tick, (int, float)) or not math.isfinite(tick) or tick <= 0:
                 raise ValueError(f"Invalid tick_bp for {symbol}: {tick!r}")
             ticks[symbol] = float(tick)

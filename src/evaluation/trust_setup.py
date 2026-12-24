@@ -9,10 +9,12 @@ from __future__ import annotations
 import argparse
 import base64
 import os
+import subprocess
 import sys
 from collections.abc import Callable
 from getpass import getpass
 from pathlib import Path
+from uuid import uuid4
 
 import yaml
 from cryptography.hazmat.primitives import serialization
@@ -44,7 +46,12 @@ def _check_key_path(key_out: Path, zones: dict[ZoneId, ZonePaths], repo_root: Pa
 
 
 def _write_anchors(
-    path: Path, handoff_b64: str, human: Ed25519PublicKey, approver_id: str, display_name: str
+    path: Path,
+    expected: bytes,
+    handoff_b64: str,
+    human: Ed25519PublicKey,
+    approver_id: str,
+    display_name: str,
 ) -> None:
     key_id = handoff_key_id(Ed25519PublicKey.from_public_bytes(base64.b64decode(handoff_b64)))
     document = {
@@ -58,11 +65,13 @@ def _write_anchors(
             }
         ],
     }
-    draft = path.with_name(path.name + ".new")
+    draft = path.with_name(f"{path.name}.{uuid4().hex}.new")
+    with draft.open("x", encoding="utf-8", newline="\n") as stream:
+        yaml.safe_dump(document, stream, sort_keys=False, allow_unicode=True)
     try:
-        with draft.open("x", encoding="utf-8", newline="\n") as stream:
-            yaml.safe_dump(document, stream, sort_keys=False, allow_unicode=True)
         load_trust_anchors(draft)  # The production loader decides whether it is valid.
+        if path.read_bytes() != expected:
+            raise TrustSetupError(f"{path} changed during registration; nothing was replaced")
         os.replace(draft, path)
     finally:
         draft.unlink(missing_ok=True)
@@ -81,6 +90,7 @@ def register_trust_anchors(
     """Create both key pairs and pin their public halves, or leave nothing behind."""
     if not password:
         raise TrustSetupError("the approver key password must not be empty")
+    before = anchors_path.read_bytes()
     current = load_trust_anchors(anchors_path)
     if current.zone_b_handoff_keys or current.human_approvers:
         raise TrustSetupError(f"{anchors_path} already pins keys; rotation is not supported here")
@@ -108,12 +118,40 @@ def register_trust_anchors(
             stream.write(encrypted)
         handoff_b64 = provision_handoff_key(zones[ZoneId.ZONE_B])
         created.append(handoff_path)
-        _write_anchors(anchors_path, handoff_b64, private.public_key(), approver_id, display_name)
+        _write_anchors(
+            anchors_path, before, handoff_b64, private.public_key(), approver_id, display_name
+        )
     except BaseException:
         # Only files created by this call: a rerun must not trip over half a registration.
         for path in created:
             path.unlink(missing_ok=True)
         raise
+
+
+def _verify_zone_acls() -> None:
+    """The handoff key is stored unencrypted: refuse unless the zone ACLs are exactly right."""
+    script = REPO_ROOT / "scripts" / "verify_zone_acl.ps1"
+    result = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            "-Recurse",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if result.returncode != 0:
+        raise TrustSetupError(
+            "the zone ACLs do not verify; use an elevated shell after "
+            f"bootstrap_zones_windows.ps1\n{result.stdout.strip()}"
+        )
 
 
 def _new_password(ask: Callable[[str], str]) -> bytes:
@@ -135,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.exit(2, "an interactive terminal is required\n")
     anchors = REPO_ROOT / "policies" / "trust_anchors.yaml"
     try:
+        _verify_zone_acls()
         register_trust_anchors(
             zones=load_zone_config(REPO_ROOT / "policies" / "zones.yaml"),
             anchors_path=anchors,
