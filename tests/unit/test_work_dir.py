@@ -67,6 +67,25 @@ def test_a_lasting_holder_is_logged_and_never_replaces_the_outcome(
     holders[0].communicate()
 
 
+def test_an_inaccessible_directory_does_not_replace_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def denied(*_: object, **__: object) -> None:
+        raise PermissionError(5, "denied")
+
+    def job() -> str:
+        with process_work_dir("job-", parent=tmp_path):
+            monkeypatch.setattr(work_dir.shutil, "rmtree", denied)
+            monkeypatch.setattr(Path, "lstat", denied)
+            monkeypatch.setattr(Path, "stat", denied)
+            return "answer"
+
+    monkeypatch.setattr(work_dir, "_CLEANUP_RETRY_SEC", 0.5)
+    result = job()
+    monkeypatch.undo()
+    assert result == "answer" and "denied" in caplog.text
+
+
 def test_a_vanishing_child_does_not_retry_forever(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

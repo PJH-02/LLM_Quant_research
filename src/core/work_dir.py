@@ -14,6 +14,16 @@ _LOG = logging.getLogger(__name__)
 _CLEANUP_RETRY_SEC = 30.0
 
 
+def _is_gone(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False  # Inaccessible is not absent.
+    return False
+
+
 def _remove(path: Path) -> None:
     deadline = time.monotonic() + _CLEANUP_RETRY_SEC
     while True:
@@ -21,7 +31,7 @@ def _remove(path: Path) -> None:
             shutil.rmtree(path)
             return
         except OSError as exc:
-            if not path.exists():
+            if _is_gone(path):
                 return
             if time.monotonic() >= deadline:
                 # The work itself is done: a leftover directory must not discard its result.
