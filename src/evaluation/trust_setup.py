@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import os
 import subprocess
 import sys
@@ -144,6 +145,14 @@ def register_trust_anchors(
         raise
 
 
+def _console_encoding() -> str:
+    """Code page in which a child PowerShell writes to a pipe (cp949 on Korean Windows)."""
+    if sys.platform != "win32":
+        return "utf-8"
+    code_page = ctypes.windll.kernel32.GetConsoleOutputCP()
+    return f"cp{code_page}" if code_page else "oem"
+
+
 def _verify_zone_acls(zone_b: ZonePaths) -> None:
     """Refuse unless owners and ACLs of the configured zones are exactly right."""
     if zone_b.sealed_vault is None:
@@ -168,7 +177,7 @@ def _verify_zone_acls(zone_b: ZonePaths) -> None:
         ],
         capture_output=True,
         text=True,
-        encoding="utf-8",
+        encoding=_console_encoding(),
         errors="replace",
         check=False,
     )

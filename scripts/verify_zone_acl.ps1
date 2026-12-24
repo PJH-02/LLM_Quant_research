@@ -55,7 +55,9 @@ function Test-ZoneAcl {
             [char]::IsWhiteSpace($text[$Path.Length])) {
             $text = $text.Substring($Path.Length).Trim()
         }
-        if (-not $text -or $text -match '^Successfully processed 1 files; Failed processing 0 files$') {
+        # The closing summary is translated by Windows; only its counts are stable (1 processed,
+        # 0 failed). An access entry always contains a colon, so it can never look like this.
+        if (-not $text -or ($text -notmatch '[:()]' -and $text -match '^\D*1\D+0\D*$')) {
             continue
         }
         if ($text -notmatch '^(?<id>[^:]+):(?<flags>(?:\((?:OI|CI|I|DENY)\))*)\((?<right>F|M|N)\)$') {

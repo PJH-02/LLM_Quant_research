@@ -816,6 +816,49 @@ def test_verify_baseline_passes(tmp_path: Path) -> None:
 
 
 @needs_ps
+@pytest.mark.parametrize(
+    ("summary", "accepted"),
+    [
+        ("1 파일을 처리했으며 0 파일은 처리하지 못했습니다.", True),
+        ("1 \ufffd\ufffd\ufffd ó\ufffd\ufffd 0 \ufffd\ufffd.", True),
+        ("1 파일을 처리했으며 1 파일은 처리하지 못했습니다.", False),
+        ("0 파일을 처리했으며 1 파일은 처리하지 못했습니다.", False),
+        ("HOST\\intruder1:(OI)(CI)(RX) 0", False),
+    ],
+)
+def test_verify_accepts_only_a_clean_summary_in_any_language(
+    tmp_path: Path, summary: str, accepted: bool
+) -> None:
+    scenario = _verify_scenario()
+    for item in scenario["dirs"].values():
+        item["raw"] = [*item["raw"][:-1], summary]
+    code, out = _run_ps(tmp_path, "verify", VERIFY, scenario)
+    assert (code == 0) is accepted, out
+
+
+@needs_ps
+def test_verify_reads_the_real_icacls_summary_of_this_windows(tmp_path: Path) -> None:
+    base = tmp_path / "base"
+    for name in ("zone_a", "zone_b", "zone_c", "vault"):
+        (base / name).mkdir(parents=True)
+    ps = _powershell()
+    assert ps is not None
+    proc = subprocess.run(
+        [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(VERIFY)]
+        + ["-BaseRoot", str(base), "-VaultRoot", str(base / "vault")],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+        check=False,
+    )
+    # An ordinary directory must fail, but only because of its entries, which contain ":(".
+    assert proc.returncode == 1
+    unreadable = [x for x in proc.stdout.splitlines() if "unverifiable icacls output" in x]
+    assert all(":(" in x for x in unreadable), unreadable
+
+
+@needs_ps
 def test_verify_uses_explicit_computer_name(tmp_path: Path) -> None:
     scenario = _verify_scenario()
     for item in scenario["dirs"].values():
