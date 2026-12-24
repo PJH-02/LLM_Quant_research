@@ -116,6 +116,7 @@ GUARD_CODES: Final[frozenset[str]] = frozenset(
         "F_COST_ZERO_PRIMARY",
         "F_COST_CAPABILITY",
         "F_COHORT_CARD",
+        "F_NOT_UTC",
         "F_WINDOW_NOT_OOS",
         "F_ZONE",
         "F_CLI_TTY",
@@ -598,6 +599,15 @@ def require_oos_cohort(card: HypothesisCard, cohort: CohortContract) -> None:
         or version != card.version
     ):
         raise FreezeApprovalError(code="F_COHORT_CARD")
+    window = cohort.evaluation_window
+    moments = [window.get("start_utc"), window.get("end_utc")]
+    moments += [cohort.evaluation_at, cohort.frozen_at]
+    moments += [] if cohort.release_at is None else [cohort.release_at]
+    try:
+        for moment in moments:
+            utc_time(moment)  # what registration requires of the same five fields
+    except (TypeError, ValueError):
+        raise FreezeApprovalError(code="F_NOT_UTC") from None
     oos_start = _oos_start(card.campaign_id)
     for bounds in (cohort.evaluation_window, cohort.evidence_scope):
         start = scope_time(bounds.get("start_utc"))

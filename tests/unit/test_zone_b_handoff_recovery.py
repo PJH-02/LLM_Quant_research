@@ -373,6 +373,8 @@ def _other_cohort(case: Case, defect: str) -> CohortContract:
     if defect == "window":
         for bounds in (scope, window):
             bounds.update(start_utc="2022-01-01T00:00:00Z", end_utc="2022-02-14T00:00:00Z")
+    elif defect == "naive":
+        window["end_utc"] = window["end_utc"].removesuffix("Z").removesuffix("+00:00")
     elif defect == "scope":
         scope["start_utc"] = "2024-12-31T23:00:00Z"
     elif defect == "version":
@@ -386,6 +388,7 @@ def _other_cohort(case: Case, defect: str) -> CohortContract:
 DEFECTS = {
     "window": "F_WINDOW_NOT_OOS",
     "scope": "F_WINDOW_NOT_OOS",
+    "naive": "F_NOT_UTC",
     "version": "F_COHORT_CARD",
     "candidates": "F_COHORT_CARD",
 }

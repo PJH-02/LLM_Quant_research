@@ -628,6 +628,7 @@ GUARD_TESTS: dict[str, str] = {
     "F_IS_RUN": "test_freeze_rejects_run_not_bound_to_code",
     "F_IS_STAGE": "test_freeze_rejects_stage2_run_with_stage3_verdict",
     "F_IS_VERDICT": "test_freeze_rejects_failing_is_verdict",
+    "F_NOT_UTC": "test_freeze_rejects_a_time_that_registration_would_refuse",
     "F_OUTCOME_CONFLICT": "test_second_outcome_with_other_handoff_rejected",
     "F_PENDING": "test_freeze_requires_single_pending_record",
     "F_TRIALS_MISSING": "test_freeze_rejects_missing_trials",
