@@ -574,13 +574,17 @@ def test_register_task_refuses_a_second_writer(name: str, arguments: str, accept
 def test_register_task_restores_the_previous_daily_task(previous: str) -> None:
     proc = _run_script_functions(
         "$TaskName = 'x'; function Stop-ScheduledTask { Write-Host 'stopped a writer' }; "
+        "function Wait-NoIngestor { Write-Host 'drained'; throw 'still active' }; "
+        'function Start-ScheduledTask { param($TaskName) Write-Host "start $TaskName" }; '
         "function Register-ScheduledTask { param($TaskName, $Xml, [switch]$Force) "
         'Write-Host "put $TaskName $Xml $Force" }; '
         "function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] "
         'param($TaskName, $TaskPath) Write-Host "removed $TaskName" }; '
         f"Restore-PreviousTask -Xml '{previous}'"
     )
-    assert proc.stdout.splitlines()[0] == ("put x <Task/> True" if previous else "removed x")
+    lines = [line for line in proc.stdout.splitlines() if not line.startswith(("The", "restoring"))]
+    expected = ["put x <Task/> True", "start x"] if previous else ["removed x"]
+    assert lines == ["drained", *expected], proc.stderr
     # The rollback is armed by the replacement itself and covers every later failure.
     script = Path("scripts/register_prospective_task.ps1").read_text(encoding="ascii")
     main_block = script[script.index('$previousTask = ""') :]

@@ -252,10 +252,14 @@ function Invoke-FirstRun {
 
 function Restore-PreviousTask {
     param([string]$Xml)
-    # An active run is left to finish: stopping it could separate a partition from its receipt.
+    # An active run is left to finish: stopping it could separate a partition from its receipt,
+    # and the scheduler would drop a start of the restored task while it is active.
+    try { Wait-NoIngestor } catch { Write-Host "restoring while a run is still active: $($_.Exception.Message)" }
     if ($Xml) {
         Register-ScheduledTask -TaskName $TaskName -Xml $Xml -Force | Out-Null
-        Write-Host "The previous daily task was restored."
+        # Makes up for a scheduled start that fell into the handover.
+        Start-ScheduledTask -TaskName $TaskName
+        Write-Host "The previous daily task was restored and started for yesterday's data."
     } else {
         Unregister-ScheduledTask -TaskName $TaskName -TaskPath "\" -Confirm:$false
         Write-Host "The new daily task was removed; there was none before."
