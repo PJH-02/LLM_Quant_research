@@ -861,10 +861,10 @@ def _assert_cycle_ledger(conn: sqlite3.Connection, results: list[dict[str, Any]]
         assert eda_trials[0]["trial_id"] == query_id
         assert _json(eda_trials[0]["payload_json"])["status"] == exploration["status"]
         cycle_trials = [t for t in trials if _json(t["payload_json"]).get("cycle_id") == cycle_id]
-        assert len(cycle_trials) == 12
+        assert len(cycle_trials) == card_count
         trials_by_card = {t["card_id"]: t for t in cycle_trials}
-        assert len(trials_by_card) == 12 and trials_by_card.keys() >= card_ids
-        assert all(t["trial_id"] == t["card_id"] for t in cycle_trials)
+        assert len(trials_by_card) == card_count and trials_by_card.keys() == card_ids
+        assert all(t["trial_id"] == t["card_id"] and t["run_id"] for t in cycle_trials)
         assert sum(t["N_unique"] for t in cycle_trials) >= len(card_ids)
 
         exposures = _rows(
