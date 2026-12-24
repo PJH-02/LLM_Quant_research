@@ -150,7 +150,7 @@ def check_on_subset(
     overlap_ms: int,
     seed: int,
 ) -> LeakageAuditResult | None:
-    """Whether the look-back holds on a few symbols, against their whole undivided window.
+    """Whether the look-back holds on ``subset`` (sorted), against its whole undivided window.
 
     Every bar of the pieces must equal the whole-window run. ``None`` means that it does. A
     strategy that is simply defective is not a matter of split mode: its error is raised as it
@@ -160,7 +160,9 @@ def check_on_subset(
     names = ", ".join(subset)
 
     def whole_bars() -> pl.DataFrame:
-        return pl.concat(small).collect().sort("symbol", "ts")
+        # Symbol by symbol, so that the pieces join in order: sorting would hold them twice.
+        ordered = (piece.filter(pl.col("symbol") == name) for name in subset for piece in pieces)
+        return pl.concat(ordered).collect()
 
     try:
         whole = _signals(invoke, whole_bars(), signal)
