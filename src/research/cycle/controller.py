@@ -29,7 +29,6 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Literal, Protocol, cast
 from uuid import uuid4
 
@@ -69,6 +68,7 @@ from core.schemas import (
     ResearchMandate,
     VerdictRecord,
 )
+from core.work_dir import process_work_dir
 from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
 from evaluation.sandbox.docker_runner import DockerTierARunner
 from evaluation.sandbox.leakage_checks import audit_strategy_leakage
@@ -960,8 +960,8 @@ class CycleController:
         work: Path,
         bars: pl.DataFrame,
     ) -> pl.DataFrame:
-        with TemporaryDirectory(dir=work, prefix="run-") as directory:
-            data, out = Path(directory) / "data", Path(directory) / "out"
+        with process_work_dir("run-", parent=work) as directory:
+            data, out = directory / "data", directory / "out"
             data.mkdir()
             out.mkdir()
             bars.write_parquet(data / "bars.parquet")
@@ -1050,8 +1050,8 @@ class CycleController:
                     f"The implementation defines neither {FORECAST_ENTRY} nor {ORDERS_ENTRY}"
                 )
             bars = self._bars(card)
-            with TemporaryDirectory(prefix="evrl-strategy-") as directory:
-                work = Path(directory)
+            with process_work_dir("evrl-strategy-") as directory:
+                work = directory
                 strategy, spec = work / "strategy.py", work / "spec.json"
                 strategy.write_bytes(code.encode("utf-8"))
                 # A forecast gets no params: the Zone B runner calls compute_forecast(bars).
@@ -1092,7 +1092,7 @@ class CycleController:
                         OMP_NUM_THREADS="2",
                     )
                     subprocess.run(
-                        [sys.executable, "-I", "-B", "-c", _OFFLINE_RUN, directory, str(seed)],
+                        [sys.executable, "-I", "-B", "-c", _OFFLINE_RUN, str(directory), str(seed)],
                         cwd=work,
                         env=env,
                         check=True,

@@ -6,7 +6,6 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Literal, cast
 from uuid import uuid4
 
@@ -34,6 +33,7 @@ from core.schemas import (
     ResearchMandate,
     VerdictRecord,
 )
+from core.work_dir import process_work_dir
 from registry.ledger import AppendOnlyLedger
 from research.hypothesis.registration import load_mandate_policy
 
@@ -157,12 +157,12 @@ class SkillRunner:
                 output_schema=schema,
                 cli_provider=provider.value,
             )
-            with TemporaryDirectory(prefix="evrl-prompt-") as directory:
+            with process_work_dir("evrl-prompt-") as directory:
                 result = self.gateway.execute_job(
                     job,
                     compiled.text(),
                     schema,
-                    work_dir=Path(directory),
+                    work_dir=directory,
                     exclude_family=exclude_family,
                 )
         finally:

@@ -12,7 +12,6 @@ from collections.abc import Collection
 from dataclasses import dataclass as internal_dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Literal, TypeGuard
 from uuid import uuid4
 
@@ -26,6 +25,7 @@ from core.exceptions import BudgetExceededError, CliQuotaExhaustedError, ZoneAcc
 from core.model_gateway import ModelGateway
 from core.paths import REPO_ROOT
 from core.schemas import BudgetRequest, JobResult, LedgerEvent, PromptJob
+from core.work_dir import process_work_dir
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 
 _LOG = logging.getLogger(__name__)
@@ -547,7 +547,7 @@ def _execute_wq_skill(
     model_manifest_id: str | None = None
     timeout = gateway._default_timeout
     try:
-        with TemporaryDirectory(prefix="wq-skill-") as work_dir:
+        with process_work_dir("wq-skill-") as work_dir:
             provider, model, effort = gateway.select_route("RESEARCHER")
             model_manifest_id = canonical_json_hash(
                 {"cli": provider.value, "model": model, "effort": effort}
@@ -586,7 +586,7 @@ def _execute_wq_skill(
                 .isoformat()
                 .replace("+00:00", "Z"),
             )
-            result = gateway.execute_job(job, prompt, schema, work_dir=Path(work_dir))
+            result = gateway.execute_job(job, prompt, schema, work_dir=work_dir)
     except (BudgetExceededError, CliQuotaExhaustedError) as exc:
         _LOG.info("%s deferred (%s)", skill, type(exc).__name__)
         result = None

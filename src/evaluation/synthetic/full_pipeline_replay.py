@@ -45,7 +45,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Final, Literal, cast
 
 import numpy as np
@@ -63,6 +62,7 @@ from core.contracts import (
 )
 from core.paths import REPO_ROOT as _ROOT
 from core.schemas import HypothesisCard, LedgerEvent, ResearchMandate, VerdictRecord
+from core.work_dir import process_work_dir
 from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
 from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
 from evaluation.statistics.cost_models import (
@@ -1088,8 +1088,8 @@ def _sandbox_signals(
     params: dict[str, Any],
     bars: pl.DataFrame,
 ) -> pl.DataFrame:
-    with TemporaryDirectory(dir=work, prefix="tier-a-") as directory:
-        base = Path(directory)
+    with process_work_dir("tier-a-", parent=work) as directory:
+        base = directory
         data, out = base / "data", base / "out"
         data.mkdir()
         out.mkdir()
@@ -1113,8 +1113,8 @@ def _audit(
     work: Path, source: str, params: dict[str, Any], bars: pl.DataFrame, seed: int
 ) -> dict[str, Any]:
     """Leakage audit in an isolated interpreter (trusted fixture source, ``python -I``)."""
-    with TemporaryDirectory(dir=work, prefix="audit-") as directory:
-        base = Path(directory)
+    with process_work_dir("audit-", parent=work) as directory:
+        base = directory
         bars.write_parquet(base / "bars.parquet")
         (base / "strategy.py").write_text(source, encoding="utf-8")
         (base / "spec.json").write_text(json.dumps({"params": params}), encoding="utf-8")

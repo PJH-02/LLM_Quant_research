@@ -16,8 +16,6 @@ import math
 import re
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Final
 
 from core.clock import utc_iso
@@ -27,6 +25,7 @@ from core.exceptions import QuantOSException, ZoneAccessDeniedError
 from core.model_gateway import ModelGateway
 from core.prompt_compiler import PromptCompiler, normalized_sha256
 from core.schemas import BudgetRequest, PromptJob
+from core.work_dir import process_work_dir
 from registry.ledger import AppendOnlyLedger
 from research.diagnosis.procedural_handoff import derive_impl_defect_lessons
 from research.diagnosis.skill_lifecycle import (
@@ -623,10 +622,8 @@ class ProceduralRetrospectiveEngine:
                 output_schema=schema,
                 cli_provider=provider.value,
             )
-            with TemporaryDirectory(prefix="retro-prompt-") as directory:
-                result = self._gateway.execute_job(
-                    job, compiled.text(), schema, work_dir=Path(directory)
-                )
+            with process_work_dir("retro-prompt-") as directory:
+                result = self._gateway.execute_job(job, compiled.text(), schema, work_dir=directory)
         finally:
             # The gateway settles its own lease; cancel only a reservation it never touched.
             budget.cancel_if_open(reservation.reservation_id)
