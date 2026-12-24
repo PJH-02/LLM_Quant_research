@@ -428,6 +428,38 @@ def test_zone_b_refuses_a_cohort_frozen_before_these_checks(
     assert case.b.query_events() == []
 
 
+@pytest.mark.parametrize("wrong", ["approver", "policy"])
+def test_unapproved_terms_are_refused_before_registration(bench: Bench, wrong: str) -> None:
+    policy = bench.case.root / "other-policy.yaml"
+    policy.write_bytes(bench.case.release_policy.read_bytes() + b"\n")
+    flags = {
+        "approver": ("--approved-by", "human:other"),
+        "policy": ("--release-policy", str(policy)),
+    }[wrong]
+    code, _, err = bench.zone_b_eval("--register-only", *flags)
+    assert code == 2 and "H_REG" in err
+    assert bench.case.b.query_events() == []
+    bench.register()
+
+
+def test_a_stored_registration_nobody_approved_never_spends_the_attempt(bench: Bench) -> None:
+    case = bench.case
+    register_frozen_cohort(
+        case.b,
+        case.cohort,
+        code_sha256={CARD_ID: case.record()["bundle"]["code_hash"]},
+        approved_by="human:other",
+        release_policy_path=case.release_policy,
+        exposure_ledger=case.a,
+    )
+    bench.now = ISSUED
+    before = case.b.query_events()
+    code, _, err = bench.zone_b_eval()
+    assert code == 2 and "H_REG" in err
+    assert case.b.query_events() == before and bench.runs == []
+    assert bench.charged() == (0, 0)
+
+
 def test_the_recovered_handoff_finalizes(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
     bench.register()
     bench.now = ISSUED
