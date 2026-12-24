@@ -43,6 +43,14 @@ Role = Literal["DIRECTOR", "RESEARCHER", "ENGINEER", "REVIEWER"]
 _FAMILY = {CliProvider.CODEX: "openai", CliProvider.CLAUDE: "anthropic", CliProvider.AGY: "google"}
 
 
+# The host reports a failed CLI call as TECHNICAL_FAILURE; a model may not claim one.
+_MODEL_STATUSES = tuple(s for s in JobStatus if s is not JobStatus.TECHNICAL_FAILURE)
+_STATUS_RULE = (
+    f"{JobStatus.OK.value} means that the artifact is complete. With any other status the host "
+    "discards the artifact and records your limitations as the reason. The status is about the "
+    "job, not the finding: a complete artifact that reports a weak, negative or inconclusive "
+    f"finding is {JobStatus.OK.value}."
+)
 ARTIFACT_REJECTED = "ARTIFACT_REJECTED"  # ledger event type
 AUDIT_REJECTED = "AUDIT_REJECTED"  # failure tag of a run whose audit gave no usable answer
 
@@ -152,7 +160,10 @@ class SkillRunner:
             "required": ["status"],
             "additionalProperties": False,
             "properties": {
-                "status": {"enum": [status.value for status in JobStatus]},
+                "status": {
+                    "enum": [status.value for status in _MODEL_STATUSES],
+                    "description": _STATUS_RULE,
+                },
                 "artifact": artifact_schema,
                 "artifact_type": {"type": "string"},
                 "evidence_refs": {"type": "array", "items": {"type": "string"}},

@@ -24,6 +24,7 @@ from core.contracts import (
     CliProvider,
     EvidenceStatus,
     ExecutionStatus,
+    JobStatus,
     LessonType,
     OwnLifecycleState,
     TriageClass,
@@ -33,7 +34,7 @@ from core.schemas import EDARequest, HypothesisCard, VerdictRecord
 from evaluation.sandbox.leakage_checks import LEAKAGE_ATOL
 from evaluation.simulator import SUPPORTED_ORDER_TYPES
 from research.cycle import cli
-from research.cycle.autopsy import ArtifactRejectedError, stage_reached
+from research.cycle.autopsy import _STATUS_RULE, ArtifactRejectedError, stage_reached
 from research.cycle.controller import (
     _BAR_COLUMNS,
     _EDA_DEFINITION,
@@ -307,6 +308,17 @@ def test_unusable_eda_plan_ends_only_the_exploration(
     assert outcome == ([], "EDA_REQUEST_REJECTED")
     [rejection] = _artifact_rejections(controller)
     assert rejection["skill"] == "eda_plan" and next(iter(changes)) in rejection["reason"]
+
+
+@pytest.mark.parametrize("status", [s.value for s in JobStatus if s is not JobStatus.OK])
+def test_every_prompt_says_that_only_ok_delivers_the_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    controller = _controller(tmp_path)
+    prompts = _script(monkeypatch, {"hypothesis_card": _card()}, status)
+    cards, [rejected] = _generate(controller, _slot())
+    assert cards == [] and rejected["state"] == "INVALID_CARD"
+    assert _STATUS_RULE in prompts[0]
 
 
 def test_unusable_interpretation_keeps_the_measurement(
