@@ -813,7 +813,9 @@ class CycleController:
                 ]
             }
         )
-        requirements = self._eda.requirements(mandate)
+        requirements = self._eda.requirements(
+            mandate, observed_until=self._observation_window["end_utc"]
+        )
         refs = [item.item_id for item in observations]
         results: list[ContextItem] = []
         question = self.mandate.objective

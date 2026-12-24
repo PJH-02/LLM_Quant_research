@@ -249,7 +249,9 @@ def test_eda_prompt_states_every_rule_and_a_request_following_them_runs(
 
 def test_eda_example_clock_passes_the_clock_check(tmp_path: Path) -> None:
     controller = _controller(tmp_path)
-    rules = "\n".join(controller._eda.requirements(controller.mandate))
+    rules = "\n".join(
+        controller._eda.requirements(controller.mandate, observed_until="2021-01-01T23:59:59Z")
+    )
     stated = rules.split("For the first bar of the window: ", 1)[1].split(".", 1)[0]
     clock = {key: int(value) for key, value in (pair.split() for pair in stated.split(", "))}
     request = EDARequest.model_validate({**_eda(""), "time_alignment": clock})
