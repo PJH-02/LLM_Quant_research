@@ -593,20 +593,6 @@ def test_register_task_waits_for_an_orphaned_ingestor(active: bool) -> None:
     assert proc.stdout.split() == ["busy" if active else "free"], proc.stderr
 
 
-def test_register_task_never_lists_the_deployment_in_use(tmp_path: Path) -> None:
-    names = ("d/runtime-1", "d/runtime-2", "d/runtime-3", "v/first-run-1", "v/klines_1m")
-    for name in names:
-        (tmp_path / name).mkdir(parents=True)
-    proc = _run_script_functions(
-        f"$TaskName = 'x'; $DeployRoot = '{tmp_path}\\d'; $VaultRoot = '{tmp_path}\\v'; "
-        "function Get-ScheduledTask { foreach ($n in 1, 3) { [pscustomobject]@{ Actions = @("
-        "[pscustomobject]@{ ClassId = 'com' }, [pscustomobject]@{ Arguments = ''; WorkingDirectory = ''; "
-        'Execute = "$DeployRoot\\runtime-$n\\venv\\Scripts\\python.exe" }) } } }; Write-Leftovers'
-    )
-    listed = [line.rsplit("\\", 1)[-1] for line in proc.stdout.splitlines()]
-    assert listed == ["runtime-2", "first-run-1"], proc.stdout + proc.stderr
-
-
 def test_configured_vault_check_covers_the_real_destinations(tmp_path: Path) -> None:
     target = (("klines_1m",), ["BTCUSDT"], "2025-01-01")
     manifest = tmp_path / "manifest.jsonl"

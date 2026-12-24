@@ -51,7 +51,7 @@
 | 3 | **Ed25519 신뢰 앵커(Trust Anchors) 등록** | #2 이후 **관리자 셸**에서 `uv run python -m evaluation.trust_setup --approver-id human:<id> --display-name <이름>` 1회 실행 대기(비밀번호 2회 입력, 실패 시 롤백). |
 | 4 | **구독 CLI 1회 로그인 (standalone `claude`)** | `codex`·`agy` 실호출 스모크 통과(`exit 0`, JSON 정상). standalone `claude` 런타임(`%APPDATA%\orca\agent-runtimes\claude\2.1.357\claude.exe`) 1회 `/login` 필요. |
 | 5 | **WQ 계정 등록 및 Persona 인증** | **사용자 지시로 제외(보류)**. 완료 시 `python -m adapters.genomic_wqb.vault {init-key, add-account}` 등록 및 `silos.worldquant.cli w05 --live` 실연동 스모크 수행. ※ 실제 알파 제출은 `UD-04`에 따라 영구 수동(BRAIN UI 제출 후 `manual_submit_cli.py record`). |
-| 6 | **Prospective Vault 스케줄러 등록** | #2 이후 **관리자 셸**에서 `scripts/register_prospective_task.ps1` 실행 대기. `quant_eval`은 개발자 프로필을 읽을 수 없으므로 `C:\Program Files\QuantResearchOS\runtime-*`에 코드·Python·의존성을 배포(관리자만 쓰기)하고, 일회용 작업으로 금고의 `first-run-*` 폴더에 먼저 1회 수집해 `0`으로 끝나야 일일 작업을 등록하고 어제 자료 수집까지 확인한다(첫 실행 실패 시 기존 작업은 그대로 유지). 수집기 변경 시 재실행(이전 배포는 자동 삭제하지 않고 목록만 출력). OI는 바이낸스가 최근 약 30일만 제공하므로 지연분은 복구할 수 없다. |
+| 6 | **Prospective Vault 스케줄러 등록** | #2 이후 **관리자 셸**에서 `scripts/register_prospective_task.ps1` 실행 대기. `quant_eval`은 개발자 프로필을 읽을 수 없으므로 `C:\Program Files\QuantResearchOS\runtime-*`에 코드·Python·의존성을 배포(관리자만 쓰기)하고, 일회용 작업으로 금고의 `first-run-*` 폴더에 먼저 1회 수집해 `0`으로 끝나야 일일 작업을 등록하고 어제 자료 수집까지 확인한다(첫 실행 실패 시 기존 작업은 그대로 유지). 수집기 변경 시 재실행(이전 배포는 자동 삭제하지 않는다). OI는 바이낸스가 최근 약 30일만 제공하므로 지연분은 복구할 수 없다. |
 
 ---
 

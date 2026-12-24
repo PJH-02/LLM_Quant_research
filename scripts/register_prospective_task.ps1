@@ -11,8 +11,7 @@
        that the daily task never uses, and requires exit code 0,
     4. only then replaces the daily task, starts it for yesterday's data and checks the result.
   A failure before step 4 leaves the existing daily task and its deployment untouched.
-  Deployments and first-run directories are never deleted once a run has used them; the
-  script lists them so that they can be removed by hand.
+  Deployments and first-run directories are never deleted once a run has used them.
   Rerun it after every change to the ingestor: the task never reads the repository.
   -DryRun prints the task definition and changes nothing.
 #>
@@ -207,18 +206,18 @@ function Assert-OnlyWriter {
 
 function Wait-NoIngestor {
     # Also finds a run whose task was deleted or replaced while it was active.
-    $deadline = (Get-Date).AddSeconds($FirstRunTimeoutSec)
+    $waited = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         $running = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like "*evaluation.prospective.binance_ingestor*" })
         if ($running.Count -eq 0) { return }
-        if ((Get-Date) -ge $deadline) { throw "an earlier ingestor run is still active: process $($running[0].ProcessId)" }
+        if ($waited.Elapsed.TotalSeconds -ge $FirstRunTimeoutSec) { throw "an earlier ingestor run is still active: process $($running[0].ProcessId)" }
         Start-Sleep -Seconds 2
     }
 }
 
 function Wait-TaskSuccess {
     param([string]$Name, $PreviousRun = $null)
-    $deadline = (Get-Date).AddSeconds($FirstRunTimeoutSec)
+    $waited = [Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Seconds 2
         $info = Get-ScheduledTaskInfo -TaskName $Name
@@ -226,7 +225,7 @@ function Wait-TaskSuccess {
         $state = [string](Get-ScheduledTask -TaskName $Name).State
         # 0x41303: has not run yet, 0x41301: still running.
         $finished = $info.LastRunTime -ne $PreviousRun -and $result -notin @(0x41301, 0x41303) -and $state -notin @("Running", "Queued")
-    } while (-not $finished -and (Get-Date) -lt $deadline)
+    } while (-not $finished -and $waited.Elapsed.TotalSeconds -lt $FirstRunTimeoutSec)
     if (-not $finished) { throw "$Name did not finish within $FirstRunTimeoutSec s" }
     if ($result -ne 0) { throw ("$Name failed with result 0x{0:X}" -f $result) }
 }
@@ -247,20 +246,6 @@ function Invoke-FirstRun {
     } finally {
         Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $name -Confirm:$false
-    }
-}
-
-function Write-Leftovers {
-    # Never suggest a deployment that any registered task starts from.
-    $inUse = @(foreach ($task in @(Get-ScheduledTask)) {
-        foreach ($action in @($task.Actions)) {
-            if ($action.PSObject.Properties["Execute"]) { "$($action.Execute) $($action.Arguments) $($action.WorkingDirectory)" }
-        }
-    })
-    $found = @(Get-ChildItem -Path "$DeployRoot\runtime-*", "$VaultRoot\first-run-*" -Directory -ErrorAction SilentlyContinue)
-    foreach ($dir in $found) {
-        if (@($inUse | Where-Object { $_.IndexOf($dir.FullName, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0) { continue }
-        Write-Host "not used by any registered task, delete by hand once no run uses it: $($dir.FullName)"
     }
 }
 
@@ -307,7 +292,9 @@ try {
         -ExecutionTimeLimit (New-TimeSpan -Hours 2)
     $staged = $false  # From here on a process may use the files: they are kept, even on failure.
     Write-Host "running the deployment once as $Account"
+    $utcDate = [DateTime]::UtcNow.Date
     Invoke-FirstRun -Principal $Principal -Settings $Settings
+    if ([DateTime]::UtcNow.Date -ne $utcDate) { throw "the UTC date changed during the first run, so it checked another day; run the script again" }
     # Runs of tasks that no longer exist must end before the new trigger becomes active. The
     # daily task's own earlier run cannot overlap: the scheduler allows one instance of it.
     Wait-NoIngestor
@@ -337,10 +324,8 @@ try {
             Write-Host "FAIL: could not remove ${RuntimeRoot}: $($_.Exception.Message)"
         }
     }
-    Write-Leftovers
     exit 1
 }
 
-Write-Leftovers
 Write-Host "Prospective Vault task registered and verified."
 exit 0
