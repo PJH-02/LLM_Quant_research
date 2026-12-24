@@ -308,9 +308,10 @@ class DeterministicTriageEngine:
             ),
             (
                 "The cost check needs cost_feasibility.method to fit the Card type: "
-                f"{methods}. The type is CARRY for profile A2 or order_type CARRY, ARBITRAGE for "
-                "lane L3 or method EXECUTABLE_GAP (whatever the regime or profile), EVENT for activation_regime EVENT_WINDOW or CONDITIONAL_STRESS, "
-                "CROSS_SECTIONAL for profile A3, otherwise ALWAYS_ON."
+                f"{methods}. The first match decides the type: CARRY for profile A2 or order_type "
+                "CARRY; ARBITRAGE for lane L3 or method EXECUTABLE_GAP; EVENT for "
+                "activation_regime EVENT_WINDOW or CONDITIONAL_STRESS; CROSS_SECTIONAL for "
+                "profile A3; otherwise ALWAYS_ON."
             ),
             (
                 "The cost check also needs one item whose name starts with gross and one whose "

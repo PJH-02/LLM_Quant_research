@@ -114,6 +114,7 @@ class SkillRunner:
                     spec_hash=canonical_json_hash(payload),
                     policy_version=self.mandate.policy_version,
                     visibility="LOCAL",
+                    correlation_id=cycle_id,
                     payload=payload,
                     idempotency_key=event_id,
                 )

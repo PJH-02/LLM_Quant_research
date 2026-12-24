@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +40,8 @@ from research.cycle.controller import (
     _EDA_DEFINITION,
     _MAX_SETTLEMENT_DELAY,
     _OFFLINE_FORECAST_SOURCE,
+    FORECAST_ENTRY,
+    ORDERS_ENTRY,
     CycleController,
     _Implementation,
     _item,
@@ -232,6 +234,7 @@ def test_eda_prompt_states_every_rule_and_a_request_following_them_runs(
         "dataset_ids is never empty",
         "from {} to {}".format(*_PERCENTILES),
         "never compare with true or false",
+        "conditions apply to the first and can name only its variables",
         _COMPARISON.pattern,
         _NULL_TEST.pattern,
     ):
@@ -374,7 +377,7 @@ def test_card_prompt_states_every_validator_and_triage_rule(
         "10 bp_round_trip",
         "0.05 pct_one_way",
         "0.01 pct_one_way is only 1 bp",
-        "ARBITRAGE for lane L3 or method EXECUTABLE_GAP",
+        "CARRY for profile A2 or order_type CARRY; ARBITRAGE for lane L3 or method EXECUTABLE_GAP;",
         "entries that share an id count as one",
         "any other order type never gets a valid run",
         "order_type MAKER is blocked",
@@ -485,10 +488,19 @@ def test_every_stated_minimum_fee_is_where_the_block_starts(tmp_path: Path) -> N
             assert ("objective cost floor" in decision.reason) == blocked, text
 
 
-def test_executable_gap_overrides_the_regime_as_stated() -> None:
-    card = _card(activation_regime="EVENT_WINDOW", profiles=["A3"])
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({"profiles": ["A2", "A3"], "activation_regime": "EVENT_WINDOW"}, "CARRY"),
+        ({"profiles": ["A3"], "activation_regime": "EVENT_WINDOW"}, "ARBITRAGE"),
+    ],
+)
+def test_executable_gap_ranks_below_carry_and_above_the_rest_as_stated(
+    changes: dict[str, Any], expected: str
+) -> None:
+    card = _card(**changes)
     card["cost_feasibility"]["method"] = "EXECUTABLE_GAP"
-    assert triage.diagnose_cost(HypothesisCard.model_validate(card)).cost_type == "ARBITRAGE"
+    assert triage.diagnose_cost(HypothesisCard.model_validate(card)).cost_type == expected
 
 
 def test_card_rejected_after_its_schema_costs_only_its_slot(
@@ -620,6 +632,54 @@ def test_card_above_the_host_capacity_is_not_run_and_leaves_no_verdict(
     assert named - {"HOST_CAPACITY", "TRIAGE_BATCH", "MODEL_CLI_INVOCATION"} == set()
 
 
+@pytest.mark.parametrize(
+    ("symbols", "order_type", "failure"),
+    [
+        ([1, 2, 3, 4, 5], "TAKER", "must declare symbols"),
+        (["A", "B", "C", "D", ""], "TAKER", "must declare symbols"),
+        (["A", "B", "C", "D", "E"], "MULTI_LEG", "'MULTI_LEG' cannot be backtested"),
+    ],
+)
+def test_host_capacity_describes_only_an_otherwise_runnable_card(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    symbols: list[Any],
+    order_type: str,
+    failure: str,
+) -> None:
+    controller = _controller(tmp_path)
+    draft = _card()
+    draft["primary_estimand"]["symbols"] = symbols
+    draft["cost_feasibility"]["basis"]["order_type"] = order_type
+    _script(monkeypatch, {"hypothesis_card": draft})
+    [card], _ = _generate(controller, _slot())
+    assert controller._above_capacity(card) is None
+
+    def unread(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("bars were loaded")
+
+    monkeypatch.setattr(controller._bridge, "load_bars_window", unread)
+    _script(monkeypatch, {"implement_and_debug": {"python_source": _OFFLINE_FORECAST_SOURCE}})
+    impl = controller._implement(card, "spec", "lock", seed=1, use_sandbox=False)
+    assert failure in impl.metadata["failure"]
+    draft["primary_estimand"]["symbols"] = ["A", "B", "C", "D", "E"]
+    draft["cost_feasibility"]["basis"]["order_type"] = "TAKER"
+    assert controller._above_capacity(HypothesisCard.model_validate(draft)) is not None
+
+
+def test_summary_keeps_the_reasons_of_a_cycle_after_many_earlier_rejections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _controller(tmp_path)
+    for index in range(501):  # one more than the default query limit
+        controller._skills.rejection("hypothesis_card", "earlier", None, f"old {index}")
+    _script(monkeypatch, {"eda_plan": {}, "hypothesis_card": {}, "open_discovery": {}})
+    result = controller.run_cycle(1, use_sandbox=False)
+    rejections = result["artifact_rejections"]
+    assert len(rejections) == 13  # the EDA plan and twelve slots
+    assert not [item for item in rejections if item["reason"].startswith("old")]
+
+
 def test_summary_reports_the_refinement_limit_of_an_unregistered_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -732,6 +792,50 @@ def test_declined_implementation_is_an_invalid_run_with_its_reason(
     assert impl.code == "" and impl.metadata["code_hash"] is None
     assert verdict.execution_status is ExecutionStatus.INVALID
     assert "NEED_INPUT" in verdict.uncertainty["failure"]
+
+
+@pytest.mark.parametrize("late", [0, 6])
+def test_orders_are_checked_against_the_availability_of_the_bars_themselves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late: int
+) -> None:
+    """An order claiming t+59999 on a bar available at t+60005 is refused in every mode."""
+    controller = _controller(tmp_path)
+    start = datetime(2022, 1, 1, tzinfo=UTC)
+    t = int(start.timestamp() * 1000)
+    bars = pl.DataFrame(
+        {
+            "ts": [start, start + timedelta(minutes=1)],
+            "symbol": ["SYNTH-A"] * 2,
+            **{name: [1.0, 1.0] for name in ("open", "high", "low", "close", "volume")},
+            "available_ms": [t + 59_999 + late, t + 119_999],
+        }
+    ).with_columns(pl.col("ts").cast(pl.Datetime("ms", "UTC")))
+    monkeypatch.setattr(controller._bridge, "load_bars_window", lambda *_, **__: bars)
+    _script(monkeypatch, {"hypothesis_card": _card()})
+    [card], _ = _generate(controller, _slot())
+    orders = pl.DataFrame(
+        {
+            "ts": bars["ts"][:1],
+            "symbol": ["SYNTH-A"],
+            "target": [1.0],
+            "event_ms": [t],
+            "available_ms": [t + 59_999],
+            "decision_ms": [t + 59_999],
+            "execution_ms": [t + 60_000],
+        }
+    )
+    for unified in (True, False):
+        controller._unified_contract = unified
+        loaded = controller._bars(card, ORDERS_ENTRY)
+        impl = _Implementation(card, "s", "l", "", "", {}, loaded, orders, True)
+        if late:
+            with pytest.raises(ValueError, match="next-bar execution contract"):
+                controller._orders(impl)
+        else:
+            assert controller._orders(impl).height == 1
+        # A forecast claims no clock: the host itself executes it at the close of bar t+1,
+        # after that availability. It gets exactly the columns of its contract.
+        assert controller._bars(card, FORECAST_ENTRY).columns == list(_BAR_COLUMNS)
 
 
 def _measured_with_funding(

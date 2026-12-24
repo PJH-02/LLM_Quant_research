@@ -1103,8 +1103,9 @@ class CycleController:
             cards.append(card)
         return cards, rejected
 
-    def _bars(self, card: HypothesisCard) -> pl.DataFrame:
-        window = self._window("is")
+    @staticmethod
+    def _universe(card: HypothesisCard) -> list[str]:
+        """The distinct symbols of a well-formed universe, in bar order."""
         universe = card.primary_estimand.get("symbols")
         if (
             not isinstance(universe, list)
@@ -1112,10 +1113,38 @@ class CycleController:
             or any(not isinstance(symbol, str) or not symbol for symbol in universe)
         ):
             raise _ExecutionError("The registered primary estimand must declare symbols")
+        return sorted(set(cast(list[str], universe)))
+
+    def _check_order_type(self, card: HypothesisCard) -> None:
+        """Refuse what the simulator cannot account for before any bar is loaded."""
+        order_type = card.cost_feasibility.basis.get("order_type")
+        if self._unified_contract and order_type not in SUPPORTED_ORDER_TYPES:
+            raise _ExecutionError(
+                f"order_type {order_type!r} cannot be backtested; "
+                f"supported: {listed(SUPPORTED_ORDER_TYPES)}"
+            )
+
+    def _above_capacity(self, card: HypothesisCard) -> str | None:
+        """Why this host cannot backtest an otherwise runnable Card, else ``None``."""
+        try:
+            self._check_order_type(card)
+            size = len(self._universe(card))
+        except _ExecutionError:
+            return None  # not runnable on any host: its run records that failure
+        if size <= self._max_symbols:
+            return None
+        return (
+            f"{size} symbols exceed the {self._max_symbols} this host can backtest "
+            "(policies/budget_defaults.yaml compute.max_full_is_backtest_symbols); not run"
+        )
+
+    def _bars(self, card: HypothesisCard, entry: str) -> pl.DataFrame:
+        window = self._window("is")
+        universe = self._universe(card)
         # One symbol at a time: a dozen symbols of the whole archive table, sorted together,
         # need several times the memory of the result.
         parts = []
-        for symbol in sorted(set(cast(list[str], universe))):
+        for symbol in universe:
             part = self._bridge.load_bars_window(
                 "bars_1m",
                 "perp",
@@ -1124,8 +1153,10 @@ class CycleController:
                 end_utc=window["end_utc"],
                 symbols=[symbol],
             )
-            if self._unified_contract:
-                part = part.select(_BAR_COLUMNS)  # exactly the columns of the contract
+            if entry == FORECAST_ENTRY:
+                # Exactly the columns of its contract. Orders keep every column: the host
+                # checks their clock against the bars' own ``available_ms``.
+                part = part.select(_BAR_COLUMNS)
             parts.append(part.sort("ts"))
         bars = pl.concat(parts, rechunk=False)
         if bars.height < 2:
@@ -1310,7 +1341,8 @@ class CycleController:
                 raise _ExecutionError(
                     f"The implementation defines neither {FORECAST_ENTRY} nor {ORDERS_ENTRY}"
                 )
-            bars = self._bars(card)
+            self._check_order_type(card)
+            bars = self._bars(card, entry)
             with process_work_dir("evrl-strategy-") as directory:
                 work = directory
                 strategy, spec = work / "strategy.py", work / "spec.json"
@@ -2110,14 +2142,9 @@ class CycleController:
         for card, decision in zip(cards, decisions, strict=True):
             if decision.next_lifecycle_state is not OwnLifecycleState.TRIAGED:
                 continue
-            symbols = card.primary_estimand.get("symbols")
-            size = len({str(symbol) for symbol in symbols}) if isinstance(symbols, list) else 0
-            if size > self._max_symbols:
+            reason = self._above_capacity(card)
+            if reason is not None:
                 # Not registered, so the same Card stays new for a machine with more memory.
-                reason = (
-                    f"{size} symbols exceed the {self._max_symbols} this host can backtest "
-                    "(policies/budget_defaults.yaml compute.max_full_is_backtest_symbols); not run"
-                )
                 self._event(staged, HOST_CAPACITY, card.card_id, {"reason": reason})
                 unregistered[card.card_id] = (HOST_CAPACITY, reason)
                 continue
@@ -2259,9 +2286,10 @@ class CycleController:
                 {key: payload[key] for key in ("skill", "card_id", "reason")}
                 for payload in map(
                     _payload,
-                    self.ledger.query_events(filters={"event_type": ARTIFACT_REJECTED}),
+                    self.ledger.query_events(
+                        filters={"event_type": ARTIFACT_REJECTED, "correlation_id": cycle_id}
+                    ),
                 )
-                if payload["cycle_id"] == cycle_id
             ],
             "eda_rejections": [
                 _payload(row)["rejection_reason"]

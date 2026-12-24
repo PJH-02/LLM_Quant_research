@@ -333,7 +333,8 @@ class BoundedEDARunner:
                 f"{' '.join(_OPERATORS)}, and a finite number or a percentile such as p90 or "
                 f"percentile(97.5), from {_PERCENTILES[0]} to {_PERCENTILES[1]}; or a variable "
                 "name followed by is_not_null. No and/or. Every variable above is numeric, so "
-                "never compare with true or false. The whole string matches one of these "
+                "never compare with true or false. With two datasets, conditions apply to the first "
+                "and can name only its variables. The whole string matches one of these "
                 f"patterns: {_COMPARISON.pattern} or {_NULL_TEST.pattern}"
             ),
             (
