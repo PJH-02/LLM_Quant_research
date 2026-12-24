@@ -1,7 +1,9 @@
 # 03. 잔여 작업 및 실운영 Blocker (Remaining Work)
 
-> 기준일: 2026-12-25  
-> 본 저장소는 **32/32 태스크, Astra 적대적 리뷰(`7ca0c90`) 수용 P0/P1 하드닝, `P0 #2`(WorldQuant Zone C CLI & 볼트 CLI), `P1-4-CLI-FIX`(`codex`/`agy` 실호출 어댑터 수정)가 구현·교차 계열 검증**된 상태입니다. 다만 아래 "결정이 필요한 열린 항목"의 기능은 아직 없거나 연결되지 않았습니다.  
+> 기준일: 2026-12-25
+>
+> 본 저장소는 **32/32 태스크, Astra 적대적 리뷰(`7ca0c90`) 수용 P0/P1 하드닝, `P0 #2`(WorldQuant Zone C CLI & 볼트 CLI), `P1-4-CLI-FIX`(`codex`/`agy` 실호출 어댑터 수정)가 구현·교차 계열 검증**된 상태입니다. 다만 아래 "결정이 필요한 열린 항목"의 기능은 아직 없거나 연결되지 않았습니다.
+>
 > 실제 라이브 운영 전 남은 핵심 항목은 **사용자 1회 인프라·로그인 부트스트랩(P1)**, **사용자 제외(보류) 항목인 WQ 계정 등록·Persona 인증 및 실연동 스모크**, 그리고 **실데이터 `G:\ALPHA_DATA` 1회성 인벤토리·노출 이관**입니다.
 
 ---
@@ -21,6 +23,10 @@ $env:PYTHONUTF8 = "1"
 1. **연구 실행** (일반). 구현과 리뷰는 서로 다른 계열이어야 하므로 두 계열 이상의 CLI가 필요합니다. 카드별 상태는 출력된 JSON의 `card_outcomes`에 있습니다.
    ```powershell
    uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-root G:/ALPHA_DATA --ledger-path local/own.sqlite --json
+   ```
+   `agy`가 없으면 대신 다음을 실행합니다(Claude가 구현, GPT가 리뷰).
+   ```powershell
+   uv run python -m research.cycle.cli run --routing-config policies/model_routing_gpt_claude.yaml --memory-mode split --cycles 1 --data-root G:/ALPHA_DATA --ledger-path local/own.sqlite --json
    ```
 2. **후보 확인**: 결과의 `freeze_pending`에 카드가 있을 때만 계속합니다. 없으면 여기서 끝이며 다음 연구로 넘어갑니다.
 3. **평가 계약 작성**: `local/cohort.json`을 만듭니다. 항목 예시는 `tests/pipeline/test_controller_to_zone_b_e2e.py`의 `oos_cohort`입니다. 평가 구간은 `2025-01-01` 이후여야 하며, 시각은 다음 순서를 지킵니다.
@@ -42,9 +48,9 @@ $env:PYTHONUTF8 = "1"
    ```powershell
    uv run python -m research.cycle.cli zone-b-eval --register-only --zone-root C:/QuantResearchOS/zones --ledger-path local/own.sqlite --card-id <CARD_ID> --cohort-json local/cohort.json --strategy local/strategy.py --approved-by human:<id>
    ```
-9. **평가** (**관리자**, `evaluation_at` 이후). 전략은 한 번만 실행됩니다. `RELEASE_PENDING`이 나오면 `release_at` 이후 같은 명령을 다시 실행합니다. 이미 끝난 평가는 반복하지 않습니다.
+9. **평가** (**관리자**, `evaluation_at` 이후). 전략은 한 번만 실행됩니다. `RELEASE_PENDING`이 나오면 `release_at` 이후 같은 명령을 다시 실행합니다. 이미 끝난 평가는 반복하지 않습니다. `--bar-interval-ms`는 봉 간격(1분봉 `60000`)이며, 틀리면 한 번뿐인 평가를 잃을 수 있으니 확인하고 실행합니다.
    ```powershell
-   uv run python -m research.cycle.cli zone-b-eval --zone-root C:/QuantResearchOS/zones --ledger-path local/own.sqlite --card-id <CARD_ID> --cohort-json local/cohort.json --strategy local/strategy.py --approved-by human:<id> --bars-parquet C:/QuantResearchOS/zones/zone_b/sealed_vault/<봉>.parquet --funding-parquet C:/QuantResearchOS/zones/zone_b/sealed_vault/<펀딩>.parquet --handoff-out local/handoff.json
+   uv run python -m research.cycle.cli zone-b-eval --zone-root C:/QuantResearchOS/zones --ledger-path local/own.sqlite --card-id <CARD_ID> --cohort-json local/cohort.json --strategy local/strategy.py --approved-by human:<id> --bars-parquet C:/QuantResearchOS/zones/zone_b/sealed_vault/<봉>.parquet --funding-parquet C:/QuantResearchOS/zones/zone_b/sealed_vault/<펀딩>.parquet --bar-interval-ms 60000 --handoff-out local/handoff.json
    ```
 10. **보고서** (일반). `LIVE_PILOT_READY`일 때만 보고서가 나오며, 자동화는 여기서 끝납니다(`UD-03`).
     ```powershell

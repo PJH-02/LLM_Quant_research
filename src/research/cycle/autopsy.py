@@ -22,7 +22,12 @@ from core.contracts import (
     ZoneId,
     canonical_json_hash,
 )
-from core.exceptions import CliQuotaExhaustedError, PolicyViolationError, SchemaValidationError
+from core.exceptions import (
+    BudgetExceededError,
+    CliQuotaExhaustedError,
+    PolicyViolationError,
+    SchemaValidationError,
+)
 from core.model_gateway import SCHEMA_REJECTED, ModelGateway
 from core.prompt_compiler import PromptCompiler
 from core.schemas import (
@@ -44,6 +49,7 @@ _FAMILY = {CliProvider.CODEX: "openai", CliProvider.CLAUDE: "anthropic", CliProv
 
 
 # The host reports a failed CLI call as TECHNICAL_FAILURE; a model may not claim one.
+_CALL_TIMEOUT_SEC = 180
 _MODEL_STATUSES = tuple(s for s in JobStatus if s is not JobStatus.TECHNICAL_FAILURE)
 _STATUS_RULE = (
     f"{JobStatus.OK.value} means that the artifact is complete. With any other status the host "
@@ -129,6 +135,23 @@ class SkillRunner:
         self.record(ARTIFACT_REJECTED, skill, cycle_id, card_id, reason)
         return ArtifactRejectedError(reason)
 
+    def require_reviewer(self) -> None:
+        """Raise as an exhausted quota if another family could not review an implementation now.
+
+        This reserves nothing: the reservation of the review itself decides.
+        """
+        provider = self.gateway.reviewer_provider()
+        call = BudgetRequest(
+            request_id="reviewer_check",
+            cli_provider=provider,
+            calls=1,
+            session_wall_sec=_CALL_TIMEOUT_SEC,
+        )
+        try:
+            self.budget.require_capacity(call, campaign_id=self.mandate.campaign_id)
+        except BudgetExceededError as exc:
+            raise CliQuotaExhaustedError(provider.value, detail=str(exc)) from exc
+
     def run(
         self,
         *,
@@ -152,7 +175,7 @@ class SkillRunner:
         # The exclusion holds when the other families are out of quota: the caller stops instead.
         provider, model, _ = self.gateway.select_route(role, exclude_family=exclude_family)
         job_id = f"{skill}_{uuid4().hex}"
-        timeout = 180
+        timeout = _CALL_TIMEOUT_SEC
         reservation = self.budget.reserve(
             BudgetRequest(
                 request_id=job_id, cli_provider=provider, calls=1, session_wall_sec=timeout

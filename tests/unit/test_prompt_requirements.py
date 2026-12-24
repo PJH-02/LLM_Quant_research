@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -582,6 +583,7 @@ def test_card_above_the_host_capacity_is_not_run_and_leaves_no_verdict(
 ) -> None:
     controller = _controller(tmp_path)
     limit = controller._memory.max_symbols
+    monkeypatch.setattr(cli, "_SYMBOLS", (*cli._SYMBOLS, *(f"BIG{i}" for i in range(limit + 1))))
     loaded: list[Any] = []
     load = controller._bridge.load_bars_window
 
@@ -609,6 +611,8 @@ def test_card_above_the_host_capacity_is_not_run_and_leaves_no_verdict(
             "open_discovery": {"question": "q"},
             "hypothesis_card": card,
             "implement_and_debug": {"python_source": _OFFLINE_FORECAST_SOURCE},
+            "falsification_audit": {"confirmed_defect": False, "finding": "none"},
+            "symmetric_autopsy": {"type": "GUESS"},  # rejected: the host keeps its own lesson
         },
     )
     # Only the ready slots are executed; put every Card among them.
@@ -860,7 +864,8 @@ def _measured_with_funding(
 
     with monkeypatch.context() as patch:
         patch.setattr(controller._bridge, "load_bars_window", changed)
-        return controller._measure_unified(impl, 1)
+        costs = controller._cost_data(impl.card, FORECAST_ENTRY, impl.bars.lazy())
+    return controller._measure_unified(replace(impl, costs=costs), 1)
 
 
 def _shifted(milliseconds: int) -> Callable[[pl.DataFrame], pl.DataFrame]:

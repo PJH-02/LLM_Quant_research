@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ from adapters.crypto_legacy.data_bridge import MissingPartitionError
 from core.clock import utc_iso
 from core.contracts import CliProvider
 from core.model_gateway import ModelGateway
-from core.schemas import HypothesisCard, PromptJob
+from core.schemas import BudgetRequest, HypothesisCard, PromptJob
 from evaluation.freeze import append_card_event
 from research.cycle.controller import CycleController, _Measured
 
@@ -93,9 +94,10 @@ LOST = START + timedelta(days=500)
 def test_lost_funding_settlements_are_a_data_gap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, kept: pl.Expr, says: str
 ) -> None:
-    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    controller, heights = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
     _change(controller, monkeypatch, "funding", lambda frame: frame.filter(kept))
     result = _one_card_cycle(controller, monkeypatch)
+    assert not heights
     assert says in _gap_reason(controller, result)
     assert len(controller.ledger.query_events(table="exposures")) == 1
 
@@ -467,6 +469,27 @@ def test_a_cycle_without_a_possible_reviewer_pauses_before_any_call(
     assert jobs == [] and not heights
 
 
+def test_a_reviewer_without_a_call_left_today_pauses_before_the_implementation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: list[str]
+) -> None:
+    controller, heights = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    budget = controller._skills.budget
+    reviewer = controller._gateway.reviewer_provider()
+    capacity = controller._above_capacity
+
+    def used_up(card: HypothesisCard) -> str | None:
+        for request_id, calls in (("most", 189), ("last", 1)):  # of 200; 95% is the hard stop
+            controller._skills.require_reviewer()
+            spent = BudgetRequest(request_id=request_id, cli_provider=reviewer, calls=calls)
+            budget.reserve(spent, campaign_id=controller.mandate.campaign_id)
+        return capacity(card)
+
+    monkeypatch.setattr(controller, "_above_capacity", used_up)
+    result = _one_card_cycle(controller, monkeypatch)
+    assert result["status"] == "PAUSED_QUOTA" and "MODEL_CLI" in result["reason"]
+    assert "implement_and_debug" not in jobs and not heights
+
+
 def test_a_reviewer_lost_during_the_cycle_pauses_before_the_implementation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: list[str]
 ) -> None:
@@ -522,10 +545,10 @@ def test_a_bar_missing_at_a_settlement_is_a_data_gap(
 
 
 @BOTH
-def test_a_settlement_outside_the_window_stays_an_error(
+def test_a_settlement_outside_the_window_is_a_data_gap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    controller, heights = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
     later = pl.col("ts") + timedelta(days=1096)
     _change(
         controller,
@@ -533,10 +556,9 @@ def test_a_settlement_outside_the_window_stays_an_error(
         "funding",
         lambda f: pl.concat([f, f.head(1).with_columns(later)]),
     )
-    result = _one_card_cycle(controller, monkeypatch)
-    [outcome] = result["run_outcomes"]
-    assert outcome["execution_status"] == "INVALID"
-    assert "not on the bar grid" in outcome["failure"]
+    reason = _gap_reason(controller, _one_card_cycle(controller, monkeypatch))
+    assert reason == ("A lacks the bar of 1 funding settlement, first 2025-01-01T00:00:00+00:00")
+    assert not heights
 
 
 @BOTH
@@ -568,3 +590,103 @@ def test_a_bar_that_only_other_symbols_have_is_a_data_gap(
         "B lacks 3 minutes that other symbols have, first 2023-05-16T01:00:00+00:00"
     )
     assert not heights
+
+
+# --------------------------------------------------------------------------------------
+# Every check of the archive comes before the strategy, so neither fault hides the other
+# --------------------------------------------------------------------------------------
+
+OVER_THE_CAP = """\
+import polars as pl
+
+LOOKBACK_BARS = 0
+
+
+def compute_forecast(bars):
+    return bars.select("ts", "symbol", pl.lit(0.5).alias("target_position"))
+"""
+
+
+def _without(kept: pl.Expr) -> Any:
+    return lambda frame: frame.filter(kept)
+
+
+def _no_partition(frame: pl.DataFrame) -> pl.DataFrame:
+    raise MissingPartitionError("no partition")
+
+
+def _no_high_in_the_second_load(frame: pl.DataFrame) -> pl.DataFrame:
+    """The first load is the first piece of A, B and C (split) or all of A (parallel)."""
+    begins = frame["symbol"][0] == "A" and frame["ts"][0] == START
+    return frame if begins else frame.drop("high")
+
+
+_AT = (pl.col("symbol") == "B") & (pl.col("ts") == LOST)
+
+
+@BOTH
+@pytest.mark.parametrize(
+    ("dataset", "change", "says"),
+    [
+        (None, None, None),
+        ("funding", _without(~_AT), "B lacks funding settlements: 1 gap"),
+        ("funding", _no_partition, "A, B, C: no partition"),
+        ("funding", lambda f: f.drop("funding_rate"), "malformed: "),
+        (
+            "funding",
+            lambda f: f.with_columns(pl.when(~_AT).then("funding_rate").alias("funding_rate")),
+            "malformed: ",
+        ),
+        ("bars_1m", _without(pl.col("ts") != LOST), "A lacks the bar of 1 funding settlement"),
+        ("bars_1m", _no_high_in_the_second_load, "malformed: "),
+        (
+            "bars_1m",
+            lambda f: f.with_columns(pl.when(~_AT).then("close").alias("close")),
+            "B has 1 bars without a positive close",
+        ),
+        ("bars_1m", lambda f: pl.concat([f, f.filter(_AT)]), "B has 1 repeated bars"),
+        ("ticks", None, "No tick size for ['B']"),
+    ],
+    ids=[
+        "sound data",
+        "settlement",
+        "partition",
+        "funding column",
+        "null rate",
+        "settlement bar",
+        "bar column",
+        "null close",
+        "repeated bar",
+        "tick size",
+    ],
+)
+def test_bad_data_is_found_before_a_strategy_that_would_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    dataset: str | None,
+    change: Any,
+    says: str | None,
+) -> None:
+    controller, heights = _controller(tmp_path / "c", monkeypatch, mode, OVER_THE_CAP)
+    reads: list[int] = []  # the strategy calls made before each read of the archive
+
+    def seen(name: str, frame: pl.DataFrame) -> pl.DataFrame:
+        reads.append(len(heights))
+        return change(frame) if name == dataset else frame
+
+    for name in ("bars_1m", "funding"):
+        _change(controller, monkeypatch, name, partial(seen, name))
+    if dataset == "ticks":
+        monkeypatch.setattr(controller._bridge, "load_tick_bp_table", lambda: {"A": 1.0, "C": 0.5})
+    result = _one_card_cycle(controller, monkeypatch)
+    assert set(reads) == {0}
+    assert len(controller.ledger.query_events(table="exposures")) == 1
+    if says is not None:
+        assert says in _gap_reason(controller, result)
+        assert not heights
+        return
+    [outcome] = result["run_outcomes"]
+    assert outcome["execution_status"] == "INVALID"
+    assert "gross leverage" in outcome["failure"]
+    assert len(controller.ledger.query_events(table="trials")) == 1

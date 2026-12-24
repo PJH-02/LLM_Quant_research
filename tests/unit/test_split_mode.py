@@ -942,7 +942,7 @@ def test_minutes_missing_inside_the_window_are_counted(
 ) -> None:
     controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
     outage = pl.col("ts").is_between(
-        START + timedelta(days=30), START + timedelta(days=30, hours=4)
+        START + timedelta(days=30, hours=1), START + timedelta(days=30, hours=5)
     )
     _keep_bars(controller, monkeypatch, ~outage)
     store = tmp_path / "store"
@@ -984,7 +984,9 @@ def test_exposure_survives_what_goes_wrong_after_the_read(
         _hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True, store=store
     )
     if breaks == "columns":
-        assert "volume" in impl.metadata["failure"]
+        reason = impl.metadata["not_run_reason"]
+        assert "malformed" in reason and "volume" in reason
+        assert "failure" not in impl.metadata
     else:
         assert impl.metadata["not_run_reason"] == "A, B, C: partition"
     [exposure] = controller.ledger.query_events(table="exposures")
@@ -1057,15 +1059,9 @@ def _keep_bars(controller: CycleController, monkeypatch: pytest.MonkeyPatch, kep
     )
 
 
-@pytest.mark.parametrize(
-    ("piece", "state", "reason"),
-    [
-        (0, "SPLIT_MODE_STOP", "first piece has a single bar"),
-        (6, "DATA_GAP", "A lacks "),
-    ],
-)
+@pytest.mark.parametrize(("piece", "reason"), [(0, "A lacks funding settlements"), (6, "A lacks ")])
 def test_a_piece_too_empty_to_check_is_not_a_result_of_the_card(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, piece: int, state: str, reason: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, piece: int, reason: str
 ) -> None:
     """Review of d7d5df3: such a piece gave INVALID, a verdict and a trial."""
     controller, _ = _controller(tmp_path / "c", monkeypatch, "split", RANKING_SOURCE)
@@ -1075,7 +1071,7 @@ def test_a_piece_too_empty_to_check_is_not_a_result_of_the_card(
     _keep_bars(controller, monkeypatch, kept)
     result = _one_card_cycle(controller, monkeypatch)
     [outcome] = result["card_outcomes"]
-    assert outcome["state"] == state and reason in outcome["reason"]
+    assert outcome["state"] == "DATA_GAP" and reason in outcome["reason"]
     assert controller.ledger.query_events(table="trials") == []
     [exposure] = controller.ledger.query_events(table="exposures")
     observed = json.loads(exposure["evidence_scope_json"])["bars_observed"]

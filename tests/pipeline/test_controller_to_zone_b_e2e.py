@@ -793,6 +793,7 @@ def test_controller_is_and_zone_b_oos_metrics_agree(
         bars,
         signals,
         True,
+        costs=controller._cost_data(card, "compute_forecast", bars.lazy()),
     )
     measured = controller._measure_unified(impl, SEED)
     assert measured.metrics is not None

@@ -146,10 +146,10 @@ class ModelGateway:
         route = eligible[(max(attempt, 1) - 1) % len(eligible)]
         return route.provider, route.model, route.effort
 
-    def require_reviewer(self) -> None:
-        """Raise as an exhausted quota if no other family could review the next implementation."""
+    def reviewer_provider(self) -> CliProvider:
+        """Who reviews the next implementation; an exhausted quota if no other family can."""
         engineer, _, _ = self.select_route("ENGINEER")
-        self.select_route("REVIEWER", exclude_family=_FAMILY[engineer])
+        return self.select_route("REVIEWER", exclude_family=_FAMILY[engineer])[0]
 
     # --------------------------------------------------------------- settlement
     def _lease_for(

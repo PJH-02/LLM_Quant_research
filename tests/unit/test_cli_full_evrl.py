@@ -670,7 +670,10 @@ def _implementation(
         {**payload, "version": 1, "campaign_id": controller.mandate.campaign_id}
     )
     metadata = {"entry_fn": "compute_forecast", "code_hash": "0" * 64}
-    return _Implementation(card, "spec", "lock", "x", "fixture", metadata, bars, signals, True)
+    costs = controller._cost_data(card, "compute_forecast", bars.lazy())
+    return _Implementation(
+        card, "spec", "lock", "x", "fixture", metadata, bars, signals, True, costs=costs
+    )
 
 
 def _shocked_bars(e2e: ModuleType, shocks: dict[int, float]) -> pl.DataFrame:

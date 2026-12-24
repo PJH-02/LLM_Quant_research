@@ -603,6 +603,12 @@ class BudgetManager:
         latest = max((_parse_utc(row["cooldown_until_utc"]) for row in rows), default=now)
         return _timestamp(latest) if latest > now else None
 
+    def require_capacity(self, req: BudgetRequest, *, campaign_id: str = "default") -> None:
+        """Raise as ``reserve`` would for lack of capacity, without reserving anything."""
+        campaign_id = _identifier(campaign_id)
+        with self._transaction(write=False) as conn:
+            self._check_capacity(conn, req, campaign_id, _now())
+
     def is_cli_available(self, provider: CliProvider, now_utc: str | None = None) -> bool:
         now = _now() if now_utc is None else _parse_utc(now_utc)
         with self._transaction(write=False) as conn:
