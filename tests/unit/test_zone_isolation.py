@@ -1235,6 +1235,7 @@ def test_bootstrap_requires_vault_and_directories(tmp_path: Path) -> None:
         ("link:zones", "junction"),
         ("link:zones/zone_b", "junction"),
         ("link:zones/zone_a/cache/deep", "junction"),
+        ("hard:zones/zone_a/cache/file", "hard-linked"),
     ],
 )
 def test_bootstrap_touches_only_dedicated_directories(
@@ -1246,6 +1247,11 @@ def test_bootstrap_touches_only_dedicated_directories(
         target.mkdir()
         link.parent.mkdir(parents=True)
         subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(target)], check=True)
+    elif extra and extra.startswith("hard:"):
+        outside, inside = tmp_path / "outside", base / extra[5:]
+        outside.write_text("x", encoding="utf-8")
+        inside.parent.mkdir(parents=True)
+        inside.hardlink_to(outside)
     elif extra:
         (base / extra).mkdir(parents=True)
     ps = _powershell()

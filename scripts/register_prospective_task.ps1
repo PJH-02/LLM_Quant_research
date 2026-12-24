@@ -7,16 +7,17 @@
     1. deploys src, policies, a private Python and the locked dependencies to a new directory
        below Program Files, and verifies that only administrators can write or replace it,
     2. grants the account the "Log on as a batch job" right,
-    3. runs the deployment once through a separate one-off task and requires exit code 0,
-    4. only then replaces the daily task and removes this task's older deployments.
+    3. runs it once through a separate one-off task, into a temporary directory of the vault
+       that the daily task never uses, and requires exit code 0,
+    4. only then replaces the daily task and starts it for yesterday's data.
   A failure before step 4 leaves the existing daily task and its deployment untouched.
+  Older deployments are never deleted, because a run may still use them; the script lists
+  them so that they can be removed by hand.
   Rerun it after every change to the ingestor: the task never reads the repository.
   -DryRun prints the task definition and changes nothing.
 #>
 [CmdletBinding()]
 param(
-    [string]$TaskName = "QuantResearchOS_ProspectiveVault_Daily",
-    [string]$Account = "quant_eval",
     [string]$RepoRoot = "",
     [string]$UvPath = "uv",
     [int]$FirstRunTimeoutSec = 900,
@@ -31,16 +32,16 @@ if (-not $RepoRoot) {
     $RepoRoot = Split-Path -Parent $ScriptDir
 }
 
-# The name becomes a directory below Program Files and a task in the root folder.
-if ($TaskName -notmatch '^[A-Za-z0-9_-]{1,80}$') { throw "TaskName may contain only letters, digits, _ and -: $TaskName" }
+# Fixed, as in policies/zones.yaml and policies/prospective_vault.yaml.
+$TaskName = "QuantResearchOS_ProspectiveVault_Daily"
+$Account = "quant_eval"
+$VaultRoot = "G:\QuantResearch_ZoneB_Vault"
 
 $PythonVersion = "3.12"
 # Not a parameter, and asked from Windows rather than from the environment.
 $ProgramFiles = [Environment]::GetFolderPath("ProgramFiles")
 $DeployRoot = Join-Path $ProgramFiles "QuantResearchOS"
-# One directory per task: cleanup never touches a deployment another task uses.
-$TaskRoot = Join-Path $DeployRoot $TaskName
-$RuntimeRoot = Join-Path $TaskRoot ("runtime-" + [DateTime]::UtcNow.ToString("yyyyMMddHHmmss") + "-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+$RuntimeRoot = Join-Path $DeployRoot ("runtime-" + [DateTime]::UtcNow.ToString("yyyyMMddHHmmss") + "-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 $AppRoot = Join-Path $RuntimeRoot "app"
 $PythonExe = Join-Path $RuntimeRoot "venv\Scripts\python.exe"
 
@@ -97,7 +98,7 @@ function Assert-AdminOnly {
 }
 
 function Initialize-DeployRoot {
-    Assert-PlainPath -Path $TaskRoot
+    Assert-PlainPath -Path $DeployRoot
     Assert-AdminOnly -Path $ProgramFiles
     if (-not (Test-Path -LiteralPath $DeployRoot)) { New-Item -ItemType Directory -Path $DeployRoot | Out-Null }
     # Owner Administrators; full control for SYSTEM and Administrators; read for Users. Not
@@ -105,18 +106,8 @@ function Initialize-DeployRoot {
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
     $acl.SetSecurityDescriptorSddlForm("O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)")
     [IO.Directory]::SetAccessControl($DeployRoot, $acl)
-    if (-not (Test-Path -LiteralPath $TaskRoot)) { New-Item -ItemType Directory -Path $TaskRoot | Out-Null }
-    Invoke-Native "icacls" @($TaskRoot, "/setowner", "*S-1-5-32-544", "/L", "/Q")
-    Assert-PlainPath -Path $TaskRoot
+    Assert-PlainPath -Path $DeployRoot
     Assert-AdminOnly -Path $DeployRoot
-    Assert-AdminOnly -Path $TaskRoot
-}
-
-function Enter-Registration {
-    # Held until the script ends, so that one registration cannot remove another one's deployment.
-    # The file is in the administrator-only directory and is released even after a crash.
-    try { [IO.File]::Open((Join-Path $TaskRoot "registration.lock"), "OpenOrCreate", "ReadWrite", "None") }
-    catch { throw "another registration of $TaskName is running: $($_.Exception.Message)" }
 }
 
 function Install-Runtime {
@@ -203,9 +194,13 @@ namespace QuantResearchOS {
 }
 
 function Invoke-FirstRun {
-    param($Action, $Principal, $Settings)
-    # A one-off name without a trigger: no other launch can be mistaken for this one.
-    $name = "${TaskName}_FirstRun_" + [Guid]::NewGuid().ToString("N")
+    param($Principal, $Settings)
+    # A one-off name without a trigger: no other launch can be mistaken for this one. Its own
+    # directory on the vault proves the access without touching the daily task's partitions.
+    $id = [Guid]::NewGuid().ToString("N")
+    $name = "${TaskName}_FirstRun_$id"
+    $scratch = Join-Path $VaultRoot "first-run-$id"
+    $Action = New-ScheduledTaskAction -Execute $PythonExe -Argument "$CommandArgs --vault-root $scratch" -WorkingDirectory $AppRoot
     Register-ScheduledTask -TaskName $name -Action $Action -Principal $Principal -Settings $Settings | Out-Null
     try {
         Start-ScheduledTask -TaskName $name
@@ -222,37 +217,8 @@ function Invoke-FirstRun {
     } finally {
         Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $name -Confirm:$false
+        if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Continue }
     }
-}
-
-function Remove-StaleFirstRuns {
-    # Left behind only if an earlier registration was killed; they still refer to its deployment.
-    foreach ($task in @(Get-ScheduledTask -TaskName "${TaskName}_FirstRun_*" -ErrorAction SilentlyContinue)) {
-        Stop-ScheduledTask -TaskName $task.TaskName -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $task.TaskName -Confirm:$false
-    }
-}
-
-function Assert-DailyTaskIdle {
-    # The installed version may not take the vault lock: never let its run overlap the first run.
-    $daily = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($null -eq $daily) { return }
-    if ([string]$daily.State -in @("Running", "Queued")) { throw "$TaskName is running now; try again when it has finished" }
-    $next = (Get-ScheduledTaskInfo -TaskName $TaskName).NextRunTime
-    if ($null -ne $next -and $next -lt (Get-Date).AddSeconds($FirstRunTimeoutSec + 300)) {
-        throw "$TaskName is due at $next; try again after that run"
-    }
-}
-
-function Remove-OldRuntimes {
-    # An instance of the replaced definition may still be running from its deployment.
-    if ([string](Get-ScheduledTask -TaskName $TaskName).State -eq "Running") {
-        Write-Host "older deployments kept: a previous run is still active. The next registration removes them."
-        return
-    }
-    Get-ChildItem -LiteralPath $TaskRoot -Directory -Filter "runtime-*" |
-        Where-Object { $_.FullName -ne $RuntimeRoot } |
-        Remove-Item -Recurse -Force -ErrorAction Continue
 }
 
 if ($DryRun) {
@@ -269,16 +235,12 @@ if (-not $identity.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Admi
 
 $staged = $false
 $replaced = $false
-$lock = $null
 try {
     $user = Get-LocalUser -Name $Account -ErrorAction SilentlyContinue
     if ($null -eq $user) { throw "local account $Account does not exist; run bootstrap_zones_windows.ps1 first" }
     $uv = (Get-Command $UvPath -CommandType Application | Select-Object -First 1).Source
 
     Initialize-DeployRoot
-    $lock = Enter-Registration
-    Remove-StaleFirstRuns
-    Assert-DailyTaskIdle
     # Always a new directory: a failed deployment never touches the one in use.
     New-Item -ItemType Directory -Path $RuntimeRoot | Out-Null
     $staged = $true
@@ -296,9 +258,8 @@ try {
         -StartWhenAvailable `
         -DontStopOnIdleEnd `
         -ExecutionTimeLimit (New-TimeSpan -Hours 2)
-    Assert-DailyTaskIdle
     Write-Host "running the deployment once as $Account"
-    Invoke-FirstRun -Action $Action -Principal $Principal -Settings $Settings
+    Invoke-FirstRun -Principal $Principal -Settings $Settings
     Register-ScheduledTask `
         -TaskName $TaskName `
         -Action $Action `
@@ -308,20 +269,22 @@ try {
         -Description "Daily Day-1 Prospective Vault Ingestor (00:15 UTC / 09:15 KST) writing to Zone B G: vault." `
         -Force | Out-Null
     $replaced = $true
-    Remove-OldRuntimes
+    # Ignored by the scheduler if a run is already active.
+    Start-ScheduledTask -TaskName $TaskName
 } catch {
     Write-Host "FAIL: $($_.Exception.Message)"
     if ($replaced) {
-        Write-Host "The daily task was replaced and verified; only the cleanup of older deployments failed."
+        Write-Host "The daily task was replaced and verified; only starting it now failed. It runs at its next scheduled time."
     } elseif ($staged) {
         try { Remove-Item -LiteralPath $RuntimeRoot -Recurse -Force } catch {
             Write-Host "FAIL: could not remove ${RuntimeRoot}: $($_.Exception.Message)"
         }
     }
     exit 1
-} finally {
-    if ($null -ne $lock) { $lock.Dispose() }
 }
 
+foreach ($old in @(Get-ChildItem -LiteralPath $DeployRoot -Directory -Filter "runtime-*" | Where-Object { $_.FullName -ne $RuntimeRoot })) {
+    Write-Host "older deployment, delete it by hand once no run uses it: $($old.FullName)"
+}
 Write-Host "Prospective Vault task registered and verified."
 exit 0

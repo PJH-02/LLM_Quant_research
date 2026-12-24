@@ -2,7 +2,7 @@
 .SYNOPSIS
   Create Zone A/B/C local accounts, directories and NTFS ACLs (run once, as Administrator).
 .DESCRIPTION
-  Idempotent. Accounts: quant_dev (Zone A), quant_eval (Zone B), wq_user (Zone C).
+  Idempotent; run it while no zone process is active. Accounts: quant_dev (Zone A), quant_eval (Zone B), wq_user (Zone C).
   Each zone directory (and the Zone B sealed vault, which is REQUIRED) is reset with
   icacls /reset /T so pre-existing explicit grants and protected child ACLs are dropped,
   then inheritance is removed and only SYSTEM, Administrators and its own account are
@@ -129,6 +129,10 @@ function Assert-DedicatedTree {
         $item = $pending.Pop()
         if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
             throw "zone path is a junction or symbolic link: $($item.FullName)"
+        }
+        # All names of a hard-linked file share one ACL, including names outside the zones.
+        if ($item.PSObject.Properties["LinkType"] -and $item.LinkType -eq "HardLink") {
+            throw "zone file has another hard-linked name: $($item.FullName)"
         }
         if ($item.PSIsContainer) {
             foreach ($child in @(Get-ChildItem -LiteralPath $item.FullName -Force)) { $pending.Push($child) }

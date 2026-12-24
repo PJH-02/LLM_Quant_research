@@ -15,7 +15,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import polars as pl
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
@@ -411,7 +410,6 @@ def test_register_prospective_task_ps1_parses_cleanly_in_powershell_5_1() -> Non
 
 def test_register_prospective_task_ps1_file_dryrun_and_action() -> None:
     """-File DryRun works on PS 5.1, computes 00:15 UTC, and its action arguments run."""
-    task = f"qros_{uuid4().hex}"
     proc = subprocess.run(
         [
             "powershell",
@@ -420,8 +418,6 @@ def test_register_prospective_task_ps1_file_dryrun_and_action() -> None:
             "Bypass",
             "-File",
             str(Path("scripts/register_prospective_task.ps1").resolve()),
-            "-TaskName",
-            task,
             "-DryRun",
         ],
         capture_output=True,
@@ -438,9 +434,9 @@ def test_register_prospective_task_ps1_file_dryrun_and_action() -> None:
     assert match is not None, stdout
     app, python, arguments = Path(match[1]), Path(match[2]), match[3].strip()
     # Zone B cannot read the developer profile: only the versioned deployment is referenced.
-    root = Path(os.environ["ProgramFiles"]) / "QuantResearchOS" / task
+    root = Path(os.environ["ProgramFiles"]) / "QuantResearchOS"
     assert app.parent.parent == root and app.parent.name.startswith("runtime-")
-    assert not root.exists(), "DryRun must not deploy anything"
+    assert not app.parent.exists(), "DryRun must not deploy anything"
     assert python == app.parent / "venv/Scripts/python.exe"
     run = subprocess.run(
         [sys.executable, *arguments.replace("--date yesterday", "--help").split()],
@@ -493,27 +489,21 @@ def test_register_task_grants_the_right_without_rewriting_other_holders() -> Non
     assert proc.stdout.split() == ["ArgumentException"], proc.stdout + proc.stderr
 
 
-@pytest.mark.parametrize("name", ["a%TEMP%", "..\\other", "folder\\task", ""])
-def test_register_task_rejects_names_that_change_the_path(name: str) -> None:
-    script = Path("scripts/register_prospective_task.ps1").resolve()
-    proc = subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
-        + ["-DryRun", "-TaskName", name],
-        capture_output=True,
-        check=False,
-    )
-    assert proc.returncode != 0 and b"DryRun:" not in proc.stdout
-
-
 @pytest.mark.parametrize(
     ("result", "accepted"), [(0, True), (1, False), (0x41301, False), (0x41303, False)]
 )
-def test_register_task_first_run_uses_its_own_task(result: int, accepted: bool) -> None:
+def test_register_task_first_run_uses_its_own_task(
+    tmp_path: Path, result: int, accepted: bool
+) -> None:
     """The daily task is neither started nor read, and the one-off task never survives."""
     proc = _run_script_functions(
-        "$TaskName = 'x'; $FirstRunTimeoutSec = 3; $script:used = @(); "
+        f"$TaskName = 'x'; $FirstRunTimeoutSec = 3; $script:used = @(); $VaultRoot = '{tmp_path}'; "
+        "$PythonExe = 'p'; $AppRoot = 'a'; $CommandArgs = '--date yesterday'; "
+        "function New-ScheduledTaskAction { param($Execute, $Argument, $WorkingDirectory) $Argument }; "
         "function Register-ScheduledTask { param($TaskName, $Action, $Principal, $Settings) "
-        "$script:used += $TaskName }; "
+        "$script:used += $TaskName; $vault = ($Action -split ' --vault-root ')[1]; "
+        "New-Item -ItemType Directory -Path $vault | Out-Null; "
+        "Write-Host ($vault -like '*first-run-*') }; "
         "function Start-ScheduledTask { param($TaskName) $script:used += $TaskName }; "
         "function Stop-ScheduledTask { [CmdletBinding()] param($TaskName) }; "
         "function Get-ScheduledTask { param($TaskName) $script:used += $TaskName; "
@@ -527,7 +517,9 @@ def test_register_task_first_run_uses_its_own_task(result: int, accepted: bool) 
         "Write-Host $names.Count ($names[0] -like 'x_FirstRun_*')"
     )
     verdict = "accepted" if accepted else "refused"
-    assert proc.stdout.split() == ["removed", verdict, "1", "True"], proc.stdout + proc.stderr
+    assert proc.stdout.split() == ["True", "removed", verdict, "1", "True"], proc.stderr
+    # The run wrote to a directory of its own inside the vault, and nothing of it remains.
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_register_task_replaces_the_daily_task_only_after_the_first_run() -> None:
@@ -539,77 +531,27 @@ def test_register_task_replaces_the_daily_task_only_after_the_first_run() -> Non
         "Assert-AdminOnly -Path $RuntimeRoot -Recurse",
         "Invoke-FirstRun",
         "Register-ScheduledTask",
-        "Remove-OldRuntimes",
+        "Start-ScheduledTask",
     ]
     assert [main.index(step) for step in steps] == sorted(main.index(step) for step in steps)
 
 
-@pytest.mark.parametrize("state", ["Ready", "Running"])
-def test_register_task_cleanup_is_limited_to_its_own_idle_task(tmp_path: Path, state: str) -> None:
-    for name in ("mine/runtime-1", "mine/runtime-2", "mine/notes", "other/runtime-1"):
-        (tmp_path / name).mkdir(parents=True)
-    proc = _run_script_functions(
-        f"$TaskName = 'mine'; $TaskRoot = '{tmp_path}\\mine'; "
-        "$RuntimeRoot = Join-Path $TaskRoot 'runtime-2'; "
-        f"function Get-ScheduledTask {{ [pscustomobject]@{{ State = '{state}' }} }}; "
-        "Remove-OldRuntimes"
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert (tmp_path / "mine/runtime-1").exists() == (state == "Running")
-    for name in ("mine/runtime-2", "mine/notes", "other/runtime-1"):
-        assert (tmp_path / name).is_dir()
-
-
-@pytest.mark.parametrize(
-    ("daily", "accepted"),
-    [
-        ("$null", True),
-        ("'Ready', (Get-Date).AddHours(5)", True),
-        ("'Disabled', $null", True),
-        ("'Running', (Get-Date).AddHours(5)", False),
-        ("'Ready', (Get-Date).AddMinutes(10)", False),
-    ],
-)
-def test_register_task_never_overlaps_the_daily_run(daily: str, accepted: bool) -> None:
-    proc = _run_script_functions(
-        f"$TaskName = 'x'; $FirstRunTimeoutSec = 900; $fake = {daily}; "
-        "function Get-ScheduledTask { if ($fake) { [pscustomobject]@{ State = $fake[0] } } }; "
-        "function Get-ScheduledTaskInfo { [pscustomobject]@{ NextRunTime = $fake[1] } }; "
-        "try { Assert-DailyTaskIdle; Write-Output 'accepted' } catch { Write-Output 'refused' }"
-    )
-    assert proc.stdout.split() == ["accepted" if accepted else "refused"], proc.stderr
-
-
-def test_register_task_removes_one_off_tasks_of_a_killed_registration() -> None:
-    proc = _run_script_functions(
-        "$TaskName = 'x'; "
-        "function Get-ScheduledTask { [CmdletBinding()] param($TaskName) "
-        "Write-Host $TaskName; [pscustomobject]@{ TaskName = 'x_FirstRun_1' } }; "
-        'function Stop-ScheduledTask { [CmdletBinding()] param($TaskName) Write-Host "stop:$TaskName" }; '
-        "function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName) "
-        'Write-Host "remove:$TaskName" }; Remove-StaleFirstRuns'
-    )
-    assert proc.stdout.split() == ["x_FirstRun_*", "stop:x_FirstRun_1", "remove:x_FirstRun_1"]
-
-
-def test_manifest_cannot_be_the_lock_file(tmp_path: Path) -> None:
-    for name in ("ingest.lock", "INGEST.LOCK", "ingest.lock."):
-        with pytest.raises(ValueError, match="Unsafe manifest_file"):
-            ProspectiveIngestor(vault_root=tmp_path, fetcher=_StubFetcher(), manifest_file=name)
-
-
-def test_register_task_allows_one_registration_at_a_time(tmp_path: Path) -> None:
-    proc = _run_script_functions(
-        f"$TaskName = 'x'; $TaskRoot = '{tmp_path}'; $first = Enter-Registration; "
-        "try { Enter-Registration; Write-Output 'missed' } catch { Write-Output 'refused' }; "
-        "$first.Dispose(); $second = Enter-Registration; Write-Output 'free'"
-    )
-    assert proc.stdout.split() == ["refused", "free"], proc.stdout + proc.stderr
+def test_register_task_deletes_only_the_deployment_it_created() -> None:
     script = Path("scripts/register_prospective_task.ps1").read_text(encoding="ascii")
-    main_block = script[script.index("$lock = $null") :]
-    order = ["Enter-Registration", "Remove-StaleFirstRuns", "$staged = $true"]
-    order += ["Install-Runtime", "Remove-OldRuntimes", "} elseif ($staged)", "$lock.Dispose()"]
+    assert re.findall(r"Remove-Item -LiteralPath (\S+)", script) == ["$scratch", "$RuntimeRoot"]
+    assert script.count("Remove-Item") == 2
+    main_block = script[script.index("$staged = $false") :]
+    order = ["New-Item", "$staged = $true", "Install-Runtime", "} elseif ($staged)", "Remove-Item"]
     assert [main_block.index(s) for s in order] == sorted(main_block.index(s) for s in order)
+
+
+@pytest.mark.parametrize("name", ["ingest.lock", "manifest.log"])
+def test_any_plain_manifest_name_stays_readable(tmp_path: Path, name: str) -> None:
+    fetcher = _StubFetcher(klines=[{"open_time": 1735689600000, "volume": 1.0}])
+    ProspectiveIngestor(
+        vault_root=tmp_path, fetcher=fetcher, manifest_file=name, endpoints=("klines_1m",)
+    ).ingest_date(["BTCUSDT"], "2025-01-01")
+    assert json.loads((tmp_path / name).read_text(encoding="utf-8"))["status"] == "OK"
 
 
 def test_register_task_refuses_redirected_or_foreign_directories(tmp_path: Path) -> None:

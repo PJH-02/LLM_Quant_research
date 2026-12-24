@@ -35,7 +35,8 @@ from registry.ledger import AppendOnlyLedger
 
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_LOCK_FILENAME = "ingest.lock"
+# In its own directory, which no manifest_file can name.
+_LOCK_FILE = Path(".locks") / "ingest.lock"
 _LOCK_TIMEOUT_SEC = 120.0
 _ENDPOINTS = ("klines_1m", "funding_rate", "open_interest_hist")
 _EVENT_TIME_KEYS: dict[str, str] = {
@@ -93,7 +94,6 @@ def _validate_manifest_file(manifest_file: str) -> str:
         or "\\" in manifest_file
         or ":" in manifest_file
         or "\x00" in manifest_file
-        or not manifest_file.lower().endswith(".jsonl")  # Never the lock file.
     ):
         raise ValueError(f"Unsafe manifest_file: {manifest_file!r}")
     return manifest_file
@@ -422,7 +422,7 @@ class ProspectiveIngestor:
         self._assert_zone_b(self.vault_root)
         self._assert_zone_b(self.vault_root / self.manifest_file)
         self._handle_capacity_check(date_utc)
-        self.vault_root.mkdir(parents=True, exist_ok=True)
+        (self.vault_root / _LOCK_FILE).parent.mkdir(parents=True, exist_ok=True)
 
         start_ms = int(day_start.timestamp() * 1000)
         end_ms = start_ms + 86_400_000 - 1
@@ -435,7 +435,7 @@ class ProspectiveIngestor:
                 raw_rows = self._fetch_endpoint(endpoint, symbol, start_ms, end_ms)
                 rows = _validate_and_dedupe_rows(raw_rows, endpoint, start_ms, end_ms)
                 if not rows:
-                    with exclusive_file_lock(self.vault_root / _LOCK_FILENAME, _LOCK_TIMEOUT_SEC):
+                    with exclusive_file_lock(self.vault_root / _LOCK_FILE, _LOCK_TIMEOUT_SEC):
                         append_manifest_entry(
                             self.vault_root,
                             {
@@ -455,7 +455,7 @@ class ProspectiveIngestor:
                 min_ms, max_ms = _extract_event_time_bounds(rows, endpoint)
                 # Another run may ingest the same date: choose the free name, publish the file
                 # and record it as one step.
-                with exclusive_file_lock(self.vault_root / _LOCK_FILENAME, _LOCK_TIMEOUT_SEC):
+                with exclusive_file_lock(self.vault_root / _LOCK_FILE, _LOCK_TIMEOUT_SEC):
                     target_path = _safe_partition_path(self.vault_root, endpoint, symbol, date_utc)
                     self._assert_zone_b(target_path)
 
