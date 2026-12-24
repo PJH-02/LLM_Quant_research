@@ -481,3 +481,71 @@ def test_a_reviewer_lost_during_the_cycle_pauses_before_the_implementation(
     result = _one_card_cycle(controller, monkeypatch)
     assert result["status"] == "PAUSED_QUOTA"
     assert "implement_and_debug" not in jobs and not heights
+
+
+# --------------------------------------------------------------------------------------
+# Missing bars inside the window that a Card cannot be judged without
+# --------------------------------------------------------------------------------------
+
+
+@BOTH
+@pytest.mark.parametrize("lost", ["ABC", "B"])
+def test_a_bar_missing_at_a_settlement_is_a_data_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, lost: str
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    stamps = [LOST, LOST + timedelta(days=100)]
+    kept = ~(pl.col("symbol").is_in(list(lost)) & pl.col("ts").is_in(stamps))
+    settled = controller._bridge.load_bars_window(
+        "funding",
+        "perp",
+        logical_window="is",
+        start_utc=START.isoformat(),
+        end_utc="2024-12-31T23:59:59.999+00:00",
+        symbols=SYMBOLS,
+    )
+    load = controller._bridge.load_bars_window
+
+    def changed(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
+        return settled if dataset == "funding" else load(dataset, venue, **kwargs).filter(kept)
+
+    monkeypatch.setattr(controller._bridge, "load_bars_window", changed)
+    reason = _gap_reason(controller, _one_card_cycle(controller, monkeypatch))
+    assert reason == "; ".join(
+        f"{symbol} lacks the bar of 2 funding settlements, first 2023-05-16T00:00:00+00:00"
+        for symbol in lost
+    )
+    assert _attempts(controller) == []
+
+
+@BOTH
+def test_a_settlement_outside_the_window_stays_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    later = pl.col("ts") + timedelta(days=1096)
+    _change(
+        controller,
+        monkeypatch,
+        "funding",
+        lambda f: pl.concat([f, f.head(1).with_columns(later)]),
+    )
+    result = _one_card_cycle(controller, monkeypatch)
+    [outcome] = result["run_outcomes"]
+    assert outcome["execution_status"] == "INVALID"
+    assert "not on the bar grid" in outcome["failure"]
+
+
+@BOTH
+@pytest.mark.parametrize("lost", ["ABC", "C"])
+def test_a_symbol_absent_from_an_inner_piece_is_a_data_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, lost: str
+) -> None:
+    controller, heights = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    kept = ~(pl.col("symbol").is_in(list(lost)) & (pl.col("ts").dt.year() == 2023))
+    _change(controller, monkeypatch, "bars_1m", lambda frame: frame.filter(kept))
+    reason = _gap_reason(controller, _one_card_cycle(controller, monkeypatch))
+    lacking = 1096 * 1440 - 731 * 24  # hourly bars
+    for symbol in lost:
+        assert f"{symbol} lacks {lacking} minutes, first gap 2022-01-01T00:01" in reason
+    assert reason.count("lacks") == len(lost) and not heights

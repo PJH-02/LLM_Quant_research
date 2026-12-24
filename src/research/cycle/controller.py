@@ -1340,9 +1340,16 @@ class CycleController:
     def _missing_minutes(self, card: HypothesisCard, stored: list[pl.LazyFrame]) -> dict[str, int]:
         """Minutes without a bar for each symbol of the Card, once all of them span the window.
 
-        A declared symbol that is absent, or has no bar on the first or the last day of the
-        window, raises ``_DataGapError``. A gap in between is only counted.
+        A declared symbol that has no bar on the first or the last day of the window, or in a
+        whole piece of it, raises ``_DataGapError``. A shorter gap in between is only counted.
+        Both memory modes judge the pieces of split mode, so they give the same answer.
         """
+        stamp = pl.col("ts").dt.epoch("ms")
+        bounds = self._pieces()
+        pieces = stored
+        if not self._splits:
+            bounds = day_pieces(*bounds[0], self._memory.piece_days)
+            pieces = [stored[0].filter(stamp.is_between(*piece)) for piece in bounds]
         by_piece = [
             piece.group_by("symbol")
             .agg(
@@ -1351,13 +1358,18 @@ class CycleController:
                 pl.col("ts").n_unique().alias("bars"),
             )
             .collect()
-            for piece in stored
+            for piece in pieces
         ]
         spans = {
             row["symbol"]: row
             for row in pl.concat(by_piece)
             .group_by("symbol")
-            .agg(pl.col("first").min(), pl.col("last").max(), pl.col("bars").sum())
+            .agg(
+                pl.col("first").min(),
+                pl.col("last").max(),
+                pl.col("bars").sum(),
+                pl.len().alias("pieces"),
+            )
             .iter_rows(named=True)
         }
         window = self._window("is")
@@ -1366,9 +1378,10 @@ class CycleController:
         problems = []
         for symbol in self._universe(card):
             span = spans.get(symbol)
-            if span is None or (span["first"].date(), span["last"].date()) != (
-                start.date(),
-                end.date(),
+            if (
+                span is None
+                or (span["first"].date(), span["last"].date()) != (start.date(), end.date())
+                or span["pieces"] < len(bounds)
             ):
                 first, last = self._first_gap(stored, symbol)
                 problems.append(
@@ -1380,15 +1393,6 @@ class CycleController:
                 f"The archive does not cover {start.isoformat()} to {end.isoformat()}: "
                 f"{'; '.join(problems)}"
             )
-        for bounds, piece in zip(self._pieces(), by_piece, strict=True):
-            if piece.is_empty():
-                first, last = (datetime.fromtimestamp(ms / 1000, UTC).isoformat() for ms in bounds)
-                raise SplitModeError(f"No bar from {first} to {last}: nothing to compare")
-            if absent := sorted(spans.keys() - set(piece["symbol"])):
-                raise _ExecutionError(
-                    "Bars of every symbol must share one timestamp grid: "
-                    f"{absent} do not cover the whole window"
-                )
         return {symbol: minutes - span["bars"] for symbol, span in sorted(spans.items())}
 
     def _first_gap(self, stored: list[pl.LazyFrame], symbol: str) -> tuple[str, str]:
@@ -1427,6 +1431,33 @@ class CycleController:
                     f"{symbol} lacks funding settlements: {len(gaps)} gap{'s'[: len(gaps) - 1]}, "
                     f"first {_iso_ms(gaps[0][0])} to {_iso_ms(gaps[0][1])}"
                     for symbol, gaps in missing.items()
+                )
+            )
+
+    def _require_settlement_bars(self, funding: pl.DataFrame, bars: pl.LazyFrame) -> None:
+        """Refuse a window that lacks the bar on which a settlement would be charged."""
+        start, end = self._pieces()[0][0], self._pieces()[-1][1]
+        key = ["symbol", "ts"]
+        settled = funding.select("symbol", pl.col("ts").dt.epoch("ms")).filter(
+            pl.col("ts").is_between(start, end)
+        )
+        present = (
+            bars.select("symbol", pl.col("ts").dt.epoch("ms"))
+            .filter(pl.col("ts").is_in(settled["ts"].unique().to_list()))
+            .collect()
+        )
+        lost = (
+            settled.join(present, on=key, how="anti")
+            .group_by("symbol")
+            .agg(pl.len().alias("count"), pl.col("ts").min())
+            .sort("symbol")
+        )
+        if lost.height:
+            raise _DataGapError(
+                "; ".join(
+                    f"{symbol} lacks the bar of {count} funding "
+                    f"settlement{'s' if count > 1 else ''}, first {_iso_ms(first)}"
+                    for symbol, count, first in lost.iter_rows()
                 )
             )
 
@@ -2119,6 +2150,7 @@ class CycleController:
         )
         funding = _on_settlement_minutes(funding)
         self._require_funding(funding, symbols)
+        self._require_settlement_bars(funding, all_bars)
         table = self._bridge.load_tick_bp_table()
         unpriced = [symbol for symbol in symbols if symbol not in table]
         if unpriced:
