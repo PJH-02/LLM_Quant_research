@@ -23,6 +23,12 @@ _LEGACY_DISCOVERY_END_MS = 1609459199999
 _CAMPAIGN_DISCOVERY_END_MS = 1640995199999
 _CAMPAIGN_IS_START_MS = 1640995200000
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+# Mandates and panels name the perp market logically; the archive stores Binance USD-M
+# partitions under its own dataset and venue names.
+_ARCHIVE_LAYOUT: dict[tuple[str, str], tuple[str, str]] = {
+    ("bars_1m", "perp"): ("kline_1m", "binance_um"),
+    ("funding", "perp"): ("funding", "binance_um"),
+}
 _UTC_MS = pl.Datetime("ms", "UTC")
 _COMPONENT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 _YEAR_PARTITION = re.compile(r"(?:year=|month=)?(20\d{2})(?:[-_]\d{2}(?:[-_]\d{2})?)?$")
@@ -130,6 +136,7 @@ class CryptoLegacyDataBridge:
 
     def _scan(self, dataset: str, venue: str, start_ms: int, end_ms: int) -> pl.LazyFrame:
         root, root_id = self._data_root()
+        dataset, venue = _ARCHIVE_LAYOUT.get((dataset, venue), (dataset, venue))
         # Check every partition before legacy is_partition_paths performs its own file probes.
         approved = [
             _checked_path(
@@ -234,7 +241,7 @@ class CryptoLegacyDataBridge:
 
     def load_tick_bp_table(self) -> dict[str, float]:
         root, _ = self._data_root()
-        path = _checked_path(root / "derived" / "tick_bp.parquet", within=root)
+        path = _checked_path(root / "derived" / "tick_size" / "tick_bp.parquet", within=root)
         rows = pl.read_parquet(path, columns=["symbol", "tick_bp"]).iter_rows()
         ticks: dict[str, float] = {}
         for symbol, tick in rows:

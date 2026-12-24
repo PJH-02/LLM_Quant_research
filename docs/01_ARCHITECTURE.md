@@ -148,6 +148,7 @@ flowchart LR
 |---|---|---|
 | `research.cycle.cli` | `uv run python -m research.cycle.cli {run --mode lite\|full, retrospective, reopen-audit, freeze-request, freeze-approve, zone-b-eval, finalize-report} [...]` | Own Zone A EVRL-Lite/Full 실행(시작 시 `knowledge/atoms/*.yaml` 자동 시딩), 동결 요청/승인, Zone B 보호 평가(`exposure_ledger` 고정·`funding` 지원), `Candidate Report`(`Evidence grade: H\|P`) 발행 |
 | `evaluation.freeze` | `uv run python -m evaluation.freeze sign --request ... --key ... --out ...` | 인간 오프라인 Ed25519 동결 요청 서명(TTY + 암호화된 개인키 필수) |
+| `evaluation.trust_setup` | `uv run python -m evaluation.trust_setup --approver-id human:... --display-name ...` | Zone B 핸드오프 키와 암호화된 인간 승인자 키를 1회 생성하고 `policies/trust_anchors.yaml`에 등록(관리자 셸 + TTY 필수, 실패 시 롤백) |
 | `evaluation.prospective.binance_ingestor` | `uv run python -m evaluation.prospective.binance_ingestor ...` | Zone B Prospective Vault 일일 수집 |
 | `evaluation.sandbox.entrypoint` | Docker Tier A 컨테이너 `ENTRYPOINT` | 샌드박스 내부 전략 격리 실행 |
 | `silos.worldquant.cli` | `uv run python -m silos.worldquant.cli {status, w05, w1, w2} [...]` | Zone C 상태 진단(읽기 전용), W0.5 0-LLM GA, W1 공개 문헌 시딩, W2 비교 벤치마크 실행(오프라인 픽스처/라이브 명시 선택, 무제출·Zone C 경계 강제) |

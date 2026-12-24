@@ -47,11 +47,11 @@
 | 순서 | 작업 | 현황 / 비고 |
 |---|---|---|
 | 1 | **Docker Desktop 기동 및 Tier A 이미지 빌드** | **[완료]** Docker Desktop `29.7.2` 기동 확인, `quant-os-tier-a:latest` 빌드 및 라벨(`196f2c3e...`) 검증 완료. Docker 포함 `dev_gate.py --repo-check` 검증(표준 `%LOCALAPPDATA%\Temp` 사용). |
-| 2 | **Zone A/B/C 디렉토리 및 NTFS ACL 구축** | **관리자 PowerShell 1회 실행 대기**: `scripts/bootstrap_zones_windows.ps1` 및 `scripts/verify_zone_acl.ps1` 구문 검증 완료(`PARSE_ERRORS=0`). `G:\ALPHA_DATA` 연결 확인됨, `C:\QuantResearchOS\zones\{zone_a,zone_b,zone_c}` 및 `G:\QuantResearch_ZoneB_Vault` 미생성. |
-| 3 | **Ed25519 신뢰 앵커(Trust Anchors) 등록** | 임시 디렉토리 dry-run 검증 완료(`TRUST_DRYRUN_EXIT=0`, `BEGIN ENCRYPTED PRIVATE KEY`). #2 완료 후 Zone B 핸드오프 키 프로비저닝 및 저장소·Zone 외부 암호화 인간 승인자 키 생성·`policies/trust_anchors.yaml` 등록 대기. |
+| 2 | **Zone A/B/C 디렉토리 및 NTFS ACL 구축** | **관리자 PowerShell 1회 실행 대기**: `scripts/bootstrap_zones_windows.ps1 -ApplyDeny -GeneratePassword`. 실행 후 일반(비관리자) 셸은 Zone 폴더에 접근할 수 없다. |
+| 3 | **Ed25519 신뢰 앵커(Trust Anchors) 등록** | #2 이후 **관리자 셸**에서 `uv run python -m evaluation.trust_setup --approver-id human:<id> --display-name <이름>` 1회 실행 대기(비밀번호 2회 입력, 실패 시 롤백). |
 | 4 | **구독 CLI 1회 로그인 (standalone `claude`)** | `codex`·`agy` 실호출 스모크 통과(`exit 0`, JSON 정상). standalone `claude` 런타임(`%APPDATA%\orca\agent-runtimes\claude\2.1.357\claude.exe`) 1회 `/login` 필요. |
 | 5 | **WQ 계정 등록 및 Persona 인증** | **사용자 지시로 제외(보류)**. 완료 시 `python -m adapters.genomic_wqb.vault {init-key, add-account}` 등록 및 `silos.worldquant.cli w05 --live` 실연동 스모크 수행. ※ 실제 알파 제출은 `UD-04`에 따라 영구 수동(BRAIN UI 제출 후 `manual_submit_cli.py record`). |
-| 6 | **Prospective Vault 스케줄러 등록** | `-DryRun`(`QuantResearchOS_ProspectiveVault_Daily`, `quant_eval`, `09:15 KST / 00:15 UTC`) 및 `binance_ingestor --help` 검증 완료(`DRYRUN_EXIT=0`, `PARSE_ERRORS=0`). #2 완료 후 관리자 PowerShell에서 실등록 대기. |
+| 6 | **Prospective Vault 스케줄러 등록** | #2 이후 **관리자 셸**에서 `scripts/register_prospective_task.ps1` 실행 대기. `quant_eval`은 개발자 프로필을 읽을 수 없으므로 `C:\QuantResearchOS\runtime`에 코드·Python·의존성을 배포(관리자만 쓰기)하고, 등록 직후 1회 실행이 `0`으로 끝나야 성공한다. 수집기 변경 시 재실행. OI는 바이낸스가 최근 약 30일만 제공하므로 지연분은 복구할 수 없다. |
 
 ---
 

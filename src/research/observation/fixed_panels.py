@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import isfinite, sqrt
@@ -31,6 +31,14 @@ _UTC_TIMESTAMP = re.compile(
 _UTC_PRECISION_ERROR = "Window timestamps must be UTC with millisecond precision or coarser"
 _RULE = "top_k_abs_z(3)"
 _MAJORS = frozenset({"BTC", "BTCUSDT", "BTC-USDT", "ETH", "ETHUSDT", "ETH-USDT"})
+# Every archive column a panel reads; the rest is dropped before two years are held at once.
+_PANEL_COLUMNS = frozenset(
+    {
+        "symbol", "ts", "available_ms", "high", "low", "close", "volume",
+        "funding_rate", "open_interest", "basis", "basis_bp", "is_funding_settlement",
+        "listing_event", "delisting_event", "is_listed", "is_delisted",
+    }
+)  # fmt: skip
 _SESSION_BUCKET_COUNTS = {"utc_hour": 24, "weekday": 7, "funding_settlement": 3}
 
 
@@ -105,6 +113,39 @@ def _month_windows(start: datetime, end: datetime) -> Iterator[tuple[datetime, d
         )
         yield start, min(end, next_month - _MILLISECOND)
         start = next_month
+
+
+def _split_by_symbol(
+    months: Iterable[pl.DataFrame], end: datetime
+) -> tuple[pl.DataFrame, dict[str, pl.DataFrame]]:
+    """Split monthly bars into one ``ts``-ordered frame per symbol, plus the empty schema.
+
+    Two discovery years of one-minute bars do not fit in memory as one sorted table next to
+    its per-symbol copy, so each month is reduced to the panel columns and split on arrival.
+    """
+    pieces: dict[str, list[pl.DataFrame]] = {}
+    schemas: list[pl.DataFrame] = []
+    end_ms = (end - datetime(1970, 1, 1, tzinfo=UTC)) // _MILLISECOND
+    for month in months:
+        frame = month.select(column for column in month.columns if column in _PANEL_COLUMNS)
+        schemas.append(frame.clear().drop("symbol"))
+        if "available_ms" in frame.columns:
+            available = pl.col("available_ms")
+            frame = frame.filter(available <= end_ms, available >= pl.col("ts").dt.epoch("ms"))
+        parts = frame.partition_by("symbol", as_dict=True, include_key=False)
+        for key, part in parts.items():
+            pieces.setdefault(cast(str, key[0]), []).append(part)
+    empty = pl.concat(schemas, how="diagonal_relaxed")
+    close = pl.col("close").cast(pl.Float64)
+    change = (close / close.shift(1) - 1).alias("_return")
+    by_symbol = {
+        # Each symbol's monthly pieces are released as soon as they are joined.
+        symbol: pl.concat([empty, *pieces.pop(symbol)], how="diagonal_relaxed")
+        .sort("ts")
+        .with_columns(change)
+        for symbol in sorted(pieces)
+    }
+    return empty.with_columns(change), by_symbol
 
 
 def _loaded_months(
@@ -450,9 +491,13 @@ def _measured_panel(
         regime = pl.when(high.is_not_null() & low.is_not_null()).then(
             pl.when(volatility > high).then(2).when(volatility < low).then(0).otherwise(1)
         )
-        fraction = _number(bars.select((regime != regime.shift(1)).mean()).item())
-        compared = int(bars.select((regime != regime.shift(1)).is_not_null().sum()).item())
-        return fraction, {"transition_rate": fraction, "n_obs": compared}
+        changed = regime != regime.shift(1)
+        # One projection, so the rolling quantiles are evaluated once.
+        rate, compared = bars.select(
+            changed.mean().alias("rate"), changed.is_not_null().sum().alias("compared")
+        ).row(0)
+        fraction = _number(rate)
+        return fraction, {"transition_rate": fraction, "n_obs": int(compared)}
     raise ValueError(f"Unknown panel transform: {transform}")
 
 
@@ -705,7 +750,7 @@ def _secondary_cells(
 
 def _panel_rows(
     panel: _Panel,
-    bars: pl.DataFrame,
+    empty: pl.DataFrame,
     by_symbol: dict[str, pl.DataFrame],
     ticks: dict[str, float],
 ) -> tuple[int, str, list[dict[str, Any]], list[dict[str, Any]]]:
@@ -740,13 +785,17 @@ def _panel_rows(
     }
     if transform == "point_in_time_listing_events" and not any(
         _available(bars, field)
+        for bars in by_symbol.values()
         for field in ("listing_event", "delisting_event", "is_listed", "is_delisted")
     ):
         return evaluated, "DATA_UNAVAILABLE_IN_PERIOD", [], []
-    if any(not _available(bars, field) for field in required_fields.get(transform, ())):
+    if any(
+        not any(_available(bars, field) for bars in by_symbol.values())
+        for field in required_fields.get(transform, ())
+    ):
         return evaluated, "DATA_UNAVAILABLE_IN_PERIOD", [], []
     cells = [
-        _cell(by_symbol.get(symbol, bars.clear()), panel, symbol, window, majors, ticks)
+        _cell(by_symbol.get(symbol, empty), panel, symbol, window, majors, ticks)
         for symbol in symbols
         for window in panel.window
     ]
@@ -768,33 +817,25 @@ def run_fixed_monitoring(
     target = _zone_a_ledger(ledger)
     dataset, venue, panels = _policy(panels_yaml)
     start, end = _utc(start_utc), _utc(end_utc, end=True)
-    parts = list(_loaded_months(data_bridge, dataset, venue, start, end))
-    # The bridge validates the archive identity when it resolves the data root.
-    _, root_id = data_bridge._data_root()
-    version = f"{root_id}:{dataset}:{venue}"
-    scopes = [
-        _scope(
-            bars,
-            dataset=dataset,
-            venue=venue,
-            version=version,
-            month=month,
-            source="FIXED_MONITORING",
-        )
-        for bars, month in parts
-    ]
-    bars = pl.concat([frame for frame, _ in parts], how="diagonal_relaxed").sort("symbol", "ts")
-    if "available_ms" in bars.columns:
-        end_ms = (end - datetime(1970, 1, 1, tzinfo=UTC)) // _MILLISECOND
-        available = pl.col("available_ms")
-        bars = bars.filter(available <= end_ms, available >= pl.col("ts").dt.epoch("ms"))
-    close = pl.col("close").cast(pl.Float64)
-    bars = bars.with_columns(
-        (close / close.shift(1) - 1).over("symbol").alias("_return"),
-    )
-    by_symbol = {
-        cast(str, key[0]): part for key, part in bars.partition_by("symbol", as_dict=True).items()
-    }
+    scopes: list[dict[str, Any]] = []
+
+    def months() -> Iterator[pl.DataFrame]:
+        for bars, month in _loaded_months(data_bridge, dataset, venue, start, end):
+            # The bridge validates the archive identity when it resolves the data root.
+            _, root_id = data_bridge._data_root()
+            scopes.append(
+                _scope(
+                    bars,
+                    dataset=dataset,
+                    venue=venue,
+                    version=f"{root_id}:{dataset}:{venue}",
+                    month=month,
+                    source="FIXED_MONITORING",
+                )
+            )
+            yield bars
+
+    empty, by_symbol = _split_by_symbol(months(), end)
     ticks: dict[str, float] = {}
     if any(panel.transform == "absolute_period_return" for panel in panels):
         try:
@@ -805,7 +846,7 @@ def run_fixed_monitoring(
 
     records = []
     for panel in panels:
-        evaluated, status, visible, secondary = _panel_rows(panel, bars, by_symbol, ticks)
+        evaluated, status, visible, secondary = _panel_rows(panel, empty, by_symbol, ticks)
         payload = {
             "status": status,
             "statistic": panel.statistic,

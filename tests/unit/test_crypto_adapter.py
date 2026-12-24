@@ -73,14 +73,14 @@ def data_root(tmp_path: Path) -> Path:
         (2024, 12, "XRPUSDT"),
     ):
         store = "discovery" if year < 2022 else "is"
-        partition = root / store / "bars_1m" / "venue=binance_um" / f"month={year}-{month:02}"
+        partition = root / store / "kline_1m" / "venue=binance_um" / f"month={year}-{month:02}"
         partition.mkdir(parents=True)
         time = datetime.fromisoformat(f"{year}-{month:02}-01T00:00:00+00:00")
         pl.DataFrame({"ts": [time], "symbol": [symbol], "close": [100.0]}).cast(
             {"ts": TS}
         ).write_parquet(partition / "part.parquet")
     # Complete the 2020/2021 boundary test with a bar at the end of December.
-    partition = root / "discovery/bars_1m/venue=binance_um/month=2020-12/part.parquet"
+    partition = root / "discovery/kline_1m/venue=binance_um/month=2020-12/part.parquet"
     pl.concat(
         [
             pl.read_parquet(partition),
@@ -93,8 +93,8 @@ def data_root(tmp_path: Path) -> Path:
             ).cast({"ts": TS}),
         ]
     ).write_parquet(partition)
-    derived = root / "derived"
-    derived.mkdir()
+    derived = root / "derived" / "tick_size"
+    derived.mkdir(parents=True)
     pl.DataFrame({"symbol": ["BTCUSDT"], "tick_bp": [2.0]}).write_parquet(
         derived / "tick_bp.parquet"
     )
@@ -105,14 +105,14 @@ def test_zone_a_blocks_2025_or_sealed_access(tmp_path: Path) -> None:
     bridge = CryptoLegacyDataBridge(tmp_path, data_root=tmp_path / "absent")
     with pytest.raises(ZoneAccessDeniedError):
         bridge.load_bars_window(
-            "bars_1m",
+            "kline_1m",
             "binance_um",
             logical_window="is",
             start_utc="2024-12-31T23:59:59.999Z",
             end_utc="2025-01-01T00:00:00Z",
         )
     with pytest.raises(ZoneAccessDeniedError):
-        bridge.get_pit_universe("bars_1m", "binance_um", "2025-01-01", "2024-12-31")
+        bridge.get_pit_universe("kline_1m", "binance_um", "2025-01-01", "2024-12-31")
     with pytest.raises(ZoneAccessDeniedError):
         CryptoLegacyDataBridge(tmp_path, data_root=tmp_path / "SeAlEd").load_tick_bp_table()
     with pytest.raises(ZoneAccessDeniedError):
@@ -131,7 +131,7 @@ def test_discovery_2020_2021_and_is_2022_2024_window_split(
     bridge = CryptoLegacyDataBridge(legacy_root, data_root=data_root)
     with pytest.warns(LowBreadthWarning, match="2020"):
         discovery = bridge.load_bars_window(
-            "bars_1m",
+            "kline_1m",
             "binance_um",
             logical_window="discovery",
             start_utc="2020-12-31T23:59:00Z",
@@ -141,7 +141,7 @@ def test_discovery_2020_2021_and_is_2022_2024_window_split(
     for year, month, symbol in ((2022, 1, "SOLUSDT"), (2024, 12, "XRPUSDT")):
         day = f"{year}-{month:02}-01"
         frame = bridge.load_bars_window(
-            "bars_1m",
+            "kline_1m",
             "binance_um",
             logical_window="is",
             start_utc=day,
@@ -150,13 +150,13 @@ def test_discovery_2020_2021_and_is_2022_2024_window_split(
         assert frame["symbol"].to_list() == [symbol]
     with pytest.raises(ValueError, match="is window"):
         bridge.load_bars_window(
-            "bars_1m",
+            "kline_1m",
             "binance_um",
             logical_window="is",
             start_utc="2021-12-01",
             end_utc="2022-01-01",
         )
-    assert bridge.get_pit_universe("bars_1m", "binance_um", "2022-01-01", "2021-12-01") == [
+    assert bridge.get_pit_universe("kline_1m", "binance_um", "2022-01-01", "2021-12-01") == [
         "ETHUSDT",
         "SOLUSDT",
     ]
@@ -304,6 +304,34 @@ def test_exposure_importer_records_legacy_runs_and_ag_history(tmp_path: Path) ->
     assert len(ledger.events) == 3
 
 
+def test_logical_perp_names_resolve_to_the_archive_layout(
+    legacy_root: Path, data_root: Path
+) -> None:
+    """The controller, panels and mandate say ``bars_1m``/``perp``; the archive does not."""
+    partition = data_root / "is/funding/venue=binance_um/month=2022-01"
+    partition.mkdir(parents=True)
+    pl.DataFrame(
+        {
+            "ts": [datetime.fromisoformat("2022-01-01T00:00:00+00:00")],
+            "symbol": ["SOLUSDT"],
+            "funding_rate": [0.0001],
+        }
+    ).cast({"ts": TS}).write_parquet(partition / "part.parquet")
+    bridge = CryptoLegacyDataBridge(legacy_root, data_root=data_root)
+
+    def load(dataset: str, venue: str) -> pl.DataFrame:
+        return bridge.load_bars_window(
+            dataset, venue, logical_window="is", start_utc="2022-01-01", end_utc="2022-01-01"
+        )
+
+    assert load("bars_1m", "perp").equals(load("kline_1m", "binance_um"))
+    assert load("funding", "perp")["funding_rate"].to_list() == [0.0001]
+    assert bridge.get_pit_universe("bars_1m", "perp", "2022-01-01", "2022-01-01") == ["SOLUSDT"]
+    # Only the declared pairs are translated: another market never falls back to perp data.
+    with pytest.raises(FileNotFoundError):
+        load("bars_1m", "spot")
+
+
 @pytest.mark.parametrize("method", ["fama_macbeth", "ecm", "event_bootstrap", "panel_bootstrap"])
 def test_uncalibrated_stats_warning(method: str) -> None:
     assert LEGACY_STATS_CALIBRATION[method] is False
@@ -334,7 +362,7 @@ def test_missing_ag_root_warns_and_main_import_continues(
 
 
 def test_o0_inventory_only_records_approved_partitions(legacy_root: Path, data_root: Path) -> None:
-    outside = data_root / "is/bars_1m/venue=binance_um/month=2025-01"
+    outside = data_root / "is/kline_1m/venue=binance_um/month=2025-01"
     outside.mkdir()
     (outside / "part.parquet").write_text("out of scope", encoding="utf-8")
     manifest = build_o0_inventory(legacy_root, data_root)

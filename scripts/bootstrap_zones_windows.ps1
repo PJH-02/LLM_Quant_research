@@ -8,7 +8,10 @@
   then inheritance is removed and only SYSTEM, Administrators and its own account are
   granted. -ApplyDeny additionally writes explicit Deny ACEs for the other zones'
   accounts. The run ends with verify_zone_acl.ps1 -Recurse and exits 1 on any leftover. Passwords are read interactively (Read-Host -AsSecureString) unless
-  -GeneratePassword is given (random, discarded after account creation).
+  -GeneratePassword is given (random, discarded after account creation). The scheduled
+  task needs no password; to sign in as an account later, an Administrator can set a new one
+  with Set-LocalUser. Afterwards run the remaining setup from an elevated shell as well:
+  python -m evaluation.trust_setup, then register_prospective_task.ps1.
 #>
 [CmdletBinding()]
 param(

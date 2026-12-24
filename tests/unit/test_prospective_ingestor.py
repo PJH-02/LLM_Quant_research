@@ -8,10 +8,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from collections import namedtuple
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import polars as pl
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
@@ -405,8 +407,10 @@ def test_register_prospective_task_ps1_parses_cleanly_in_powershell_5_1() -> Non
     assert proc.returncode == 0, f"PowerShell parse errors: {proc.stderr}"
 
 
-def test_register_prospective_task_ps1_file_dryrun_and_wrapped_cmd(tmp_path: Path) -> None:
+def test_register_prospective_task_ps1_file_dryrun_and_wrapped_cmd() -> None:
     """M1 + m3 + B1 + n1: -File DryRun works on PS 5.1, computes 00:15 UTC, and cmd.exe runs cleanly."""
+    # ASCII like the production default: PS 5.1 prints other paths in the OEM code page.
+    runtime = Path("C:/") / f"qros runtime {uuid4().hex}"
     ps1_path = Path("scripts/register_prospective_task.ps1").resolve()
     proc = subprocess.run(
         [
@@ -416,6 +420,8 @@ def test_register_prospective_task_ps1_file_dryrun_and_wrapped_cmd(tmp_path: Pat
             "Bypass",
             "-File",
             str(ps1_path),
+            "-RuntimeRoot",
+            str(runtime),
             "-DryRun",
         ],
         capture_output=True,
@@ -436,8 +442,16 @@ def test_register_prospective_task_ps1_file_dryrun_and_wrapped_cmd(tmp_path: Pat
     match = re.search(r"Command=(.+)$", stdout)
     assert match is not None, f"Command= missing from DryRun output: {stdout}"
     wrapped_cmd = match.group(1).strip().replace("--date yesterday", "--help")
+    # Zone B cannot read the developer profile: only the deployed runtime may be referenced.
+    assert str(Path.home()) not in wrapped_cmd.replace(str(runtime), "")
+    assert not runtime.exists(), "DryRun must not deploy anything"
+    python, source = runtime / "venv/Scripts/python.exe", runtime / "app" / "src"
+    assert f'"{python}"' in wrapped_cmd and f"PYTHONPATH={source}" in wrapped_cmd
+    wrapped_cmd = wrapped_cmd.replace(str(python), sys.executable).replace(
+        str(source), str(Path("src").resolve())
+    )
     cmd_proc = subprocess.run(
-        ["cmd.exe", "/c", wrapped_cmd],
+        f'cmd.exe /d /s /c "{wrapped_cmd}"',
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -446,6 +460,57 @@ def test_register_prospective_task_ps1_file_dryrun_and_wrapped_cmd(tmp_path: Pat
     assert cmd_proc.returncode == 0, f"cmd.exe failed: {cmd_proc.stderr}\n{cmd_proc.stdout}"
     assert "Fatal Python error" not in cmd_proc.stderr
     assert "RuntimeWarning" not in cmd_proc.stderr
+
+
+def _run_script_functions(body: str) -> subprocess.CompletedProcess[str]:
+    """Define only the script's functions (never its main block) and run ``body``."""
+    script = Path("scripts/register_prospective_task.ps1").resolve()
+    command = (
+        "$ErrorActionPreference = 'Stop'; $t = $null; $e = $null; "
+        f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{script}', [ref]$t, [ref]$e); "
+        "$ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) "
+        "| ForEach-Object { Invoke-Expression $_.Extent.Text }; " + body
+    )
+    return subprocess.run(
+        ["powershell", "-NoProfile", "-Command", command],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
+
+def test_register_task_keeps_existing_batch_logon_holders() -> None:
+    proc = _run_script_functions(
+        "$h = Get-BatchLogonHolders -Lines @('[Privilege Rights]', "
+        "'SeBatchLogonRight = *S-1-5-32-544,*S-1-5-32-551'); Write-Output ($h -join '|')"
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "*S-1-5-32-544|*S-1-5-32-551"
+    # An unknown list must never be replaced by one that only names the new account.
+    proc = _run_script_functions("Get-BatchLogonHolders -Lines @('[Privilege Rights]')")
+    assert proc.returncode != 0
+
+
+def test_register_task_native_failures_are_fatal() -> None:
+    proc = _run_script_functions(
+        "Invoke-Native 'cmd.exe' @('/c', 'echo progress 1>&2 & exit 7') -MaxOkExit 7; "
+        "Write-Output 'tolerated'; Invoke-Native 'cmd.exe' @('/c', 'exit 3')"
+    )
+    assert "tolerated" in proc.stdout and proc.returncode != 0
+
+
+def test_register_task_requires_the_first_run_to_succeed() -> None:
+    fakes = (
+        "$TaskName = 'x'; $FirstRunTimeoutSec = 5; function Start-ScheduledTask {{}}; "
+        "function Get-ScheduledTask {{ [pscustomobject]@{{ State = 'Ready' }} }}; "
+        "function Get-ScheduledTaskInfo {{ [pscustomobject]@{{ "
+        "LastRunTime = (Get-Date); LastTaskResult = {code} }} }}; Invoke-FirstRun; Write-Output 'ok'"
+    )
+    good, bad = (_run_script_functions(fakes.format(code=code)) for code in (0, 1))
+    assert good.returncode == 0 and "ok" in good.stdout, good.stderr
+    assert bad.returncode != 0 and "ok" not in bad.stdout
 
 
 def test_http_fetcher_rejects_non_finite_timeout_and_disables_netrc_auth() -> None:

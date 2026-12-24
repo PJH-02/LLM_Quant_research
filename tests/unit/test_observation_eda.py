@@ -35,7 +35,7 @@ DATASET = "bars_1m"
 @pytest.fixture
 def bridge(tmp_path: Path) -> CryptoLegacyDataBridge:
     data_root = tmp_path / "market"
-    partition = data_root / "discovery" / DATASET / "venue=perp" / "month=2021-01"
+    partition = data_root / "discovery" / "kline_1m" / "venue=binance_um" / "month=2021-01"
     partition.mkdir(parents=True)
     (data_root / "DATA_ROOT_ID").write_text("test-market-v1", encoding="utf-8")
     rows = []
@@ -51,8 +51,8 @@ def bridge(tmp_path: Path) -> CryptoLegacyDataBridge:
         orient="row",
     ).with_columns(pl.col("ts").cast(pl.Datetime("ms", "UTC")))
     bars.write_parquet(partition / "part.parquet")
-    ticks = data_root / "derived"
-    ticks.mkdir()
+    ticks = data_root / "derived" / "tick_size"
+    ticks.mkdir(parents=True)
     pl.DataFrame(
         {"symbol": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"], "tick_bp": [0.1, 0.2, 0.3, 0.4]}
     ).write_parquet(ticks / "tick_bp.parquet")

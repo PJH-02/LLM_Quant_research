@@ -1,0 +1,153 @@
+"""One-time registration of the Zone B handoff key and the human approver key.
+
+Run from an elevated shell after ``scripts/bootstrap_zones_windows.ps1``: the handoff key is
+created inside the Zone B secrets directory, which ordinary accounts cannot write.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import os
+import sys
+from collections.abc import Callable
+from getpass import getpass
+from pathlib import Path
+
+import yaml
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+from core.contracts import ZoneId
+from core.exceptions import PolicyViolationError
+from core.paths import REPO_ROOT
+from core.zones import ZonePaths, load_zone_config
+from evaluation.freeze_trust import handoff_key_id, load_trust_anchors, public_key_b64
+from evaluation.zone_b.freeze_handoff import provision_handoff_key
+
+_HANDOFF_KEY = "freeze_handoff_ed25519.pem"
+
+
+class TrustSetupError(PolicyViolationError):
+    """A precondition failed; nothing was left behind."""
+
+
+def _check_key_path(key_out: Path, zones: dict[ZoneId, ZonePaths], repo_root: Path) -> Path:
+    path = key_out.resolve()
+    protected = [repo_root.resolve(), *(zone.root.resolve() for zone in zones.values())]
+    protected += [parent for parent in path.parents if (parent / ".git").exists()]
+    if any(path.is_relative_to(root) for root in protected):
+        raise TrustSetupError("the approver key must stay outside every repository and zone")
+    if os.path.lexists(path):
+        raise TrustSetupError(f"refusing to overwrite existing key {path}")
+    return path
+
+
+def _write_anchors(
+    path: Path, handoff_b64: str, human: Ed25519PublicKey, approver_id: str, display_name: str
+) -> None:
+    key_id = handoff_key_id(Ed25519PublicKey.from_public_bytes(base64.b64decode(handoff_b64)))
+    document = {
+        "schema_version": "1.0",
+        "zone_b_handoff_keys": [{"key_id": key_id, "public_key_b64": handoff_b64}],
+        "human_approvers": [
+            {
+                "approver_id": approver_id,
+                "display_name": display_name,
+                "public_key_b64": public_key_b64(human),
+            }
+        ],
+    }
+    draft = path.with_name(path.name + ".new")
+    try:
+        with draft.open("x", encoding="utf-8", newline="\n") as stream:
+            yaml.safe_dump(document, stream, sort_keys=False, allow_unicode=True)
+        load_trust_anchors(draft)  # The production loader decides whether it is valid.
+        os.replace(draft, path)
+    finally:
+        draft.unlink(missing_ok=True)
+
+
+def register_trust_anchors(
+    *,
+    zones: dict[ZoneId, ZonePaths],
+    anchors_path: Path,
+    key_out: Path,
+    approver_id: str,
+    display_name: str,
+    password: bytes,
+    repo_root: Path = REPO_ROOT,
+) -> None:
+    """Create both key pairs and pin their public halves, or leave nothing behind."""
+    if not password:
+        raise TrustSetupError("the approver key password must not be empty")
+    current = load_trust_anchors(anchors_path)
+    if current.zone_b_handoff_keys or current.human_approvers:
+        raise TrustSetupError(f"{anchors_path} already pins keys; rotation is not supported here")
+    secrets = zones[ZoneId.ZONE_B].secrets_dir
+    if secrets is None or not secrets.is_dir():
+        raise TrustSetupError(
+            "the Zone B secrets directory is missing or not accessible: run "
+            "bootstrap_zones_windows.ps1 first and use an elevated shell"
+        )
+    handoff_path = secrets / _HANDOFF_KEY
+    if os.path.lexists(handoff_path):
+        raise TrustSetupError(f"an unpinned handoff key already exists: {handoff_path}")
+    key_path = _check_key_path(key_out, zones, repo_root)
+    private = Ed25519PrivateKey.generate()
+    encrypted = private.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.BestAvailableEncryption(password),
+    )
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    created: list[Path] = []
+    try:
+        with key_path.open("xb") as stream:
+            created.append(key_path)
+            stream.write(encrypted)
+        handoff_b64 = provision_handoff_key(zones[ZoneId.ZONE_B])
+        created.append(handoff_path)
+        _write_anchors(anchors_path, handoff_b64, private.public_key(), approver_id, display_name)
+    except BaseException:
+        # Only files created by this call: a rerun must not trip over half a registration.
+        for path in created:
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _new_password(ask: Callable[[str], str]) -> bytes:
+    first = ask("New approver key password: ")
+    if first != ask("Repeat the password: "):
+        raise TrustSetupError("the passwords do not match")
+    return first.encode("utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--approver-id", required=True, help="for example human:alice")
+    parser.add_argument("--display-name", required=True)
+    parser.add_argument(
+        "--key-out", type=Path, default=Path.home() / "QuantKeys" / "human_approver_ed25519.pem"
+    )
+    args = parser.parse_args(argv)
+    if not sys.stdin.isatty():
+        parser.exit(2, "an interactive terminal is required\n")
+    anchors = REPO_ROOT / "policies" / "trust_anchors.yaml"
+    try:
+        register_trust_anchors(
+            zones=load_zone_config(REPO_ROOT / "policies" / "zones.yaml"),
+            anchors_path=anchors,
+            key_out=args.key_out,
+            approver_id=args.approver_id,
+            display_name=args.display_name,
+            password=_new_password(getpass),
+        )
+    except (PolicyViolationError, OSError) as exc:
+        parser.exit(1, f"FAIL: {exc}\n")
+    print(f"registered: {anchors}\napprover key (back it up): {args.key_out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

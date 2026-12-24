@@ -167,8 +167,8 @@ def _build_synthetic_data_root(root: Path) -> Path:
         price = 100.0 + idx * 10.0 + np.cumsum(rng.normal(0.0, 0.05, len(disc_ts)))
         disc_rows.append(_frame(symbol, disc_ts, price))
         disc_fund_rows.append(_funding(symbol, disc_ts[::480]))
-    for name, frames in (("bars_1m", disc_rows), ("funding", disc_fund_rows)):
-        out = root / "discovery" / name / "venue=perp" / "month=2021-01"
+    for name, frames in (("kline_1m", disc_rows), ("funding", disc_fund_rows)):
+        out = root / "discovery" / name / "venue=binance_um" / "month=2021-01"
         out.mkdir(parents=True, exist_ok=True)
         pl.concat(frames).sort("symbol", "ts").write_parquet(out / "part.parquet")
 
@@ -208,12 +208,12 @@ def _build_synthetic_data_root(root: Path) -> Path:
                     is_fund_ts.append(cur)
                     cur += timedelta(hours=8)
                 fund_rows.append(_funding(symbol, is_fund_ts))
-            for name, frames in (("bars_1m", bar_rows), ("funding", fund_rows)):
-                out = root / "is" / name / "venue=perp" / f"month={ym}"
+            for name, frames in (("kline_1m", bar_rows), ("funding", fund_rows)):
+                out = root / "is" / name / "venue=binance_um" / f"month={ym}"
                 out.mkdir(parents=True, exist_ok=True)
                 pl.concat(frames).sort("symbol", "ts").write_parquet(out / "part.parquet")
 
-    derived = root / "derived"
+    derived = root / "derived" / "tick_size"
     derived.mkdir(parents=True, exist_ok=True)
     pl.DataFrame({"symbol": _SYMBOLS, "tick_bp": [1.0, 1.0, 1.0]}).write_parquet(
         derived / "tick_bp.parquet"
