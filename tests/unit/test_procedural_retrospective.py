@@ -18,6 +18,7 @@ from core.prompt_compiler import PromptCompiler, normalized_sha256
 from core.schemas import BudgetDelta, BudgetRequest, BudgetReservation, JobResult, LedgerEvent
 from registry.ledger import AppendOnlyLedger
 from research.diagnosis.retrospective import (
+    _BARRED,
     InvalidProvenanceError,
     NoProceduralRecordsError,
     ProceduralRetrospectiveEngine,
@@ -29,6 +30,7 @@ from research.diagnosis.skill_lifecycle import (
     InvalidSkillProposalError,
     SkillApprovalError,
 )
+from research.diagnosis.skill_patch import POLICY_LEVER_TOKENS, POLICY_PATH_MARKERS
 
 ROOT = Path(__file__).resolve().parents[2]
 ROUTING = ROOT / "policies" / "model_routing.yaml"
@@ -452,6 +454,28 @@ def test_trigger_does_not_raise_on_contaminated_ledger(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------- generate
+def test_prompt_states_the_rules_a_proposal_is_validated_against(tmp_path: Path) -> None:
+    harness = Harness(tmp_path)
+    # The insertion hunk the prompt describes, for two lines.
+    added = ["- State every field of the schema.", "- Name each instrument once."]
+    diff = "\n".join(
+        [f"--- a/{SKILL}", f"+++ b/{SKILL}", "@@ -0,0 +1,2 @@", *(f"+{x}" for x in added)]
+    )
+    harness.reply_with(proposal_reply(harness.refs()[:1], minimal_diff=diff + "\n"))
+    assert harness.engine.generate_skill_proposal(CAMPAIGN)["status"] == "PROPOSED"
+
+    layer = harness.runner.prompts[0].split("=== LAYER 6: STRICT JSON OUTPUT SCHEMA", 1)[1]
+    schema = json.JSONDecoder().raw_decode(layer.split("\n", 2)[2])[0]
+    rules = schema["properties"]["artifact"]["description"]
+    for path, skill_id in harness.engine._skill_pins().items():
+        assert f"{path} (version {harness.engine._prompts.skill_entry(skill_id).version})" in rules
+    barred = ["_".join(pattern) for pattern in _BARRED]
+    for word in (*POLICY_LEVER_TOKENS, *POLICY_PATH_MARKERS, *barred, "PASSED", "FAILED"):
+        assert word in rules
+    for phrase in ("evidence_refs holds only IDs from process_record_refs", "@@ -0,0 +1,N @@"):
+        assert phrase in rules
+
+
 def test_generate_skill_proposal_persists_validated_proposal(tmp_path: Path) -> None:
     harness = Harness(tmp_path)
     harness.reply_with(proposal_reply(harness.refs()[:2]))

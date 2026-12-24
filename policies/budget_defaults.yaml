@@ -6,6 +6,13 @@ compute:
   host_ram_gb: 15.7
   max_concurrent_workers: 2  # Multiplier for the default campaign live RSS pool
   max_docker_memory_mb: 3072  # Per-job RSS ceiling in MB
+  # Most symbols a Card may backtest over the full IS window of one-minute bars (3 years, about
+  # 1.58M rows a symbol); a larger Card stops as HOST_CAPACITY before its bars are loaded.
+  # Measured 2026-12-24 on this 15.7 GB host with 3-5 GB free, one generated A3 strategy in the
+  # Tier A sandbox: 4 symbols = 10 sandbox runs and the whole leakage audit pass in 55 s, lowest
+  # free memory 1.0 GB; 8 symbols = one run passes, 1.3 GB, audit not tried; 12 symbols = stopped
+  # below 0.6 GB free. A machine with more memory may raise it after the same measurement.
+  max_full_is_backtest_symbols: 4
   polars_max_threads: 4
   omp_num_threads: 2
   default_campaign_cpu_sec: 14400

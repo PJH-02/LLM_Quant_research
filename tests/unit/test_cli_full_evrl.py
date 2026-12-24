@@ -746,10 +746,10 @@ def test_unexecuted_r06_child_does_not_block_freezing_its_parent(
     generated: list[HypothesisCard] = []
     generate = controller._generate
 
-    def capture(*args: Any, **kwargs: Any) -> list[HypothesisCard]:
-        cards = generate(*args, **kwargs)
+    def capture(*args: Any, **kwargs: Any) -> tuple[list[HypothesisCard], list[dict[str, Any]]]:
+        cards, rejected = generate(*args, **kwargs)
         generated.extend(cards)
-        return cards
+        return cards, rejected
 
     monkeypatch.setattr(controller, "_generate", capture)
     first, second = controller.run_campaign(2, seed=e2e.SEED, use_sandbox=True)

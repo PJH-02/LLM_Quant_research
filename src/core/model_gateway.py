@@ -32,7 +32,10 @@ from core.contracts import (
 from core.exceptions import CliQuotaExhaustedError
 from core.schemas import BudgetDelta, BudgetRequest, JobResult, LedgerEvent, PromptJob
 
-__all__ = ["ModelGateway"]
+__all__ = ["SCHEMA_REJECTED", "ModelGateway"]
+
+# Prefix of the limitation reported when the last allowed answer still broke the contract.
+SCHEMA_REJECTED = "schema repair exhausted"
 
 _FAMILY = {
     CliProvider.AGY: "google",
@@ -41,7 +44,19 @@ _FAMILY = {
 }
 _SPOOFABLE = ("job_id", "card_id", "model_manifest_id", "prompt_sha256")
 _STDERR_TAIL = 500
+_MAX_ERRORS = 20
+_MAX_ERROR_CHARS = 600
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _error_text(error: Any) -> str:
+    """One schema error as ``path: reason``; a long quoted value is cut, never the reason."""
+    where = "/".join(str(part) for part in error.absolute_path) or "<root>"
+    message = str(error.message)
+    if len(message) > _MAX_ERROR_CHARS:
+        half = _MAX_ERROR_CHARS // 2
+        message = f"{message[:half]} [...] {message[-half:]}"
+    return f"{where}: {message}"
 
 
 @dataclass
@@ -272,9 +287,8 @@ class ModelGateway:
             key=lambda err: list(err.absolute_path),
         )
         if errors:
-            first = errors[0]
-            where = "/".join(str(part) for part in first.absolute_path) or "<root>"
-            return None, f"schema validation failed at {where}: {first.message}"
+            shown = "; ".join(_error_text(error) for error in errors[:_MAX_ERRORS])
+            return None, f"schema validation failed at {shown}"
         authoritative = {
             "job_id": job.job_id,
             "card_id": job.card_id,
@@ -293,11 +307,19 @@ class ModelGateway:
         except ValidationError as exc:
             return None, f"JobResult validation failed: {exc.errors(include_url=False)}"
 
-    def _repair_prompt(self, error: str, output_schema: dict[str, Any]) -> str:
+    @staticmethod
+    def _repair_prompt(
+        compiled_prompt: str, rejected: str, error: str, output_schema: dict[str, Any]
+    ) -> str:
+        """The whole task again (each CLI call is a new session), the answer and its errors."""
         return (
-            "Your previous response was rejected.\n"
+            f"{compiled_prompt}\n\n"
+            "=== SCHEMA REPAIR ===\n"
+            "Your previous response to the task above was rejected.\n"
+            f"Previous response (JSON-encoded text): {json.dumps(rejected, ensure_ascii=False)}\n"
             f"Validation error: {error}\n"
-            "Reply with ONLY one JSON object that satisfies this output contract:\n"
+            "Correct every listed error, keep the rest, and reply with ONLY one JSON object that "
+            "satisfies this output schema (not every caller states it in the task above):\n"
             + json.dumps(output_schema, ensure_ascii=False, sort_keys=True)
         )
 
@@ -389,9 +411,9 @@ class ModelGateway:
             if parsed is not None:
                 return parsed
             if repairs >= self._max_repairs:
-                return self._failure(f"schema repair exhausted: {error}")
+                return self._failure(f"{SCHEMA_REJECTED}: {error}")
             repairs += 1
-            prompt = self._repair_prompt(error, output_schema)
+            prompt = self._repair_prompt(compiled_prompt, result.raw_stdout, error, output_schema)
 
     @staticmethod
     def _failure(message: str) -> JobResult:

@@ -15,17 +15,96 @@ from typing import Any, Final, get_args
 from pydantic import ValidationError
 
 from core.schemas import AuxiliaryPrediction, CostFeasibility, HypothesisCard
+from research.requirements import listed
 
-__all__ = ["INVALID_CARD", "validate_hypothesis_card"]
+__all__ = ["INVALID_CARD", "card_artifact_schema", "card_requirements", "validate_hypothesis_card"]
 
 INVALID_CARD: Final = "INVALID_CARD"
 
 _ESTIMAND_KEYS: Final = ("target", "horizon", "direction", "null", "metric")
 _CAPITAL_BASES: Final = frozenset({"NAV", "INVESTED_CAPITAL"})
 _ORDER_TYPES: Final = frozenset({"TAKER", "MAKER", "MULTI_LEG", "CARRY"})
+_AUX_TEXT_FIELDS: Final = ("observable", "expected", "basis")
+_MIN_SPECIFIC_EXPLANATIONS: Final = 2
 _PROVENANCE: Final = frozenset({"MEASURED", "ASSUMPTION", "UNKNOWN"})
 _AUX_STATUSES: Final = frozenset(get_args(AuxiliaryPrediction.model_fields["status"].annotation))
 _COST_METHODS: Final = frozenset(get_args(CostFeasibility.model_fields["method"].annotation))
+
+
+def card_requirements() -> list[str]:
+    """The Card rules of ``validate_hypothesis_card`` in words, from the same constants."""
+    return [
+        f"primary_estimand needs a non-blank string for each of: {', '.join(_ESTIMAND_KEYS)}.",
+        "minimal_trade_representation and falsification are non-blank.",
+        (
+            "cost_feasibility.basis needs a non-blank period, "
+            f"a capital_base (one of: {listed(_CAPITAL_BASES)}) and "
+            f"an order_type (one of: {listed(_ORDER_TYPES)})."
+        ),
+        (
+            "cost_feasibility needs its own provenance or at least one item; every provenance is "
+            f"one of: {listed(_PROVENANCE)}; every item needs a name and a unit."
+        ),
+        (
+            "auxiliary_predictions has at least one entry; each has a non-blank "
+            f"{', '.join(_AUX_TEXT_FIELDS)}, a status (one of: {listed(_AUX_STATUSES)}) and a "
+            "distinguishes_from that equals the id of one entry of competing_explanations "
+            "(the id itself, not a description)."
+        ),
+        (
+            "competing_explanations has at least one entry with kind NON_MECHANISM. Give every "
+            "entry its own id: entries that share an id count as one."
+        ),
+        (
+            "mechanism_claim SPECIFIC needs a non-empty mechanism object, at least "
+            f"{_MIN_SPECIFIC_EXPLANATIONS} competing_explanations with distinct ids, and no "
+            "auxiliary prediction with status MECHANISM_UNRESOLVED."
+        ),
+        "mechanism_claim UNRESOLVED is accepted with an empty mechanism.",
+    ]
+
+
+def card_artifact_schema() -> dict[str, Any]:
+    """The Card JSON schema plus every rule above that JSON Schema can express.
+
+    The gateway checks it, so a breach is named to the model in the schema-repair retry.
+    """
+    schema = HypothesisCard.model_json_schema()
+    text = {"type": "string", "pattern": r"\S"}
+    properties, cost = schema["properties"], schema["$defs"]["CostFeasibility"]
+    properties["primary_estimand"].update(
+        required=list(_ESTIMAND_KEYS), properties=dict.fromkeys(_ESTIMAND_KEYS, text)
+    )
+    properties["auxiliary_predictions"]["minItems"] = 1
+    properties["competing_explanations"]["contains"] = {
+        "required": ["kind"],
+        "properties": {"kind": {"const": "NON_MECHANISM"}},
+    }
+    cost["required"].append("basis")
+    cost["properties"]["basis"].update(
+        required=["period", "capital_base", "order_type"],
+        properties={
+            "period": text,
+            "capital_base": {"enum": sorted(_CAPITAL_BASES)},
+            "order_type": {"enum": sorted(_ORDER_TYPES)},
+        },
+    )
+    cost["anyOf"] = [
+        {"required": ["items"], "properties": {"items": {"minItems": 1}}},
+        {"required": ["provenance"], "properties": {"provenance": {"enum": sorted(_PROVENANCE)}}},
+    ]
+    schema["if"] = {"properties": {"mechanism_claim": {"const": "SPECIFIC"}}}
+    schema["then"] = {
+        "required": ["mechanism"],
+        "properties": {
+            "mechanism": {"minProperties": 1},
+            "competing_explanations": {"minItems": _MIN_SPECIFIC_EXPLANATIONS},
+            "auxiliary_predictions": {
+                "items": {"properties": {"status": {"not": {"const": "MECHANISM_UNRESOLVED"}}}}
+            },
+        },
+    }
+    return schema
 
 
 def _reason(code: str, detail: str) -> str:
@@ -121,7 +200,7 @@ def _auxiliary_reasons(card: HypothesisCard, explanation_ids: set[str]) -> list[
             reasons.append(
                 _reason("AUXILIARY_STATUS", f"{where}.status contradicts a SPECIFIC mechanism")
             )
-        for field in ("observable", "expected", "basis"):
+        for field in _AUX_TEXT_FIELDS:
             if _blank(getattr(prediction, field, None)):
                 reasons.append(_reason("AUXILIARY_FIELD", f"{where}.{field} is missing"))
         target = getattr(prediction, "distinguishes_from", None)
@@ -145,7 +224,7 @@ def _mechanism_reasons(card: HypothesisCard) -> list[str]:
     if card.mechanism_claim == "SPECIFIC":
         if not card.mechanism:
             reasons.append(_reason("MECHANISM", "SPECIFIC mechanism_claim needs a mechanism"))
-        if len(distinct) < 2:
+        if len(distinct) < _MIN_SPECIFIC_EXPLANATIONS:
             reasons.append(
                 _reason("COMPETING", "SPECIFIC needs >= 2 competing explanations with distinct ids")
             )

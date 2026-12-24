@@ -68,6 +68,7 @@ _COMPARISON = re.compile(
     rf"(?P<value>{_NUMBER}|true|false|p\d{{1,3}}|percentile\(\s*{_NUMBER}\s*\))",
     re.ASCII,
 )
+_PERCENTILES = (0, 100)
 _NULL_TEST = re.compile(rf"(?:(?P<column>{_IDENTIFIER})\s+)?is_not_null", re.ASCII)
 _OPERATORS: dict[str, Callable[[pl.Expr, Any], pl.Expr]] = {
     ">": operator.gt,
@@ -104,7 +105,9 @@ def _condition(condition: str, variable: str) -> tuple[str, str, float | bool | 
     if percentile:
         value = value[11:-1].strip() if value.startswith("percentile(") else value[1:]
     number = float(value)
-    if not math.isfinite(number) or (percentile and not 0 <= number <= 100):
+    if not math.isfinite(number) or (
+        percentile and not _PERCENTILES[0] <= number <= _PERCENTILES[1]
+    ):
         raise PolicyViolationError(f"Invalid number in EDA condition: {condition!r}")
     return column, match["op"], number, percentile
 

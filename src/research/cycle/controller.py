@@ -26,8 +26,9 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 from uuid import uuid4
@@ -35,6 +36,7 @@ from uuid import uuid4
 import numpy as np
 import polars as pl
 import yaml
+from pydantic import ValidationError
 
 from adapters.crypto_legacy.bt_bridge import build_cost_model, run_legacy_backtest
 from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge
@@ -70,9 +72,13 @@ from core.schemas import (
 )
 from core.work_dir import process_work_dir
 from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
-from evaluation.sandbox.docker_runner import DockerTierARunner
-from evaluation.sandbox.leakage_checks import audit_strategy_leakage
-from evaluation.simulator import SimulationResult, simulate_target_positions
+from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
+from evaluation.sandbox.leakage_checks import LEAKAGE_ATOL, audit_strategy_leakage
+from evaluation.simulator import (
+    SUPPORTED_ORDER_TYPES,
+    SimulationResult,
+    simulate_target_positions,
+)
 from evaluation.statistics.bootstrap import BootstrapSummary, run_block_bootstrap
 from evaluation.statistics.cost_models import (
     CostFeasibilityResult,
@@ -89,6 +95,11 @@ from evaluation.statistics.sample_sufficiency import (
 from evaluation.statistics.walk_forward import WalkForwardResult, run_purged_walk_forward
 from registry.ledger import AppendOnlyLedger
 from research.diagnosis.procedural_handoff import derive_impl_defect_lessons
+from research.hypothesis.card_validator import (
+    INVALID_CARD,
+    card_artifact_schema,
+    card_requirements,
+)
 from research.hypothesis.registration import (
     RefinementLimitExceededError,
     register_and_lock_spec,
@@ -99,8 +110,16 @@ from research.knowledge.fts_store import FTSKnowledgeStore
 from research.observation.cross_eda import ALLOWED_STATISTICS
 from research.observation.eda_runner import BoundedEDARunner
 from research.observation.fixed_panels import run_fixed_monitoring
+from research.requirements import listed, with_requirements
 
-from .autopsy import AutopsyAndLessonExtractor, SkillRunner, stage_reached
+from .autopsy import (
+    ARTIFACT_REJECTED,
+    AUDIT_REJECTED,
+    ArtifactRejectedError,
+    AutopsyAndLessonExtractor,
+    SkillRunner,
+    stage_reached,
+)
 from .slot_allocator import FixedSlotAllocator, SlotAllocatorProtocol
 
 _STEPS = [
@@ -171,6 +190,25 @@ ORDERS_ENTRY = "propose_orders"
 _FORECAST_CONTRACT = "tier_a_forecast_v1"
 _ORDERS_CONTRACT = "tier_a_orders_v1"
 _SIGNAL_COLUMN = "target_position"
+# What an EDA result measured: without it a later prompt sees numbers of unknown meaning.
+_EDA_DEFINITION = {
+    "dataset_ids",
+    "window",
+    "time_alignment",
+    "operation",
+    "variables",
+    "conditions",
+    "statistic",
+}
+_MAX_GROSS_LEVERAGE = 1.0
+HOST_CAPACITY = "HOST_CAPACITY"  # a Card this machine cannot backtest; not a verdict on it
+_PROPOSED_NEW = "PROPOSED_NEW"
+# The bar columns a strategy may rely on.
+_BAR_COLUMNS = ("ts", "symbol", "open", "high", "low", "close", "volume")
+# Every archived settlement of 2020-2024 (1,023,177 rows, 423 symbols) is stamped 0-47 ms after
+# its minute, and no two of a symbol share a minute.
+_MAX_SETTLEMENT_DELAY = timedelta(milliseconds=100)
+_BAR_ROW_BYTES = 64  # six 8-byte columns and a 16-byte string view
 _DAY_MINUTES = 1440.0
 _YEAR_DAYS = 365.0  # crypto trades every calendar day (as evaluation.simulator)
 # Purged walk-forward defaults for daily IS series (05 §4).
@@ -280,6 +318,17 @@ def _keywords(*texts: object) -> list[str]:
 
 def _item(identifier: str, kind: str, content: dict[str, Any]) -> ContextItem:
     return ContextItem(identifier, kind, ZoneId.ZONE_A, ("DEV",), content)
+
+
+def _validation_reason(error: ValidationError) -> str:
+    """Pydantic's errors as ``path: reason``, without the rejected value or a URL."""
+    return "; ".join(
+        f"{'/'.join(map(str, item['loc'])) or '<root>'}: {item['msg']}" for item in error.errors()
+    )
+
+
+def _rejected_slot(card_id: str, route: str, reason: str) -> dict[str, Any]:
+    return {"card_id": card_id, "slot": route, "state": INVALID_CARD, "reason": reason}
 
 
 def _payload(row: dict[str, Any]) -> dict[str, Any]:
@@ -458,6 +507,24 @@ class _ExecutionError(ValueError):
     """An implementation did not produce data conforming to the execution contract."""
 
 
+def _on_settlement_minutes(funding: pl.DataFrame) -> pl.DataFrame:
+    """Drop the archive's stamping delay, and refuse any stamp that is not such a delay."""
+    minute = pl.col("ts").dt.truncate("1m")
+    late = funding.filter(pl.col("ts") - minute > _MAX_SETTLEMENT_DELAY)
+    if late.height:
+        raise _ExecutionError(
+            f"Funding settlement of {late['symbol'][0]} at {late['ts'][0]} is more than "
+            f"{_MAX_SETTLEMENT_DELAY // timedelta(milliseconds=1)} ms after its minute"
+        )
+    settled = funding.with_columns(minute)
+    shared = settled.filter(pl.struct("symbol", "ts").is_duplicated())
+    if shared.height:
+        raise _ExecutionError(
+            f"Two funding settlements of {shared['symbol'][0]} fall on {shared['ts'][0]}"
+        )
+    return settled
+
+
 class CycleController:
     def __init__(
         self,
@@ -521,6 +588,12 @@ class CycleController:
         # Production IS (no injected backtest) asks for the unified target-position contract.
         self._unified_contract = backtest is None
         self._backtest = backtest if backtest is not None else self._legacy_backtest
+        compute = yaml.safe_load(
+            (_ROOT / "policies/budget_defaults.yaml").read_text(encoding="utf-8")
+        )["compute"]
+        self._max_symbols = compute["max_full_is_backtest_symbols"]
+        if type(self._max_symbols) is not int or self._max_symbols < 1:
+            raise ValueError("max_full_is_backtest_symbols requires a positive integer")
         self._factsheet = yaml.safe_load(
             (_ROOT / self._policy.cost.factsheet).read_text(encoding="utf-8")
         )
@@ -740,31 +813,38 @@ class CycleController:
                 ]
             }
         )
+        requirements = self._eda.requirements(mandate)
         refs = [item.item_id for item in observations]
         results: list[ContextItem] = []
         question = self.mandate.objective
         for attempt in range(self._eda_cap):
-            request = self._skills.run(
-                skill="eda_plan",
-                role="RESEARCHER",
-                mode="EMPIRICAL",
-                cycle_id=cycle_id,
-                inputs={"observation_refs": refs, "research_question": question},
-                items=[
-                    _item("eda-policy", "POLICY", {"statistics": supported, "window": window}),
-                    *observations,
-                    *results,
-                ],
-                artifact_schema=EDARequest.model_json_schema(),
-            )
-            parsed = EDARequest.model_validate(
-                {
-                    **request.artifact,
-                    "eda_request_id": f"{cycle_id}:eda:{attempt + 1}",
-                    "question_id": f"{cycle_id}:question",
-                    "observation_refs": refs,
-                }
-            )
+            try:
+                request = self._skills.run(
+                    skill="eda_plan",
+                    role="RESEARCHER",
+                    mode="EMPIRICAL",
+                    cycle_id=cycle_id,
+                    inputs={"observation_refs": refs, "research_question": question},
+                    items=[
+                        _item("eda-policy", "POLICY", {"statistics": supported, "window": window}),
+                        *observations,
+                        *results,
+                    ],
+                    artifact_schema=with_requirements(EDARequest.model_json_schema(), requirements),
+                )
+                parsed = EDARequest.model_validate(
+                    {
+                        **request.artifact,
+                        "eda_request_id": f"{cycle_id}:eda:{attempt + 1}",
+                        "question_id": f"{cycle_id}:question",
+                        "observation_refs": refs,
+                    }
+                )
+            except ArtifactRejectedError:
+                return results, "EDA_REQUEST_REJECTED"
+            except ValidationError as exc:
+                self._skills.rejection("eda_plan", cycle_id, None, _validation_reason(exc))
+                return results, "EDA_REQUEST_REJECTED"
             try:
                 measured = self._eda.execute_request(
                     parsed,
@@ -773,8 +853,12 @@ class CycleController:
                 )
             except (BudgetExceededError, PolicyViolationError, LookaheadViolationError):
                 return results, "EDA_REQUEST_REJECTED"
-            result = _item(parsed.eda_request_id, "EDA_RESULT", measured)
-            interpretation = self._skills.run(
+            # The per-bar series stays in the ledger; it would crowd the summary out of a prompt.
+            measured.pop("rolling_correlations", None)
+            asked = parsed.model_dump(mode="json", include=_EDA_DEFINITION)
+            result = _item(parsed.eda_request_id, "EDA_RESULT", {"request": asked, **measured})
+            interpret = partial(
+                self._skills.run,
                 skill="eda_interpret",
                 role="RESEARCHER",
                 mode="EMPIRICAL",
@@ -796,11 +880,24 @@ class CycleController:
                     "next_action",
                 ),
             )
+            try:
+                interpretation = interpret()
+            except ArtifactRejectedError:
+                # The measurement stands without the model's reading of it.
+                results.append(
+                    _item(
+                        result.item_id,
+                        "EDA_RESULT",
+                        {"request": asked, "measured": measured, "interpretation": None},
+                    )
+                )
+                return results, "EDA_INTERPRETATION_REJECTED"
             results.append(
                 _item(
                     result.item_id,
                     "EDA_RESULT",
                     {
+                        "request": asked,
                         "measured": measured,
                         "interpretation": interpretation.artifact,
                     },
@@ -811,13 +908,78 @@ class CycleController:
                 return results, action
         return results, "EDA_CAP_REACHED"
 
+    def _card_requirements(self, route: str) -> list[str]:
+        """Everything a Card must satisfy to be registered and then backtested in-sample."""
+        window = self._window("is")
+        family = (
+            f"map_cell.mechanism_family may be {_PROPOSED_NEW}."
+            if route == "OPEN_DISCOVERY"
+            else f"map_cell.mechanism_family must not be {_PROPOSED_NEW} in this slot."
+        )
+        return [
+            *card_requirements(),
+            *self._triage.requirements(self._policy),
+            (
+                "primary_estimand.symbols is a non-empty list of instrument names exactly as in "
+                "the bars (Binance USDT-M perpetual names such as BTCUSDT). Every one must have "
+                f"a bar for every minute from {window['start_utc']} to {window['end_utc']}, so it "
+                "was listed before that window began and traded throughout."
+            ),
+            (
+                f"primary_estimand.symbols names at most {self._max_symbols} different symbols: "
+                "the memory of this host cannot hold a larger one-minute backtest of the whole "
+                f"window. A larger Card is not run ({HOST_CAPACITY})."
+            ),
+            (
+                f"Only cost_feasibility.basis.order_type {listed(SUPPORTED_ORDER_TYPES)} can be "
+                "backtested: a Card with any other order type never gets a valid run."
+            ),
+            (
+                "The strategy sees one-minute bars with only these columns: "
+                f"{', '.join(_BAR_COLUMNS)}. The trading signal must be computable from them; "
+                "funding and every other dataset are not available to it."
+            ),
+            (
+                "The strategy gets the bars of all symbols at once and must fit the sandbox "
+                f"with its working copies: {self._sandbox_limits()} {self._bar_size()}"
+            ),
+            (
+                "Inside primary_estimand, never at the top level of the Card, the host also reads "
+                "these optional keys: lookback_bars (integer, at least 0) and horizon_bars "
+                "(integer, at least 1), both counted in one-minute bars, endogenous_position "
+                "(boolean) and overlapping_horizon (boolean)."
+            ),
+            family,
+            (
+                "card_id, root_id, version, campaign_id, cycle_id, slot, sample_id and the "
+                "manifest fields are overwritten by the host: write any non-blank text for "
+                "card_id and root_id and leave the others out."
+            ),
+        ]
+
+    def _sandbox_limits(self) -> str:
+        config = self._sandbox.config
+        return (
+            f"{config.memory_limit} memory, {config.cpus} CPUs, {config.timeout_sec} s wall time "
+            "per run and no network."
+        )
+
+    def _bar_size(self) -> str:
+        window = self._window("is")
+        start, end = (datetime.fromisoformat(window[key]) for key in ("start_utc", "end_utc"))
+        rows = (end - start) // timedelta(minutes=1) + 1
+        size = rows * _BAR_ROW_BYTES / 1024**3
+        return f"One symbol has {rows} rows, about {size:.2f} GB in memory before any computation."
+
     def _generate(
         self,
         plan: dict[str, Any],
         base: list[ContextItem],
         observations: list[ContextItem],
-    ) -> list[HypothesisCard]:
+    ) -> tuple[list[HypothesisCard], list[dict[str, Any]]]:
+        """One Card per slot, and the slots whose answer never met the Card contract."""
         cards: list[HypothesisCard] = []
+        rejected: list[dict[str, Any]] = []
         cycle_id = plan["cycle_id"]
         for slot in plan["slots"]:
             route = slot["route"]
@@ -851,31 +1013,46 @@ class CycleController:
                 question["instruction"] = (
                     "Propose a new mechanism family if warranted (PROPOSED_NEW)."
                 )
-                discovery = self._skills.run(
-                    skill="open_discovery",
-                    role="RESEARCHER",
-                    mode="EMPIRICAL",
-                    cycle_id=cycle_id,
-                    inputs={"discovery_scope": question},
-                    items=evidence,
-                    artifact_schema=_object_schema(
-                        {"question": {"type": "string", "minLength": 1}}, "question"
-                    ),
-                )
+                try:
+                    discovery = self._skills.run(
+                        skill="open_discovery",
+                        role="RESEARCHER",
+                        mode="EMPIRICAL",
+                        cycle_id=cycle_id,
+                        inputs={"discovery_scope": question},
+                        items=evidence,
+                        artifact_schema=_object_schema(
+                            {"question": {"type": "string", "minLength": 1}}, "question"
+                        ),
+                    )
+                except ArtifactRejectedError as exc:
+                    rejected.append(_rejected_slot(card_id, route, str(exc)))
+                    continue
                 question["discovery_question"] = str(discovery.artifact["question"])
-            result = self._skills.run(
-                skill="hypothesis_card",
-                role="RESEARCHER",
-                mode="KNOWLEDGE",
-                cycle_id=cycle_id,
-                card_id=card_id,
-                inputs={
-                    "research_question": question,
-                    "evidence_refs": [item.item_id for item in evidence],
-                },
-                items=evidence,
-                artifact_schema=HypothesisCard.model_json_schema(),
-            )
+            schema = card_artifact_schema()
+            if route != "OPEN_DISCOVERY":
+                schema["properties"]["map_cell"]["not"] = {
+                    "type": "object",
+                    "required": ["mechanism_family"],
+                    "properties": {"mechanism_family": {"const": _PROPOSED_NEW}},
+                }
+            try:
+                result = self._skills.run(
+                    skill="hypothesis_card",
+                    role="RESEARCHER",
+                    mode="KNOWLEDGE",
+                    cycle_id=cycle_id,
+                    card_id=card_id,
+                    inputs={
+                        "research_question": question,
+                        "evidence_refs": [item.item_id for item in evidence],
+                    },
+                    items=evidence,
+                    artifact_schema=with_requirements(schema, self._card_requirements(route)),
+                )
+            except ArtifactRejectedError as exc:
+                rejected.append(_rejected_slot(card_id, route, str(exc)))
+                continue
             raw = result.artifact
             parent_refs = [
                 entry["hypothesis_version"]
@@ -896,31 +1073,39 @@ class CycleController:
                 )
                 if matching:
                     root_id, parents = matching[-1]["root_id"], [raw["parents"][0]]
-            card = HypothesisCard.model_validate(
-                {
-                    **raw,
-                    "card_id": card_id,
-                    "root_id": root_id,
-                    "parents": parents,
-                    "version": 1,
-                    "campaign_id": self.mandate.campaign_id,
-                    "silo": self.mandate.silo,
-                    "cycle_id": cycle_id,
-                    "slot": route,
-                    "sample_id": sample,
-                    "context_snapshot_id": result.snapshot_id,
-                    "model_manifest_id": result.model_id,
-                }
-            )
+            try:
+                card = HypothesisCard.model_validate(
+                    {
+                        **raw,
+                        "card_id": card_id,
+                        "root_id": root_id,
+                        "parents": parents,
+                        "version": 1,
+                        "campaign_id": self.mandate.campaign_id,
+                        "silo": self.mandate.silo,
+                        "cycle_id": cycle_id,
+                        "slot": route,
+                        "sample_id": sample,
+                        "context_snapshot_id": result.snapshot_id,
+                        "model_manifest_id": result.model_id,
+                    }
+                )
+            except ValidationError as exc:
+                # A rule JSON Schema cannot express, such as explanations sharing one id.
+                reason = _validation_reason(exc)
+                self._skills.rejection("hypothesis_card", cycle_id, card_id, reason)
+                rejected.append(_rejected_slot(card_id, route, reason))
+                continue
             if (card.map_cell or {}).get(
                 "mechanism_family"
-            ) == "PROPOSED_NEW" and route != "OPEN_DISCOVERY":
+            ) == _PROPOSED_NEW and route != "OPEN_DISCOVERY":
                 raise PolicyViolationError("PROPOSED_NEW requires an OPEN_DISCOVERY slot")
             cards.append(card)
-        return cards
+        return cards, rejected
 
-    def _bars(self, card: HypothesisCard) -> pl.DataFrame:
-        window = self._window("is")
+    @staticmethod
+    def _universe(card: HypothesisCard) -> list[str]:
+        """The distinct symbols of a well-formed universe, in bar order."""
         universe = card.primary_estimand.get("symbols")
         if (
             not isinstance(universe, list)
@@ -928,14 +1113,52 @@ class CycleController:
             or any(not isinstance(symbol, str) or not symbol for symbol in universe)
         ):
             raise _ExecutionError("The registered primary estimand must declare symbols")
-        bars = self._bridge.load_bars_window(
-            "bars_1m",
-            "perp",
-            logical_window="is",
-            start_utc=window["start_utc"],
-            end_utc=window["end_utc"],
-            symbols=cast(list[str], universe),
-        ).sort("symbol", "ts")
+        return sorted(set(cast(list[str], universe)))
+
+    def _check_order_type(self, card: HypothesisCard) -> None:
+        """Refuse what the simulator cannot account for before any bar is loaded."""
+        order_type = card.cost_feasibility.basis.get("order_type")
+        if self._unified_contract and order_type not in SUPPORTED_ORDER_TYPES:
+            raise _ExecutionError(
+                f"order_type {order_type!r} cannot be backtested; "
+                f"supported: {listed(SUPPORTED_ORDER_TYPES)}"
+            )
+
+    def _above_capacity(self, card: HypothesisCard) -> str | None:
+        """Why this host cannot backtest an otherwise runnable Card, else ``None``."""
+        try:
+            self._check_order_type(card)
+            size = len(self._universe(card))
+        except _ExecutionError:
+            return None  # not runnable on any host: its run records that failure
+        if size <= self._max_symbols:
+            return None
+        return (
+            f"{size} symbols exceed the {self._max_symbols} this host can backtest "
+            "(policies/budget_defaults.yaml compute.max_full_is_backtest_symbols); not run"
+        )
+
+    def _bars(self, card: HypothesisCard, entry: str) -> pl.DataFrame:
+        window = self._window("is")
+        universe = self._universe(card)
+        # One symbol at a time: a dozen symbols of the whole archive table, sorted together,
+        # need several times the memory of the result.
+        parts = []
+        for symbol in universe:
+            part = self._bridge.load_bars_window(
+                "bars_1m",
+                "perp",
+                logical_window="is",
+                start_utc=window["start_utc"],
+                end_utc=window["end_utc"],
+                symbols=[symbol],
+            )
+            if entry == FORECAST_ENTRY:
+                # Exactly the columns of its contract. Orders keep every column: the host
+                # checks their clock against the bars' own ``available_ms``.
+                part = part.select(_BAR_COLUMNS)
+            parts.append(part.sort("ts"))
+        bars = pl.concat(parts, rechunk=False)
         if bars.height < 2:
             raise _ExecutionError("Insufficient IS bars")
         _, data_version = self._bridge._data_root()
@@ -975,16 +1198,60 @@ class CycleController:
                 raise _ExecutionError(f"Tier A {result.status}: {result.stderr_snippet}")
             return pl.read_parquet(result.signals_path)
 
-    def _implement(
-        self,
-        card: HypothesisCard,
-        spec_hash: str,
-        lock_id: str,
-        *,
-        seed: int,
-        use_sandbox: bool,
-    ) -> _Implementation:
-        spec_item = _item(lock_id, "REGISTERED_SPEC", card.model_dump(mode="json"))
+    def _forecast_requirements(self) -> list[str]:
+        """What the sandbox, the leakage audit and the simulator check of a forecast."""
+        window = self._window("is")
+        packages = re.findall(
+            r"^\s+(\w+==[\w.]+)",
+            (SANDBOX_DIR / "Dockerfile.tier_a").read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        return [
+            (
+                "python_source is the complete strategy module. No tool can be run in this job: "
+                "the host runs the module afterwards, so claim no test result. Report an "
+                "ambiguity in limitations and implement the most literal reading of the Spec; "
+                "use NEED_INPUT only when no reading can be implemented."
+            ),
+            (
+                f"Define {FORECAST_ENTRY}(bars) as a top-level function with that one argument, "
+                "an eager polars DataFrame with columns "
+                f"{', '.join(_BAR_COLUMNS)}, sorted by symbol then ts. It holds one-minute bars "
+                f"of the Spec symbols from {window['start_utc']} to {window['end_utc']}; ts is the "
+                "UTC start of the minute as Datetime in ms, and prices and volume are Float64."
+            ),
+            (
+                f"Return an eager polars DataFrame with columns ts, symbol, {_SIGNAL_COLUMN}: "
+                "exactly one row for every input (ts, symbol) row, no other row and no "
+                f"duplicate, with ts and symbol unchanged. {_SIGNAL_COLUMN} is a finite float "
+                "(never null or NaN; 0.0 during warm-up or without a signal), repeated on every "
+                "minute for as long as the position is held."
+            ),
+            (
+                f"On every bar the sum over symbols of the absolute {_SIGNAL_COLUMN} is at most "
+                f"{_MAX_GROSS_LEVERAGE} with no tolerance: normalise so that rounding cannot "
+                "exceed it."
+            ),
+            (
+                "The value at bar t uses only bars up to and including t: rerunning on bars cut "
+                "at t, or with every later bar changed, must give the same rows up to t within "
+                f"{LEAKAGE_ATOL:g}. Do not use full-sample statistics or negative shifts, and use a "
+                "resampled bar only from its last minute onward. Two identical runs must give "
+                "identical output."
+            ),
+            f"Installed packages: {', '.join(packages)} and the standard library.",
+            (
+                f"Limits: {self._sandbox_limits()} {self._bar_size()} Use vectorised polars or numpy, and write no "
+                "file."
+            ),
+            (
+                "The host applies execution at the close of bar t+1, fees, slippage and funding: "
+                "do not model them."
+            ),
+        ]
+
+    def _execution_contract(self) -> tuple[str, dict[str, Any]]:
+        """The contract an implementation is written to and audited against."""
         if self._unified_contract:
             contract = _FORECAST_CONTRACT
             capabilities: dict[str, Any] = {
@@ -992,13 +1259,13 @@ class CycleController:
                 "signals": ["ts", "symbol", _SIGNAL_COLUMN],
                 _SIGNAL_COLUMN: (
                     "finite signed fraction of NAV for every (ts, symbol) bar; the gross "
-                    "sum of |target_position| per bar must not exceed 1.0"
+                    f"sum of |target_position| per bar must not exceed {_MAX_GROSS_LEVERAGE}"
                 ),
                 "clock": (
                     "target_position at bar t uses data up to the close of bar t and is "
                     "executed by the host at the close of bar t+1"
                 ),
-                "data_columns": ["ts", "symbol", "open", "high", "low", "close", "volume"],
+                "data_columns": list(_BAR_COLUMNS),
                 "accounting": "host simulator: perp:stress/robust_1 cost and realized funding",
                 "taker_only": True,
             }
@@ -1009,24 +1276,49 @@ class CycleController:
                 "signals": ["ts", "symbol", "target", *sorted(_CLOCK)],
                 "target": "finite signed quote notional in units of initial capital (1.0)",
                 "clock": "ts is the minute start; decision is before the next bar opens",
-                "data_columns": ["ts", "symbol", "open", "high", "low", "close", "volume"],
+                "data_columns": list(_BAR_COLUMNS),
                 "taker_only": True,
             }
-        result = self._skills.run(
-            skill="implement_and_debug",
-            role="ENGINEER",
-            mode="FRESH",
-            cycle_id=card.cycle_id or "",
-            card_id=card.card_id,
-            inputs={"spec_ref": lock_id, "capability_ref": contract},
-            items=[spec_item, _item(contract, "DATA_SCHEMA", capabilities)],
-            artifact_schema=_object_schema(
-                {"python_source": {"type": "string", "minLength": 1}}, "python_source"
-            ),
+        return contract, capabilities
+
+    def _implement(
+        self,
+        card: HypothesisCard,
+        spec_hash: str,
+        lock_id: str,
+        *,
+        seed: int,
+        use_sandbox: bool,
+    ) -> _Implementation:
+        metadata: dict[str, Any]
+        spec_item = _item(lock_id, "REGISTERED_SPEC", card.model_dump(mode="json"))
+        contract, capabilities = self._execution_contract()
+        schema = _object_schema(
+            {"python_source": {"type": "string", "minLength": 1}}, "python_source"
         )
+        if self._unified_contract:
+            schema = with_requirements(schema, self._forecast_requirements())
+        try:
+            result = self._skills.run(
+                skill="implement_and_debug",
+                role="ENGINEER",
+                mode="FRESH",
+                cycle_id=card.cycle_id or "",
+                card_id=card.card_id,
+                inputs={"spec_ref": lock_id, "capability_ref": contract},
+                items=[spec_item, _item(contract, "DATA_SCHEMA", capabilities)],
+                artifact_schema=schema,
+            )
+        except ArtifactRejectedError as exc:
+            # No code exists, so the run is recorded as INVALID without a code hash.
+            metadata = {"code_hash": None, "seed": seed, "spec_hash": spec_hash}
+            metadata["failure"] = str(exc)
+            return _Implementation(
+                card, spec_hash, lock_id, "", "", metadata, pl.DataFrame(), None, False
+            )
         code = str(result.artifact["python_source"])
         entry = _entry_function(code)
-        metadata: dict[str, Any] = {
+        metadata = {
             "sandbox_mode": "DOCKER_TIER_A" if use_sandbox else "OFFLINE_ISOLATED",
             "spec_hash": spec_hash,
             "implementation_context_snapshot_id": result.snapshot_id,
@@ -1049,7 +1341,8 @@ class CycleController:
                 raise _ExecutionError(
                     f"The implementation defines neither {FORECAST_ENTRY} nor {ORDERS_ENTRY}"
                 )
-            bars = self._bars(card)
+            self._check_order_type(card)
+            bars = self._bars(card, entry)
             with process_work_dir("evrl-strategy-") as directory:
                 work = directory
                 strategy, spec = work / "strategy.py", work / "spec.json"
@@ -1116,6 +1409,15 @@ class CycleController:
         return _Implementation(
             card, spec_hash, lock_id, code, result.family, metadata, bars, signals, passed
         )
+
+    def _assess(
+        self, card: HypothesisCard, spec_hash: str, lock_id: str, *, seed: int, use_sandbox: bool
+    ) -> _Assessment:
+        """Implement and test one Card, then release its bars and signals (GBs per Card)."""
+        impl = self._implement(card, spec_hash, lock_id, seed=seed, use_sandbox=use_sandbox)
+        assessment = self._test(impl, seed)
+        tested = replace(assessment.implementation, bars=pl.DataFrame(), signals=None)
+        return replace(assessment, implementation=tested)
 
     def _legacy_backtest(
         self,
@@ -1411,6 +1713,7 @@ class CycleController:
             end_utc=window["end_utc"],
             symbols=symbols,
         )
+        funding = _on_settlement_minutes(funding)
         table = self._bridge.load_tick_bp_table()
         unpriced = [symbol for symbol in symbols if symbol not in table]
         if unpriced:
@@ -1423,7 +1726,7 @@ class CycleController:
             factsheet=self._factsheet,
             tick_bp_by_symbol=ticks,
             funding=funding.select("ts", "symbol", "funding_rate") if funding.height else None,
-            max_gross_leverage=1.0,
+            max_gross_leverage=_MAX_GROSS_LEVERAGE,
             order_type=order_type,
         )
         daily = pl.DataFrame(
@@ -1607,7 +1910,9 @@ class CycleController:
         except (ValueError, KeyError, pl.exceptions.PolarsError) as exc:
             return self._failed(impl, str(exc))
         cost, nav, placebo, daily = measured.cost, measured.nav, measured.placebo, measured.daily
-        audit = self._skills.run(
+        contract, capabilities = self._execution_contract()
+        run_audit = partial(
+            self._skills.run,
             skill="falsification_audit",
             role="REVIEWER",
             mode="BLIND_AUDIT",
@@ -1618,13 +1923,32 @@ class CycleController:
             items=[
                 _item(impl.lock_id, "REGISTERED_SPEC", card.model_dump(mode="json")),
                 _item(str(impl.metadata["code_hash"]), "CODE", {"source": impl.code}),
+                _item(contract, "DATA_SCHEMA", capabilities),
             ],
-            artifact_schema=_object_schema(
-                {"confirmed_defect": {"type": "boolean"}, "finding": {"type": "string"}},
-                "confirmed_defect",
-                "finding",
+            artifact_schema=with_requirements(
+                _object_schema(
+                    {"confirmed_defect": {"type": "boolean"}, "finding": {"type": "string"}},
+                    "confirmed_defect",
+                    "finding",
+                ),
+                [
+                    (
+                        "confirmed_defect true makes the run INVALID; false lets the Judge score "
+                        "it. A defect is lookahead, or any departure from the Spec or from the "
+                        f"execution contract {contract}. Quote the lines in finding."
+                    ),
+                    (
+                        "The host applies next-bar execution, fees, slippage and funding outside "
+                        "this code, as the contract says."
+                    ),
+                ],
             ),
         )
+        try:
+            audit = run_audit()
+        except ArtifactRejectedError as exc:
+            # Without an audit the run cannot be judged.
+            return self._failed(impl, str(exc), tag=AUDIT_REJECTED)
         impl.metadata.update(
             audit_context_snapshot_id=audit.snapshot_id,
             audit_model=audit.model_id,
@@ -1804,7 +2128,9 @@ class CycleController:
                 idempotency_key=f"{cycle_id}:{observation.item_id}",
             )
         explored, eda_status = self._explore(cycle_id, fixed)
-        cards = self._generate(plan, base, [*fixed, *explored])
+        cards, rejected = self._generate(plan, base, [*fixed, *explored])
+        for rejection in rejected:
+            self._event(staged, "CARD_REJECTED", rejection["card_id"], rejection)
         decisions = self._triage.triage_batch(
             cards,
             mandate=self.mandate,
@@ -1812,8 +2138,15 @@ class CycleController:
             seed=seed,
         )
         registered: list[tuple[HypothesisCard, str, str]] = []
+        unregistered: dict[str, tuple[str, str]] = {}
         for card, decision in zip(cards, decisions, strict=True):
             if decision.next_lifecycle_state is not OwnLifecycleState.TRIAGED:
+                continue
+            reason = self._above_capacity(card)
+            if reason is not None:
+                # Not registered, so the same Card stays new for a machine with more memory.
+                self._event(staged, HOST_CAPACITY, card.card_id, {"reason": reason})
+                unregistered[card.card_id] = (HOST_CAPACITY, reason)
                 continue
             try:
                 spec_hash, lock_id = register_and_lock_spec(
@@ -1821,13 +2154,13 @@ class CycleController:
                 )
             except RefinementLimitExceededError as exc:
                 self._event(staged, "REFINEMENT_LIMIT", card.card_id, {"reason": str(exc)})
+                unregistered[card.card_id] = ("REFINEMENT_LIMIT", str(exc))
                 continue
             registered.append((card, spec_hash, lock_id))
-        implementations = [
-            self._implement(card, spec, lock, seed=seed, use_sandbox=use_sandbox)
+        assessments = [
+            self._assess(card, spec, lock, seed=seed, use_sandbox=use_sandbox)
             for card, spec, lock in registered
         ]
-        assessments = [self._test(impl, seed) for impl in implementations]
         freeze = self._record_assessments(staged, assessments, cycle_id)
         final = [assessment.verdicts[-1] for assessment in assessments]
         run_ids = {a.implementation.card.card_id: a.verdicts[-1].run_id for a in assessments}
@@ -1911,11 +2244,60 @@ class CycleController:
             "cycle_idx": plan["cycle_idx"],
             "cycle_plan": plan,
             "steps": _STEPS,
+            "generated": len(cards) + len(rejected),
             "candidates": len(cards),
+            "valid": sum(
+                d.next_lifecycle_state is not OwnLifecycleState.INVALID for d in decisions
+            ),
             "registered": len(registered),
+            "backtests": sum(bool(assessment.backtest_summary) for assessment in assessments),
+            "card_outcomes": [
+                *rejected,
+                *(
+                    {
+                        "card_id": card.card_id,
+                        "slot": card.slot,
+                        "state": state,
+                        "reason": reason,
+                    }
+                    for card, decision in zip(cards, decisions, strict=True)
+                    for state, reason in (
+                        unregistered.get(
+                            card.card_id, (decision.next_lifecycle_state.value, decision.reason)
+                        ),
+                    )
+                ),
+            ],
+            "run_outcomes": [
+                {
+                    "card_id": assessment.implementation.card.card_id,
+                    "stage": stage_reached(verdict),
+                    "execution_status": verdict.execution_status.value,
+                    "decision": verdict.decision.value if verdict.decision else None,
+                    "failure_tags": verdict.failure_tags,
+                    "failure": verdict.uncertainty.get("failure"),
+                }
+                for assessment, verdict in zip(assessments, final, strict=True)
+            ],
             "observations": len(fixed),
             "eda_queries": len(explored),
             "eda_status": eda_status,
+            "artifact_rejections": [
+                {key: payload[key] for key in ("skill", "card_id", "reason")}
+                for payload in map(
+                    _payload,
+                    self.ledger.query_events(
+                        filters={"event_type": ARTIFACT_REJECTED, "correlation_id": cycle_id}
+                    ),
+                )
+            ],
+            "eda_rejections": [
+                _payload(row)["rejection_reason"]
+                for row in self.ledger.query_events(
+                    table="eda_requests",
+                    filters={"question_id": f"{cycle_id}:question", "status": "REJECTED"},
+                )
+            ],
             "stage2_survivors": sum(
                 stage_reached(v) == 2 and v.decision is VerdictDecision.ADVANCE
                 for assessment in assessments

@@ -181,7 +181,8 @@ def test_r06_compiles_lessons_and_blocks_rejected_refinement(
             }
         ],
     }
-    [card] = controller._generate(plan, [], [])
+    [card], rejected = controller._generate(plan, [], [])
+    assert rejected == []
     if proposed_type == "DEV_POSITIVE_PATTERN":
         assert card.parents == [proposed]
         assert card.root_id == proposed.rsplit(":v", 1)[0]

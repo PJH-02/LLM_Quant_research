@@ -38,6 +38,7 @@ from research.hypothesis.registration import (
     compute_spec_hash,
     resolve_mandate_policy,
 )
+from research.requirements import listed
 
 __all__ = ["CostDiagnosis", "DeterministicTriageEngine", "TriageDecision", "diagnose_cost"]
 
@@ -71,6 +72,12 @@ _UNIT_SECONDS: Final = {
     "weeks": 604800.0,
 }
 _DURATION: Final = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-z]+)\s*$", re.IGNORECASE)
+# Fee-rate units: the leg they price and their size in bp.
+_FEE_UNITS: Final = {
+    **dict.fromkeys(("bp", "bps", "bp_one_way", "one_way_bp", "bps_one_way"), ("one_way", 1.0)),
+    **dict.fromkeys(("bp_round_trip", "round_trip_bp", "bps_round_trip"), ("round_trip", 1.0)),
+    **dict.fromkeys(("pct_one_way", "percent_one_way"), ("one_way", 100.0)),
+}
 _LATENCY_KEYS: Final = {"latency_ms": 0.001, "latency_seconds": 1.0, "decision_latency_ms": 0.001}
 
 # Data availability: readiness level for selection ordering, else probe or hard block.
@@ -173,14 +180,8 @@ def _or_inf(value: float | None) -> float:
 
 def _fee_rate_bp(unit: str, value: float) -> tuple[str, float] | None:
     """Return ``("one_way"|"round_trip", bp)`` for a fee-rate unit, else None."""
-    normalized = unit.strip().lower().replace("-", "_").replace(" ", "_")
-    if normalized in {"bp", "bps", "bp_one_way", "one_way_bp", "bps_one_way"}:
-        return "one_way", value
-    if normalized in {"bp_round_trip", "round_trip_bp", "bps_round_trip"}:
-        return "round_trip", value
-    if normalized in {"pct_one_way", "percent_one_way"}:
-        return "one_way", value * 100.0
-    return None
+    known = _FEE_UNITS.get(unit.strip().lower().replace("-", "_").replace(" ", "_"))
+    return None if known is None else (known[0], value * known[1])
 
 
 def _cost_type(card: HypothesisCard) -> _CostType:
@@ -273,6 +274,52 @@ class DeterministicTriageEngine:
         self._maker_capability: Final = isinstance(maker, Mapping) and (
             maker.get("capability_available") is True
         )
+
+    def requirements(self, policy: MandatePolicy) -> list[str]:
+        """The mandate and Factsheet rules of ``triage_batch`` in words, for the Card prompt."""
+        focus, mandate = policy.focus, policy.mandate
+        floor = self._fee_floor_one_way_bp
+        methods = ", ".join(f"{kind} uses {method}" for kind, method in _EXPECTED_METHOD.items())
+        minimum_fees = ", ".join(
+            f"{(floor if leg == 'one_way' else 2.0 * floor) / scale:g} {unit}"
+            for unit, (leg, scale) in _FEE_UNITS.items()
+        )
+        maker = [] if self._maker_capability else ["order_type MAKER is blocked: no maker fills."]
+        return [
+            f"silo is {mandate.silo.value}; lane is one of: {listed(policy.lanes)}.",
+            (
+                "primary_estimand.horizon is a number and one unit, such as 4h (units: "
+                f"{', '.join(_UNIT_SECONDS)}), and is at least {focus.min_horizon_seconds:g} s."
+            ),
+            (
+                "data_requirements lists every dataset used, each entry with dataset (one of: "
+                f"{listed(mandate.allowed_dataset_ids)}) and availability_status; "
+                f"{listed(_READY_LEVEL)} are ready, {listed(_PROBE_STATUSES)} need a probe, "
+                f"{listed(_MISSING_STATUSES)} block the Card."
+            ),
+            (
+                f"A data_requirements latency ({', '.join(_LATENCY_KEYS)}) below "
+                f"{focus.latency_competition_max_seconds:g} s is blocked."
+            ),
+            *maker,
+            (
+                "A cost item whose name contains fee is blocked below the Factsheet fee, which in "
+                f"each unit is {minimum_fees}. So 0.01 pct_one_way is only 1 bp."
+            ),
+            (
+                "The cost check needs cost_feasibility.method to fit the Card type: "
+                f"{methods}. The first match decides the type: CARRY for profile A2 or order_type "
+                "CARRY; ARBITRAGE for lane L3 or method EXECUTABLE_GAP; EVENT for "
+                "activation_regime EVENT_WINDOW or CONDITIONAL_STRESS; CROSS_SECTIONAL for "
+                "profile A3; otherwise ALWAYS_ON."
+            ),
+            (
+                "The cost check also needs one item whose name starts with gross and one whose "
+                "name starts with cost, both in the same unit. Never invent a value: use null "
+                "with provenance UNKNOWN when there is no basis for a number."
+            ),
+            "budget_estimate.compute is a non-negative number (relative validation cost).",
+        ]
 
     # ------------------------------------------------------------------ ledger lookups
     def _registered_specs(self, campaign_id: str, eval_contract_hash: str) -> set[str]:

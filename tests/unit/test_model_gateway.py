@@ -200,8 +200,12 @@ def test_schema_repair_once_preserves_original_attempt(tmp_path: Path) -> None:
     assert result.status is JobStatus.OK
     first, second = transcripts(tmp_path)
     assert first["raw_stdout"] == "{not json" and first["prompt_text"] == "ORIGINAL PROMPT"
-    assert "ORIGINAL PROMPT" not in runner.calls[1][1]
-    assert "validation error" in runner.calls[1][1].lower()
+    # Every CLI call is a new session: the retry repeats the task, the answer and its error.
+    assert runner.calls[1][1].startswith("ORIGINAL PROMPT\n")
+    assert json.dumps("{not json") in runner.calls[1][1]
+    assert "Validation error: response contains no parseable JSON object" in runner.calls[1][1]
+    # A caller such as the WQ seeder does not state the schema in its prompt, so the retry does.
+    assert runner.calls[1][1].endswith(json.dumps(SCHEMA, ensure_ascii=False, sort_keys=True))
     assert second["raw_stdout"] == OK_BODY
 
 

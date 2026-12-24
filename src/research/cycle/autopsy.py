@@ -23,11 +23,12 @@ from core.contracts import (
     canonical_json_hash,
 )
 from core.exceptions import CliQuotaExhaustedError, PolicyViolationError, SchemaValidationError
-from core.model_gateway import ModelGateway
+from core.model_gateway import SCHEMA_REJECTED, ModelGateway
 from core.prompt_compiler import PromptCompiler
 from core.schemas import (
     BudgetRequest,
     HypothesisCard,
+    LedgerEvent,
     LessonRecord,
     PromptJob,
     ResearchMandate,
@@ -36,9 +37,29 @@ from core.schemas import (
 from core.work_dir import process_work_dir
 from registry.ledger import AppendOnlyLedger
 from research.hypothesis.registration import load_mandate_policy
+from research.requirements import listed, with_requirements
 
 Role = Literal["DIRECTOR", "RESEARCHER", "ENGINEER", "REVIEWER"]
 _FAMILY = {CliProvider.CODEX: "openai", CliProvider.CLAUDE: "anthropic", CliProvider.AGY: "google"}
+
+
+# The host reports a failed CLI call as TECHNICAL_FAILURE; a model may not claim one.
+_MODEL_STATUSES = tuple(s for s in JobStatus if s is not JobStatus.TECHNICAL_FAILURE)
+_STATUS_RULE = (
+    f"{JobStatus.OK.value} means that the artifact is complete. With any other status the host "
+    "discards the artifact and records your limitations as the reason. The status is about the "
+    "job, not the finding: a complete artifact that reports a weak, negative or inconclusive "
+    f"finding is {JobStatus.OK.value}."
+)
+ARTIFACT_REJECTED = "ARTIFACT_REJECTED"  # ledger event type
+AUDIT_REJECTED = "AUDIT_REJECTED"  # failure tag of a run whose audit gave no usable answer
+
+
+class ArtifactRejectedError(SchemaValidationError):
+    """The model answered, but declined the job or never met its output contract.
+
+    A CLI failure (exit code, timeout) is a plain ``SchemaValidationError`` instead.
+    """
 
 
 def stage_reached(verdict: VerdictRecord) -> int:
@@ -68,6 +89,37 @@ class SkillRunner:
     contexts: ContextCompiler
     gateway: ModelGateway
     ledger: AppendOnlyLedger | None = None
+
+    def rejection(
+        self, skill: str, cycle_id: str, card_id: str | None, reason: str
+    ) -> ArtifactRejectedError:
+        """Record a model answer the host cannot use; the caller gives up only its own slot."""
+        if self.ledger is not None:
+            event_id = f"evrl:{self.mandate.campaign_id}:{ARTIFACT_REJECTED}:{uuid4().hex}"
+            payload: dict[str, Any] = {
+                "skill": skill,
+                "cycle_id": cycle_id,
+                "card_id": card_id,
+                "reason": reason,
+            }
+            self.ledger.append_event(
+                LedgerEvent(
+                    event_id=event_id,
+                    event_type=ARTIFACT_REJECTED,
+                    timestamp=utc_iso(datetime.now(UTC)),
+                    actor="cycle_controller",
+                    node_id="local",
+                    campaign_id=self.mandate.campaign_id,
+                    silo=self.mandate.silo,
+                    spec_hash=canonical_json_hash(payload),
+                    policy_version=self.mandate.policy_version,
+                    visibility="LOCAL",
+                    correlation_id=cycle_id,
+                    payload=payload,
+                    idempotency_key=event_id,
+                )
+            )
+        return ArtifactRejectedError(reason)
 
     def run(
         self,
@@ -109,7 +161,10 @@ class SkillRunner:
             "required": ["status"],
             "additionalProperties": False,
             "properties": {
-                "status": {"enum": [status.value for status in JobStatus]},
+                "status": {
+                    "enum": [status.value for status in _MODEL_STATUSES],
+                    "description": _STATUS_RULE,
+                },
                 "artifact": artifact_schema,
                 "artifact_type": {"type": "string"},
                 "evidence_refs": {"type": "array", "items": {"type": "string"}},
@@ -170,9 +225,13 @@ class SkillRunner:
             # handoff (or an injected gateway) can leave the initial reservation open.
             self.budget.cancel_if_open(reservation.reservation_id)
         if result.status is not JobStatus.OK or not isinstance(result.artifact, dict):
-            raise SchemaValidationError(
-                f"{skill} returned {result.status.value}: {result.limitations}"
+            answered = result.status is not JobStatus.TECHNICAL_FAILURE or any(
+                text.startswith(SCHEMA_REJECTED) for text in result.limitations
             )
+            reason = f"{skill} returned {result.status.value}: {result.limitations}"
+            if answered:
+                raise self.rejection(skill, cycle_id, card_id, reason)
+            raise SchemaValidationError(reason)
         if self.ledger is not None:
             events = self.ledger.query_events(
                 filters={
@@ -192,6 +251,8 @@ def _lesson_type(verdict: VerdictRecord) -> LessonType:
     tags = set(verdict.failure_tags)
     if tags & {"DATA_GAP", "BLOCKED_DATA"}:
         return LessonType.DATA_GAP
+    if AUDIT_REJECTED in tags:
+        return LessonType.EVIDENCE_GAP  # the missing audit says nothing about the code
     if verdict.execution_status is not ExecutionStatus.VALID:
         return LessonType.IMPL_DEFECT
     if verdict.evidence_status is EvidenceStatus.REFUTED_IN_SCOPE:
@@ -203,6 +264,43 @@ def _lesson_type(verdict: VerdictRecord) -> LessonType:
     if verdict.decision is VerdictDecision.ADVANCE and stage_reached(verdict) >= 2:
         return LessonType.DEV_POSITIVE_PATTERN
     return LessonType.EVIDENCE_GAP
+
+
+def _accepted_types(verdict: VerdictRecord, category: LessonType) -> frozenset[LessonType]:
+    """The lesson types a model may propose for ``verdict``; any other keeps ``category``."""
+    if verdict.execution_status is not ExecutionStatus.VALID:
+        return frozenset({category})
+    if category in {LessonType.DEV_POSITIVE_PATTERN, LessonType.ECONOMIC_REJECT}:
+        return frozenset(
+            {
+                category,
+                LessonType.BOUNDARY_CONDITION,
+                LessonType.MECHANISM_EVIDENCE,
+                LessonType.COMPETING_EVIDENCE,
+                LessonType.CONTRADICTION,
+            }
+        )
+    if category is LessonType.CLOSED_SCOPE:
+        return frozenset({category, LessonType.CONTRADICTION})
+    return frozenset({category})
+
+
+def _lesson_requirements(
+    card: HypothesisCard, accepted: frozenset[LessonType], category: LessonType
+) -> list[str]:
+    requirements = [
+        (
+            f"type is one of: {listed(kind.value for kind in accepted)}; the host keeps "
+            f"{category.value} for any other value."
+        ),
+        (
+            "supported_competing_explanation is null or exactly one of these ids: "
+            f"{listed(item.id for item in card.competing_explanations)}."
+        ),
+    ]
+    if category is LessonType.EVIDENCE_GAP:
+        requirements.append("next_test is not recorded for an EVIDENCE_GAP: leave it null.")
+    return requirements
 
 
 class AutopsyAndLessonExtractor:
@@ -237,6 +335,7 @@ class AutopsyAndLessonExtractor:
         version = card_version(card)
         source_runs = [verdict.run_id] if verdict.run_id else []
         category = _lesson_type(verdict)
+        accepted = _accepted_types(verdict, category)
         learned: dict[str, Any] = {}
         if stage_reached(verdict) >= 2:
             runner = self._runner
@@ -252,54 +351,50 @@ class AutopsyAndLessonExtractor:
                     self._gateway,
                     cast(AppendOnlyLedger | None, self._gateway._ledger),
                 )
-            lesson = runner.run(
-                skill="symmetric_autopsy",
-                role="REVIEWER",
-                mode="EMPIRICAL",
-                cycle_id=card.cycle_id or campaign_id,
-                card_id=card.card_id,
-                exclude_family=impl_family,
-                inputs={"hypothesis_version": version, "run_refs": source_runs},
-                items=[
-                    ContextItem(
-                        version,
-                        "DEV_RESULT",
-                        ZoneId.ZONE_A,
-                        ("DEV",),
+            try:
+                lesson = runner.run(
+                    skill="symmetric_autopsy",
+                    role="REVIEWER",
+                    mode="EMPIRICAL",
+                    cycle_id=card.cycle_id or campaign_id,
+                    card_id=card.card_id,
+                    exclude_family=impl_family,
+                    inputs={"hypothesis_version": version, "run_refs": source_runs},
+                    items=[
+                        ContextItem(
+                            version,
+                            "DEV_RESULT",
+                            ZoneId.ZONE_A,
+                            ("DEV",),
+                            {
+                                "card": card.model_dump(mode="json"),
+                                "verdict": verdict.model_dump(mode="json", exclude={"uncertainty"}),
+                                "trades": trade_summary,
+                                "backtest": bt_summary,
+                            },
+                        )
+                    ],
+                    artifact_schema=with_requirements(
                         {
-                            "card": card.model_dump(mode="json"),
-                            "verdict": verdict.model_dump(mode="json", exclude={"uncertainty"}),
-                            "trades": trade_summary,
-                            "backtest": bt_summary,
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "type": {"enum": [kind.value for kind in LessonType]},
+                                "failed_prediction": {
+                                    "enum": ["primary", "auxiliary", "both", "none"]
+                                },
+                                "supported_competing_explanation": {"type": ["string", "null"]},
+                                "next_test": {"type": ["string", "null"]},
+                            },
                         },
-                    )
-                ],
-                artifact_schema={
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "type": {"enum": [kind.value for kind in LessonType]},
-                        "failed_prediction": {"enum": ["primary", "auxiliary", "both", "none"]},
-                        "supported_competing_explanation": {"type": ["string", "null"]},
-                        "next_test": {"type": ["string", "null"]},
-                    },
-                },
-            )
-            learned = lesson.artifact
-            additional_categories = {
-                LessonType.BOUNDARY_CONDITION,
-                LessonType.MECHANISM_EVIDENCE,
-                LessonType.COMPETING_EVIDENCE,
-                LessonType.CONTRADICTION,
-            }
-            proposed = LessonType(learned.get("type", category.value))
-            if verdict.execution_status is ExecutionStatus.VALID and (
-                (
-                    category in {LessonType.DEV_POSITIVE_PATTERN, LessonType.ECONOMIC_REJECT}
-                    and proposed in additional_categories
+                        _lesson_requirements(card, accepted, category),
+                    ),
                 )
-                or (category is LessonType.CLOSED_SCOPE and proposed is LessonType.CONTRADICTION)
-            ):
+                learned = lesson.artifact
+            except ArtifactRejectedError:
+                learned = {}  # recorded by the runner; the verdict alone still gives a lesson
+            proposed = LessonType(learned.get("type", category.value))
+            if proposed in accepted:
                 category = proposed
         explanation = learned.get("supported_competing_explanation")
         if explanation not in {item.id for item in card.competing_explanations}:
