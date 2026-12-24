@@ -50,7 +50,7 @@ from registry.ledger import AppendOnlyLedger
 from silos.worldquant.account_router import AccountRoleError, WQAccountRouter, _parse_accounts
 from silos.worldquant.catalog import WQCatalog
 from silos.worldquant.catalog_collect import catalog_status, collect_catalog, partial_path
-from silos.worldquant.judge import WQEvaluationResult, load_required_checks
+from silos.worldquant.judge import WQEvaluationResult
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 from silos.worldquant.w05_baseline import _SAFE_NAME, W05BaselineEngine
 from silos.worldquant.w1_seeder import (
@@ -410,6 +410,8 @@ def _offline_client_type(fixture: _SimulationFixture) -> type:
             return fixture.correlation("prod_correlations", alpha_id)
 
         def get_json(self, path: str, deadline_s: float = 0) -> dict[str, Any] | None:
+            if path.endswith("/check"):
+                return fixture.read("checks", path.split("/")[2])
             alpha_id, _, kind = path.removeprefix("/alphas/").partition("/correlations/")
             if kind not in ("self", "prod"):
                 return fixture.read("json", path)
@@ -575,10 +577,8 @@ def _correlation(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         settings={"region": args.region, "universe": args.universe, "delay": args.delay},
         campaign_id="wq_smoke",
     )
-    policy = load_required_checks(args.region, args.delay)
     return {
         **_verdict_output(result, tier1),
-        "correlation_limit": policy.correlation_limit if policy else None,
         "sim_slots_consumed": 0,
         "ledger_db": str(zone.ledger_db),
     }
@@ -589,8 +589,11 @@ def _catalog(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     partial = partial_path(directory, args.account, args.region, args.universe, args.delay)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     out = args.out or directory / f"{args.region}_{args.universe}_D{args.delay}_{stamp}.json"
-    lock = Path(f"{partial}.lock")
-    zone.check(partial, lock, out, out.with_name(f"{out.name}.tmp"))
+    # The ending keeps the file apart from the partial result, the locks and temporary files.
+    if out.suffix.lower() != ".json" or ":" in out.name:
+        raise ValueError("--out must be a .json file")
+    lock, out_lock = Path(f"{partial}.lock"), Path(f"{out}.lock")
+    zone.check(partial, lock, out, out_lock)
     if out.exists():
         raise PolicyViolationError(f"Catalogue already exists: {out}")
     datasets = [name.strip() for name in (args.datasets or "").split(",") if name.strip()]
@@ -604,9 +607,9 @@ def _catalog(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     )
     directory.mkdir(parents=True, exist_ok=True)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive_file_lock(lock, timeout_sec=0):
+    with exclusive_file_lock(lock, timeout_sec=0), exclusive_file_lock(out_lock, timeout_sec=0):
         return collect_catalog(
-            PoliteReader(client, max_wait_sec=_CATALOG_WAIT_SEC, interval_sec=_CATALOG_PAUSE_SEC),
+            PoliteReader(client, wait_sec=_CATALOG_WAIT_SEC, interval_sec=_CATALOG_PAUSE_SEC),
             partial=partial,
             out=out,
             region=args.region,

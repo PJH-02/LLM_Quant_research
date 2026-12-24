@@ -376,13 +376,13 @@ def baseline_args(tmp_path: Path, wqb_root: Path) -> list[str]:
         {
             "simulations": [{"progress_url": "progress:std"}, {"progress_url": "progress:rc"}],
             "polls": {
-                "progress:std": {"status": "COMPLETE", "alpha": {"id": "alpha-std"}},
-                "progress:rc": {"status": "COMPLETE", "alpha": {"id": "alpha-rc"}},
+                "progress:std": {"status": "COMPLETE", "alpha": {"id": "alphastd"}},
+                "progress:rc": {"status": "COMPLETE", "alpha": {"id": "alpharc"}},
             },
-            "harvests": {"alpha-std": responses["tier1_passing"]["harvest"]},
-            "checks": {"alpha-rc": responses["submittable"]},
-            "self_correlations": {"alpha-rc": 0.24},
-            "prod_correlations": {"alpha-rc": 0.35},
+            "harvests": {"alphastd": responses["tier1_passing"]["harvest"]},
+            "checks": {"alpharc": responses["submittable"]},
+            "self_correlations": {"alpharc": 0.24},
+            "prod_correlations": {"alpharc": 0.35},
         },
     )
     account_path = tmp_path / "accounts.yaml"
@@ -441,14 +441,14 @@ def test_w05_offline_full_rounds(
     assert "Manual submission only" in report_path.read_text(encoding="utf-8")
     report = json.loads(report_path.with_suffix(".json").read_text(encoding="utf-8"))
     assert [(x["account_alias"], x["alpha_id"]) for x in report["submittable"]] == [
-        (_RC, "alpha-rc")
+        (_RC, "alpharc")
     ]
 
     ledger = _read_ledger(zone_c)
     (row,) = ledger.query_events(table="wq_checks")
     assert (row["account"], row["alpha_id"], row["status"], row["source"]) == (
         _RC,
-        "alpha-rc",
+        "alpharc",
         "SUBMITTABLE",
         "OFFICIAL",
     )
@@ -707,7 +707,7 @@ def _benchmark_spec() -> dict[str, Any]:
         "time_block_id": "TB1",
     }
     eval_result = evaluate_tier2_submission_checks(
-        "alpha-rc",
+        "alpharc",
         _RC,
         "research_consultant",
         {
@@ -722,7 +722,7 @@ def _benchmark_spec() -> dict[str, Any]:
                 {
                     "candidate": _seed(),
                     "tier1_account": _STD,
-                    "tier1_alpha_id": "alpha-std",
+                    "tier1_alpha_id": "alphastd",
                     "tier1_state": "METRIC_CHECKED",
                     "tier1_metrics": {"Sharpe": 1.8},
                     "tier2_result": {

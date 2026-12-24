@@ -36,7 +36,8 @@ def evaluate_completed(
     alpha_id: str, account: str, role: str, payload: dict[str, Any] | None, **kwargs: Any
 ) -> WQEvaluationResult:
     full = with_required_checks(payload) if isinstance(payload, dict) else payload
-    return evaluate_tier2_submission_checks(alpha_id, account, role, full, **kwargs)
+    numbers = {"self_corr": 0.1, "prod_corr": 0.1}
+    return evaluate_tier2_submission_checks(alpha_id, account, role, full, **numbers | kwargs)
 
 
 def correlation_body(value: float, *peers: tuple[str, float]) -> dict[str, Any]:
@@ -46,4 +47,5 @@ def correlation_body(value: float, *peers: tuple[str, float]) -> dict[str, Any]:
         "schema": {"properties": [{"name": "id"}, {"name": "correlation"}]},
         "records": rows,
         "max": value,
+        "count": len(rows),
     }

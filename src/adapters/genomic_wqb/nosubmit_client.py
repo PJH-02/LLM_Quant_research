@@ -22,7 +22,7 @@ from types import ModuleType
 from typing import Any, NoReturn, cast
 from urllib.parse import unquote, urljoin, urlsplit
 
-from adapters.genomic_wqb.live_session import BrainSession
+from adapters.genomic_wqb.live_session import BrainSession, safe_text
 from core.exceptions import PolicyViolationError, SubmitForbiddenError
 
 __all__ = [
@@ -328,6 +328,11 @@ class SafeWqbSessionFacade:
     def retry_after(self) -> str | None:
         session = self._client.session
         return session.retry_after if isinstance(session, BrainSession) else None
+
+    def explain(self, value: object) -> str:
+        """BRAIN text through the secret filter. The only way it may reach a message."""
+        session = self._client.session
+        return session.explain(value) if isinstance(session, BrainSession) else safe_text(value)
 
     def authenticate(self, *args: Any, **kwargs: Any) -> Any:
         return self._client.authenticate(*args, **kwargs)

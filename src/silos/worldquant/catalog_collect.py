@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,6 +34,7 @@ _QUERY_CAP = 10_000
 _PARTIAL_MAX_AGE = timedelta(days=7)
 _ESTIMATE_AFTER = 3
 _PROGRESS_EVERY = 10
+_DATASET = re.compile(r"[A-Za-z0-9_.-]{1,100}", re.ASCII)
 _NAME = re.compile(r"[A-Za-z0-9_-]+", re.ASCII)
 
 
@@ -128,6 +130,8 @@ def _operators(reader: PoliteReader) -> list[CatalogOperator]:
     rows = body.get("results") if isinstance(body, dict) else body
     if not isinstance(rows, list) or not rows:
         raise BrainReadError("/operators: no operators")
+    if isinstance(body, dict) and (body.get("next") or body.get("count") != len(rows)):
+        raise BrainReadError("/operators: the list is not complete")
     operators = []
     for row in rows:
         if not isinstance(row, dict):
@@ -142,14 +146,17 @@ def _operators(reader: PoliteReader) -> list[CatalogOperator]:
                 description=_text(row.get("description")),
             )
         )
+    if len({operator.name for operator in operators}) != len(operators):
+        raise BrainReadError("/operators: the same operator came twice")
     return operators
 
 
-def _field(row: dict[str, Any], dataset: str) -> CatalogField:
+def _field(reader: PoliteReader, row: dict[str, Any], dataset: str) -> CatalogField:
     owner, category = row.get("dataset"), row.get("category")
+    name = reader.client.explain(row.get("id"))[:100]
     # A filter that BRAIN ignored would return fields of every dataset.
     if not isinstance(owner, dict) or owner.get("id") != dataset:
-        raise BrainReadError(f"field {row.get('id')!r} does not belong to dataset {dataset}")
+        raise BrainReadError(f"field {name} does not belong to dataset {dataset}")
     try:
         return CatalogField(
             id=row.get("id"),  # type: ignore[arg-type]
@@ -164,7 +171,8 @@ def _field(row: dict[str, Any], dataset: str) -> CatalogField:
     except ValidationError as exc:
         bad = exc.errors()[0]
         raise BrainReadError(
-            f"field {row.get('id')!r} has an unknown {bad['loc'][0]} {bad['input']!r}"
+            f"field {name} has an unknown {bad['loc'][0]}: "
+            f"{reader.client.explain(bad['input'])[:100]}"
         ) from exc
 
 
@@ -172,11 +180,12 @@ def _dataset_fields(
     reader: PoliteReader, grid: dict[str, Any], dataset: str, expected: int
 ) -> list[CatalogField]:
     rows = _rows(reader, "/data-fields", {**grid, "dataset.id": dataset})
-    if not rows and expected:
-        raise BrainReadError(f"no fields, but /data-sets announces {expected}")
-    fields = [_field(row, dataset) for row in rows]
+    fields = [_field(reader, row, dataset) for row in rows]
     if len({field.id for field in fields}) != len(fields):
         raise BrainReadError("the same field came twice, so another one is missing")
+    # No reason for a difference is known yet, so none is accepted.
+    if len(fields) != expected:
+        raise BrainReadError(f"received {len(fields)} fields, but /data-sets announces {expected}")
     return fields
 
 
@@ -184,11 +193,17 @@ def _pages(count: int) -> int:
     return max(1, math.ceil(count / _PAGE))
 
 
-def _write_atomic(path: Path, catalog: WQCatalog) -> None:
-    temporary = path.with_name(f"{path.name}.tmp")
-    temporary.write_text(catalog.model_dump_json(), encoding="utf-8")
-    load_catalog(temporary)
-    os.replace(temporary, path)
+def _write_new(path: Path, catalog: WQCatalog) -> None:
+    """Publish in one step. The caller holds the lock of ``path``."""
+    temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(catalog.model_dump_json(), encoding="utf-8")
+        load_catalog(temporary)
+        if path.exists():
+            raise PolicyViolationError(f"Catalogue already exists: {path}")
+        os.rename(temporary, path)  # on Windows this also refuses an existing file
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def collect_catalog(
@@ -211,8 +226,10 @@ def collect_catalog(
         listed: dict[str, int] = {}
         for row in _rows(reader, "/data-sets", grid):
             name, size = row.get("id"), row.get("fieldCount")
-            if not isinstance(name, str) or not name or name in listed or type(size) is not int:
-                raise BrainReadError(f"/data-sets: unusable or repeated dataset {name!r}")
+            if not isinstance(name, str) or not _DATASET.fullmatch(name) or name in listed:
+                raise BrainReadError("/data-sets: an unusable or repeated dataset id")
+            if type(size) is not int or size < 0:
+                raise BrainReadError(f"/data-sets: {name} has no usable fieldCount")
             listed[name] = size
         header = state.start(operators, listed)
     available: dict[str, int] = header["datasets"]
@@ -265,7 +282,7 @@ def collect_catalog(
         fields=tuple(fields.values()),
         missing_datasets=tuple(missing),
     )
-    _write_atomic(out, catalog)
+    _write_new(out, catalog)
     if not missing:
         partial.unlink()
     return {

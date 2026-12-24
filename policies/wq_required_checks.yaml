@@ -8,7 +8,9 @@
 #   required       must be present and PASS. PENDING waits, WARNING or absence is unverified.
 #   when_present   same as required, but the entry is not in every response.
 #   informational  WARNING does not block.
-# A name in no group is unverified unless it is PASS.
+# A name in no group is unverified unless it is PASS. POOL_ORTHOGONAL,
+# POWER_POOL_DESCRIPTION_LENGTH and POWER_POOL_DESCRIPTION_FORMAT are left out on purpose: no
+# source says that their WARNING does not block. Add them once BRAIN has confirmed it.
 schema_version: 1
 version: "2026-12-25"
 grids:
@@ -42,7 +44,6 @@ grids:
         Listed as blocking in criteria.py, but only one of the two responses has it.
     informational:
       CLUSTER_TEST: "Classification only. BRAIN documents that failing it does not block."
-      POOL_ORTHOGONAL: "Not in criteria.py. WARNING below the 1.58 Sharpe limit, as CLUSTER_TEST."
       HT_TURNOVER: "High-turnover classification."
       HT_HIGH_TURNOVER_RETURNS_RATIO: "High-turnover classification."
       HT_LIQUID_TOP500_TOP200_SHARPE_RATIO: "High-turnover liquid subclass."
@@ -60,5 +61,3 @@ grids:
         Competition match. criteria.py counts its FAIL as blocking, and FAIL blocks here too.
         Both responses give WARNING, which only means that no competition matches.
       OSMOSIS_ALLOCATION: "Allocation bookkeeping (CLASSIFICATION_CHECKS)."
-      POWER_POOL_DESCRIPTION_LENGTH: "Description needed only for the optional Power Pool."
-      POWER_POOL_DESCRIPTION_FORMAT: "Description needed only for the optional Power Pool."

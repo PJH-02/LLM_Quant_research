@@ -21,6 +21,7 @@ from core.contracts import SiloId, WQLifecycleState, ZoneId, canonical_json_hash
 from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
 from core.schemas import LedgerEvent
 from registry.ledger import AppendOnlyLedger
+from silos.worldquant.check_response import is_correlation_check
 
 __all__ = [
     "EVIDENCE_LABEL",
@@ -306,7 +307,7 @@ def _evidence_state(arm: W2ArmConfig, outcome: WQSimOutcome) -> WQLifecycleState
             f"SUBMITTABLE result {result.alpha_id!r} lacks complete passing official checks"
         )
     if state is WQLifecycleState.CORR_BLOCKED and not any(
-        value == "FAIL" and "CORR" in name.upper() for name, value in snap.checks.items()
+        value == "FAIL" and is_correlation_check(name) for name, value in snap.checks.items()
     ):
         raise PolicyViolationError(
             f"CORR_BLOCKED result {result.alpha_id!r} has no failing official correlation check"

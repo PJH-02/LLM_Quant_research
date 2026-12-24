@@ -13,6 +13,7 @@ import pytest
 import requests
 
 from adapters.genomic_wqb import module_guard
+from core.file_lock import exclusive_file_lock
 from silos.worldquant import cli
 from silos.worldquant.catalog import CatalogField, CatalogOperator, WQCatalog, load_catalog
 from silos.worldquant.w1_seeder import _PROMPT_FIELDS, prompt_catalog
@@ -168,11 +169,12 @@ def _page(rows: list[dict[str, Any]], count: int) -> Answer:
     ("answer", "reason"),
     [
         (_page([_field("ds3", n) for n in range(30)], 50), "received 30 of 50"),
-        (_page([], 0), "announces 50"),
+        (_page([], 0), "received 0 fields, but /data-sets announces 50"),
+        (_page([_field("ds3", 0)], 1), "received 1 fields, but /data-sets announces 50"),
         (_page([_field("ds3", 0)] * 50, 50), "came twice"),
         (_page([_field("ds1", n) for n in range(50)], 50), "does not belong"),
         (_page([_field("ds3", 0)], 10_000), "cap of one query"),
-        (_page([_field("ds3", 7, "TENSOR")], 1), "'ds3_f7' has an unknown type 'TENSOR'"),
+        (_page([_field("ds3", 7, "TENSOR")], 1), "field ds3_f7 has an unknown type: TENSOR"),
         ((400, None, {}), "BRAIN HTTP 400"),
         ((200, {"results": []}, {}), "no results or count"),
     ],
@@ -307,3 +309,59 @@ def test_w1_reads_a_collected_catalogue(
     assert wire.run([*args, "--universe", "TOP1000"]) == 1
     assert "not for the requested grid" in capsys.readouterr().err
     assert cli._CATALOGS == "catalogs"
+
+
+RANK = {"name": "rank", "scope": ["REGULAR"]}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"count": 2, "results": [RANK]},
+        {"count": 1, "results": [RANK], "next": "/operators?offset=1"},
+        {"results": [RANK]},
+        {"count": 2, "results": [RANK, RANK]},
+        [RANK, RANK],
+        [],
+    ],
+)
+def test_an_incomplete_operator_list_is_refused(
+    brain: Brain, run: Callable[..., Any], body: Any
+) -> None:
+    brain.on[("/operators", 0)] = [(200, body, {})]
+    code, result, error = run()
+    assert code == 1 and result is None and "/operators" in error
+    assert _files(brain.wire, "*") == [] or not _files(brain.wire, "*.json")
+
+
+@pytest.mark.parametrize(
+    "name", ["USA_TOP3000_D1.wq_rc_main.partial.jsonl", "a.lock", "a.json:b.json"]
+)
+def test_out_cannot_be_an_internal_file(brain: Brain, run: Callable[..., Any], name: str) -> None:
+    code, result, _ = run("--out", str(brain.wire.zone / "catalogs" / name))
+    assert code == 1 and result is None and brain.seen == []
+
+
+def test_two_runs_cannot_write_the_same_file(brain: Brain, run: Callable[..., Any]) -> None:
+    out = brain.wire.zone / "catalogs/mine.json"
+    out.parent.mkdir(parents=True)
+    with exclusive_file_lock(Path(f"{out}.lock"), timeout_sec=0):
+        code, result, _ = run("--out", str(out), "--universe", "TOP1000")
+    assert code == 1 and result is None and brain.seen == [] and not out.exists()
+
+
+def test_a_file_that_appears_during_the_run_is_kept(
+    brain: Brain, run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = brain.wire.zone / "catalogs/mine.json"
+    answer = brain.answer
+
+    def appear(path: str, dataset: str | None, offset: int) -> Any:
+        if dataset == "ds3":
+            out.write_text("keep", encoding="utf-8")
+        return answer(path, dataset, offset)
+
+    monkeypatch.setattr(brain, "answer", appear)
+    code, _, error = run("--out", str(out))
+    assert code == 1 and "already exists" in error
+    assert out.read_text(encoding="utf-8") == "keep" and _files(brain.wire, "*.tmp") == []

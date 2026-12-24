@@ -478,6 +478,8 @@ def official_result(
         "research_consultant",
         payload,
         is_summary_fallback=fallback,
+        self_corr=0.1,
+        prod_corr=0.1,
     )
     checked_at = f"2026-01-01T00:00:{attempt:02d}Z"
     return replace(

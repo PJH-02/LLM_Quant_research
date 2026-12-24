@@ -243,15 +243,19 @@ class _ScriptedBrain:
             "alpha": {"id": progress_url.split(":", 1)[1]},
         }
         client.harvest_alpha = lambda alpha_id: self.metrics
-        client.check_alpha = lambda alpha_id: self._check(alias, alpha_id)
-        client.get_json = lambda path, *a: correlation_body(0.24 if "self" in path else 0.35)
+        client.get_json = lambda path, *a: self._read(alias, path)
         return client
 
     def _simulate(self, alias: str) -> str:
         self.counter += 1
-        alpha_id = f"alpha-{self.counter}"
+        alpha_id = f"alpha{self.counter}"
         self.events.append((alias, alpha_id, "simulate"))
         return f"progress:{alpha_id}"
+
+    def _read(self, alias: str, path: str) -> dict[str, Any]:
+        if path.endswith("/check"):
+            return self._check(alias, path.split("/")[2])
+        return correlation_body(0.24 if "self" in path else 0.35)
 
     def _check(self, alias: str, alpha_id: str) -> dict[str, Any]:
         self.events.append((alias, alpha_id, "check"))

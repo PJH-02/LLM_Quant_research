@@ -111,6 +111,7 @@ flowchart LR
   - 필수 검사 이름은 `policies/wq_required_checks.yaml`에 있습니다. 실제 응답을 확인한 USA/delay 1만 등록되어 있고, 다른 지역이나 delay는 `SUBMITTABLE`이 될 수 없습니다.
 - **모듈 구성 (`src/silos/worldquant/` 및 `src/adapters/genomic_wqb/`)**:
   - `cli.py`: Zone C 통합 실행 CLI (`status`, `login`, `check`, `correlation`, `catalog`, `w05`, `w1`, `w2` — 무제출·Zone C 경계 강제).
+  - `check_response.py`: `/check` 응답을 한 번에 검증하고, 애매하면 이유와 함께 거부합니다. `judge.py`는 검증된 결과만 보고 판정합니다.
   - `catalog_collect.py`: 계정에서 쓸 수 있는 연산자와 데이터 필드 수집(`catalog.py` 형식).
   - `w05_baseline.py`: 0-LLM GA 베이스라인.
   - `w1_seeder.py`: 공개 문헌(Pool A)만 허용하는 지식 시딩 및 실패 진단.
@@ -184,4 +185,4 @@ uv run python -m silos.worldquant.cli catalog --live --account wq_rc_main
 | `CHECKS_FAIL` | 공식 `FAIL`이 있다. 다른 검사가 계산 중이어도 바뀌지 않는다. `failed_names`에 이름이 모두 나온다. |
 | `CORR_BLOCKED` | 상관 검사가 `FAIL`이다. 또는 `/check`는 아직 계산 중인데 상관 조회값이 기준 이상이다. 어느 쪽인지 `reason`에 나온다. |
 | `CHECKS_PENDING` | `FAIL`은 없지만 BRAIN이 계산을 끝내지 않았다. 나중에 `correlation`으로 다시 확인한다. |
-| `CHECK_UNVERIFIED` | 필수 검사가 빠졌거나, 모르는 검사 결과가 있거나, 응답끼리 모순된다. 이유는 `reason`에 나온다. |
+| `CHECK_UNVERIFIED` | 필수 검사가 빠졌거나, 응답의 지역·유니버스·delay가 요청과 다르거나, 값의 형식이 이상하거나, 응답끼리 모순된다. 필수 검사는 모두 통과했지만 뜻이 확인되지 않은 경고가 남은 경우도 여기에 속한다. 이유는 `reason`에 나온다. |

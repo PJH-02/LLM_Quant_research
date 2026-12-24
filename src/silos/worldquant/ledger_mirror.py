@@ -141,11 +141,16 @@ class WQZoneCLedgerMirror:
         return self._ledger.append_event(event)
 
     def record_simulation(
-        self, account_alias: str, location: str, *, reservation_id: str, campaign_id: str
+        self,
+        account_alias: str,
+        location: str,
+        *,
+        accepted_at_utc: str,
+        reservation_id: str,
+        campaign_id: str,
     ) -> str:
         """Record that BRAIN accepted one simulation. ``location`` is its path, not a full URL."""
         _require_nonblank(location, "location")
-        now = utc_now_iso()
         payload: dict[str, JsonValue] = {
             "account": _require_nonblank(account_alias, "account_alias"),
             "location": location,
@@ -157,7 +162,7 @@ class WQZoneCLedgerMirror:
             LedgerEvent(
                 event_id=key,
                 event_type=_SIM_ACCEPTED,
-                timestamp=now,
+                timestamp=accepted_at_utc,
                 actor="wq_headless_runner",
                 node_id="local",
                 campaign_id=campaign_id,
@@ -166,7 +171,7 @@ class WQZoneCLedgerMirror:
                 policy_version="wqb-live-policy",
                 visibility="ZONE_C",
                 # Ledger queries match whole values only, so the day is part of the value.
-                correlation_id=_account_day(account_alias, now),
+                correlation_id=_account_day(account_alias, accepted_at_utc),
                 idempotency_key=key,
                 payload=payload,
             )
