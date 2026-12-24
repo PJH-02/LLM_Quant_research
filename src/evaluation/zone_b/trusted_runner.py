@@ -1624,6 +1624,7 @@ class ZoneBTrustedRunner:
         candidate_id: str | None = None,
         funding: pl.DataFrame | Callable[[], pl.DataFrame] | None = None,
         bar_interval_ms: int | None = None,
+        admit: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """4계층 실행:
         1. Strategy Code는 Docker(--network none --read-only) 안에서 승인된 view 데이터만 받아
@@ -1640,6 +1641,9 @@ class ZoneBTrustedRunner:
         ``window_start + k * bar_interval_ms``; the loaded bars must then lie on that grid.
         A feed that lacks settlements (``evaluation.funding_coverage``) is refused there too:
         the simulator would count each one as zero.
+
+        ``admit`` runs once every check has passed, right before the attempt is claimed; if it
+        raises, the attempt stays unused.
         """
         if not isinstance(cohort_contract, CohortContract):
             raise TypeError("cohort_contract must be a CohortContract")
@@ -1677,6 +1681,8 @@ class ZoneBTrustedRunner:
         perturb_seed = int(
             hashlib.sha256(f"{run_id}:{raw_seed}:perturb".encode()).hexdigest()[:16], 16
         ) & ((1 << 63) - 1)
+        if admit is not None:
+            admit()
         _claim_attempt(self._ledger, registration, candidate, run_id, now)
 
         # The private stage is created and verified before any OOS byte is read; the bars are

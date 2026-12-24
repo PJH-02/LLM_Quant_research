@@ -19,6 +19,7 @@ import os
 import re
 import sys
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -39,7 +40,7 @@ from core.exceptions import QuantOSException, ZoneAccessDeniedError
 from core.model_gateway import ModelGateway
 from core.paths import REPO_ROOT as _ROOT
 from core.prompt_compiler import EvrlMode, PromptCompiler
-from core.schemas import CohortContract, HypothesisCard, LedgerEvent
+from core.schemas import BudgetDelta, CohortContract, HypothesisCard, LedgerEvent
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from evaluation.candidate_report import (
     GRADE_PREFIX,
@@ -650,13 +651,39 @@ def _card(ledger: AppendOnlyLedger, card_id: str, version: int) -> HypothesisCar
     return HypothesisCard.model_validate(json.loads(rows[0]["payload_json"])["card"])
 
 
-def _cohort_manager(ledger: AppendOnlyLedger) -> LocalCohortManager:
-    budget = BudgetManager(
+def _budget(ledger: AppendOnlyLedger) -> BudgetManager:
+    return BudgetManager(
         ledger.db_path.with_suffix(".budget.sqlite"),
         _ROOT / "policies" / "budget_defaults.yaml",
         ledger,
     )
-    return LocalCohortManager(ledger, budget)
+
+
+def _cohort_manager(ledger: AppendOnlyLedger) -> LocalCohortManager:
+    return LocalCohortManager(ledger, _budget(ledger))
+
+
+def _admit_once(ledger: AppendOnlyLedger, cohort: CohortContract, card_id: str) -> None:
+    """Admit the candidate and charge one cohort query, or finish an interrupted admission.
+
+    Only the runner calls this, right before it claims the attempt. An admission that is
+    already there therefore belongs to a call that stopped before its claim.
+    """
+    admitted = [
+        payload
+        for row in ledger.query_events(
+            table="exposures",
+            filters={"cohort_id": cohort.cohort_id, "source": "COHORT_CANDIDATE_ACCESS"},
+        )
+        if (payload := json.loads(row["payload_json"])).get("card_id") == card_id
+    ]
+    if not admitted:
+        _cohort_manager(ledger).assert_candidate_in_locked_cohort(
+            cohort.cohort_id, card_id, canonical_json_hash(cohort)
+        )
+        return
+    with suppress(ValueError):  # already settled: the usual case
+        _budget(ledger).settle(admitted[0]["budget_reservation_id"], BudgetDelta(cohort_queries=1))
 
 
 def _lock_cohort(ledger: AppendOnlyLedger, cohort: CohortContract) -> str:
@@ -908,6 +935,7 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
         candidate_id=args.card_id,
         funding=lambda: pl.read_parquet(funding_path),
         bar_interval_ms=args.bar_interval_ms,
+        admit=lambda: _admit_once(zone_a, cohort, args.card_id),
     )
     verdicts = ZoneBTrustedJudge().evaluate_cohort(
         cohort=cohort,
