@@ -12,7 +12,7 @@ import math
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -486,38 +486,45 @@ class HeadlessGenomicRunner:
         campaign_id: str,
         check_account: str | None = None,
     ) -> list[WQSimOutcome]:
-        outcomes: list[WQSimOutcome] = []
+        return list(
+            self.iter_batch(candidates, campaign_id=campaign_id, check_account=check_account)
+        )
+
+    def iter_batch(
+        self,
+        candidates: list[WQCandidateSpec],
+        *,
+        campaign_id: str,
+        check_account: str | None = None,
+    ) -> Iterator[WQSimOutcome]:
+        """One outcome at a time, so that a later error cannot take an earlier one with it."""
         for spec in candidates:
             if check_account is not None:
                 self._assert_check_route(check_account, spec.settings.get("region", "USA"))
             ok, issues, key = self.lint_and_canonicalize(spec)
             if not ok:
-                outcomes.append(
-                    WQSimOutcome(
-                        candidate=spec,
-                        tier1_account=_NO_ACCOUNT,
-                        tier1_alpha_id=None,
-                        tier1_state=WQLifecycleState.GENERATED,
-                        tier1_metrics={"lint_issues": issues},
-                        tier2_result=None,
-                        cache_hit=False,
-                        sim_slots_consumed=0,
-                    )
+                yield WQSimOutcome(
+                    candidate=spec,
+                    tier1_account=_NO_ACCOUNT,
+                    tier1_alpha_id=None,
+                    tier1_state=WQLifecycleState.GENERATED,
+                    tier1_metrics={"lint_issues": issues},
+                    tier2_result=None,
+                    cache_hit=False,
+                    sim_slots_consumed=0,
                 )
                 continue
             cached = self._cache.get(key)
             if cached is not None:
-                outcomes.append(
-                    WQSimOutcome(
-                        candidate=spec,
-                        tier1_account=cached.tier1_account,
-                        tier1_alpha_id=cached.tier1_alpha_id,
-                        tier1_state=cached.tier1_state,
-                        tier1_metrics=dict(cached.tier1_metrics),
-                        tier2_result=None,  # never re-grant SUBMITTABLE from cache
-                        cache_hit=True,
-                        sim_slots_consumed=0,
-                    )
+                yield WQSimOutcome(
+                    candidate=spec,
+                    tier1_account=cached.tier1_account,
+                    tier1_alpha_id=cached.tier1_alpha_id,
+                    tier1_state=cached.tier1_state,
+                    tier1_metrics=dict(cached.tier1_metrics),
+                    tier2_result=None,  # never re-grant SUBMITTABLE from cache
+                    cache_hit=True,
+                    sim_slots_consumed=0,
                 )
                 continue
             alias, alpha_id, state, metrics, slots, reader = self._tier1(
@@ -552,5 +559,4 @@ class HeadlessGenomicRunner:
                     cache_hit=False,
                     sim_slots_consumed=0,
                 )
-            outcomes.append(outcome)
-        return outcomes
+            yield outcome

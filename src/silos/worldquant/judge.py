@@ -20,6 +20,7 @@ from silos.worldquant.check_response import (
     CheckResponse,
     finite_number,
     identifier,
+    is_correlation_value,
     read_check_response,
 )
 
@@ -32,6 +33,7 @@ __all__ = [
 ]
 
 _HAS_PEERS = frozenset({"SELF_CORRELATION"})
+_NOT_BLOCKING = frozenset({"PASS", "WARNING"})
 _REQUIRED_CHECKS_PATH = REPO_ROOT / "policies" / "wq_required_checks.yaml"
 
 _TIER1_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
@@ -186,7 +188,8 @@ def _high_correlations(
 ) -> dict[str, str]:
     """Correlations at or above the limit that /check does not call a FAIL. Can only block."""
     found = {}
-    for name, value in endpoint.items():
+    values = dict.fromkeys(filter(is_correlation_value, response.checks)) | dict(endpoint)
+    for name, value in values.items():
         limit, result = _limit(name, response, policy), response.checks.get(name, "nothing")
         if limit is None or result == "FAIL":
             continue
@@ -200,8 +203,8 @@ def _high_correlations(
             continue
         for detail in response.details:
             own = finite_number(detail.get("value")) if detail["name"] == name else None
-            if result == "PASS" and own is not None and own >= limit:
-                found[name] = f"{name} {own} >= {limit}, but /check says PASS"
+            if result in _NOT_BLOCKING and own is not None and own >= limit:
+                found[name] = f"{name} {own} >= {limit}, but /check says {result}"
     return found
 
 
@@ -220,7 +223,11 @@ def _decide(
     blocking |= policy.when_present.keys() if policy else set()
     informational = policy.informational.keys() - blocking if policy else set()
 
-    unusable = [name for name in response.malformed_numbers if name in blocking]
+    unusable = [
+        name
+        for name in response.malformed_numbers
+        if name in blocking or is_correlation_value(name)
+    ]
     problems = [
         *response.problems,
         *(f"{name}: value or limit is not a number" for name in unusable),
@@ -228,7 +235,9 @@ def _decide(
     if problems:
         return WQLifecycleState.CHECK_UNVERIFIED, f"Response refused: {'; '.join(problems)}", []
 
-    contradictions = [text for name, text in high.items() if response.checks.get(name) == "PASS"]
+    contradictions = [
+        text for name, text in high.items() if response.checks.get(name) in _NOT_BLOCKING
+    ]
     unconfirmed = [n for n in response.named("WARNING") if n not in blocking | informational]
     notes = [f"Contradiction: {text}" for text in contradictions]
     if policy is None:
@@ -402,6 +411,8 @@ def evaluate_tier2_submission_checks(
         "corr_blocked_ids": blocked_ids,
         "check_details": response.details,
     }
+    if high:
+        report_summary["high_correlations"] = list(high)
     if only_warnings:  # everything else is verified
         report_summary["unconfirmed_warnings"] = only_warnings
     if verification_errors:

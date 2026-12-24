@@ -174,7 +174,7 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-a
 
 `check`는 `rank(-returns)`(USA/TOP3000, delay 1)를 한 번 시뮬레이션한다. 다른 수식은 같은 명령에 `--expression 'rank(ts_delta(close, 5))'`를 추가한다. 마지막 명령을 실행하기 전에 `policies/model_routing.yaml`의 `RESEARCHER` 경로에 지정된 구독 CLI에 로그인한다. 이 명령은 기본 공개 문헌·카탈로그를 사용하고 첫 후보 한 건만 추가 검사한다. `--check-account`를 빼면 후보만 생성한다. 지표·공식 검사·상관 결과는 Zone C 원장에 기록하며 제출은 항상 BRAIN UI에서 사용자가 직접 한다.
 
-이미 만든 알파를 다시 판정하거나 카탈로그를 수집할 때는 다음 명령을 쓴다. 처음 실행하는 전체 순서는 `docs/03_REMAINING_WORK.md` P0 2번에 있다. 결과는 표준 출력에 JSON으로, 진행 상황은 표준 오류에 나온다. 실패하면 종료 코드가 0이 아니고 표준 출력은 비어 있다. 예외가 둘 있다. `catalog`에서 일부 데이터셋이 실패하면 종료 코드는 1이지만 JSON이 나오고 `path`의 파일도 쓸 수 있다. `evolve`가 도중에 멈추거나 보고서를 저장하지 못하면 종료 코드는 1이지만, 보여 줄 알파가 있으면 JSON이 나온다(`run_error`, `report_error`).
+이미 만든 알파를 다시 판정하거나 카탈로그를 수집할 때는 다음 명령을 쓴다. 처음 실행하는 전체 순서는 `docs/03_REMAINING_WORK.md` P0 2번에 있다. 결과는 표준 출력에 JSON으로, 진행 상황은 표준 오류에 나온다. 실패하면 종료 코드가 0이 아니고 표준 출력은 비어 있다. 예외가 둘 있다. `catalog`에서 일부 데이터셋이 실패하면 종료 코드는 1이지만 JSON이 나오고 `path`의 파일도 쓸 수 있다. `evolve`가 도중에 멈추거나 보고서를 저장하지 못하면 종료 코드는 1이지만, 끝난 시도가 하나라도 있으면 JSON이 나온다(`run_error`, `report_error`). `w05`도 저장할 성공이나 끝난 라운드가 있으면 같다.
 
 ```powershell
 uv run python -m silos.worldquant.cli correlation --live --account wq_rc_main --alpha-id <알파 ID>

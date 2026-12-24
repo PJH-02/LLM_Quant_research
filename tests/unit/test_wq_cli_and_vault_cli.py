@@ -23,6 +23,7 @@ from adapters.genomic_wqb.module_guard import audit_wqb_no_submit_static
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
 from core.cli_adapters import SubprocessCliRunner
 from core.contracts import ZoneId
+from core.exceptions import BudgetExceededError
 from core.paths import REPO_ROOT
 from core.zones import ZonePaths, load_zone_config
 from registry.ledger import AppendOnlyLedger
@@ -490,6 +491,27 @@ def test_w05_stops_spending_when_its_report_cannot_be_saved(
     captured = capsys.readouterr()
     (only,) = json.loads(captured.out)["rounds"]
     assert only["submittable"][0]["alpha_id"] == "alpharc" and "disk full" in captured.err
+
+
+def test_w05_prints_earlier_rounds_when_a_later_one_fails(
+    baseline_args: list[str],
+    zone_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    real = cli.W05BaselineEngine.run_round
+
+    def run_round(self: Any, *, round_num: int, **kwargs: Any) -> Any:
+        if round_num == 4:
+            raise BudgetExceededError("daily limit")
+        return real(self, round_num=round_num, **kwargs)
+
+    monkeypatch.setattr(cli.W05BaselineEngine, "run_round", run_round)
+    assert cli.main(_args("w05", zone_root, *baseline_args)) == 1
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert result["rounds"][0]["submittable"][0]["alpha_id"] == "alpharc"
+    assert "daily limit" in result["run_error"] and "daily limit" in captured.err
 
 
 def test_live_never_opens_an_offline_directory(

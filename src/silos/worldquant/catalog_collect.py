@@ -118,6 +118,8 @@ def _rows(reader: PoliteReader, path: str, query: dict[str, Any]) -> list[dict[s
         if not all(isinstance(row, dict) for row in found):
             raise BrainReadError(f"{path}: a row is not an object")
         rows += found
+        if len(rows) == count and page.get("next"):
+            raise BrainReadError(f"{path}: there is a next page after all {count} rows")
     return rows
 
 
@@ -181,12 +183,19 @@ def _dataset_fields(
 ) -> list[CatalogField]:
     rows = _rows(reader, "/data-fields", {**grid, "dataset.id": dataset})
     fields = [_field(reader, row, dataset) for row in rows]
+    _verify(fields, dataset, expected)
+    return fields
+
+
+def _verify(fields: list[CatalogField], dataset: str, expected: int | None) -> None:
+    """Fresh and resumed datasets pass the same test."""
+    if any(field.dataset_id != dataset for field in fields):
+        raise BrainReadError("a field belongs to another dataset")
     if len({field.id for field in fields}) != len(fields):
         raise BrainReadError("the same field came twice, so another one is missing")
     # No reason for a difference is known yet, so none is accepted.
     if len(fields) != expected:
         raise BrainReadError(f"received {len(fields)} fields, but /data-sets announces {expected}")
-    return fields
 
 
 def _pages(count: int) -> int:
@@ -233,6 +242,12 @@ def collect_catalog(
             listed[name] = size
         header = state.start(operators, listed)
     available: dict[str, int] = header["datasets"]
+    for name, kept in list(state.fields.items()):
+        try:
+            _verify(kept, name, available.get(name))
+        except BrainReadError as exc:
+            _say(f"Dataset {name} is collected again: {exc}")
+            del state.fields[name]
     if unknown := sorted(set(datasets) - available.keys()):
         raise PolicyViolationError(f"This account has no dataset {', '.join(unknown)}")
     wanted = [name for name in available if not datasets or name in datasets]
@@ -262,6 +277,10 @@ def collect_catalog(
             f"Stopped: {str(exc) or 'interrupted'}. {len(state.fields)} datasets are kept in "
             f"{partial}. Run the same command again to continue"
         ) from exc
+
+    if failures and not any(state.fields.get(name) for name in wanted):
+        reasons = "; ".join(f"{name}: {reason}" for name, reason in failures.items())
+        raise PolicyViolationError(f"No dataset could be collected. {reasons}")
 
     fields: dict[str, CatalogField] = {}
     repeated = []

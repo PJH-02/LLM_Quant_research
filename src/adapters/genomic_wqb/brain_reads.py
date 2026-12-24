@@ -93,12 +93,14 @@ class PoliteReader:
                 wait, backoff = backoff, min(backoff * 2, _BACKOFF_MAX_SEC)
             alone = not throttled and pending_until is not None
             limit = min(deadline, pending_until) if alone and pending_until else deadline
-            if time.monotonic() + wait > limit:
-                text = f"{error}. BRAIN wants {wait:.0f}s more. Try again later"
+            text = f"{error}. BRAIN wants {wait:.0f}s more. Try again later"
+            if in_time := time.monotonic() + wait <= limit:
+                time.sleep(wait)
+                in_time = time.monotonic() <= limit  # the PC may have slept longer
+            if not in_time:
                 if alone:
                     raise BrainReadError(text)
                 self._stop(text)
-            time.sleep(wait)
         if status in (401, 403) or (status is None and error):
             self._stop(error or f"BRAIN HTTP {status}")
         return body
@@ -136,6 +138,8 @@ def parse_correlation(
         raise BrainReadError("not a JSON object")
     if problems := trust_problems(body):
         raise BrainReadError("; ".join(problems))
+    if any(body.get(key, alpha_id) != alpha_id for key in ("id", "alpha_id")):
+        raise BrainReadError("it belongs to another alpha")
     if kind == "prod":
         return Correlation(_ratio(body.get("max"), "max"))
     schema, records = body.get("schema"), body.get("records")
@@ -163,6 +167,8 @@ def parse_correlation(
     # The list may be cut short. Its max proves that nothing higher is missing, unless the max
     # is the alpha itself. Then only the row count can prove it.
     count = body.get("count")
+    if type(count) is int and count < len(rows):
+        raise BrainReadError("count is smaller than the number of rows")
     complete = type(count) is int and count == len(rows)
     if body.get("max") is not None:
         top = _ratio(body["max"], "max")

@@ -365,3 +365,38 @@ def test_a_file_that_appears_during_the_run_is_kept(
     code, _, error = run("--out", str(out))
     assert code == 1 and "already exists" in error
     assert out.read_text(encoding="utf-8") == "keep" and _files(brain.wire, "*.tmp") == []
+
+
+def test_resumed_datasets_are_checked_like_fresh_ones(
+    brain: Brain, run: Callable[..., Any]
+) -> None:
+    brain.on[("ds3", 0)] = [(401, None, {})]
+    assert run()[0] == 1
+    (partial,) = _files(brain.wire, "*.partial.jsonl")
+    header, first, second = partial.read_text(encoding="utf-8").splitlines()
+    cut = json.loads(first)
+    cut["fields"].pop()
+    partial.write_text("\n".join([header, json.dumps(cut), second]) + "\n", encoding="utf-8")
+    brain.seen.clear()
+    code, result, progress = run()
+    assert code == 0 and result["fields"] == 172
+    assert "ds1" in progress and "announces 120" in progress
+    assert {dataset for _, dataset, _ in brain.seen} == {"ds1", "ds3"}
+
+
+def test_a_next_page_after_the_last_row_is_a_discrepancy(
+    brain: Brain, run: Callable[..., Any]
+) -> None:
+    code, body, headers = _page([_field("ds3", n) for n in range(50)], 50)
+    brain.on[("ds3", 0)] = [(code, {**body, "next": "/data-fields?offset=50"}, headers)]
+    code, result, _ = run()
+    assert code == 1 and "next page" in result["failed_datasets"]["ds3"]
+
+
+def test_reasons_are_shown_when_every_dataset_fails(brain: Brain, run: Callable[..., Any]) -> None:
+    for name in brain.fields:
+        brain.on[(name, 0)] = [(400, None, {})]
+    code, result, error = run()
+    assert code == 1 and result is None and _files(brain.wire, "*.json") == []
+    last = error.splitlines()[-1]
+    assert all(f"{name}: BRAIN HTTP 400" in last for name in brain.fields)

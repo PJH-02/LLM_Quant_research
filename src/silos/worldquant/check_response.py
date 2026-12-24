@@ -18,6 +18,7 @@ __all__ = [
     "has_fallback_marker",
     "identifier",
     "is_correlation_check",
+    "is_correlation_value",
     "read_check_response",
     "trust_problems",
 ]
@@ -29,13 +30,20 @@ _AT_SUBMISSION = "UNVERIFIABLE_WITHOUT_SUBMIT"
 _CORR_TOO_HIGH = "CORR_TOO_HIGH"
 _FALLBACK_FLAGS = frozenset({"is_summary_fallback", "summary_fallback", "fallback"})
 _FALLBACK_REASONS = frozenset({"fallback_reason", "summary_fallback_reason"})
-_NOT_FINAL = frozenset({"ERROR", "PENDING", "FAIL", "UNVERIFIED"})
+_FINAL = frozenset({"COMPLETE", "COMPLETED", "OK", "PASS", "SUCCESS", "UNSUBMITTED"})
+# These describe other things, so a grid, source or status in them is not the response's own.
+_METADATA = frozenset({"themes", "classifications", "competitions", "pyramids"})
 _PEER_KEYS = ("blocked_ids", "corr_blocked_ids", "alpha_ids", "related_alphas")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_.-]{1,64}", re.ASCII)
 
 
 def is_correlation_check(name: str) -> bool:
     return name in _CORRELATION_CHECKS
+
+
+def is_correlation_value(name: str) -> bool:
+    """Any check whose number is a correlation, also one with a name not seen before."""
+    return "CORR" in name.upper()
 
 
 def identifier(value: object) -> str | None:
@@ -52,7 +60,7 @@ def finite_number(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _dicts(root: object, *, skip_checks: bool = False) -> list[dict[Any, Any]]:
+def _dicts(root: object, *, skip: frozenset[str] = frozenset()) -> list[dict[Any, Any]]:
     """Every dict below ``root``. Iterative, so cyclic or very deep payloads terminate."""
     found: list[dict[Any, Any]] = []
     seen: set[int] = set()
@@ -64,14 +72,14 @@ def _dicts(root: object, *, skip_checks: bool = False) -> list[dict[Any, Any]]:
         seen.add(id(current))
         if isinstance(current, dict):
             found.append(current)
-            stack += [v for k, v in current.items() if not (skip_checks and k == "checks")]
+            stack += [v for k, v in current.items() if k not in skip]
         else:
             stack += current
     return found
 
 
-def _items(root: object) -> list[tuple[str, Any]]:
-    return [(str(k).strip().lower(), v) for d in _dicts(root) for k, v in d.items()]
+def _items(root: object, *, skip: frozenset[str] = frozenset()) -> list[tuple[str, Any]]:
+    return [(str(k).strip().lower(), v) for d in _dicts(root, skip=skip) for k, v in d.items()]
 
 
 def has_fallback_marker(root: object) -> bool:
@@ -90,11 +98,11 @@ def has_fallback_marker(root: object) -> bool:
 def trust_problems(root: object) -> list[str]:
     """Why a body is not a final, official answer. Holds for every BRAIN endpoint."""
     problems = ["the response is a summary fallback"] if has_fallback_marker(root) else []
-    for name, value in _items(root):
-        official = isinstance(value, str) and value.strip().upper() == "OFFICIAL"
-        if name == "source" and value is not None and not official:
+    for name, value in _items(root, skip=_METADATA):
+        text = value.strip().upper() if isinstance(value, str) else ""
+        if name == "source" and value is not None and text != "OFFICIAL":
             problems.append("its source is not OFFICIAL")
-        if name == "status" and str(value).strip().upper() in _NOT_FINAL:
+        if name == "status" and value is not None and text not in _FINAL:
             problems.append("its status is not final")
     return list(dict.fromkeys(problems))
 
@@ -129,7 +137,7 @@ def _check_list(body: dict[str, Any], problems: list[str]) -> list[Any]:
     envelopes = [body, nested] if isinstance(nested, dict) else [body]
     lists = [envelope["checks"] for envelope in envelopes if "checks" in envelope]
     known = {id(envelope) for envelope in envelopes}
-    if any("checks" in d for d in _dicts(body, skip_checks=True) if id(d) not in known):
+    if any("checks" in d for d in _dicts(body, skip=frozenset({"checks"})) if id(d) not in known):
         problems.append("checks appear in an unknown place")
     if not lists:
         problems.append("there are no checks")
@@ -154,7 +162,7 @@ def read_check_response(
             grid=_read_grid([dict(requested or {})], []), problems=("there is no check response",)
         )
     problems = trust_problems(body)
-    envelopes = _dicts(body, skip_checks=True)
+    envelopes = _dicts(body, skip=_METADATA | {"checks"})
     grid = _read_grid([dict(requested or {}), *envelopes], problems)
     submit_only = False
 
@@ -221,6 +229,9 @@ def read_check_response(
                     problems.append(f"{name}: {key} is not finite")
                 else:
                     detail[key] = f"<{type(value).__name__}>"
+        number = finite_number(detail.get("value"))
+        if is_correlation_value(name) and number is not None and not -1 <= number <= 1:
+            problems.append(f"{name}: value is not a correlation")
         if at_submission:
             detail["submit_only"] = True
         details.append(detail)

@@ -277,7 +277,7 @@ def test_the_same_catalogue_file_works_for_w1(brain: Any, monkeypatch: pytest.Mo
 CATALOG_KEYS = """status path collected_at_utc operators fields datasets failed_datasets
     missing_dataset_count fields_in_two_datasets requests elapsed_seconds"""
 EVOLVE_KEYS = """mode campaign_id random_seed submittable unconfirmed report_path ledger_db
-    stop_reason sims_requested sims_spent sims_for_search sims_for_robustness sim_slots_consumed
+    stop_reason sims_requested attempts sims_for_search sims_for_robustness sim_slots_consumed
     distinct_hypotheses distinct_niches by_kind rounds trials skipped_before_simulation reported
     prior_checks prior_checks_outside_grammar rejected_w1_seeds excluded_operators excluded_fields
     unusable_templates categories_without_template"""
@@ -316,3 +316,18 @@ def test_keys_that_scripts_rely_on(
     assert wire.run(["correlation", *LIVE, "--alpha-id", "not-an-id"]) == 1
     captured = capsys.readouterr()
     assert captured.out == "" and "alpha id" in captured.err
+
+
+@pytest.mark.parametrize("warnings", [False, True])
+def test_pass_above_its_own_correlation_limit_is_refused_live(brain: Any, warnings: bool) -> None:
+    result = passing(warnings=warnings)
+    result["checks"].append(
+        {"name": "POWER_POOL_CORRELATION", "result": "PASS", "value": 0.5387, "limit": 0.5}
+    )
+    server, run = brain(*[result] * 3)
+    output = run(*evolve(run("catalog", *LIVE)))
+    assert {t["state"] for t in output["trials"]} == {"CHECK_UNVERIFIED"}
+    assert all("POWER_POOL_CORRELATION 0.5387 >= 0.5" in t["reason"] for t in output["trials"])
+    assert not any(t["measured"] or t["parents"] for t in output["trials"])
+    assert output["submittable"] == [] and output["unconfirmed"] == []
+    assert len(server.posted) == 3

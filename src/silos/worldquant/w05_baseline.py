@@ -271,33 +271,38 @@ class W05BaselineEngine:
         extra_seeds: list[WQCandidateSpec] | None = None,
     ) -> dict[str, Any]:
         candidates = self.generate_candidates(round_num=round_num, extra_seeds=extra_seeds)
-        outcomes = self._runner.run_batch(candidates, campaign_id=campaign_id)
         counts: dict[str, int] = {}
         submittable: list[dict[str, Any]] = []
         learned = 0
         slots = 0
-        for outcome in outcomes:
-            spec = outcome.candidate
-            state = self._final_state(outcome)
-            counts[state.value] = counts.get(state.value, 0) + 1
-            slots += outcome.sim_slots_consumed
-            if outcome.cache_hit:
-                continue
-            if "error" in outcome.tier1_metrics or (
-                state in _UNLEARNABLE and state is not WQLifecycleState.GENERATED
-            ):
-                continue  # ERROR / undetermined checks: neither learning nor streak input
-            failed = self._failed_checks(outcome)
-            self._track_failures(spec, failed)
-            if any("TURNOVER" in name for name in failed):
-                self._queue_turnover_mutation(spec)
-            if self._learnable(outcome):
-                self._update_bandit(spec, state)
-                learned += 1
-                if state in (WQLifecycleState.METRIC_CHECKED, WQLifecycleState.SUBMITTABLE):
-                    self.elites.append(spec)
-            if state is WQLifecycleState.SUBMITTABLE:
-                submittable.append(self._report_entry(outcome))
+        run_error: str | None = None
+        try:
+            for outcome in self._runner.iter_batch(candidates, campaign_id=campaign_id):
+                spec = outcome.candidate
+                state = self._final_state(outcome)
+                counts[state.value] = counts.get(state.value, 0) + 1
+                slots += outcome.sim_slots_consumed
+                if outcome.cache_hit:
+                    continue
+                if "error" in outcome.tier1_metrics or (
+                    state in _UNLEARNABLE and state is not WQLifecycleState.GENERATED
+                ):
+                    continue  # ERROR / undetermined checks: neither learning nor streak input
+                if state is WQLifecycleState.SUBMITTABLE:
+                    submittable.append(self._report_entry(outcome))
+                failed = self._failed_checks(outcome)
+                self._track_failures(spec, failed)
+                if any("TURNOVER" in name for name in failed):
+                    self._queue_turnover_mutation(spec)
+                if self._learnable(outcome):
+                    self._update_bandit(spec, state)
+                    learned += 1
+                    if state in (WQLifecycleState.METRIC_CHECKED, WQLifecycleState.SUBMITTABLE):
+                        self.elites.append(spec)
+        except (Exception, KeyboardInterrupt) as exc:
+            if not submittable:
+                raise
+            run_error = f"{type(exc).__name__}: {exc}"
         saved: dict[str, str | None] = {"report_path": None, "report_error": None}
         if submittable:
             path = report_path(self._reports_dir, "wq_submittable", campaign_id)
@@ -314,4 +319,5 @@ class W05BaselineEngine:
             "submittable": submittable,
             "submittable_reports": [saved["report_path"]] if saved["report_path"] else [],
             "report_error": saved["report_error"],
+            "run_error": run_error,
         }

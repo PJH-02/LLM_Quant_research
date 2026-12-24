@@ -681,15 +681,22 @@ def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     runner = _runner(args, zone)
     engine = W05BaselineEngine(runner, wqb_root=zone.wqb_root, reports_dir=reports, mode=zone.mode)
     rounds: list[dict[str, Any]] = []
+    run_error: str | None = None
     for num in range(args.start_round, args.start_round + args.rounds):
-        rounds.append(
-            engine.run_round(
+        try:
+            result = engine.run_round(
                 campaign_id=campaign,
                 round_num=num,
                 extra_seeds=seeds if num == args.start_round else None,
             )
-        )
-        if rounds[-1]["report_error"]:
+        except (Exception, KeyboardInterrupt) as exc:
+            if not rounds:
+                raise
+            run_error = f"{type(exc).__name__}: {exc}"  # main still exits with 1
+            break
+        rounds.append(result)
+        run_error = result["run_error"]
+        if run_error or result["report_error"]:
             break  # spend nothing more while successes cannot be saved
     states: Counter[str] = Counter()
     for result in rounds:
@@ -705,6 +712,7 @@ def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
             dict.fromkeys(path for result in rounds for path in result["submittable_reports"])
         ),
         "report_error": rounds[-1]["report_error"],
+        "run_error": run_error,
         "ledger_db": str(zone.ledger_db),
     }
 

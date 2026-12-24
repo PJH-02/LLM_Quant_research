@@ -100,7 +100,7 @@ def run_evolve(seed: int, *, draw_evenly: bool = True, **changes: Any) -> dict[s
         e._category_draws = e._template_draws = _Forgetful()
     score = landscape(e)
     e._runner.score = score  # type: ignore[attr-defined]
-    assert e.run(SIMS)["sims_spent"] == SIMS
+    assert e.run(SIMS)["attempts"] == SIMS
     return measure(e, [e.grammar.parse(trial["expression"]) for trial in e.trials], score)
 
 

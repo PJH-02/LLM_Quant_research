@@ -21,7 +21,7 @@ from adapters.genomic_wqb.module_guard import load_pure_module
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
 from core.budget import BudgetManager
 from core.contracts import WQLifecycleState, ZoneId
-from core.exceptions import PolicyViolationError
+from core.exceptions import BudgetExceededError, PolicyViolationError
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant.account_router import WQAccountRouter
 from silos.worldquant.check_response import has_fallback_marker
@@ -311,6 +311,31 @@ def test_a_later_run_of_the_campaign_keeps_earlier_successes(env: Env) -> None:
 
 
 # ------------------------------------------------------------------ edge cases
+
+
+@pytest.mark.parametrize("error", [BudgetExceededError("daily limit"), RuntimeError("lost")])
+def test_success_survives_an_error_on_a_later_candidate(
+    env: Env, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    env.brain.check = SUBMITTABLE_CHECK
+    real = env.runner._tier1
+
+    def tier1(candidate: WQCandidateSpec, *args: Any) -> Any:
+        if candidate.expression != expr(3):
+            raise error
+        return real(candidate, *args)
+
+    monkeypatch.setattr(env.runner, "_tier1", tier1)
+    env.feed([spec(3), spec(4), spec(5)])
+    summary = env.engine.run_round(campaign_id="c1", round_num=1)
+    assert str(error) in summary["run_error"]
+    assert (summary["candidates"], summary["sim_slots_consumed"]) == (3, 2)
+    assert [entry["expression"] for entry in summary["submittable"]] == [expr(3)]
+    saved = json.loads(Path(summary["submittable_reports"][0]).with_suffix(".json").read_text())
+    assert [entry["expression"] for entry in saved["submittable"]] == [expr(3)]
+    env.feed([spec(4)])  # nothing to keep: the error itself
+    with pytest.raises(type(error)):
+        env.engine.run_round(campaign_id="c1", round_num=2)
 
 
 def test_lint_failure_consumes_no_quota(env: Env) -> None:

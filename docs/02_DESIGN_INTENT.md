@@ -118,7 +118,7 @@
 
 같은 표는 `uv run python -m tests.unit.test_wq_evolve_landscape`로 다시 만들 수 있습니다.
 
-변이와 교차가 쓸모 있는지는 실제 기록으로 판단해야 합니다. 그래서 시뮬레이션마다 만든 방법(`seed` 새 가설, `mutation` 변이, `crossover` 교차, `robustness` 통과 후 확인)을 출력과 원장(`WQ_SEARCH_TRIAL`)에 남깁니다. 출력의 `by_kind`는 방법별로 시도 수(`trials`), 측정된 수(`measured`), 공식 검사를 통과한 수(`passes`), 측정된 것의 Sharpe 중앙값(`median_sharpe`)을 보여 줍니다. 이 숫자만으로 결론을 내지는 않습니다. 변이와 교차는 결과가 좋았던 부모에서, `robustness`는 통과한 수식에서 나오므로 새 가설과 출발점이 다릅니다.
+변이와 교차가 쓸모 있는지는 실제 기록으로 판단해야 합니다. 그래서 시뮬레이션마다 만든 방법(`seed` 새 가설, `mutation` 변이, `crossover` 교차, `robustness` 통과 후 확인)을 출력과 원장(`WQ_SEARCH_TRIAL`)에 남깁니다. BRAIN이 받아들였는지(`accepted`), 쓴 횟수(`slots`), 결과가 없는 이유(`error_kind`: `refused` 접수 전 거절, `lost` 접수 후 결과를 받지 못함, `lint` 문법 검사에서 거절, `cached` 같은 실행의 이전 결과)도 함께 남깁니다. 출력의 `by_kind`는 BRAIN이 받아들인 것만 세며, 방법별로 시뮬레이션 수(`trials`), 측정된 수(`measured`), 공식 검사를 통과한 수(`passes`), 측정된 것의 Sharpe 중앙값(`median_sharpe`)을 보여 줍니다. 이 숫자만으로 결론을 내지는 않습니다. 변이와 교차는 결과가 좋았던 부모에서, `robustness`는 통과한 수식에서 나오므로 새 가설과 출발점이 다릅니다.
 
 ### 실행
 
@@ -128,7 +128,7 @@
 uv run python -m silos.worldquant.cli evolve --live --catalog-file <카탈로그.json> --campaign-id wq_evolve_first --account wq_rc_main --sims 3
 ```
 
-`--sims`는 최대 시뮬레이션 수입니다. 실패한 요청도 한 번으로 셉니다. W1 결과를 쓰려면 `w1 --out`으로 만든 파일을 `--seeds-file`로 넘깁니다. 기간이 없는 수식처럼 쓸 수 없는 시드는 이유와 함께 출력합니다. 난수는 `--seed`로 정하며, 카탈로그, 원장, 시뮬레이션 결과가 같으면 같은 후보가 나옵니다. 확인까지 통과한 후보의 보고서는 Zone C `reports` 폴더의 `wq_evolve_<campaign-id>-<해시>.md`에 쌓이고, 제출은 사용자가 BRAIN에서 직접 합니다. 이미 있는 보고서를 읽을 수 없으면 시뮬레이션 전에 멈춥니다. 보고서를 저장하지 못해도 통과한 후보는 화면 출력의 `submittable`과 원장에 남습니다.
+`--sims`는 최대 요청 수입니다. 오류가 끝없이 반복되지 않도록 거절된 요청도 한 번으로 셉니다(출력의 `attempts`). 실제로 쓴 시뮬레이션 수는 `sim_slots_consumed`입니다. W1 결과를 쓰려면 `w1 --out`으로 만든 파일을 `--seeds-file`로 넘깁니다. 기간이 없는 수식처럼 쓸 수 없는 시드는 이유와 함께 출력합니다. 난수는 `--seed`로 정하며, 카탈로그, 원장, 시뮬레이션 결과가 같으면 같은 후보가 나옵니다. 확인까지 통과한 후보의 보고서는 Zone C `reports` 폴더의 `wq_evolve_<campaign-id>-<해시>.md`에 쌓이고, 제출은 사용자가 BRAIN에서 직접 합니다. 이미 있는 보고서를 읽을 수 없으면 시뮬레이션 전에 멈춥니다. 보고서를 저장하지 못해도 통과한 후보는 화면 출력의 `submittable`과 원장에 남습니다. 도중에 오류가 나면 더 시뮬레이션하지 않고 그때까지의 결과를 `run_error`와 함께 출력합니다. 확인을 끝내지 못한 통과 후보는 `submittable`이 아니라 `trials`에 `NOT_FINISHED`로 나옵니다.
 
 필수 검사는 모두 통과했지만 뜻이 확인되지 않은 경고만 남은 알파(`CHECK_UNVERIFIED`)는 출력의 `unconfirmed`에 이유와 함께 보여 줍니다. 상관을 포함한 숫자는 모두 확인된 것이므로 같은 실행 안에서 변이의 부모로는 쓸 수 있습니다. 그러나 성공으로 세지 않고, 통과 후 확인도 하지 않으며, 후보 목록으로 저장하지 않습니다. 다른 이유의 `CHECK_UNVERIFIED`는 부모가 될 수 없습니다. 사용자가 BRAIN에서 경고의 뜻을 확인해 `policies/wq_required_checks.yaml`에 적으면 `correlation` 명령으로 시뮬레이션 없이 다시 판정할 수 있습니다.
 

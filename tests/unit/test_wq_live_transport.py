@@ -622,6 +622,22 @@ def test_all_waits_of_one_alpha_share_one_limit(
     assert clock.sleeps == [80.0, 100.0, 50.0] and clock.now <= 240
 
 
+def test_a_wait_that_ends_too_late_sends_no_further_request(
+    wire: Wire,
+    capsys: pytest.CaptureFixture[str],
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wire.login(capsys)
+    wire.add("OPTIONS", SIM)
+    wire.add("GET", ALPHA, body=EXISTING)
+    wire.add("GET", ALPHA, 429, **{"Retry-After": "80"})
+    # The PC slept, or woke the process late.
+    monkeypatch.setattr(clock, "sleep", lambda seconds: setattr(clock, "now", clock.now + 900))
+    assert wire.run(CORRELATION) == 1
+    assert not wire.queue
+
+
 def test_checks_in_dict_form_are_read_again_too(
     wire: Wire, capsys: pytest.CaptureFixture[str], clock: Clock
 ) -> None:

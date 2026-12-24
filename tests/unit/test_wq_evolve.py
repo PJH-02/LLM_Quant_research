@@ -81,6 +81,12 @@ class SyntheticRunner:
             {"name": "LOW_SHARPE", "result": given["result"] or passed},
             {"name": "SELF_CORRELATION", "result": "FAIL" if corr >= 0.7 else "PASS"},
             *({"name": name, "result": "WARNING"} for name in given.get("warnings", ())),
+            {
+                "name": "POWER_POOL_CORRELATION",
+                "result": "PASS",
+                "value": given.get("power_pool", 0.1),
+                "limit": 0.5,
+            },
         ]
         alpha = f"a{len(self.calls)}"
         result = evaluate_tier2_submission_checks(
@@ -550,19 +556,99 @@ def test_robustness_is_outside_the_caps_but_inside_the_budget() -> None:
     e = engine(lambda _: {"sharpe": 1.6})
     result = e.run(60)
     searched, checked = result["sims_for_search"], result["sims_for_robustness"]
-    assert searched + checked == result["sims_spent"] == len(e._runner.calls) <= 60  # type: ignore[attr-defined]
+    assert searched + checked == result["attempts"] == len(e._runner.calls) <= 60  # type: ignore[attr-defined]
     assert checked > searched == len(result["trials"])
     assert sum(r["simulated"] for r in result["rounds"]) == searched
     assert max(e._category_trials.values()) <= 20 and max(e._structure_trials.values()) <= 20
 
 
 @pytest.mark.parametrize("slots", [0, 1])
-def test_accepted_but_lost_simulation_is_a_spent_trial(slots: int) -> None:
-    e = engine(lambda _: {"accepted_then_lost": slots})
+def test_refused_requests_end_the_run_but_are_no_simulations(slots: int) -> None:
+    recorded: list[dict[str, Any]] = []
+    e = engine(lambda _: {"accepted_then_lost": slots}, record=recorded.append)
     result = e.run(4)
-    assert result["sims_spent"] == len(result["trials"]) == 4
-    assert result["sim_slots_consumed"] == 4 * slots
+    assert result["attempts"] == len(result["trials"]) == 4
+    assert result["sim_slots_consumed"] == result["sims_for_search"] == 4 * slots
+    assert result["by_kind"]["seed"]["trials"] == result["rounds"][0]["simulated"] == 4 * slots
+    assert (result["distinct_hypotheses"] > 0) is (result["distinct_niches"] > 0) is (slots > 0)
     assert not any(t["measured"] for t in result["trials"])
+    kind = "lost" if slots else "refused"
+    assert [(t["accepted"], t["slots"], t["error_kind"]) for t in recorded] == [
+        (bool(slots), slots, kind)
+    ] * 4
+
+
+def test_lint_refusals_and_cache_hits_are_no_simulations() -> None:
+    e = engine()
+    good = e._runner.run_batch
+    changes: list[dict[str, Any]] = [
+        {"tier1_metrics": {"lint_issues": ["bad"]}, "tier2_result": None},
+        {"cache_hit": True, "tier2_result": None},
+        {},
+    ]
+
+    def run_batch(*args: Any, **kwargs: Any) -> list[WQSimOutcome]:
+        (outcome,) = good(*args, **kwargs)
+        change = changes[len(e.trials)]
+        return [dc_replace(outcome, **change, sim_slots_consumed=0 if change else 1)]
+
+    e._runner.run_batch = run_batch  # type: ignore[method-assign]
+    result = e.run(3)
+    assert [t["error_kind"] for t in result["trials"]] == ["lint", "cached", None]
+    assert (result["attempts"], result["by_kind"]["seed"]["trials"]) == (3, 1)
+
+
+@pytest.mark.parametrize(
+    ("fails_at", "calls", "verdict"),
+    [(1, 1, "NOT_FINISHED"), (2, 2, "NOT_FINISHED"), (3, 3, "PASSED")],
+)
+def test_result_survives_a_ledger_that_cannot_be_written(
+    fails_at: int, calls: int, verdict: str
+) -> None:
+    recorded: list[dict[str, Any]] = []
+
+    def record(trial: dict[str, Any]) -> None:
+        recorded.append(trial)
+        if len(recorded) == fails_at:
+            raise OSError("disk full")
+
+    e = engine(lambda _: {"sharpe": 1.6}, record=record)
+    result = e.run(9)
+    assert "disk full" in result["run_error"] and result["stop_reason"] == "ERROR"
+    assert len(e._runner.calls) == calls  # type: ignore[attr-defined]
+    (trial,) = result["trials"]
+    assert trial["state"] == "SUBMITTABLE" and trial["robustness"]["verdict"] == verdict
+    assert len(e.reports) == (verdict == "PASSED")
+
+
+def test_finished_trials_survive_a_later_crash() -> None:
+    e = engine(lambda _: {"sharpe": 1.6})
+    inner = e._runner.run_batch
+
+    def crash(*args: Any, **kwargs: Any) -> Any:
+        if len(e._runner.calls) == 2:  # type: ignore[attr-defined]
+            raise RuntimeError("lost connection")
+        return inner(*args, **kwargs)
+
+    e._runner.run_batch = crash  # type: ignore[method-assign]
+    result = e.run(9)
+    (trial,) = result["trials"]
+    assert "lost connection" in result["run_error"] and not e.reports
+    assert trial["robustness"]["verdict"] == "NOT_FINISHED"
+    assert len(trial["robustness"]["neighbours"]) == 1
+
+
+def test_a_run_without_any_result_raises_its_error() -> None:
+    e = engine()
+    e._runner.run_batch = lambda *a, **k: 1 / 0  # type: ignore[method-assign]
+    with pytest.raises(ZeroDivisionError):
+        e.run(3)
+
+
+def test_high_correlation_beside_a_fail_does_not_breed() -> None:
+    e = engine(lambda _: {"sharpe": 0.6, "power_pool": 0.6})
+    assert {t["state"] for t in e.run(12)["trials"]} == {"CHECKS_FAIL"}
+    assert not parents(e)
 
 
 def test_caps_and_seed_share() -> None:
@@ -602,7 +688,7 @@ def test_every_simulation_is_recorded_with_how_it_was_made() -> None:
 
 def test_lost_simulations_count_as_trials_without_a_sharpe() -> None:
     recorded: list[dict[str, Any]] = []
-    result = engine(lambda _: {"error": "timeout"}, record=recorded.append).run(4)
+    result = engine(lambda _: {"accepted_then_lost": 1}, record=recorded.append).run(4)
     assert result["by_kind"]["seed"] == {
         "trials": 4,
         "measured": 0,

@@ -384,3 +384,46 @@ def test_a_blocking_endpoint_number_shows_limit_and_peers() -> None:
     assert result.corr_blocked_ids == ("B2", "C3")
     limits = {"SELF_CORRELATION": 0.5, "PROD_CORRELATION": 0.7}
     assert result.report_summary["correlation_limits"] == limits
+
+
+@pytest.mark.parametrize("result", ["PASS", "WARNING"])
+@pytest.mark.parametrize("name", ["POWER_POOL_CORRELATION", "NEW_CORRELATION"])
+def test_every_correlation_is_held_to_its_own_limit(name: str, result: str) -> None:
+    def with_value(value: Any) -> Any:
+        entry = {"name": name, "result": result, "value": value, "limit": 0.5}
+        checks = [{"name": n, "result": "PASS"} for n in POLICY.required]
+        return judge({"checks": [*checks, entry]}, requested={"region": "USA", "delay": 1})
+
+    for value in (0.5, 0.5387, 1.01, -1.01, 2):
+        verdict = with_value(value)
+        assert verdict.lifecycle_state is S.CHECK_UNVERIFIED
+        assert "unconfirmed_warnings" not in verdict.report_summary
+        assert name in verdict.report_summary["reason"]
+    if result == "PASS":
+        assert with_value(0.49).lifecycle_state is S.SUBMITTABLE
+
+
+@pytest.mark.parametrize("status", ["FAILED", "IN_PROGRESS", "failed", "NEW", 1])
+def test_only_a_known_final_status_is_trusted(status: Any) -> None:
+    assert judge({**official(), "status": "COMPLETE"}).lifecycle_state is S.SUBMITTABLE
+    assert judge({**official(), "status": status}).lifecycle_state is S.CHECK_UNVERIFIED
+    with pytest.raises(BrainReadError, match="not final"):
+        parse_correlation("prod", {"max": 0.2, "status": status}, "A1", str)
+
+
+def test_metadata_of_other_things_does_not_block() -> None:
+    extra = {
+        "themes": [{"region": "GLB", "delay": 0, "status": "IN_PROGRESS"}],
+        "classifications": [{"source": "USER"}],
+    }
+    assert judge({**official(), **extra}).lifecycle_state is S.SUBMITTABLE
+
+
+def test_a_correlation_body_must_belong_to_the_alpha_and_agree_with_its_count() -> None:
+    for kind, body in (("prod", {"max": 0.2}), ("self", correlation_body(0.2))):
+        assert parse_correlation(kind, {**body, "alpha_id": "A1"}, "A1", str).value == 0.2
+        for key in ("id", "alpha_id"):
+            with pytest.raises(BrainReadError, match="another alpha"):
+                parse_correlation(kind, {**body, key: "B2"}, "A1", str)
+    with pytest.raises(BrainReadError, match="count"):
+        parse_correlation("self", correlation_body(0.2) | {"count": 0}, "A1", str)

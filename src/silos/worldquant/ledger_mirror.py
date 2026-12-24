@@ -141,7 +141,7 @@ class WQZoneCLedgerMirror:
         return self._ledger.append_event(event)
 
     def record_search_trial(self, trial: dict[str, JsonValue], *, campaign_id: str) -> str:
-        """Append how one simulated expression was made and how it did, whatever the result."""
+        """Append how one expression was made and how it did, also when BRAIN never ran it."""
         now_utc = utc_now_iso()
         spec_hash = canonical_json_hash(trial)
         key = f"wq_search_trial:{campaign_id}:{now_utc}:{spec_hash}"

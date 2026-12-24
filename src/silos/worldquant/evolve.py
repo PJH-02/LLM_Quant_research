@@ -36,6 +36,15 @@ _SUB_UNIVERSE_CHECK: Final = "LOW_SUB_UNIVERSE_SHARPE"
 _MEASURED: Final = frozenset(
     {WQLifecycleState.CHECKS_FAIL, WQLifecycleState.CORR_BLOCKED, WQLifecycleState.SUBMITTABLE}
 )
+_TRIAL_KEYS: Final = (
+    "expression",
+    "alpha_id",
+    "state",
+    "measured",
+    "accepted",
+    "slots",
+    "error_kind",
+)
 _MEASURES: Final = ("level", "change", "own_history", "dispersion", "comovement")
 _NORMALISERS: Final = frozenset({"cross_section", "group_norm"})
 _KINDS: Final = ("seed", "mutation", "crossover", "robustness")  # how a tree was made
@@ -122,6 +131,7 @@ class Measurement:
     state: WQLifecycleState
     metrics: dict[str, float]
     correlation: float | None  # the higher of self and prod correlation, None when not read
+    above_a_limit: bool = False  # any correlation, by its own limit
 
 
 @dataclass(frozen=True)
@@ -198,7 +208,8 @@ class EvolveEngine:
         self._fronts: dict[Niche, list[tuple[Candidate, Measurement]]] = {}
         self._kinds: dict[str, list[dict[str, Any]]] = {kind: [] for kind in _KINDS}
         self._hypotheses: set[str] = set()
-        self._limit = self._spent = self._slots = self._robustness_sims = 0
+        self._limit = self._attempts = self._slots = self._robustness_slots = 0
+        self._record_error: str | None = None
         self.trials: list[dict[str, Any]] = []
         self.reports: list[dict[str, Any]] = []
         # For the user to look up in BRAIN: never successes, and only in the output.
@@ -682,21 +693,25 @@ class EvolveEngine:
             [spec], campaign_id=self._campaign, check_account=self._account
         )
         self._slots += outcome.sim_slots_consumed
-        # A failed request is spent too: BRAIN may have run it, and errors must not repeat forever.
-        self._spent += max(1, outcome.sim_slots_consumed)
+        # The limit counts every request, so that errors cannot repeat forever.
+        self._attempts += max(1, outcome.sim_slots_consumed)
         m = self._measure(outcome)
         row = self._result_row(outcome, m)
         trial = {
             "kind": kind,
             "evolve_id": candidate.id,
-            **{key: row[key] for key in ("expression", "alpha_id", "state", "measured")},
+            **{key: row[key] for key in _TRIAL_KEYS},
             "passed": m is not None and m.state is WQLifecycleState.SUBMITTABLE,
             "sharpe": None if m is None else m.metrics["Sharpe"],
         }
         if "unconfirmed_warnings" in row:
             self.unconfirmed.append({"kind": kind, "evolve_id": candidate.id, **row})
         self._kinds[kind].append(trial)
-        self._record(trial)
+        try:
+            self._record(trial)
+        # The result is paid for, so any error here must not lose it. run() stops instead.
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
+            self._record_error = f"{type(exc).__name__}: {exc}"
         return outcome, m
 
     def _measure(self, outcome: WQSimOutcome) -> Measurement | None:
@@ -723,12 +738,12 @@ class EvolveEngine:
             state,
             {name: float(value) for name, value in metrics.items()},
             max(known) if known else None,
+            result is not None and "high_correlations" in result.report_summary,
         )
 
     def _correlated(self, m: Measurement) -> bool:
-        return m.state is WQLifecycleState.CORR_BLOCKED or (
-            m.correlation is not None and m.correlation >= self._policy.correlation_limit
-        )
+        above = m.correlation is not None and m.correlation >= self._policy.correlation_limit
+        return m.state is WQLifecycleState.CORR_BLOCKED or m.above_a_limit or above
 
     def _dominates(self, a: Measurement, b: Measurement) -> bool:
         def scores(m: Measurement) -> list[float]:
@@ -761,32 +776,46 @@ class EvolveEngine:
             found.append(moved)
         return found
 
-    def _robustness(self, candidate: Candidate, center: Measurement) -> dict[str, Any]:
+    def _robustness(
+        self, candidate: Candidate, center: Measurement, rows: list[dict[str, Any]]
+    ) -> str:
+        """The verdict. ``rows`` gets every finished neighbour, also if a later one raises."""
         neighbours = self._neighbours(candidate.tree)
         if any(tree == candidate.tree or self._invalid(tree) for tree in neighbours):
-            return {"verdict": "UNVERIFIED", "neighbours": []}
-        if self._limit - self._spent < len(neighbours):
-            return {"verdict": "NOT_RUN_BUDGET", "neighbours": []}
+            return "UNVERIFIED"
+        if self._limit - self._attempts < len(neighbours):
+            return "NOT_RUN_BUDGET"
         floor = self._policy.min_neighbour_sharpe_ratio * center.metrics["Sharpe"]
-        rows: list[dict[str, Any]] = []
         for tree in neighbours:
-            before = self._spent
+            if self._record_error is not None:
+                return "NOT_FINISHED"
             try:
                 outcome, m = self._simulate(tree, candidate, "robustness")
             except BudgetExceededError:
-                return {"verdict": "NOT_RUN_BUDGET", "neighbours": rows}
-            self._robustness_sims += self._spent - before
+                return "NOT_RUN_BUDGET"
+            self._robustness_slots += outcome.sim_slots_consumed
             rows.append({"kind": "robustness", **self._result_row(outcome, m)})
             if m is None:
-                return {"verdict": "UNVERIFIED", "neighbours": rows}
+                return "UNVERIFIED"
             if m.metrics["Sharpe"] < floor:
-                return {"verdict": "LONE_SPIKE", "neighbours": rows}
-        return {"verdict": "PASSED", "neighbours": rows}
+                return "LONE_SPIKE"
+        return "PASSED"
 
     @staticmethod
     def _result_row(outcome: WQSimOutcome, m: Measurement | None) -> dict[str, Any]:
         result, report = outcome.tier2_result, outcome.tier1_metrics
+        slots = outcome.sim_slots_consumed
+        error_kind = None
+        if outcome.cache_hit:
+            error_kind = "cached"
+        elif "lint_issues" in report:
+            error_kind = "lint"
+        elif "error" in report:
+            error_kind = "lost" if slots else "refused"
         row: dict[str, Any] = {
+            "accepted": slots > 0,  # BRAIN took the job: only this is a simulation
+            "slots": slots,
+            "error_kind": error_kind,
             "expression": outcome.candidate.expression,
             "alpha_id": outcome.tier1_alpha_id if result is None else result.alpha_id,
             "state": (outcome.tier1_state if result is None else result.lifecycle_state).value,
@@ -823,9 +852,10 @@ class EvolveEngine:
     def _evaluate(self, candidate: Candidate) -> None:
         niche = self.niche(candidate.tree)
         hypotheses = [part.hypothesis for part in candidate.parts]
-        self._hypotheses.update(h.id for h in hypotheses)
-        before = self._spent
+        before = self._slots
         outcome, m = self._simulate(candidate.tree, candidate, candidate.kind)
+        if outcome.sim_slots_consumed:
+            self._hypotheses.update(h.id for h in hypotheses)
         row = {
             "id": candidate.id,
             "kind": candidate.kind,
@@ -839,8 +869,9 @@ class EvolveEngine:
         if m is None:
             return
         if m.state is WQLifecycleState.SUBMITTABLE and not self._correlated(m):
-            row["robustness"] = self._robustness(candidate, m)
-            if row["robustness"]["verdict"] != "PASSED":
+            check = row["robustness"] = {"verdict": "NOT_FINISHED", "neighbours": []}
+            check["verdict"] = self._robustness(candidate, m, check["neighbours"])
+            if check["verdict"] != "PASSED":
                 return
             self._report(candidate, outcome, row, before)
         self._keep_as_parent(candidate, m)
@@ -867,7 +898,7 @@ class EvolveEngine:
                 ),
                 "selection": {
                     "simulations_before_in_run": before,
-                    "simulations_in_run_after_robustness": self._spent,
+                    "simulations_in_run_after_robustness": self._slots,
                     "distinct_hypotheses_tried_in_run": len(self._hypotheses),
                     "checks_in_ledger_before_run": self.prior_checks,
                 },
@@ -885,6 +916,7 @@ class EvolveEngine:
 
     @staticmethod
     def _summary(trials: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        trials = [trial for trial in trials if trial["accepted"]]
         sharpes = [trial["sharpe"] for trial in trials if trial["measured"]]
         return {
             "trials": len(trials),
@@ -899,9 +931,10 @@ class EvolveEngine:
         self._limit = sims
         self._set_caps()
         stop = "SIMS_USED"
+        error: str | None = None
         rounds: list[dict[str, Any]] = []
-        while self._spent < sims:
-            size = min(self._policy.generation_size, sims - self._spent)
+        while self._attempts < sims:
+            size = min(self._policy.generation_size, sims - self._attempts)
             batch, seeds = self._generation(size)
             if not batch:
                 stop = "NO_NEW_CANDIDATE"
@@ -909,12 +942,18 @@ class EvolveEngine:
             first = len(self.trials)
             try:
                 for candidate in batch:
-                    if self._spent >= sims:
+                    if self._attempts >= sims or self._record_error is not None:
                         break
                     self._evaluate(candidate)
             except BudgetExceededError as exc:
                 stop = f"BUDGET: {exc}"
-            niches = [str(row["niche"]) for row in self.trials[first:]]
+            except (Exception, KeyboardInterrupt) as exc:
+                if not self.trials:
+                    raise
+                error = f"{type(exc).__name__}: {exc}"
+            error = error or self._record_error
+            stop = "ERROR" if error else stop
+            niches = [row["niche"] for row in self.trials[first:] if row["accepted"]]
             rounds.append(
                 {
                     "generation": len(rounds),
@@ -930,14 +969,15 @@ class EvolveEngine:
         for name, reason in self.grammar.excluded_fields.items():
             unused.setdefault(reason, []).append(name)
         return {
+            **({"run_error": error} if error else {}),
             "stop_reason": stop,
             "sims_requested": sims,
-            "sims_spent": self._spent,
-            "sims_for_search": self._spent - self._robustness_sims,
-            "sims_for_robustness": self._robustness_sims,
+            "attempts": self._attempts,
+            "sims_for_search": self._slots - self._robustness_slots,
+            "sims_for_robustness": self._robustness_slots,
             "sim_slots_consumed": self._slots,
             "distinct_hypotheses": len(self._hypotheses),
-            "distinct_niches": len({row["niche"] for row in self.trials}),
+            "distinct_niches": len({row["niche"] for row in self.trials if row["accepted"]}),
             "by_kind": {kind: self._summary(rows) for kind, rows in self._kinds.items()},
             "rounds": rounds,
             "trials": self.trials,
