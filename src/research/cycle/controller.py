@@ -1204,7 +1204,8 @@ class CycleController:
     def _stored_bars(self, card: HypothesisCard, store: Path) -> list[pl.LazyFrame]:
         """The window as one parquet file per piece, for a forecast; only one is in memory."""
         universe = self._universe(card)
-        stored, observed = [], 0
+        stored: list[pl.LazyFrame] = []
+        observed, listed_symbols = 0, None
         for number, bounds in enumerate(self._pieces()):
             start, end = (datetime.fromtimestamp(ms / 1000, UTC).isoformat() for ms in bounds)
             piece = self._bridge.load_bars_window(
@@ -1217,6 +1218,13 @@ class CycleController:
             ).select(_BAR_COLUMNS)
             if piece.is_empty():
                 raise _ExecutionError(f"No bar from {start} to {end}")
+            symbols = piece["symbol"].unique().sort().to_list()
+            if listed_symbols is not None and symbols != listed_symbols:
+                raise _ExecutionError(
+                    "Bars of every symbol must share one timestamp grid: "
+                    f"{sorted(set(symbols) ^ set(listed_symbols))} do not cover the whole window"
+                )
+            listed_symbols = symbols
             observed += piece.height
             path = store / f"bars-{number:03d}.parquet"
             piece.sort("symbol", "ts").write_parquet(path)

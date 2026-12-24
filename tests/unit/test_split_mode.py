@@ -98,6 +98,15 @@ def _funding(bars: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def _assert_same_metrics(
+    split: dict[str, float | None] | None, whole: dict[str, float | None] | None
+) -> None:
+    assert split is not None and whole is not None and split.keys() == whole.keys()
+    for name, value in whole.items():
+        expected = None if value is None else pytest.approx(value, rel=1e-9, abs=TOLERANCE)
+        assert split[name] == expected, name
+
+
 def _assert_same(split: SimulationResult, whole: SimulationResult) -> None:
     for name in ("nav", "gross_returns", "funding_returns", "cost_returns", "net_returns"):
         np.testing.assert_allclose(
@@ -116,7 +125,7 @@ def _assert_same(split: SimulationResult, whole: SimulationResult) -> None:
     for left, right in zip(split.daily_bars, whole.daily_bars, strict=True):
         assert left.pnl_ratio == pytest.approx(right.pnl_ratio, abs=TOLERANCE)
         assert left.turnover_one_way == pytest.approx(right.turnover_one_way, abs=TOLERANCE)
-    assert split.metrics == pytest.approx(whole.metrics, rel=1e-9, abs=TOLERANCE)
+    _assert_same_metrics(split.metrics, whole.metrics)
     assert (split.trade_count, split.account_ruined, split.period_start, split.period_end) == (
         whole.trade_count,
         whole.account_ruined,
@@ -201,7 +210,9 @@ def test_what_the_whole_window_refuses_the_chunks_refuse_too() -> None:
     off_grid = _funding(bars).with_columns(pl.col("ts") + pl.duration(minutes=1))
     for edges in ([], [100], [60, 300]):
         # C is listed after the window began.
-        with pytest.raises(ValueError, match="share one timestamp grid"):
+        with pytest.raises(
+            ValueError, match="share one timestamp grid|exactly the simulated symbols"
+        ):
             _simulate(bars.filter(late), signals.filter(late), edges)
         with pytest.raises(ValueError, match="not on the bar grid"):
             _simulate(bars, signals, edges, funding=off_grid)
@@ -505,7 +516,7 @@ def test_split_and_parallel_runs_measure_the_same(
     np.testing.assert_allclose(split.nav_returns, whole.nav_returns, atol=TOLERANCE)
     assert (split.fill_times, split.fill_symbols) == (whole.fill_times, whole.fill_symbols)
     assert (split.bar_minutes, split.calendar) == (whole.bar_minutes, whole.calendar)
-    assert split.metrics == pytest.approx(whole.metrics, rel=1e-9, abs=TOLERANCE)
+    _assert_same_metrics(split.metrics, whole.metrics)
     assert (split.placebo is None) == (whole.placebo is None) == (len(symbols) > 1)
     if split.placebo is not None and whole.placebo is not None:
         assert split.placebo.real_sharpe == pytest.approx(whole.placebo.real_sharpe, rel=1e-9)
@@ -540,6 +551,24 @@ def test_what_split_cannot_run_is_an_execution_failure_and_never_a_refutation(
     assert verdict.evidence_status is None and verdict.decision is None
     if "does not hold" not in failure:
         assert not heights and not controller.ledger.query_events(table="exposures")
+
+
+def test_a_symbol_listed_mid_window_stops_a_split_run_before_the_strategy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, heights = _controller(tmp_path / "split", monkeypatch, "split", RANKING_SOURCE)
+    load = controller._bridge.load_bars_window
+
+    def listed_late(dataset: str, venue: str, **kwargs: Any) -> pl.DataFrame:
+        listing = datetime(2023, 6, 1, tzinfo=UTC)
+        return load(dataset, venue, **kwargs).filter(
+            (pl.col("symbol") != "C") | (pl.col("ts") >= listing)
+        )
+
+    monkeypatch.setattr(controller._bridge, "load_bars_window", listed_late)
+    assessment = controller._assess(_hypothesis(SYMBOLS), "spec", "lock", seed=1, use_sandbox=True)
+    failure = assessment.verdicts[0].uncertainty["failure"]
+    assert "['C'] do not cover the whole window" in failure and not heights
 
 
 def test_the_prompts_state_the_split_contract_only_in_split_mode(

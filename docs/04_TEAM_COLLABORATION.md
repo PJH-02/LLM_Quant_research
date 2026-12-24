@@ -34,6 +34,73 @@ uv run python tools/dev_gate.py --repo-check --skip-docker
 - **외부 고정 저장소**: `crypto_research`(`59e13d6`)와 `GenomicWQB`(`2f57dd2`)는 각 팀원 PC에 읽기 전용 체크아웃으로 유지합니다. 어떤 작업에서도 두 저장소를 수정하지 않습니다.
 - **짧은 basetemp 주의**: Windows MAX_PATH(260자) 제한 때문에 `test_quarantine_file_names_are_bounded[155]`가 긴 `%TEMP%`에서 실패할 수 있습니다. 필요 시 `--basetemp .pt`처럼 짧은 경로를 지정하고 완료 후 삭제하세요.
 
+### 2.1 실행 전 메모리 모드 선택 (`split` / `parallel`)
+
+팀원마다 RAM이 다르므로 연구 실행 전에 백테스트 방식을 직접 고릅니다. 기본값은 없습니다.
+
+```powershell
+uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-root G:/ALPHA_DATA
+```
+
+- 옵션을 생략하면 터미널에서는 RAM·여유 메모리·모드별 종목 한도를 보여주고 묻습니다. 터미널이 아니면 오류로 멈춥니다.
+- **`parallel`**: IS 구간 전체를 한 번에 메모리에 올립니다. 빠르지만 종목 수가 적습니다.
+- **`split`**: IS 구간을 최대 90일 조각으로 나누고, 조각마다 카드의 모든 종목을 함께 처리합니다. 느리지만 메모리를 훨씬 적게 씁니다. **16GB PC에서는 `split`을 권장합니다.**
+- 고른 모드·RAM·한도는 실행 요약의 `memory`와 각 run 기록에 남습니다.
+
+**RAM별 카드 1개당 최대 종목 수** (`policies/budget_defaults.yaml`의 `compute.memory_modes`)
+
+| RAM | `parallel` | `split` | 근거 |
+|---|---|---|---|
+| 8GB | 2 | 8 | 추정 |
+| 16GB | 4 | 16 | **실측** |
+| 32GB | 8 | 16 | 추정 |
+| 64GB | 8 | 16 | 추정 |
+
+- 추정식: `16GB 실측 한도 × RAM / 16`. 단, 실제로 실행해 본 최대 크기(`split` 16종목, `parallel` 8종목)를 넘기지 않습니다. 샌드박스 컨테이너는 RAM과 관계없이 3GB입니다.
+- 한도를 넘는 카드는 데이터를 읽기 전에 `HOST_CAPACITY`로 멈추며, 가설 기각으로 기록되지 않습니다.
+- 모드와 관계없이 사이클 시작 시 고정 모니터링 패널이 약 4GB를 사용합니다. 8GB PC에서 전체 사이클이 도는지는 확인되지 않았습니다.
+
+**16GB PC 실측** (2026-12-25, 시작 시 여유 4.0~4.4GB, 카드 1개의 샌드박스·누수 점검·시뮬레이션, LLM 시간 제외)
+
+| 모드 | 종목 | 시간 | 최저 여유 메모리 |
+|---|---|---|---|
+| `parallel` | 4 | 112초 | 1.25GB |
+| `split` | 4 | 194초 | 3.28GB |
+| `split` | 8 | 238초 | 3.17GB |
+| `split` | 12 | 302초 | 2.82GB |
+| `split` | 16 | 369초 | 2.29GB |
+| `split` (최장 look-back) | 16 | 491초 | 1.86GB |
+
+**`split`에서 실행할 수 없는 전략** (가설 기각이 아니라 실행 오류 `INVALID`로 기록됩니다)
+
+- 과거를 무한히 참조하는 전략: 누적·확장 통계, 데이터 시작 이후의 상태, 진입 시점이 얼마든지 오래될 수 있는 포지션.
+- look-back이 110,880분봉(77일)을 넘는 전략. 전략은 `LOOKBACK_BARS`를 정수로 선언해야 합니다.
+- 주문 방식(`propose_orders`) 전략: 기존 엔진이 전체 구간을 한 번에 요구합니다.
+- 거래는 하지만 비교 구간(각 조각 경계 직전 7일)에 포지션이 한 번도 없는 전략: 선언을 검증할 수 없습니다.
+
+**검증 방식과 한계**: 경계 직전 7일을 양쪽 조각에서 각각 계산해 `1e-12` 이내로 같은지 비교합니다. look-back보다 오래된 상태가 비교 구간의 포지션을 바꾸지 않으면 발견하지 못합니다(예: 몇 달 전의 드문 사건을 기억했다가 나중에만 쓰는 전략). 의심되면 종목 수를 줄여 `parallel`로 다시 확인하세요.
+
+**한도를 다시 재고 바꾸는 방법**
+
+1. 무거운 프로그램을 닫고 한도와 같은 종목 수의 카드가 있는 사이클을 일반 터미널에서 실행합니다.
+2. 실행하는 동안 다른 터미널에서 여유 메모리(GB)를 확인합니다.
+   ```powershell
+   while ($true) { [math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB, 2); Start-Sleep 1 }
+   ```
+3. 여유가 1GB 아래로 내려가면 `Ctrl+C`로 멈추고 종목 수를 줄입니다. 끝까지 1GB 이상이면 그 종목 수가 실측 한도입니다.
+4. `compute.memory_modes.by_ram_gb`의 해당 RAM 행에서 `symbols`를 바꾸고 `basis: measured`로 표시한 뒤, 주석과 위 표에 날짜와 수치를 남깁니다. 재지 않은 값은 `estimate`로 둡니다.
+
+**메모리 확보 요령**
+
+- 브라우저, IDE, 메신저처럼 무거운 프로그램을 닫습니다.
+- 긴 실행은 AI 코딩 도구 안이 아니라 일반 PowerShell 창에서 시작합니다. 도구가 메모리 부족 시 백그라운드 작업을 멈출 수 있습니다.
+- `%USERPROFILE%\.wslconfig`로 WSL/Docker 메모리를 제한합니다. 샌드박스가 3GB를 쓰므로 4GB 이상으로 두고, 저장 후 `wsl --shutdown`을 실행하고 Docker Desktop을 다시 시작합니다(실행 중인 컨테이너가 모두 멈춥니다).
+  ```ini
+  [wsl2]
+  memory=4GB
+  ```
+- pytest와 실제 연구 실행을 동시에 돌리지 않습니다.
+
 ---
 
 ## 3. Git 공유 범위 vs 로컬 격리 범위 (`C:/QuantResearchOS`)
