@@ -48,10 +48,7 @@ class EvolvePolicy(_Strict):
     generation_size: Positive
     max_category_share: Share
     max_structure_share: Share
-    min_seed_share: Share
-    max_seed_share: Share
-    seed_share_step: Share
-    min_niche_evenness: Share
+    seed_share: Annotated[float, Field(gt=0, le=1)]
     max_lineage_depth: Annotated[int, Field(ge=0)]
     crossover_share: Share
     max_draws: Positive
@@ -69,8 +66,6 @@ class EvolvePolicy(_Strict):
             raise ValueError("horizons must hold distinct, increasing look-backs")
         if not self.outer_windows[0] < self.windows[0] <= self.windows[-1] < self.outer_windows[1]:
             raise ValueError("outer_windows must lie outside the look-backs of the horizons")
-        if not 0 < self.min_seed_share <= self.max_seed_share:
-            raise ValueError("min_seed_share must be positive and at most max_seed_share")
         if "Sharpe" not in self.objectives:
             raise ValueError("objectives must include Sharpe")
         return self

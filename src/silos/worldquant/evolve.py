@@ -13,8 +13,9 @@ import math
 import random
 import re
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from statistics import median
 from typing import Any, Final
 
 from adapters.genomic_wqb.headless_runner import (
@@ -37,6 +38,7 @@ _MEASURED: Final = frozenset(
 )
 _MEASURES: Final = ("level", "change", "own_history", "dispersion", "comovement")
 _NORMALISERS: Final = frozenset({"cross_section", "group_norm"})
+_KINDS: Final = ("seed", "mutation", "crossover", "robustness")  # how a tree was made
 _SWAPPABLE: Final = _NORMALISERS | {*_MEASURES, "vector_reduce", "ratio"}
 
 
@@ -100,6 +102,10 @@ class Candidate:
     changes: tuple[str, ...] = ()
     depth: int = 0
 
+    @property
+    def kind(self) -> str:
+        return ("seed", "mutation", "crossover")[len(self.parents)]
+
 
 @dataclass(frozen=True)
 class Niche:
@@ -143,6 +149,7 @@ class EvolveEngine:
         campaign_id: str,
         seed: int,
         policy: EvolvePolicy,
+        record: Callable[[dict[str, Any]], object],
         templates: Sequence[HypothesisTemplate],
         w1_seeds: Sequence[WQCandidateSpec] = (),
         prior_expressions: Iterable[str] = (),
@@ -152,6 +159,7 @@ class EvolveEngine:
         self._account = account
         self._campaign = campaign_id
         self._policy = policy
+        self._record = record  # called once for every simulation
         self._rng = random.Random(seed)
         self.grammar = Grammar(catalog, policy.roles, policy.commutative, policy.min_coverage)
         self._words = {
@@ -188,7 +196,7 @@ class EvolveEngine:
         self._category_cap = self._structure_cap = 0
         self._skipped: Counter[str] = Counter()
         self._fronts: dict[Niche, list[tuple[Candidate, Measurement]]] = {}
-        self._parent_draws: Counter[Niche] = Counter()
+        self._kinds: dict[str, list[dict[str, Any]]] = {kind: [] for kind in _KINDS}
         self._hypotheses: set[str] = set()
         self._limit = self._spent = self._slots = self._robustness_sims = 0
         self.trials: list[dict[str, Any]] = []
@@ -482,7 +490,7 @@ class EvolveEngine:
         ]
 
     def _pick_parent(self, exclude: Niche | None = None) -> tuple[Niche, Candidate] | None:
-        """Take the least used niche first, then any member of its front."""
+        """Every occupied niche is equally likely, however many members its front has."""
         open_niches = {
             niche: young
             for niche, front in self._fronts.items()
@@ -491,9 +499,8 @@ class EvolveEngine:
         }
         if not open_niches:
             return None
-        niche = min(open_niches, key=lambda n: (self._parent_draws[n], self._rng.random()))
-        self._parent_draws[niche] += 1
-        return niche, self._rng.choice(open_niches[niche])
+        niche, young = self._rng.choice(list(open_niches.items()))
+        return niche, self._rng.choice(young)
 
     def _child(self) -> Candidate | None:
         picked = self._pick_parent()
@@ -623,9 +630,10 @@ class EvolveEngine:
                 return seed
         return None
 
-    def _generation(self, size: int, seed_share: float) -> tuple[list[Candidate], int]:
+    def _generation(self, size: int) -> tuple[list[Candidate], int]:
         """New seeds come first, so a budget that runs out never cuts their share."""
-        wanted = size if not self._fronts else math.ceil(round(size * seed_share, 9))
+        share = self._policy.seed_share
+        wanted = size if not self._fronts else math.ceil(round(size * share, 9))
         seeds: list[Candidate] = []
         children: list[Candidate] = []
 
@@ -636,7 +644,6 @@ class EvolveEngine:
                 seeds.append(seed)
 
         add_seeds(wanted)
-        share = self._policy.min_seed_share
         allowed = min(size - len(seeds), math.floor(len(seeds) * (1 - share) / share))
         for _ in range(self._policy.max_draws):
             if len(children) >= allowed:
@@ -650,7 +657,7 @@ class EvolveEngine:
     # ------------------------------------------------------------------ simulation
 
     def _simulate(
-        self, tree: Node, family: str, genome: dict[str, Any]
+        self, tree: Node, candidate: Candidate, kind: str
     ) -> tuple[WQSimOutcome, Measurement | None]:
         c = self._catalog
         spec = WQCandidateSpec(
@@ -661,8 +668,12 @@ class EvolveEngine:
                 "delay": c.delay,
                 **self._policy.settings,
             },
-            genome=genome,
-            family=family,
+            genome={
+                "evolve_id": candidate.id,
+                "origin": kind,
+                "hypotheses": [part.hypothesis.id for part in candidate.parts],
+            },
+            family=str(self.niche(candidate.tree)),
             source_tag="evolve",
         )
         (outcome,) = self._runner.run_batch(
@@ -671,7 +682,18 @@ class EvolveEngine:
         self._slots += outcome.sim_slots_consumed
         # A failed request is spent too: BRAIN may have run it, and errors must not repeat forever.
         self._spent += max(1, outcome.sim_slots_consumed)
-        return outcome, self._measure(outcome)
+        m = self._measure(outcome)
+        row = self._result_row(outcome, m)
+        trial = {
+            "kind": kind,
+            "evolve_id": candidate.id,
+            **{key: row[key] for key in ("expression", "alpha_id", "state", "measured")},
+            "passed": m is not None and m.state is WQLifecycleState.SUBMITTABLE,
+            "sharpe": None if m is None else m.metrics["Sharpe"],
+        }
+        self._kinds[kind].append(trial)
+        self._record(trial)
+        return outcome, m
 
     def _measure(self, outcome: WQSimOutcome) -> Measurement | None:
         """The result as a lesson, or None when it teaches nothing."""
@@ -741,16 +763,14 @@ class EvolveEngine:
             return {"verdict": "NOT_RUN_BUDGET", "neighbours": []}
         floor = self._policy.min_neighbour_sharpe_ratio * center.metrics["Sharpe"]
         rows: list[dict[str, Any]] = []
-        family = str(self.niche(candidate.tree))
-        genome = {"evolve_id": candidate.id, "origin": "robustness"}
         for tree in neighbours:
             before = self._spent
             try:
-                outcome, m = self._simulate(tree, family, genome)
+                outcome, m = self._simulate(tree, candidate, "robustness")
             except BudgetExceededError:
                 return {"verdict": "NOT_RUN_BUDGET", "neighbours": rows}
             self._robustness_sims += self._spent - before
-            rows.append(self._result_row(outcome, m))
+            rows.append({"kind": "robustness", **self._result_row(outcome, m)})
             if m is None:
                 return {"verdict": "UNVERIFIED", "neighbours": rows}
             if m.metrics["Sharpe"] < floor:
@@ -795,13 +815,10 @@ class EvolveEngine:
         hypotheses = [part.hypothesis for part in candidate.parts]
         self._hypotheses.update(h.id for h in hypotheses)
         before = self._spent
-        outcome, m = self._simulate(
-            candidate.tree,
-            str(niche),
-            {"evolve_id": candidate.id, "hypotheses": [h.id for h in hypotheses]},
-        )
+        outcome, m = self._simulate(candidate.tree, candidate, candidate.kind)
         row = {
             "id": candidate.id,
+            "kind": candidate.kind,
             "niche": str(niche),
             "hypotheses": [h.id for h in hypotheses],
             "parents": list(candidate.parents),
@@ -856,17 +873,26 @@ class EvolveEngine:
         shares = [count / total for count in Counter(niches).values()]
         return math.exp(-sum(p * math.log(p) for p in shares)) if total else 0.0
 
+    @staticmethod
+    def _summary(trials: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        sharpes = [trial["sharpe"] for trial in trials if trial["measured"]]
+        return {
+            "trials": len(trials),
+            "measured": len(sharpes),
+            "passes": sum(trial["passed"] for trial in trials),
+            "median_sharpe": median(sharpes) if sharpes else None,
+        }
+
     def run(self, sims: int) -> dict[str, Any]:
         if sims < 1:
             raise ValueError("sims must be positive")
-        policy = self._policy
         self._limit = sims
         self._set_caps()
-        seed_share, stop = policy.min_seed_share, "SIMS_USED"
+        stop = "SIMS_USED"
         rounds: list[dict[str, Any]] = []
         while self._spent < sims:
-            size = min(policy.generation_size, sims - self._spent)
-            batch, seeds = self._generation(size, seed_share)
+            size = min(self._policy.generation_size, sims - self._spent)
+            batch, seeds = self._generation(size)
             if not batch:
                 stop = "NO_NEW_CANDIDATE"
                 break
@@ -879,21 +905,14 @@ class EvolveEngine:
             except BudgetExceededError as exc:
                 stop = f"BUDGET: {exc}"
             niches = [str(row["niche"]) for row in self.trials[first:]]
-            effective = self._effective(niches)
-            low = bool(niches) and effective / len(niches) < policy.min_niche_evenness
-            step = policy.seed_share_step if low else -policy.seed_share_step
             rounds.append(
                 {
                     "generation": len(rounds),
                     "proposed_seeds": seeds,
                     "proposed_children": len(batch) - seeds,
                     "simulated": len(niches),
-                    "effective_niches": round(effective, 3),
-                    "seed_share": seed_share,
+                    "effective_niches": round(self._effective(niches), 3),
                 }
-            )
-            seed_share = min(
-                max(round(seed_share + step, 9), policy.min_seed_share), policy.max_seed_share
             )
             if stop != "SIMS_USED":
                 break
@@ -909,6 +928,7 @@ class EvolveEngine:
             "sim_slots_consumed": self._slots,
             "distinct_hypotheses": len(self._hypotheses),
             "distinct_niches": len({row["niche"] for row in self.trials}),
+            "by_kind": {kind: self._summary(rows) for kind, rows in self._kinds.items()},
             "rounds": rounds,
             "trials": self.trials,
             "skipped_before_simulation": dict(sorted(self._skipped.items())),

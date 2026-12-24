@@ -6,8 +6,8 @@ import json
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace as dc_replace
-from itertools import pairwise
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import pytest
@@ -19,6 +19,7 @@ from core.contracts import WQLifecycleState, ZoneId
 from core.exceptions import BudgetExceededError, PolicyViolationError
 from core.paths import REPO_ROOT
 from core.zones import load_zone_config
+from registry.ledger import AppendOnlyLedger
 from silos.worldquant import cli
 from silos.worldquant.catalog import CatalogOperator, WQCatalog, load_catalog
 from silos.worldquant.evolve import Candidate, EvolveEngine, Part, report_lines
@@ -106,6 +107,7 @@ def engine(score: Score = lambda _: {}, **options: Any) -> EvolveEngine:
         "seed": 0,
         "policy": POLICY,
         "templates": TEMPLATES,
+        "record": lambda _: None,
     } | options
     return EvolveEngine(SyntheticRunner(score), options.pop("catalog", CATALOG), **options)
 
@@ -115,6 +117,12 @@ def seed_spec(expression: str, **changes: Any) -> WQCandidateSpec:
     return dc_replace(
         WQCandidateSpec(expression, dict(GRID), genome, "drift", "w1_knowledge"), **changes
     )
+
+
+def bare(e: EvolveEngine, expression: str) -> tuple[Node, Candidate, str]:
+    """Arguments of ``_simulate`` for one expression without a hypothesis."""
+    tree = e.grammar.parse(expression)
+    return tree, Candidate("c1", (), tree), "seed"
 
 
 def policy(**changes: Any) -> EvolvePolicy:
@@ -415,8 +423,8 @@ def test_role_shape_mismatch_excludes_the_operator() -> None:
     "change",
     [
         {"unknown": 1},
-        {"min_seed_share": 0.0},
-        {"min_seed_share": 0.9},
+        {"seed_share": 0.0},
+        {"seed_share": 1.1},
         {"objectives": {"Turnover": "lower"}},
         {"horizons": {"short": [21, 5], "medium": [63], "long": [252]}},
         {"roles": {"cross_section": ["rank"]}},
@@ -562,23 +570,56 @@ def test_caps_and_seed_share() -> None:
         assert max(counts.values()) <= 20  # ceil(60 * 0.33)
     for r in result["rounds"][1:]:
         proposed = r["proposed_seeds"] + r["proposed_children"]
-        assert r["proposed_seeds"] >= POLICY.min_seed_share * proposed
+        assert r["proposed_seeds"] >= POLICY.seed_share * proposed
 
 
-def test_low_diversity_raises_the_seed_share() -> None:
+def test_effective_niches() -> None:
     assert EvolveEngine._effective(["a", "b", "c"]) == pytest.approx(3)
     assert EvolveEngine._effective(["a", "a", "a"]) == pytest.approx(1)
-    few = [t for t in TEMPLATES if t.id in ("operating_profitability", "asset_growth")]
-    rounds = engine(lambda _: {"sharpe": 0.9}, templates=few).run(40)["rounds"]
-    raised = 0
-    for now, following in pairwise(rounds):
-        if now["effective_niches"] / now["simulated"] < POLICY.min_niche_evenness:
-            higher = min(now["seed_share"] + POLICY.seed_share_step, POLICY.max_seed_share)
-            assert following["seed_share"] == pytest.approx(higher)
-            raised += 1
-        else:
-            assert following["seed_share"] == POLICY.min_seed_share or raised
-    assert raised
+
+
+def test_every_simulation_is_recorded_with_how_it_was_made() -> None:
+    recorded: list[dict[str, Any]] = []
+    e = engine(lambda x: {"sharpe": 0.9 + len(x) % 9 / 10}, record=recorded.append)
+    result = e.run(80)
+    calls = e._runner.calls  # type: ignore[attr-defined]
+    assert [t["expression"] for t in recorded] == [c.expression for c in calls]
+    assert [t["kind"] for t in recorded] == [c.genome["origin"] for c in calls]
+    assert set(result["by_kind"]) == {"seed", "mutation", "crossover", "robustness"}
+    for kind, row in result["by_kind"].items():
+        mine = [t for t in recorded if t["kind"] == kind]
+        assert mine and row["trials"] == row["measured"] == len(mine)
+        assert row["passes"] == sum(t["passed"] for t in mine)
+        assert row["median_sharpe"] == median(t["sharpe"] for t in mine)
+    for trial in result["trials"]:
+        assert trial["kind"] == ("seed", "mutation", "crossover")[len(trial["parents"])]
+        assert (trial["kind"] == "crossover") is ("joined" in " ".join(trial["changes"]))
+        for row in trial.get("robustness", {}).get("neighbours", []):
+            assert row["kind"] == "robustness"
+
+
+def test_lost_simulations_count_as_trials_without_a_sharpe() -> None:
+    recorded: list[dict[str, Any]] = []
+    result = engine(lambda _: {"error": "timeout"}, record=recorded.append).run(4)
+    assert result["by_kind"]["seed"] == {
+        "trials": 4,
+        "measured": 0,
+        "passes": 0,
+        "median_sharpe": None,
+    }
+    assert [t["sharpe"] for t in recorded] == [None] * 4
+
+
+def test_parents_are_drawn_evenly_over_niches() -> None:
+    e = engine()
+    _, m = e._simulate(*bare(e, "rank(ts_mean(close, 5))"))
+    assert m is not None
+    crowd = [bare(e, f"rank(ts_mean({f}, 5))")[1] for f in ("close", "volume", "vwap", "returns")]
+    e._fronts = {e.niche(crowd[0].tree): [(c, m) for c in crowd]}
+    single = bare(e, "rank(ts_zscore(cap, 63))")[1]
+    e._fronts[e.niche(single.tree)] = [(single, m)]
+    picked = Counter(str(e._pick_parent()[0]) for _ in range(1000))  # type: ignore[index]
+    assert len(picked) == 2 and min(picked.values()) > 430
 
 
 @pytest.mark.parametrize(
@@ -703,7 +744,7 @@ def test_unverified_results_teach_nothing_and_the_run_ends(given: dict[str, Any]
 
 def test_pass_without_correlation_is_not_verified() -> None:
     e = engine()
-    outcome, m = e._simulate(e.grammar.parse("rank(ts_mean(close, 5))"), "f", {})
+    outcome, m = e._simulate(*bare(e, "rank(ts_mean(close, 5))"))
     assert m is not None and outcome.tier2_result is not None
     summary = outcome.tier2_result.report_summary | {"prod_corr": None}
     passed = WQLifecycleState.SUBMITTABLE
@@ -713,7 +754,7 @@ def test_pass_without_correlation_is_not_verified() -> None:
 
 def test_front_keeps_trade_offs_only() -> None:
     e = engine()
-    _, m = e._simulate(Node("op", "rank", (Node("field", "close"),)), "f", {})
+    _, m = e._simulate(*bare(e, "rank(close)"))
     assert m is not None
     better = dc_replace(m, metrics=m.metrics | {"Sharpe": 1.0})
     trade = dc_replace(m, metrics=m.metrics | {"Sharpe": 1.2, "Turnover": 0.6})
@@ -886,6 +927,14 @@ def test_command_reports_and_remembers(
     assert first["mode"] == "offline" and first["sim_slots_consumed"] == 3
     assert (first["prior_checks"], second["prior_checks"]) == (0, 3)
     assert first["trials"][0]["expression"] != second["trials"][0]["expression"]
+    ledger = AppendOnlyLedger(Path(first["ledger_db"]), ZoneId.ZONE_C)
+    ledger.initialize()
+    rows = ledger.query_events(filters={"event_type": "WQ_SEARCH_TRIAL", "campaign_id": "시험"})
+    trials = [json.loads(row["payload_json"]) for row in rows]
+    assert [t["kind"] for t in trials] == ["seed", "robustness", "robustness"] * 2
+    assert all(t["sharpe"] == 1.8 and t["passed"] for t in trials)
+    kinds = {kind: row["trials"] for kind, row in first["by_kind"].items()}
+    assert kinds == {"seed": 1, "mutation": 0, "crossover": 0, "robustness": 2}
     report = Path(first["report_path"])
     assert report.is_relative_to(load_zone_config(
         REPO_ROOT / "policies" / "zones.yaml", override_root=tmp_path / "zones"

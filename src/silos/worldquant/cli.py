@@ -634,6 +634,7 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     policy, templates = load_policy(), load_templates()
     ledger, budget = _ledger_and_budget(args, zone)
     WQAccountRouter(args.accounts_config, budget).assert_tier2_allowed(args.account)
+    mirror = WQZoneCLedgerMirror(ledger)
     engine = EvolveEngine(
         _runner(args, zone, (ledger, budget)),
         catalog,
@@ -641,6 +642,7 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         campaign_id=campaign,
         seed=args.seed,
         policy=policy,
+        record=lambda trial: mirror.record_search_trial(trial, campaign_id=campaign),
         templates=templates,
         w1_seeds=seeds,
         prior_expressions=_tried_expressions(ledger, catalog),

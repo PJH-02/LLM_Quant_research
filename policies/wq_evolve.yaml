@@ -34,10 +34,7 @@ objectives:                     # Pareto dominance, no weights. Correlation is a
 generation_size: 6              # Small, so that results steer the next step within a daily budget.
 max_category_share: 0.33        # At least three field categories in every run that has them.
 max_structure_share: 0.33       # At least three expression structures in every run that has them.
-min_seed_share: 0.34            # At least 2 of 6 candidates are always new hypotheses.
-max_seed_share: 0.84            # Leaves 1 of 6 for evolution even when diversity is low.
-seed_share_step: 0.17           # One candidate of six per adjustment.
-min_niche_evenness: 0.6         # Effective niches per candidate of a generation; below it seeds are raised.
+seed_share: 0.34                # Rounded up: 3 new hypotheses in a full generation of 6.
 max_lineage_depth: 3            # After three changes little of the first hypothesis is left.
 crossover_share: 0.25           # Mostly one idea at a time; a joined idea is harder to explain.
 max_draws: 200                  # Failed proposals before a generation is called exhausted (no simulation).

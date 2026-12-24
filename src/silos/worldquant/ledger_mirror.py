@@ -134,6 +134,27 @@ class WQZoneCLedgerMirror:
         )
         return self._ledger.append_event(event)
 
+    def record_search_trial(self, trial: dict[str, JsonValue], *, campaign_id: str) -> str:
+        """Append how one simulated expression was made and how it did, whatever the result."""
+        now_utc = utc_now_iso()
+        spec_hash = canonical_json_hash(trial)
+        key = f"wq_search_trial:{campaign_id}:{now_utc}:{spec_hash}"
+        event = LedgerEvent(
+            event_id=f"wq_trial_{canonical_json_hash({'key': key})}",
+            event_type="WQ_SEARCH_TRIAL",
+            timestamp=now_utc,
+            actor="wq_evolve",
+            node_id="local",
+            campaign_id=campaign_id,
+            silo=SiloId.WQ,
+            spec_hash=spec_hash,
+            policy_version="wq-evolve",
+            visibility="ZONE_C",
+            idempotency_key=key,
+            payload=trial,
+        )
+        return self._ledger.append_event(event)
+
     def record_manual_submission(
         self,
         alpha_id: str,
