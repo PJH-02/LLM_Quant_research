@@ -319,6 +319,22 @@ def _decide(
     return WQLifecycleState.SUBMITTABLE, "Every required check is an official PASS", []
 
 
+# Every other state, for whatever reason, says that something is still to be read or decided.
+_FINAL_STATES = frozenset(
+    {
+        WQLifecycleState.SUBMITTABLE,
+        WQLifecycleState.CHECKS_FAIL,
+        WQLifecycleState.CORR_BLOCKED,
+        WQLifecycleState.UNVERIFIABLE_WITHOUT_SUBMIT,
+    }
+)
+
+
+def is_final(state: str, summary: Mapping[str, Any]) -> bool:
+    """Whether a verdict may close the simulation that it is about."""
+    return state in _FINAL_STATES and "not_read" not in summary
+
+
 def evaluate_tier2_submission_checks(
     alpha_id: str,
     account_alias: str,
@@ -326,6 +342,7 @@ def evaluate_tier2_submission_checks(
     check_response: dict[str, Any] | None,
     *,
     requested: Mapping[str, Any] | None = None,
+    expression: str | None = None,
     metrics: Mapping[str, Any] | None = None,
     is_summary_fallback: bool = False,
     self_corr: float | None = None,
@@ -337,8 +354,8 @@ def evaluate_tier2_submission_checks(
 ) -> WQEvaluationResult:
     """UD-04 Fail-Closed Tier-2 evaluation; only research_consultant accounts may run it.
 
-    ``check_response`` is the raw /check body. ``requested`` holds the simulation settings, which
-    the body may confirm but not contradict. With ``identity_problems`` it is not known which alpha
+    ``check_response`` is the raw /check body. ``requested`` holds the simulation settings and
+    ``expression`` its code, which the body may confirm but not contradict. With ``identity_problems`` it is not known which alpha
     was checked, so no other verdict than CHECK_UNVERIFIED is possible.
     """
     if account_role != "research_consultant":
@@ -351,7 +368,7 @@ def evaluate_tier2_submission_checks(
         raise ValueError("account_alias must be a non-blank string")
 
     checked_at_utc = utc_now_iso()
-    response = read_check_response(check_response, alpha_id, requested)
+    response = read_check_response(check_response, alpha_id, requested, expression)
     policy = load_required_checks(
         response.grid.get("region"),
         response.grid.get("delay"),

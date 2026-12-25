@@ -10,17 +10,23 @@ from typing import Any, Literal
 from pydantic import JsonValue
 
 from core.clock import utc_now_iso
-from core.contracts import SiloId, WQLifecycleState, ZoneId, canonical_json_hash
+from core.contracts import SiloId, ZoneId, canonical_json_hash
 from core.exceptions import ZoneAccessDeniedError
 from core.schemas import LedgerEvent, WQManualSubmitRecord
 from registry.ledger import AppendOnlyLedger
-from silos.worldquant.judge import WQEvaluationResult
+from silos.worldquant.identity import IDENTITY_CHECK, same_expression
+from silos.worldquant.judge import WQEvaluationResult, is_final
+from silos.worldquant.sim_settings import differences
 
 __all__ = ["OpenSimulation", "WQZoneCLedgerMirror"]
 
 _SIM_ACCEPTED = "WQ_SIM_ACCEPTED"
 _SIM_UNKNOWN = "WQ_SIM_UNKNOWN"  # sent, but the answer was lost: counted, never sent again
 _SIM_FINISHED = "WQ_SIM_FINISHED"
+# Written before the POST. One without any of the answers above or a refusal was cut off by a
+# crash, so it is as unknown as a lost answer.
+_SIM_SENDING = "WQ_SIM_SENDING"
+_SIM_REFUSED = "WQ_SIM_REFUSED"
 _ALL = 100_000
 
 
@@ -37,6 +43,7 @@ class OpenSimulation:
     expression: str | None  # None for simulations recorded before this was written down
     settings: dict[str, Any] | None
     answer_lost: bool = False
+    reservation_id: str | None = None
 
 
 def _require_nonneg_int(value: int, name: str) -> int:
@@ -194,22 +201,65 @@ class WQZoneCLedgerMirror:
         answer_lost: bool = False,
     ) -> str:
         """Record that BRAIN accepted one simulation. ``location`` is its path, not a full URL."""
-        kind = _SIM_UNKNOWN if answer_lost else _SIM_ACCEPTED
-        _require_nonblank(location, "location")
+        return self._record_send(
+            _SIM_UNKNOWN if answer_lost else _SIM_ACCEPTED,
+            account_alias,
+            reservation_id,
+            accepted_at_utc,
+            campaign_id,
+            location=_require_nonblank(location, "location"),
+            sim_slots_used=1,
+            expression=expression,
+            settings=dict(settings),
+        )
+
+    def record_sending(
+        self,
+        account_alias: str,
+        *,
+        reservation_id: str,
+        campaign_id: str,
+        expression: str,
+        settings: dict[str, Any],
+    ) -> str:
+        """Record that one simulation is about to be sent, so that a crash cannot hide it."""
+        return self._record_send(
+            _SIM_SENDING,
+            account_alias,
+            reservation_id,
+            utc_now_iso(),
+            campaign_id,
+            location=f"unknown:{reservation_id}",
+            expression=expression,
+            settings=dict(settings),
+        )
+
+    def record_refused(self, account_alias: str, *, reservation_id: str, campaign_id: str) -> str:
+        """Record that BRAIN certainly did not take what ``record_sending`` announced."""
+        return self._record_send(
+            _SIM_REFUSED, account_alias, reservation_id, utc_now_iso(), campaign_id
+        )
+
+    def _record_send(
+        self,
+        kind: str,
+        account_alias: str,
+        reservation_id: str,
+        at_utc: str,
+        campaign_id: str,
+        **what: JsonValue,
+    ) -> str:
         payload: dict[str, JsonValue] = {
             "account": _require_nonblank(account_alias, "account_alias"),
-            "location": location,
             "reservation_id": _require_nonblank(reservation_id, "reservation_id"),
-            "sim_slots_used": 1,
-            "expression": expression,
-            "settings": dict(settings),
+            **what,
         }
         key = f"{kind.lower()}:{reservation_id}"
         return self._ledger.append_event(
             LedgerEvent(
                 event_id=key,
                 event_type=kind,
-                timestamp=accepted_at_utc,
+                timestamp=at_utc,
                 actor="wq_headless_runner",
                 node_id="local",
                 campaign_id=campaign_id,
@@ -218,7 +268,7 @@ class WQZoneCLedgerMirror:
                 policy_version="wqb-live-policy",
                 visibility="ZONE_C",
                 # Ledger queries match whole values only, so the day is part of the value.
-                correlation_id=_account_day(account_alias, accepted_at_utc),
+                correlation_id=_account_day(account_alias, at_utc),
                 idempotency_key=key,
                 payload=payload,
             )
@@ -277,6 +327,14 @@ class WQZoneCLedgerMirror:
 
     def simulations(self, account_alias: str | None = None) -> list[OpenSimulation]:
         """Every simulation that was sent and not refused, with a result or without."""
+        sending = self._payloads(_SIM_SENDING)  # first: another process may answer one meanwhile
+        rows = {kind: self._payloads(kind) for kind in (_SIM_ACCEPTED, _SIM_UNKNOWN)}
+        answered = {
+            item["reservation_id"]
+            for answers in (*rows.values(), self._payloads(_SIM_REFUSED))
+            for _, item in answers
+        }
+        rows[_SIM_SENDING] = [r for r in sending if r[1]["reservation_id"] not in answered]
         found = [
             OpenSimulation(
                 item["location"],
@@ -284,10 +342,11 @@ class WQZoneCLedgerMirror:
                 row["campaign_id"],
                 item.get("expression"),
                 item.get("settings"),
-                kind == _SIM_UNKNOWN,
+                kind != _SIM_ACCEPTED,
+                item["reservation_id"],
             )
-            for kind in (_SIM_ACCEPTED, _SIM_UNKNOWN)
-            for row, item in self._payloads(kind)
+            for kind, sent in rows.items()
+            for row, item in sent
             if account_alias in (None, item["account"])
         ]
         return sorted(found, key=lambda sim: sim.accepted_at_utc)
@@ -297,25 +356,34 @@ class WQZoneCLedgerMirror:
     ) -> bool:
         """Whether a final official answer about exactly this request is in the ledger.
 
-        PENDING is none, and neither is an answer for another expression or setting.
+        No answer for another expression or setting is one, and none that was recorded without
+        comparing the alpha on BRAIN with the request.
         """
         filters = {"alpha_id": alpha_id, "account": account_alias, "source": "OFFICIAL"}
         for row in self._ledger.query_events(table="wq_checks", filters=filters, limit=_ALL):
             payload = json.loads(row["payload_json"])
-            code = payload.get("report_summary", {}).get("expression")
-            same = isinstance(code, str) and "".join(code.split()) == "".join(expression.split())
-            final = row["status"] != WQLifecycleState.CHECKS_PENDING.value
-            if final and same and payload.get("settings") == settings:
+            summary = payload.get("report_summary", {})
+            if (
+                summary.get("identity_check") == IDENTITY_CHECK
+                and is_final(row["status"], summary)
+                and same_expression(summary.get("expression"), expression)
+                and not differences(settings, payload.get("settings"))
+            ):
                 return True
         return False
 
     def simulations_today(self, account_alias: str) -> int:
         """Simulations of this account today (UTC, as the budget), lost answers included."""
         day = _account_day(account_alias, utc_now_iso())
-        return sum(
-            len(self._ledger.query_events(filters=filters, limit=_ALL))
-            for kind in (_SIM_ACCEPTED, _SIM_UNKNOWN)
-            if (filters := {"event_type": kind, "correlation_id": day})
+
+        def sent(kind: str) -> set[str]:
+            filters = {"event_type": kind, "correlation_id": day}
+            rows = self._ledger.query_events(filters=filters, limit=_ALL)
+            return {json.loads(row["payload_json"])["reservation_id"] for row in rows}
+
+        # In this order, because another process may answer one meanwhile.
+        return len(
+            (sent(_SIM_SENDING) | sent(_SIM_ACCEPTED) | sent(_SIM_UNKNOWN)) - sent(_SIM_REFUSED)
         )
 
     def record_manual_submission(

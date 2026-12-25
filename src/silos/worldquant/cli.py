@@ -163,8 +163,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--collect-evidence",
         action="store_true",
         help=(
-            "Also simulate on a grid that policies/wq_required_checks.yaml does not know, to see "
-            "its official checks. The result can never be SUBMITTABLE."
+            "Simulate on a grid that policies/wq_required_checks.yaml does not know, only to see "
+            "its official checks. The result can never be SUBMITTABLE. Refused on a known grid."
         ),
     )
     correlation = subcommands.add_parser(
@@ -767,7 +767,7 @@ def _verdict_output(result: WQEvaluationResult, tier1: dict[str, Any]) -> dict[s
             f"No official checks for {result.alpha_id}. Recorded as unverified. " + " ".join(errors)
         )
     return {
-        **result.report_summary,
+        **{k: v for k, v in result.report_summary.items() if k != "identity_check"},
         "check_details": [
             {"value": None, "limit": None, **detail}
             for detail in result.report_summary["check_details"]
@@ -802,7 +802,13 @@ def _check(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         if problem == _unknown_grid(settings):
             problem += ". check --collect-evidence simulates there to see one"
         raise PolicyViolationError(problem)
-    if unknown := _unknown_grid(settings):
+    unknown = _unknown_grid(settings)
+    if args.collect_evidence and unknown is None:
+        raise PolicyViolationError(
+            "--collect-evidence is only for a grid without known checks. This one has them, so "
+            "leave the option out"
+        )
+    if unknown:
         print(f"Collecting evidence only. {unknown}", file=sys.stderr, flush=True)
     candidate = WQCandidateSpec(
         _text(args.expression, "expression"),
