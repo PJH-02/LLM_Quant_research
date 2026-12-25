@@ -19,6 +19,7 @@ from adapters.genomic_wqb.headless_runner import (
     HeadlessGenomicRunner,
     WQCandidateSpec,
     WQSimOutcome,
+    each_outcome,
 )
 from core.contracts import WQLifecycleState
 from core.paths import REPO_ROOT as _REPO_ROOT
@@ -277,38 +278,42 @@ class W05BaselineEngine:
         slots = 0
         lost: list[dict[str, Any]] = []  # accepted by BRAIN, but without a complete result
         run_error: str | None = None
+
+        def handle(outcome: WQSimOutcome) -> None:
+            nonlocal slots, learned
+            spec = outcome.candidate
+            state = self._final_state(outcome)
+            counts[state.value] = counts.get(state.value, 0) + 1
+            slots += outcome.sim_slots_consumed
+            if "locations" in outcome.tier1_metrics:
+                lost.append(
+                    {
+                        "expression": spec.expression,
+                        "metrics": outcome.tier1_metrics.get("metrics", {}),
+                        "locations": outcome.tier1_metrics["locations"],
+                        "error": outcome.tier1_metrics["error"],
+                    }
+                )
+            if outcome.cache_hit:
+                return
+            if "error" in outcome.tier1_metrics or (
+                state in _UNLEARNABLE and state is not WQLifecycleState.GENERATED
+            ):
+                return  # ERROR / undetermined checks: neither learning nor streak input
+            if state is WQLifecycleState.SUBMITTABLE:
+                submittable.append(self._report_entry(outcome))
+            failed = self._failed_checks(outcome)
+            self._track_failures(spec, failed)
+            if any("TURNOVER" in name for name in failed):
+                self._queue_turnover_mutation(spec)
+            if self._learnable(outcome):
+                self._update_bandit(spec, state)
+                learned += 1
+                if state in (WQLifecycleState.METRIC_CHECKED, WQLifecycleState.SUBMITTABLE):
+                    self.elites.append(spec)
+
         try:
-            for outcome in self._runner.iter_batch(candidates, campaign_id=campaign_id):
-                spec = outcome.candidate
-                state = self._final_state(outcome)
-                counts[state.value] = counts.get(state.value, 0) + 1
-                slots += outcome.sim_slots_consumed
-                if "locations" in outcome.tier1_metrics:
-                    lost.append(
-                        {
-                            "expression": spec.expression,
-                            "metrics": outcome.tier1_metrics.get("metrics", {}),
-                            "locations": outcome.tier1_metrics["locations"],
-                            "error": outcome.tier1_metrics["error"],
-                        }
-                    )
-                if outcome.cache_hit:
-                    continue
-                if "error" in outcome.tier1_metrics or (
-                    state in _UNLEARNABLE and state is not WQLifecycleState.GENERATED
-                ):
-                    continue  # ERROR / undetermined checks: neither learning nor streak input
-                if state is WQLifecycleState.SUBMITTABLE:
-                    submittable.append(self._report_entry(outcome))
-                failed = self._failed_checks(outcome)
-                self._track_failures(spec, failed)
-                if any("TURNOVER" in name for name in failed):
-                    self._queue_turnover_mutation(spec)
-                if self._learnable(outcome):
-                    self._update_bandit(spec, state)
-                    learned += 1
-                    if state in (WQLifecycleState.METRIC_CHECKED, WQLifecycleState.SUBMITTABLE):
-                        self.elites.append(spec)
+            each_outcome(self._runner.iter_batch(candidates, campaign_id=campaign_id), handle)
         except (Exception, KeyboardInterrupt) as exc:
             if not slots:
                 raise

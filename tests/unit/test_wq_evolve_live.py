@@ -354,7 +354,7 @@ def test_accepted_simulation_that_raises_is_counted_and_shown(
         return wrapper
 
     owner, name = (
-        (SafeWqbSessionFacade, "poll")
+        (SafeWqbSessionFacade, "poll_once")
         if failure == "poll"
         else (WQZoneCLedgerMirror, "record_evaluation")
     )

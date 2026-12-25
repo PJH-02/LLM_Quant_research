@@ -320,10 +320,10 @@ def test_success_survives_an_error_on_a_later_candidate(
     env.brain.check = SUBMITTABLE_CHECK
     real = env.runner._tier1
 
-    def tier1(candidate: WQCandidateSpec, *args: Any) -> Any:
-        if candidate.expression != expr(3):
+    def tier1(task: Any, *args: Any) -> Any:
+        if task.spec.expression != expr(3):
             raise error
-        return real(candidate, *args)
+        return real(task, *args)
 
     monkeypatch.setattr(env.runner, "_tier1", tier1)
     env.feed([spec(3), spec(4), spec(5)])

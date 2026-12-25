@@ -12,6 +12,9 @@ accounts:
     default_universe: "TOP3000"
     default_delay: 1
     daily_sim_quota: 400
+    # Stated by the account owner: BRAIN runs up to 3 at once, sometimes only 2 or 1. This is the
+    # ceiling. HTTP 429 lowers the working limit during a run (adapters/genomic_wqb/sim_slots.py).
+    max_concurrent_sims: 3
   - alias: "wq_std_worker_1"
     role: "standard"                # Tier-1 시뮬/핵심지표 전용 (Tier-2 금지)
     tier1_sim_enabled: true
@@ -20,3 +23,4 @@ accounts:
     default_universe: "TOP3000"
     default_delay: 1
     daily_sim_quota: 200
+    max_concurrent_sims: 1          # Nothing is known about this account, so one at a time

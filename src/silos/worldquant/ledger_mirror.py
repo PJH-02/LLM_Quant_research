@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import JsonValue
@@ -14,9 +16,22 @@ from core.schemas import LedgerEvent, WQManualSubmitRecord
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant.judge import WQEvaluationResult
 
-__all__ = ["WQZoneCLedgerMirror"]
+__all__ = ["OpenSimulation", "WQZoneCLedgerMirror"]
 
 _SIM_ACCEPTED = "WQ_SIM_ACCEPTED"
+_SIM_FINISHED = "WQ_SIM_FINISHED"
+_ALL = 100_000
+
+
+@dataclass(frozen=True)
+class OpenSimulation:
+    """A simulation that BRAIN accepted and whose result is not in the ledger."""
+
+    location: str
+    accepted_at_utc: str
+    campaign_id: str
+    expression: str | None  # None for simulations recorded before this was written down
+    settings: dict[str, Any] | None
 
 
 def _require_nonneg_int(value: int, name: str) -> int:
@@ -169,6 +184,8 @@ class WQZoneCLedgerMirror:
         accepted_at_utc: str,
         reservation_id: str,
         campaign_id: str,
+        expression: str,
+        settings: dict[str, Any],
     ) -> str:
         """Record that BRAIN accepted one simulation. ``location`` is its path, not a full URL."""
         _require_nonblank(location, "location")
@@ -177,6 +194,8 @@ class WQZoneCLedgerMirror:
             "location": location,
             "reservation_id": _require_nonblank(reservation_id, "reservation_id"),
             "sim_slots_used": 1,
+            "expression": expression,
+            "settings": dict(settings),
         }
         key = f"wq_sim_accepted:{reservation_id}"
         return self._ledger.append_event(
@@ -198,13 +217,79 @@ class WQZoneCLedgerMirror:
             )
         )
 
+    def record_simulation_finished(
+        self,
+        account_alias: str,
+        location: str,
+        *,
+        alpha_id: str | None,
+        state: str,
+        campaign_id: str,
+    ) -> str:
+        """Record that nothing is left to read for this location."""
+        payload: dict[str, JsonValue] = {
+            "account": _require_nonblank(account_alias, "account_alias"),
+            "location": _require_nonblank(location, "location"),
+            "alpha_id": alpha_id,
+            "state": state,
+        }
+        now_utc = utc_now_iso()
+        key = f"wq_sim_finished:{account_alias}:{location}:{now_utc}"
+        return self._ledger.append_event(
+            LedgerEvent(
+                event_id=key,
+                event_type=_SIM_FINISHED,
+                timestamp=now_utc,
+                actor="wq_headless_runner",
+                node_id="local",
+                campaign_id=campaign_id,
+                silo=SiloId.WQ,
+                spec_hash=canonical_json_hash(payload),
+                policy_version="wqb-live-policy",
+                visibility="ZONE_C",
+                correlation_id=account_alias,
+                idempotency_key=key,
+                payload=payload,
+            )
+        )
+
+    def _payloads(self, event_type: str) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        rows = self._ledger.query_events(filters={"event_type": event_type}, limit=_ALL)
+        if len(rows) == _ALL:
+            raise ValueError(f"more than {_ALL} {event_type} events: the list would be incomplete")
+        return [(row, json.loads(row["payload_json"])) for row in rows]
+
+    def open_simulations(self, account_alias: str) -> list[OpenSimulation]:
+        """Accepted simulations of this account without a recorded result, oldest first."""
+        done = {
+            item["location"]
+            for _, item in self._payloads(_SIM_FINISHED)
+            if item["account"] == account_alias
+        }
+        return [
+            OpenSimulation(
+                item["location"],
+                row["event_timestamp_utc"],
+                row["campaign_id"],
+                item.get("expression"),
+                item.get("settings"),
+            )
+            for row, item in self._payloads(_SIM_ACCEPTED)
+            if item["account"] == account_alias and item["location"] not in done
+        ]
+
+    def has_official_check(self, alpha_id: str, account_alias: str) -> bool:
+        """Whether an official answer about this alpha is already in the ledger."""
+        filters = {"alpha_id": alpha_id, "account": account_alias, "source": "OFFICIAL"}
+        return bool(self._ledger.query_events(table="wq_checks", filters=filters, limit=1))
+
     def simulations_today(self, account_alias: str) -> int:
         """Simulations that BRAIN accepted from this account today (UTC, as the budget)."""
         filters = {
             "event_type": _SIM_ACCEPTED,
             "correlation_id": _account_day(account_alias, utc_now_iso()),
         }
-        return len(self._ledger.query_events(filters=filters, limit=100_000))
+        return len(self._ledger.query_events(filters=filters, limit=_ALL))
 
     def record_manual_submission(
         self,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace as dc_replace
 from pathlib import Path
 from statistics import median
@@ -47,7 +47,7 @@ class SyntheticRunner:
 
     def iter_batch(
         self,
-        candidates: list[WQCandidateSpec],
+        candidates: Iterable[Any],
         *,
         campaign_id: str,
         check_account: str | None = None,
@@ -127,10 +127,15 @@ def seed_spec(expression: str, **changes: Any) -> WQCandidateSpec:
     )
 
 
-def bare(e: EvolveEngine, expression: str) -> tuple[Node, Candidate, str]:
-    """Arguments of ``_simulate`` for one expression without a hypothesis."""
-    tree = e.grammar.parse(expression)
-    return tree, Candidate("c1", (), tree), "seed"
+def bare(e: EvolveEngine, expression: str) -> Candidate:
+    """A candidate without a hypothesis."""
+    return Candidate("c1", (), e.grammar.parse(expression))
+
+
+def simulate(e: EvolveEngine, expression: str) -> tuple[WQSimOutcome, Any]:
+    spec = WQCandidateSpec(expression, dict(GRID), None, "bare", "evolve")
+    (outcome,) = e._runner.iter_batch([spec], campaign_id="test", check_account=RC)
+    return outcome, e._measure(outcome)
 
 
 def policy(**changes: Any) -> EvolvePolicy:
@@ -588,9 +593,9 @@ def test_lint_refusals_and_cache_hits_are_no_simulations() -> None:
     ]
 
     def iter_batch(*args: Any, **kwargs: Any) -> Iterator[WQSimOutcome]:
-        (outcome,) = good(*args, **kwargs)
-        change = changes[len(e.trials)]
-        yield dc_replace(outcome, **change, sim_slots_consumed=0 if change else 1)
+        for outcome in good(*args, **kwargs):
+            change = changes[len(e.trials)]
+            yield dc_replace(outcome, **change, sim_slots_consumed=0 if change else 1)
 
     e._runner.iter_batch = iter_batch  # type: ignore[method-assign]
     result = e.run(3)
@@ -622,15 +627,15 @@ def test_result_survives_a_ledger_that_cannot_be_written(
 
 
 def test_finished_trials_survive_a_later_crash() -> None:
-    e = engine(lambda _: {"sharpe": 1.6})
-    inner = e._runner.iter_batch
+    seen: list[str] = []
 
-    def crash(*args: Any, **kwargs: Any) -> Any:
-        if len(e._runner.calls) == 2:  # type: ignore[attr-defined]
+    def score(expression: str) -> dict[str, Any]:
+        seen.append(expression)
+        if len(seen) == 3:
             raise RuntimeError("lost connection")
-        return inner(*args, **kwargs)
+        return {"sharpe": 1.6}
 
-    e._runner.iter_batch = crash  # type: ignore[method-assign]
+    e = engine(score)
     result = e.run(9)
     (trial,) = result["trials"]
     assert "lost connection" in result["run_error"] and not e.reports
@@ -700,11 +705,11 @@ def test_lost_simulations_count_as_trials_without_a_sharpe() -> None:
 
 def test_parents_are_drawn_evenly_over_niches() -> None:
     e = engine()
-    _, m = e._simulate(*bare(e, "rank(ts_mean(close, 5))"))
+    _, m = simulate(e, "rank(ts_mean(close, 5))")
     assert m is not None
-    crowd = [bare(e, f"rank(ts_mean({f}, 5))")[1] for f in ("close", "volume", "vwap", "returns")]
+    crowd = [bare(e, f"rank(ts_mean({f}, 5))") for f in ("close", "volume", "vwap", "returns")]
     e._fronts = {e.niche(crowd[0].tree): [(c, m) for c in crowd]}
-    single = bare(e, "rank(ts_zscore(cap, 63))")[1]
+    single = bare(e, "rank(ts_zscore(cap, 63))")
     e._fronts[e.niche(single.tree)] = [(single, m)]
     picked = Counter(str(e._pick_parent()[0]) for _ in range(1000))  # type: ignore[index]
     assert len(picked) == 2 and min(picked.values()) > 430
@@ -851,7 +856,7 @@ def test_a_warning_beside_another_open_point_does_not_breed(given: dict[str, Any
 
 def test_pass_without_correlation_is_not_verified() -> None:
     e = engine()
-    outcome, m = e._simulate(*bare(e, "rank(ts_mean(close, 5))"))
+    outcome, m = simulate(e, "rank(ts_mean(close, 5))")
     assert m is not None and outcome.tier2_result is not None
     summary = outcome.tier2_result.report_summary | {"prod_corr": None}
     passed = WQLifecycleState.SUBMITTABLE
@@ -861,7 +866,7 @@ def test_pass_without_correlation_is_not_verified() -> None:
 
 def test_front_keeps_trade_offs_only() -> None:
     e = engine()
-    _, m = e._simulate(*bare(e, "rank(close)"))
+    _, m = simulate(e, "rank(close)")
     assert m is not None
     better = dc_replace(m, metrics=m.metrics | {"Sharpe": 1.0})
     trade = dc_replace(m, metrics=m.metrics | {"Sharpe": 1.2, "Turnover": 0.6})
@@ -875,10 +880,14 @@ def test_budget_exhaustion_keeps_the_finished_trials() -> None:
     e = engine()
     inner = e._runner.iter_batch
 
-    def limited(*args: Any, **kwargs: Any) -> Any:
-        if len(e.trials) == 2:
-            raise BudgetExceededError("daily limit")
-        return inner(*args, **kwargs)
+    def limited(candidates: Iterable[Any], **kwargs: Any) -> Any:
+        def until_refused() -> Iterator[Any]:
+            for spec in candidates:
+                if len(e.trials) == 2:
+                    raise BudgetExceededError("daily limit")
+                yield spec
+
+        return inner(until_refused(), **kwargs)  # type: ignore[arg-type]
 
     e._runner.iter_batch = limited  # type: ignore[method-assign]
     result = e.run(10)

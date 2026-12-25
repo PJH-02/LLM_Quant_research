@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
@@ -12,11 +12,35 @@ from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade
 from core.exceptions import PolicyViolationError
 from silos.worldquant.check_response import identifier, trust_problems
 
-__all__ = ["BrainReadError", "BrainStopError", "Correlation", "PoliteReader", "parse_correlation"]
+__all__ = [
+    "BrainReadError",
+    "BrainStopError",
+    "Correlation",
+    "PoliteReader",
+    "parse_correlation",
+    "retry_after_seconds",
+    "run_steps",
+]
 
 _BACKOFF_FIRST_SEC = 5.0
 _BACKOFF_MAX_SEC = 120.0
 _ROUNDING = 1e-4  # max and the rows may be rounded differently. The higher one is used
+
+
+# Work that hands back the seconds it wants to wait. One thread can so take turns between several.
+type Steps[T] = Generator[float, None, T]
+
+
+def run_steps[T](steps: Steps[T]) -> T:
+    """Do the work alone, sleeping whenever it wants to wait."""
+    while True:
+        try:
+            wait = next(steps)
+        except StopIteration as done:
+            result: T = done.value
+            return result
+        if wait > 0:
+            time.sleep(wait)
 
 
 class BrainReadError(PolicyViolationError):
@@ -27,7 +51,7 @@ class BrainStopError(BrainReadError):
     """Session, connection or rate limit: no further request makes sense now."""
 
 
-def _seconds(retry_after: str | None) -> float | None:
+def retry_after_seconds(retry_after: str | None) -> float | None:
     try:
         value = float(retry_after or "")
     except ValueError:
@@ -52,6 +76,7 @@ class PoliteReader:
     ) -> None:
         self.client = client
         self.requests = 0
+        self.session_lost = False
         self._wait = wait_sec
         self._interval = interval_sec
         self._deadline = time.monotonic() + wait_sec if shared else None
@@ -67,6 +92,11 @@ class PoliteReader:
     def read(
         self, call: Callable[[SafeWqbSessionFacade], Any], *, pending_until: float | None = None
     ) -> Any:
+        return run_steps(self.read_steps(call, pending_until=pending_until))
+
+    def read_steps(
+        self, call: Callable[[SafeWqbSessionFacade], Any], *, pending_until: float | None = None
+    ) -> Steps[Any]:
         """The result of ``call``, repeated while BRAIN throttles or still calculates.
 
         A calculation that is not ready at ``pending_until`` fails alone, so that the time that
@@ -74,8 +104,7 @@ class PoliteReader:
         """
         if self._stopped is not None:
             raise BrainStopError(self._stopped)
-        if self._interval and self.requests:
-            time.sleep(self._interval)
+        yield self._interval if self.requests else 0.0  # others get a turn before each request
         if self.remaining() <= 0:
             self._stop("The time for this alpha is used up. Try again later")
         deadline = time.monotonic() + self.remaining()
@@ -88,26 +117,32 @@ class PoliteReader:
             ready = status is None or status >= 300 or self.client.retry_after is None
             if not throttled and ready:
                 break
-            wait = _seconds(self.client.retry_after)
+            wait = retry_after_seconds(self.client.retry_after)
             if wait is None:
                 wait, backoff = backoff, min(backoff * 2, _BACKOFF_MAX_SEC)
             alone = not throttled and pending_until is not None
             limit = min(deadline, pending_until) if alone and pending_until else deadline
             text = f"{error}. BRAIN wants {wait:.0f}s more. Try again later"
             if in_time := time.monotonic() + wait <= limit:
-                time.sleep(wait)
+                yield wait
                 in_time = time.monotonic() <= limit  # the PC may have slept longer
             if not in_time:
                 if alone:
                     raise BrainReadError(text)
                 self._stop(text)
+        self.session_lost = status == 401
         if status in (401, 403) or (status is None and error):
             self._stop(error or f"BRAIN HTTP {status}")
         return body
 
     def get(self, path: str, *, pending_until: float | None = None) -> Any:
+        return run_steps(self.get_steps(path, pending_until=pending_until))
+
+    def get_steps(self, path: str, *, pending_until: float | None = None) -> Steps[Any]:
         # Deadline 0: the pinned client must not wait by itself, it caps Retry-After.
-        body = self.read(lambda client: client.get_json(path, 0), pending_until=pending_until)
+        body = yield from self.read_steps(
+            lambda client: client.get_json(path, 0), pending_until=pending_until
+        )
         if self.client.request_error or body is None:
             raise BrainReadError(self.client.request_error or "BRAIN returned no JSON")
         return body

@@ -16,6 +16,7 @@ import yaml
 from requests.adapters import BaseAdapter
 
 from adapters.genomic_wqb import module_guard
+from adapters.genomic_wqb.live_session import BrainSession
 from adapters.genomic_wqb.module_guard import (
     FORBIDDEN_MODULES,
     PURE_ALLOWED_MODULES,
@@ -457,6 +458,9 @@ def test_safe_facade_blocks_submit_and_forwards_safe_calls_only(stub_wqb_root: P
         assert getattr(facade, name)(1, key="v") == (name, (1,), {"key": "v"})
     assert facade.get_json("/alphas/xyz") == {"ok": True}
     assert recorder.sent == [f"{BASE}/alphas/xyz"]
+    client.session = BrainSession(login=False)
+    with pytest.raises(SubmitForbiddenError):  # a poll address comes from a response
+        facade.poll_once(f"{BASE}/alphas/xyz/submit")
     for hidden in ("session", "set_alpha_description", "harvest_post_submission", "email"):
         with pytest.raises(AttributeError):
             getattr(facade, hidden)

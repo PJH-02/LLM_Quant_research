@@ -273,7 +273,6 @@ def test_real_check_contract(
     ("code", "message"),
     [
         (400, "Unknown field example"),
-        (429, "rate limit"),
         (0, "timed out"),
         (201, "Invalid operator"),
     ],
@@ -294,9 +293,10 @@ def test_poll_deadline_and_rejected_location(
     wire: Wire, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     wire.login(capsys)
-    monkeypatch.setattr(module_guard.load_pure_module("wqb_api"), "_POLL_DEADLINE_S", 0)
+    monkeypatch.setattr(headless_runner, "_POLL_DEADLINE_SEC", 0)
     wire.add("OPTIONS", SIM)
     wire.add("POST", SIM, 201, Location="/simulations/1")
+    wire.add("GET", SIM + "/1", body={"progress": 0.5})
     wire.add("DELETE", SIM + "/1", 204)
     assert wire.run(CHECK) == 1
     assert "TIMEOUT" in capsys.readouterr().err
@@ -389,7 +389,10 @@ def test_real_check_lists_give_a_final_verdict_without_waiting(
     assert result["failed_names"] == failed
     assert all(item in result["reason"] for item in failed)
     assert "verification_errors" not in result  # a provisional PENDING harvest is no error
-    assert clock.sleeps == [5.0]  # only the 429 of /check, no wait for the open correlation
+    assert clock.sleeps == [
+        5.0,
+        5.0,
+    ]  # one poll and the 429 of /check, no wait for the open correlation
 
 
 def _pending(*names: str) -> dict[str, Any]:
@@ -406,7 +409,7 @@ def test_check_is_read_again_until_the_correlation_is_official(
     wire.add("GET", ALPHA + "/check", body=_pending())
     assert wire.run(CHECK) == 0
     assert json.loads(capsys.readouterr().out)["lifecycle_state"] == "SUBMITTABLE"
-    assert clock.sleeps == [5.0, 15.0, 15.0]
+    assert clock.sleeps == [5.0, 5.0, 15.0, 15.0]
 
 
 def test_waiting_for_the_correlation_is_bounded_and_low_numbers_do_not_pass(
@@ -419,7 +422,9 @@ def test_waiting_for_the_correlation_is_bounded_and_low_numbers_do_not_pass(
     assert wire.run(CHECK) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["lifecycle_state"] == "CHECKS_PENDING" and "PROD_CORRELATION" in result["reason"]
-    assert clock.now == 230  # the next pause would reach the 240 s of one alpha
+    assert (
+        clock.now == 235
+    )  # 5 s of polling, and then the next pause would reach the 240 s of one alpha
 
 
 def _ledger_events(wire: Wire, event_type: str) -> list[dict[str, Any]]:
@@ -437,10 +442,12 @@ def test_accepted_simulation_is_recorded_and_charged_when_the_session_expires(
         wire.add("POST", SIM, 201, Location=f"/simulations/{used}?token=private")
         for _ in range(2):  # the pinned client gives a refresh race one more try
             wire.add("GET", f"{SIM}/{used}?token=private", 401)
-        wire.add("DELETE", f"{SIM}/{used}?token=private", 401)
+        # No DELETE: the simulation goes on, so its result can still be read after a login.
         assert wire.run(CHECK) == 1
         error = capsys.readouterr().err
-        assert "Session expired" in error and f"/simulations/{used}," in error
+        assert (
+            "Session expired" in error and f"/simulations/{used}." in error and "recover" in error
+        )
         assert "private" not in error
         events = _ledger_events(wire, "WQ_SIM_ACCEPTED")
         payloads = [json.loads(event["payload_json"]) for event in events]
@@ -455,15 +462,117 @@ def test_accepted_simulation_is_recorded_and_charged_when_the_session_expires(
         assert WQZoneCLedgerMirror(ledger).simulations_today(RC) == used
 
 
-def test_refused_simulation_is_free(wire: Wire, capsys: pytest.CaptureFixture[str]) -> None:
+def test_refused_simulation_is_free_and_waits_only_so_long(
+    wire: Wire, capsys: pytest.CaptureFixture[str], clock: Clock
+) -> None:
     wire.login(capsys)
     wire.add("OPTIONS", SIM)
-    wire.add("POST", SIM, 429)
+    for _ in range(3):
+        wire.add("POST", SIM, 429, **{"Retry-After": "600"})
+    wire.add("POST", SIM, 429, **{"Retry-After": "7"})
     assert wire.run(CHECK) == 1
-    assert "429" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "HTTP 429, for 30 minutes" in error and "browser" in error
+    assert clock.sleeps == [600.0] * 3
     assert _ledger_events(wire, "WQ_SIM_ACCEPTED") == []
-    (settled,) = _ledger_events(wire, "SETTLE")
-    assert json.loads(settled["payload_json"])["wq_sim_slots"] == 0
+    settled = [json.loads(e["payload_json"]) for e in _ledger_events(wire, "SETTLE")]
+    assert [item["wq_sim_slots"] for item in settled] == [0] * 4
+
+
+def test_a_simulation_waits_for_a_slot_and_then_runs(
+    wire: Wire, capsys: pytest.CaptureFixture[str], clock: Clock
+) -> None:
+    wire.login(capsys)
+    wire.add("OPTIONS", SIM)
+    wire.add("POST", SIM, 429, **{"Retry-After": "90"})
+    wire.add("POST", SIM, 201, Location="/simulations/1")
+    wire.add("GET", SIM + "/1", body={"status": "COMPLETE", "alpha": "A1"})
+    wire.add("GET", ALPHA, body={"is": {**METRICS, "checks": [PASS]}})
+    wire.correlations()
+    wire.add("GET", ALPHA + "/check", body=_pending())
+    assert wire.run(CHECK) == 0
+    assert json.loads(capsys.readouterr().out)["sim_slots_consumed"] == 1
+    assert clock.sleeps == [90.0]
+
+
+RECOVER = ["recover", "--live", "--account", RC]
+
+
+def test_an_interrupted_simulation_is_read_later_without_a_new_one(
+    wire: Wire, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wire.login(capsys)
+    wire.add("OPTIONS", SIM)
+    wire.add("POST", SIM, 201, Location="/simulations/1")
+    for _ in range(2):
+        wire.add("GET", SIM + "/1", 401)
+    assert wire.run(CHECK) == 1
+
+    def recover(*answers: tuple[int, Any, dict[str, str]]) -> dict[str, Any]:
+        wire.add("OPTIONS", SIM)
+        for code, body, headers in answers:
+            wire.add("GET", SIM + "/1", code, body, **headers)
+        capsys.readouterr()
+        assert wire.run(RECOVER) == 0
+        result: dict[str, Any] = json.loads(capsys.readouterr().out)
+        assert result["sim_slots_consumed"] == 0
+        return result
+
+    (row,) = recover((200, {"progress": 0.4}, {"Retry-After": "5"}))["simulations"]
+    assert row["status"] == "RUNNING" and row["expression"] == "rank(-returns)"
+    (row,) = recover((404, None, {}))["simulations"]
+    assert row["status"] == "NOT_READABLE" and "404" in row["reason"]
+    (row,) = recover((401, None, {}))["simulations"]
+    assert row["status"] == "NOT_READ" and "401" in row["reason"]
+
+    wire.add("OPTIONS", SIM)
+    wire.add("GET", SIM + "/1", body={"status": "COMPLETE", "alpha": "A1"})
+    wire.add("GET", ALPHA, body=EXISTING)
+    wire.add("GET", ALPHA, body=EXISTING)
+    wire.correlations()
+    wire.add("GET", ALPHA + "/check", body=_pending())
+    capsys.readouterr()
+    assert wire.run(RECOVER) == 0
+    (row,) = json.loads(capsys.readouterr().out)["simulations"]
+    assert (row["status"], row["lifecycle_state"], row["alpha_id"]) == (
+        "JUDGED",
+        "SUBMITTABLE",
+        "A1",
+    )
+    assert row["metrics"]["Sharpe"] == 0.72
+    assert recover()["simulations"] == []  # read once, then closed
+    assert [r.method for r in wire.sent if r.path_url == SIM].count("POST") == 1
+
+
+def test_recover_judges_nothing_twice_and_closes_failures(
+    wire: Wire, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wire.login(capsys)
+    ledger = AppendOnlyLedger(wire.zone / "zone_c_ledger.sqlite", ZoneId.ZONE_C)
+    ledger.initialize()
+    mirror = WQZoneCLedgerMirror(ledger)
+    wire.simulation({"is": {"checks": [PASS, {"name": "LOW_SHARPE", "result": "FAIL"}]}})
+    assert wire.run(CHECK) == 0
+    assert mirror.open_simulations(RC) == []
+    for name in ("a", "b"):  # accepted, and then the process was killed
+        mirror.record_simulation(
+            RC,
+            f"{SIM}/{name}",
+            accepted_at_utc="2026-01-01T00:00:00Z",
+            reservation_id=name,
+            campaign_id="c",
+            expression="rank(-returns)",
+            settings=SETTINGS,
+        )
+    wire.add("OPTIONS", SIM)
+    wire.add("GET", SIM + "/a", body={"status": "COMPLETE", "alpha": "A1"})
+    wire.add("GET", SIM + "/b", body={"status": "ERROR", "message": "Unknown field"})
+    capsys.readouterr()
+    assert wire.run(RECOVER) == 0
+    first, second = json.loads(capsys.readouterr().out)["simulations"]
+    assert first["status"] == "ALREADY_RECORDED" and first["alpha_id"] == "A1"
+    assert second["status"] == "FAILED" and "Unknown field" in second["reason"]
+    assert mirror.open_simulations(RC) == []
 
 
 CORRELATION = ["correlation", "--live", "--account", RC, "--alpha-id", "A1"]
@@ -711,7 +820,7 @@ def test_every_failure_after_acceptance_shows_the_location(
     if failure == "ledger":
         monkeypatch.setattr(WQZoneCLedgerMirror, "record_simulation", broken)
     else:
-        monkeypatch.setattr(headless_runner.SafeWqbSessionFacade, "poll", broken)
+        monkeypatch.setattr(headless_runner.SafeWqbSessionFacade, "poll_once", broken)
     if failure == "interrupt":
         with pytest.raises(KeyboardInterrupt) as caught:
             wire.run(CHECK)

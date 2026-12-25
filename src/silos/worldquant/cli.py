@@ -179,6 +179,22 @@ def build_parser() -> argparse.ArgumentParser:
     evolve.add_argument("--seeds-file", type=Path, help="Candidates written by w1 --out.")
     evolve.add_argument("--seed", type=int, default=0, help="Random seed.")
 
+    for parallel in (w05, evolve):
+        parallel.add_argument(
+            "--parallel",
+            type=int,
+            help="Most simulations at once. It can only lower max_concurrent_sims of the policy.",
+        )
+
+    recover = subcommands.add_parser(
+        "recover",
+        parents=[config],
+        allow_abbrev=False,
+        help="Read simulations that BRAIN accepted but whose result was never recorded.",
+    )
+    recover.add_argument("--live", action="store_true", required=True)
+    recover.add_argument("--account", required=True, help="Consultant account that sent them.")
+
     w1 = subcommands.add_parser(
         "w1", parents=[config], allow_abbrev=False, help="Propose candidates from public atoms."
     )
@@ -558,8 +574,22 @@ def _runner(
         return SafeWqbSessionFacade(connect(alias), alias, router.get_account(alias).role)
 
     return HeadlessGenomicRunner(
-        router, client_factory, budget, WQZoneCLedgerMirror(ledger), wqb_root=zone.wqb_root
+        router,
+        client_factory,
+        budget,
+        WQZoneCLedgerMirror(ledger),
+        wqb_root=zone.wqb_root,
+        max_parallel=_parallel(args),
     )
+
+
+def _parallel(args: argparse.Namespace) -> int | None:
+    wanted: int | None = getattr(args, "parallel", None)
+    if wanted is not None:
+        highest = max(a.max_concurrent_sims for a in _parse_accounts(args.accounts_config).values())
+        if not 1 <= wanted <= highest:
+            raise ValueError(f"--parallel must be between 1 and {highest} (wq_accounts.yaml)")
+    return wanted
 
 
 def _check_one(
@@ -623,6 +653,19 @@ def _correlation(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     )
     return {
         **_verdict_output(result, tier1),
+        "sim_slots_consumed": 0,
+        "ledger_db": str(zone.ledger_db),
+    }
+
+
+def _recover(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
+    zone.check_db_paths(budget=True, outputs=[])
+    rows = _runner(args, zone).recover(args.account)
+    return {
+        "account": args.account,
+        "open_simulations": len(rows),
+        "status_counts": dict(Counter(row["status"] for row in rows)),
+        "simulations": rows,
         "sim_slots_consumed": 0,
         "ledger_db": str(zone.ledger_db),
     }
@@ -1083,6 +1126,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "login": _login,
             "check": _check,
             "correlation": _correlation,
+            "recover": _recover,
             "catalog": _catalog,
             "w05": _w05,
             "evolve": _evolve,

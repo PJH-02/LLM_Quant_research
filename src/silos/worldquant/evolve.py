@@ -12,8 +12,8 @@ import json
 import math
 import random
 import re
-from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections import Counter, deque
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from statistics import median
 from typing import Any, Final
@@ -22,7 +22,9 @@ from adapters.genomic_wqb.headless_runner import (
     HeadlessGenomicRunner,
     WQCandidateSpec,
     WQSimOutcome,
+    each_outcome,
 )
+from adapters.genomic_wqb.sim_slots import BrainBusyError
 from core.contracts import WQLifecycleState
 from core.exceptions import BudgetExceededError
 from silos.worldquant.catalog import CatalogField, WQCatalog
@@ -47,6 +49,7 @@ _TRIAL_KEYS: Final = (
 )
 _MEASURES: Final = ("level", "change", "own_history", "dispersion", "comovement")
 _NORMALISERS: Final = frozenset({"cross_section", "group_norm"})
+_NEIGHBOURS: Final = 2  # simulations that test one pass: every look-back shorter, and longer
 _KINDS: Final = ("seed", "mutation", "crossover", "robustness")  # how a tree was made
 _SWAPPABLE: Final = _NORMALISERS | {*_MEASURES, "vector_reduce", "ratio"}
 
@@ -149,6 +152,31 @@ class _SeedOption:
     against: tuple[str, ...]
 
 
+# Asks for one simulation after the other and gets each result back.
+type _Evaluation = Generator[tuple[Node, str], tuple[WQSimOutcome, Measurement | None], None]
+
+
+@dataclass(eq=False)
+class _Job:
+    """One simulation. ``number`` and ``known`` tell afterwards what a proposal could be based on."""
+
+    candidate: Candidate
+    tree: Node
+    kind: str
+    evaluation: _Evaluation
+    number: int = 0  # order of proposal
+    known: int = 0  # results that were there at that moment
+
+
+@dataclass(eq=False)
+class _Generation:
+    size: int
+    wanted: int  # seeds come first, so a budget that runs out never cuts their share
+    seeds: int = 0
+    children: int = 0
+    dry: bool = False  # no further seed can be found
+
+
 class EvolveEngine:
     def __init__(
         self,
@@ -209,6 +237,14 @@ class EvolveEngine:
         self._kinds: dict[str, list[dict[str, Any]]] = {kind: [] for kind in _KINDS}
         self._hypotheses: set[str] = set()
         self._limit = self._attempts = self._slots = self._robustness_slots = 0
+        self._queue: deque[_Job] = deque()  # neighbours of a pass, before any new proposal
+        self._running: dict[int, _Job] = {}
+        self._owed: dict[str, int] = {}  # neighbours of a pass that have no result yet
+        self._proposals = self._completions = 0
+        self._last_order: dict[str, int] = {}  # of the result that is being handled
+        self._generations: list[_Generation] = []
+        self._generation_of: dict[str, int] = {}
+        self._stop = "SIMS_USED"
         self._stop_error: str | None = None
         self.trials: list[dict[str, Any]] = []
         self.reports: list[dict[str, Any]] = []
@@ -643,38 +679,88 @@ class EvolveEngine:
                 return seed
         return None
 
-    def _generation(self, size: int) -> tuple[list[Candidate], int]:
-        """New seeds come first, so a budget that runs out never cuts their share."""
+    def _propose(self) -> Candidate | None:
+        """One candidate, made from every result there is now and from what is still running."""
+        for _ in range(2):
+            now = self._generations[-1] if self._generations else None
+            if now is None or now.seeds + now.children >= now.size:
+                now = self._new_generation()
+            if (candidate := self._draw(now)) is not None:
+                self._generation_of[candidate.id] = len(self._generations) - 1
+                return candidate
+            if not now.seeds + now.children:
+                self._generations.pop()
+                return None
+            now.size = now.seeds + now.children  # nothing fits any more, so the next one starts
+        return None
+
+    def _new_generation(self) -> _Generation:
+        size = min(self._policy.generation_size, self._left())
         share = self._policy.seed_share
         wanted = size if not self._fronts else math.ceil(round(size * share, 9))
-        seeds: list[Candidate] = []
-        children: list[Candidate] = []
+        self._generations.append(_Generation(size, wanted))
+        return self._generations[-1]
 
-        def add_seeds(count: int) -> None:
-            for _ in range(count):
-                if (seed := self._next_seed(w1_turn=len(seeds) % 2 == 0)) is None:
-                    return
-                seeds.append(seed)
+    def _draw(self, now: _Generation) -> Candidate | None:
+        def next_seed() -> Candidate | None:
+            seed = None if now.dry else self._next_seed(w1_turn=now.seeds % 2 == 0)
+            now.dry = seed is None
+            now.seeds += seed is not None
+            return seed
 
-        add_seeds(wanted)
-        allowed = min(size - len(seeds), math.floor(len(seeds) * (1 - share) / share))
+        if now.seeds < now.wanted and (seed := next_seed()) is not None:
+            return seed
+        share = self._policy.seed_share
+        allowed = min(now.size - now.seeds, math.floor(now.seeds * (1 - share) / share))
+        if now.children >= allowed:
+            return None
         for _ in range(self._policy.max_draws):
-            if len(children) >= allowed:
-                break
             if (child := self._admit(self._child())) is not None:
-                children.append(child)
-        if len(children) < allowed and len(seeds) == wanted:
-            add_seeds(allowed - len(children))
-        return seeds + children, len(seeds)
+                now.children += 1
+                return child
+        return next_seed()
 
     # ------------------------------------------------------------------ simulation
 
-    def _simulate(
-        self, tree: Node, candidate: Candidate, kind: str
-    ) -> tuple[WQSimOutcome, Measurement | None]:
-        c = self._catalog
-        spec = WQCandidateSpec(
-            expression=self.grammar.render(tree),
+    def _left(self) -> int:
+        """Simulations that are neither used, running nor promised to the test of a pass."""
+        searching = sum(job.kind != "robustness" for job in self._running.values())
+        return self._limit - self._attempts - searching - sum(self._owed.values())
+
+    def _search_job(self) -> _Job | None:
+        """The next proposal, or None when there is no budget or no idea for one."""
+        searching = any(job.kind != "robustness" for job in self._running.values())
+        left = self._left()
+        # A pass without its neighbours is not reported, so one that may still come keeps theirs.
+        if left < 1 or (searching and left <= _NEIGHBOURS):
+            self._stop = "SIMS_USED"
+            return None
+        if (candidate := self._propose()) is None:
+            self._stop = "NO_NEW_CANDIDATE"
+            return None
+        self._stop = "SIMS_USED"
+        evaluation = self._evaluate(candidate, self._slots + len(self._running))
+        tree, kind = next(evaluation)
+        return _Job(candidate, tree, kind, evaluation)
+
+    def _jobs(self) -> Iterator[WQCandidateSpec | None]:
+        """What to simulate next. The runner asks whenever BRAIN has room for one more."""
+        while self._stop_error is None:
+            job = self._queue.popleft() if self._queue else self._search_job()
+            if job is None:
+                if not self._running:
+                    return
+                yield None  # a running simulation may still change that
+                continue
+            self._proposals += 1
+            job.number, job.known = self._proposals, self._completions
+            self._running[job.number] = job
+            yield self._spec(job)
+
+    def _spec(self, job: _Job) -> WQCandidateSpec:
+        c, candidate = self._catalog, job.candidate
+        return WQCandidateSpec(
+            expression=self.grammar.render(job.tree),
             settings={
                 "region": c.region,
                 "universe": c.universe,
@@ -683,43 +769,61 @@ class EvolveEngine:
             },
             genome={
                 "evolve_id": candidate.id,
-                "origin": kind,
+                "origin": job.kind,
+                "proposal": job.number,
                 "hypotheses": [part.hypothesis.id for part in candidate.parts],
             },
             family=str(self.niche(candidate.tree)),
             source_tag="evolve",
         )
-        outcomes = self._runner.iter_batch(
-            [spec], campaign_id=self._campaign, check_account=self._account
-        )
-        outcome = next(outcomes)
-        try:
-            next(outcomes, None)
-        # BRAIN accepted this simulation, so it is recorded as lost before run() stops.
-        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
-            self._stop_error = f"{type(exc).__name__}: {exc}"
+
+    def _finish(self, outcome: WQSimOutcome) -> None:
+        """Count and record one result, then let its evaluation go on."""
+        job = self._running.pop((outcome.candidate.genome or {})["proposal"])
+        self._completions += 1
         self._slots += outcome.sim_slots_consumed
         # The limit counts every request, so that errors cannot repeat forever.
         self._attempts += max(1, outcome.sim_slots_consumed)
+        if job.kind == "robustness":
+            self._robustness_slots += outcome.sim_slots_consumed
+            self._owed[job.candidate.id] -= 1
         m = self._measure(outcome)
         row = self._result_row(outcome, m)
         trial = {
-            "kind": kind,
-            "evolve_id": candidate.id,
+            "kind": job.kind,
+            "evolve_id": job.candidate.id,
+            **self._order(job),
             **{key: row[key] for key in _TRIAL_KEYS},
             "passed": m is not None and m.state is WQLifecycleState.SUBMITTABLE,
             "sharpe": None if m is None else m.metrics["Sharpe"],
         }
         if "unconfirmed_warnings" in row:
-            self.unconfirmed.append({"kind": kind, "evolve_id": candidate.id, **row})
-        self._kinds[kind].append(trial)
+            self.unconfirmed.append({"kind": job.kind, "evolve_id": job.candidate.id, **row})
+        self._kinds[job.kind].append(trial)
+        interrupt: KeyboardInterrupt | None = None
         try:
             self._record(trial)
         # The result is paid for, so any error here must not lose it. run() stops instead.
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
             error = f"{type(exc).__name__}: {exc}"
             self._stop_error = f"{self._stop_error}; {error}" if self._stop_error else error
-        return outcome, m
+            interrupt = exc if isinstance(exc, KeyboardInterrupt) else None
+        self._last_order = self._order(job)
+        try:
+            tree, kind = job.evaluation.send((outcome, m))
+        except StopIteration:
+            pass
+        else:
+            self._queue.append(_Job(job.candidate, tree, kind, job.evaluation))
+        if interrupt is not None:
+            raise interrupt
+
+    def _order(self, job: _Job) -> dict[str, int]:
+        return {
+            "proposal": job.number,
+            "results_known_at_proposal": job.known,
+            "completion": self._completions,
+        }
 
     def _measure(self, outcome: WQSimOutcome) -> Measurement | None:
         """The result as a lesson, or None when it teaches nothing."""
@@ -785,28 +889,33 @@ class EvolveEngine:
 
     def _robustness(
         self, candidate: Candidate, center: Measurement, rows: list[dict[str, Any]]
-    ) -> str:
+    ) -> Generator[tuple[Node, str], tuple[WQSimOutcome, Measurement | None], str]:
         """The verdict. ``rows`` gets every finished neighbour, also if a later one raises."""
         neighbours = self._neighbours(candidate.tree)
         if any(tree == candidate.tree or self._invalid(tree) for tree in neighbours):
             return "UNVERIFIED"
-        if self._limit - self._attempts < len(neighbours):
+        if self._left() < len(neighbours):
             return "NOT_RUN_BUDGET"
         floor = self._policy.min_neighbour_sharpe_ratio * center.metrics["Sharpe"]
-        for tree in neighbours:
-            if self._stop_error is not None:
-                return "NOT_FINISHED"
-            try:
-                outcome, m = self._simulate(tree, candidate, "robustness")
-            except BudgetExceededError:
-                return "NOT_RUN_BUDGET"
-            self._robustness_slots += outcome.sim_slots_consumed
-            rows.append({"kind": "robustness", **self._result_row(outcome, m)})
-            if m is None:
-                return "UNVERIFIED" if self._stop_error is None else "NOT_FINISHED"
-            if m.metrics["Sharpe"] < floor:
-                return "LONE_SPIKE"
-        return "PASSED"
+        self._owed[candidate.id] = len(neighbours)
+        try:
+            for tree in neighbours:  # one after the other, because the first may settle it
+                if self._stop_error is not None:
+                    return "NOT_FINISHED"
+                outcome, m = yield tree, "robustness"
+                rows.append(
+                    {"kind": "robustness", **self._last_order, **self._result_row(outcome, m)}
+                )
+                if m is None:
+                    stopped = self._stop_error is not None or "unfinished" in rows[-1]
+                    return "NOT_FINISHED" if stopped else "UNVERIFIED"
+                if m.metrics["Sharpe"] < floor:
+                    return "LONE_SPIKE"
+            return "PASSED"
+        except BudgetExceededError:
+            return "NOT_RUN_BUDGET"
+        finally:
+            del self._owed[candidate.id]
 
     @staticmethod
     def _result_row(outcome: WQSimOutcome, m: Measurement | None) -> dict[str, Any]:
@@ -836,8 +945,9 @@ class EvolveEngine:
                     row[key] = result.report_summary[key]
         if (problem := report.get("error") or report.get("lint_issues")) is not None:
             row["error"] = problem
-        if "locations" in report:
-            row["locations"] = report["locations"]
+        for key in ("locations", "unfinished"):
+            if key in report:
+                row[key] = report[key]
         return row
 
     def _lineage(self, candidate: Candidate) -> list[dict[str, Any]]:
@@ -858,11 +968,11 @@ class EvolveEngine:
             for c in sorted(seen.values(), key=lambda c: int(c.id[1:]))
         ]
 
-    def _evaluate(self, candidate: Candidate) -> None:
+    def _evaluate(self, candidate: Candidate, before: int) -> _Evaluation:
+        """``before`` counts the simulations of this run that were sent earlier."""
         niche = self.niche(candidate.tree)
         hypotheses = [part.hypothesis for part in candidate.parts]
-        before = self._slots
-        outcome, m = self._simulate(candidate.tree, candidate, candidate.kind)
+        outcome, m = yield candidate.tree, candidate.kind
         if outcome.sim_slots_consumed:
             self._hypotheses.update(h.id for h in hypotheses)
         row = {
@@ -872,6 +982,7 @@ class EvolveEngine:
             "hypotheses": [h.id for h in hypotheses],
             "parents": list(candidate.parents),
             "changes": list(candidate.changes),
+            **self._last_order,
             **self._result_row(outcome, m),
         }
         self.trials.append(row)
@@ -879,7 +990,7 @@ class EvolveEngine:
             return
         if m.state is WQLifecycleState.SUBMITTABLE and not self._correlated(m):
             check = row["robustness"] = {"verdict": "NOT_FINISHED", "neighbours": []}
-            check["verdict"] = self._robustness(candidate, m, check["neighbours"])
+            check["verdict"] = yield from self._robustness(candidate, m, check["neighbours"])
             if check["verdict"] != "PASSED":
                 return
             self._report(candidate, outcome, row, before)
@@ -934,52 +1045,62 @@ class EvolveEngine:
             "median_sharpe": median(sharpes) if sharpes else None,
         }
 
+    @staticmethod
+    def _end_check(job: _Job, exc: BudgetExceededError) -> None:
+        """Tell the test of a pass that its next neighbour cannot be simulated."""
+        try:
+            job.evaluation.throw(exc)
+        except StopIteration:
+            pass
+
+    def _rounds(self) -> list[dict[str, Any]]:
+        niches: dict[int, list[str]] = {}
+        for row in self.trials:
+            if row["accepted"]:
+                niches.setdefault(self._generation_of[row["id"]], []).append(row["niche"])
+        return [
+            {
+                "generation": number,
+                "proposed_seeds": generation.seeds,
+                "proposed_children": generation.children,
+                "simulated": len(niches.get(number, [])),
+                "effective_niches": round(self._effective(niches.get(number, [])), 3),
+            }
+            for number, generation in enumerate(self._generations)
+        ]
+
     def run(self, sims: int) -> dict[str, Any]:
         if sims < 1:
             raise ValueError("sims must be positive")
         self._limit = sims
         self._set_caps()
-        stop = "SIMS_USED"
+        stop: str | None = None
         error: str | None = None
-        rounds: list[dict[str, Any]] = []
-        while self._attempts < sims:
-            size = min(self._policy.generation_size, sims - self._attempts)
-            batch, seeds = self._generation(size)
-            if not batch:
-                stop = "NO_NEW_CANDIDATE"
-                break
-            first = len(self.trials)
-            try:
-                for candidate in batch:
-                    if self._attempts >= sims or self._stop_error is not None:
-                        break
-                    self._evaluate(candidate)
-            except BudgetExceededError as exc:
-                stop = f"BUDGET: {exc}"
-            except (Exception, KeyboardInterrupt) as exc:
-                if not self.trials:
-                    raise
-                error = f"{type(exc).__name__}: {exc}"
-            error = error or self._stop_error
-            stop = "ERROR" if error else stop
-            niches = [row["niche"] for row in self.trials[first:] if row["accepted"]]
-            rounds.append(
-                {
-                    "generation": len(rounds),
-                    "proposed_seeds": seeds,
-                    "proposed_children": len(batch) - seeds,
-                    "simulated": len(niches),
-                    "effective_niches": round(self._effective(niches), 3),
-                }
-            )
-            if stop != "SIMS_USED":
-                break
+        outcomes = self._runner.iter_batch(
+            self._jobs(), campaign_id=self._campaign, check_account=self._account
+        )
+        try:
+            each_outcome(outcomes, self._finish)
+        except BudgetExceededError as exc:
+            stop = f"BUDGET: {exc}"
+            for job in [*self._queue, *self._running.values()]:
+                if job.kind == "robustness":
+                    self._end_check(job, exc)
+        except (Exception, KeyboardInterrupt) as exc:
+            if not self.trials:
+                raise
+            stop = "BRAIN_BUSY" if isinstance(exc, BrainBusyError) else "ERROR"
+            error = f"{type(exc).__name__}: {exc}"
+        if self._stop_error is not None:
+            stop = "ERROR"
+            repeated = error is None or error in self._stop_error
+            error = self._stop_error if repeated else f"{self._stop_error}; {error}"
         unused: dict[str, list[str]] = {}
         for name, reason in self.grammar.excluded_fields.items():
             unused.setdefault(reason, []).append(name)
         return {
             **({"run_error": error} if error else {}),
-            "stop_reason": stop,
+            "stop_reason": stop or self._stop,
             "sims_requested": sims,
             "attempts": self._attempts,
             "sims_for_search": self._slots - self._robustness_slots,
@@ -988,7 +1109,7 @@ class EvolveEngine:
             "distinct_hypotheses": len(self._hypotheses),
             "distinct_niches": len({row["niche"] for row in self.trials if row["accepted"]}),
             "by_kind": {kind: self._summary(rows) for kind, rows in self._kinds.items()},
-            "rounds": rounds,
+            "rounds": self._rounds(),
             "trials": self.trials,
             "skipped_before_simulation": dict(sorted(self._skipped.items())),
             "reported": len(self.reports),
@@ -1018,7 +1139,7 @@ def report_lines(number: int, e: dict[str, Any]) -> list[str]:
         f"- settings: `{json.dumps(e['settings'], sort_keys=True)}`",
         f"- metrics: `{json.dumps(e['metrics'], sort_keys=True)}`",
         f"- highest self/prod correlation: `{e['correlation']}`",
-        f"- simulations before this one in the run: {selection['simulations_before_in_run']}",
+        f"- simulations sent before this one in the run: {selection['simulations_before_in_run']}",
         f"- hypotheses tried in the run: {selection['distinct_hypotheses_tried_in_run']}",
         f"- checks in the ledger before the run: {selection['checks_in_ledger_before_run']}",
         f"- sub-universe check: {e['sub_universe_check']}",

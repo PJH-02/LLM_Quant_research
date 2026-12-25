@@ -49,6 +49,8 @@ SAFE_FACADE_METHODS: tuple[str, ...] = (
     "accessible_datasets",
     "submit_simulation",
     "poll",
+    "poll_once",
+    "reload_session",
     "cancel",
     "harvest_alpha",
     "check_alpha",
@@ -57,6 +59,13 @@ SAFE_FACADE_METHODS: tuple[str, ...] = (
     "get_json",
 )
 ACCOUNT_ROLES: frozenset[str] = frozenset({"research_consultant", "standard"})
+
+_ENDED = (
+    "COMPLETE",
+    "WARNING",
+    "ERROR",
+    "FAIL",
+)  # statuses after which a simulation stays as it is
 
 _MAX_UNQUOTE_ROUNDS = 8
 _GUARD_MARK = "_w0_nosubmit_guarded"
@@ -375,6 +384,21 @@ class SafeWqbSessionFacade:
         if isinstance(self._client.session, BrainSession) and isinstance(result, dict):
             result["message"] = self._client.session.explain(result.get("message"))
         return result
+
+    def poll_once(self, progress_url: str) -> tuple[Any, bool]:
+        """One read of a simulation and whether it has ended. Never waits and never cancels."""
+        if not isinstance(self._client.session, BrainSession):
+            return self.poll(progress_url), True
+        target = urlsplit(progress_url)
+        body = self.get_json(target.path + (f"?{target.query}" if target.query else ""), 0)
+        if not isinstance(body, dict):
+            return None, False
+        message = self._client.session.explain(body.get("message"))
+        return {**body, "message": message}, body.get("status") in _ENDED
+
+    def reload_session(self) -> bool:
+        """Read the session file again, in case another process has just logged in."""
+        return bool(self._client._load_session())
 
     def simulation_details(self, progress_url: str) -> str:
         """Why a finished simulation failed, from one more read of its own progress URL."""

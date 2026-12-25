@@ -112,9 +112,10 @@ flowchart LR
   - `PENDING`/`ERROR`/미확인/summary fallback 응답은 절대 `SUBMITTABLE`로 승격하지 않습니다.
   - 필수 검사 이름은 `policies/wq_required_checks.yaml`에 있습니다. 실제 응답을 확인한 USA/delay 1만 등록되어 있고, 다른 지역이나 delay는 `SUBMITTABLE`이 될 수 없습니다.
 - **모듈 구성 (`src/silos/worldquant/` 및 `src/adapters/genomic_wqb/`)**:
-  - `cli.py`: Zone C 통합 실행 CLI (`status`, `login`, `check`, `correlation`, `catalog`, `w05`, `evolve`, `w1`, `w2` — 무제출·Zone C 경계 강제).
+  - `cli.py`: Zone C 통합 실행 CLI (`status`, `login`, `check`, `correlation`, `recover`, `catalog`, `w05`, `evolve`, `w1`, `w2` — 무제출·Zone C 경계 강제).
   - `check_response.py`: `/check` 응답을 한 번에 검증하고, 애매하면 이유와 함께 거부합니다. `judge.py`는 검증된 결과만 보고 판정합니다.
   - `catalog_collect.py`: 계정에서 쓸 수 있는 연산자와 데이터 필드 수집(`catalog.py` 형식).
+  - `headless_runner.py`, `sim_slots.py`: 스레드 하나로 시뮬레이션 여러 개를 번갈아 확인합니다. 동시 상한은 `policies/wq_accounts.yaml`의 `max_concurrent_sims`이고, HTTP 429를 받으면 BRAIN이 받아 준 수로 낮췄다가 나중에 다시 올려 봅니다.
   - `w05_baseline.py`: 0-LLM GA 베이스라인(W2 비교의 대조군이므로 탐색 방식을 바꾸지 않음).
   - `reports.py`: `w05`와 `evolve`의 후보 보고서 이름·형식, campaign과 실행 방식(live/offline) 확인.
   - `grammar.py`, `evolve_policy.py`, `evolve.py`: 수집한 카탈로그만으로 수식을 만드는 가설 기반 다양성 탐색. 설계 이유와 한계, 실행법은 `02_DESIGN_INTENT.md` 4절.
@@ -154,7 +155,7 @@ flowchart LR
 | `evaluation.freeze` | `uv run python -m evaluation.freeze sign --request ... --key ... --out ...` | 인간 오프라인 Ed25519 동결 요청 서명(TTY + 암호화된 개인키 필수) |
 | `evaluation.trust_setup` | `uv run python -m evaluation.trust_setup --approver-id human:... --display-name ...` | Zone B 핸드오프 키와 암호화된 인간 승인자 키를 1회 생성하고 `policies/trust_anchors.yaml`에 등록(관리자 셸 + TTY 필수, 실패 시 롤백) |
 | `evaluation.sandbox.entrypoint` | Docker Tier A 컨테이너 `ENTRYPOINT` | 샌드박스 내부 전략 격리 실행 |
-| `silos.worldquant.cli` | `uv run python -m silos.worldquant.cli {status, login, check, correlation, catalog, w05, evolve, w1, w2} [...]` | Zone C 상태와 수집된 카탈로그 확인, Persona 로그인, 단일 수식 검사, 기존 알파 상관·판정 재확인(시뮬레이션 0회), 연산자·필드 카탈로그 수집, W0.5 GA, 가설 기반 다양성 탐색, W1 공개 문헌 시딩, W2 비교 벤치마크 |
+| `silos.worldquant.cli` | `uv run python -m silos.worldquant.cli {status, login, check, correlation, recover, catalog, w05, evolve, w1, w2} [...]` | Zone C 상태와 수집된 카탈로그 확인, Persona 로그인, 단일 수식 검사, 기존 알파 상관·판정 재확인(시뮬레이션 0회), 결과를 받지 못한 시뮬레이션 다시 읽기(시뮬레이션 0회), 연산자·필드 카탈로그 수집, W0.5 GA, 가설 기반 다양성 탐색, W1 공개 문헌 시딩, W2 비교 벤치마크 |
 | `adapters.genomic_wqb.vault` | `uv run python -m adapters.genomic_wqb.vault {init-key, add-account, list-accounts, verify} [...]` | Zone C Fernet 자격증명 볼트 초기화·계정 등록(`getpass`/`--password-stdin` 전용, argv 비밀번호 금지)·목록·검증 |
 | `silos.worldquant.manual_submit_cli` | `uv run python -m silos.worldquant.manual_submit_cli ...` | 수동 BRAIN 제출 결과 Zone C 원장 기록 |
 | `tools.dev_gate` | `uv run python tools/dev_gate.py --repo-check [--skip-docker]` | 정적 분석·금지 AST 스캔·전체 테스트 게이트 |
@@ -180,8 +181,11 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --check-a
 
 ```powershell
 uv run python -m silos.worldquant.cli correlation --live --account wq_rc_main --alpha-id <알파 ID>
+uv run python -m silos.worldquant.cli recover --live --account wq_rc_main
 uv run python -m silos.worldquant.cli catalog --live --account wq_rc_main
 ```
+
+`recover`는 BRAIN이 받아들였지만 원장에 결과가 없는 시뮬레이션을 모두 읽고, 끝난 것은 판정해 기록한다. 새 시뮬레이션은 하지 않는다. `status`가 `RUNNING`(아직 계산 중), `INCOMPLETE`(판정 자료를 다 읽지 못함), `NOT_READ`, `NOT_READABLE`(위치를 읽을 수 없음)이면 목록에 남아 다음에 다시 읽는다. `check`, `evolve`, `w05`가 실행 중일 때는 쓰지 않는다. 그 실행이 아직 기다리는 시뮬레이션도 결과가 없는 것으로 보이기 때문이다.
 
 | 판정 | 뜻 |
 |---|---|
