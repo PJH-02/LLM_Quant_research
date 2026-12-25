@@ -51,6 +51,8 @@ function Assert-BrokerProtection([string]$Path, [string]$ZoneWriter = '') {
             $rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
             $rule.IdentityReference.Value -ne $ZoneWriter -and
             ([int]$rule.FileSystemRights -band 0x500D0156)) {
+            if ($Path -eq "$base\inbox" -and $rule.IdentityReference.Value -eq $owner -and
+                ([int]$rule.FileSystemRights -band 0x500D0156) -eq 2) { continue }
             throw "Untrusted write permission on $Path"
         }
     }
@@ -69,6 +71,8 @@ $zoneUser = [Security.Principal.NTAccount]::new([Environment]::MachineName, 'wq_
 $zoneSid = $zoneUser.Translate([Security.Principal.SecurityIdentifier]).Value
 Assert-BrokerProtection 'C:\QuantResearchOS\zones\zone_c' $zoneSid
 $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Assert-BrokerProtection "$base\inbox"
+Assert-BrokerProtection "$base\outbox"
 # Explicit OWNER RIGHTS suppress the default implicit owner WRITE_DAC.
 $private = 'O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)'
 function New-BrokerDirectory([string]$Path, [string]$Rules) {
@@ -82,10 +86,7 @@ $state = "$base\state"
 if (-not [IO.Directory]::Exists($state)) { New-BrokerDirectory $state '' }
 Assert-BrokerProtection $state
 $run = "$base\run-$([Guid]::NewGuid().ToString('N'))"
-New-BrokerDirectory $run "(A;;0x20;;;$owner)"
-# On the inbox itself grant read/execute plus add-file, never add-directory or delete-child.
-New-BrokerDirectory "$run\inbox" "(A;;0x1200ab;;;$owner)(A;OIIO;0x1301bf;;;$owner)"
-New-BrokerDirectory "$run\outbox" "(A;OICI;FRFX;;;$owner)"
+New-BrokerDirectory $run ''
 New-BrokerDirectory "$run\temp" ''
 $env:TEMP = "$run\temp"
 $env:TMP = $env:TEMP

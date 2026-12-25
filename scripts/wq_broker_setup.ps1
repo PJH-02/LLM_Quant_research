@@ -12,7 +12,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $base = 'C:\Program Files\WQBroker'
 $python = 'C:\Program Files\Python312\python.exe'
-$brokerSha256 = '42301d9d83d0c0207c3a4a97fb16743faf7ae0143eeb7059eebdbbd9ac27995a'
+$brokerSha256 = 'c54be4ed4527a7dd77cb8ca28f25059ab1a392a80169209a3c7596bcfb35f5eb'
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProcess -or
     [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
     throw 'Use a private elevated 64-bit Windows PowerShell 5.1 window with -NoProfile.'
@@ -70,12 +70,36 @@ function Assert-SetupPath([string]$Path) {
     }
 }
 
-function New-SetupDirectory([string]$Path) {
+function New-SetupDirectory([string]$Path, [string]$Rules = '') {
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
-    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)')
+    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)' + $Rules)
     if ([IO.Directory]::Exists($Path)) { throw 'Unexpected existing directory' }
     [void][IO.Directory]::CreateDirectory($Path,$acl)
-    Assert-SetupPath $Path
+    if (-not $Rules) { Assert-SetupPath $Path }
+}
+
+function New-BrokerShortcut([string]$Folder, [string]$Launcher) {
+    $path = "$Folder\WQ Broker.lnk"
+    $temp = "$Folder\$([Guid]::NewGuid().ToString('N')).lnk"
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($temp)
+    $shortcut.TargetPath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+    $shortcut.WorkingDirectory = 'C:\Windows\System32'
+    $shortcut.Arguments = '-NoProfile -ExecutionPolicy RemoteSigned -File "' + $Launcher + '"'
+    $shortcut.Save()
+    # ShellLinkHeader.LinkFlags at 0x14, RunAsUser bit 13.
+    $data = [IO.File]::ReadAllBytes($temp)
+    if ([BitConverter]::ToUInt32($data,0) -ne 0x4C) { throw 'Unexpected shell link format' }
+    $data[0x15] = $data[0x15] -bor 0x20
+    [IO.File]::WriteAllBytes($temp,$data)
+    if ([IO.File]::Exists($path)) {
+        Assert-SetupPath $path
+        $backup = $temp + '.prev'
+        [IO.File]::Replace($temp,$path,$backup)
+        [IO.File]::Delete($backup)
+    } else {
+        [IO.File]::Move($temp,$path)
+    }
 }
 
 # Read the raw commit itself. No Git command, local configuration, hooks, or external metadata.
@@ -160,6 +184,17 @@ try {
     & $python -I -S -B -X utf8 "$stage\wq_broker.py" publish $Project $Genomic
     if ($LASTEXITCODE -ne 0) { throw 'Verification or update failed. Repeat setup before starting.' }
     [IO.Directory]::Delete($stage, $false)
-    Write-Host 'Ready. Start with:'
-    Write-Host "& 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile -File 'C:\Program Files\WQBroker\wq_broker.ps1'"
+    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    foreach ($name in @('Start','outbox')) {
+        if (-not [IO.Directory]::Exists("$base\$name")) {
+            New-SetupDirectory "$base\$name" "(A;OICI;FRFX;;;$owner)"
+        }
+        Assert-SetupPath "$base\$name"
+    }
+    if (-not [IO.Directory]::Exists("$base\inbox")) {
+        New-SetupDirectory "$base\inbox" "(A;;0x1200ab;;;$owner)(A;OIIO;0x1301bf;;;$owner)"
+    }
+    New-BrokerShortcut "$base\Start" "$base\wq_broker.ps1"
+    Write-Host "Ready. Open $base\Start and double-click WQ Broker."
+    [void](Read-Host 'Press Enter to close')
 } finally { $lock.Dispose() }

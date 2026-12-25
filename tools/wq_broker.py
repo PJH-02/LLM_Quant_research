@@ -188,12 +188,13 @@ def stage() -> None:
     with urlopen(UV_URL, timeout=60) as response, (scratch / "uv.whl").open("xb") as out:
         shutil.copyfileobj(response, out)
     require(digest(scratch / "uv.whl") == UV_SHA256)
-    print("Check the setup script and IDs independently. In an elevated console run:")
+    print("Check the setup script and IDs independently. In this ordinary PowerShell run:")
     setup = str(root / "scripts/wq_broker_setup.ps1").replace("'", "''")
     directory = str(scratch).replace("'", "''")
     print(
-        r"& 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile "
-        f"-File '{setup}' -Source '{directory}' -Project {project_id} -Genomic {genomic_id}"
+        r"Start-Process -FilePath 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' "
+        "-Verb RunAs -WindowStyle Normal -ArgumentList '-NoProfile -ExecutionPolicy RemoteSigned "
+        f'-File "{setup}" -Source "{directory}" -Project {project_id} -Genomic {genomic_id}' + "'"
     )
 
 
@@ -825,7 +826,7 @@ def start(run: Path) -> None:
             return reply
 
         with closing(sqlite3.connect(state / "requests.sqlite")) as db:
-            serve(run, db, catalogs, limit, daily, end, launch)
+            serve(home, db, catalogs, limit, daily, end, launch)
 
 
 if __name__ == "__main__":

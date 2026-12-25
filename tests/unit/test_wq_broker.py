@@ -304,6 +304,11 @@ def test_launch_boundaries():
         )
     assert b.GENOMIC_ID == "2f57dd234a665e372237439860b7d8b650cf51c5"
     assert f"ValidateSet('{b.GENOMIC_ID}')" in setup
+    assert "New-BrokerShortcut" in setup and "0x15] -bor 0x20" in setup
+    assert "-NoProfile -ExecutionPolicy RemoteSigned -File" in setup
+    assert r'Assert-BrokerProtection "$base\inbox"' in launcher
+    assert r'Assert-BrokerProtection "$base\outbox"' in launcher
+    assert r"$run\inbox" not in launcher
     for suffix in ("", r"\zones", r"\zones\zone_c"):
         check = r"Assert-BrokerProtection 'C:\QuantResearchOS" + suffix + "'"
         assert launcher.index(check) < launcher.index("& $python")
