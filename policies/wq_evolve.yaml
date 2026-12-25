@@ -20,7 +20,7 @@ settings_search:                # Ordered. A settings mutation and the test of a
   # truncation is not here: GenomicWQB measured the same result from 0.05 to 0.15. The risk
   # neutralizations are not here: they have no order, and GenomicWQB saw them wipe out reversals.
   # Both can be proposed in a W1 seed or given with --setting.
-max_settings_variants: 2        # Per hypothesis, earlier runs included: enough to correct one poor start, too few to tune.
+max_settings_variants: 2        # Beside the first settings of a hypothesis, however tried, earlier runs included: enough to correct one poor start, too few to tune.
 settings_share: 0.15            # Of the children. Mostly the idea should change, not its packaging.
 
 complexity:
