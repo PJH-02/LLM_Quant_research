@@ -42,8 +42,9 @@ MIGRATIONS: Final[tuple[tuple[int, str, Path], ...]] = (
         "002_skill_proposals_append_only",
         MIGRATION_PATH.with_name("002_skill_proposals_append_only.sql"),
     ),
+    (3, "003_eda_append_only", MIGRATION_PATH.with_name("003_eda_append_only.sql")),
 )
-SCHEMA_VERSION: Final = 2
+SCHEMA_VERSION: Final = 3
 APPEND_ONLY_MESSAGE: Final = "append_only_table_mutation_forbidden"
 ZONE_MISMATCH_MESSAGE: Final = "zone_mismatch"
 
@@ -79,6 +80,8 @@ ALLOWED_TABLES: Final[frozenset[str]] = frozenset(
 APPEND_ONLY_TABLES: Final[frozenset[str]] = frozenset(
     {
         "events",
+        "eda_requests",
+        "eda_queries",
         "runs",
         "trials",
         "verdicts",

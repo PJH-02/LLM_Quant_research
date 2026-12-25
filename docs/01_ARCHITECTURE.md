@@ -131,7 +131,7 @@ flowchart LR
 |---|---|
 | `src/` | 런타임 Python 패키지 및 패키지 데이터 |
 | `src/core/` | 공통 계약(`contracts.py`), 스키마(`schemas.py`), 예외(`exceptions.py`), 예산(`budget.py`), 구독 CLI 어댑터(`cli_adapters.py`), 모델 게이트웨이(`model_gateway.py`), 6계층 프롬프트·컨텍스트 컴파일러(`prompt_compiler.py`, `context_compiler.py`), 파일 락(`file_lock.py`), RAM별 메모리 모드(`host_memory.py`), Zone 경계(`zones.py`) |
-| `src/registry/` | Append-only SQLite 원장(`ledger.py`) 및 스키마 마이그레이션(`migrations/001_init.sql`, `002_skill_proposals_append_only.sql`) |
+| `src/registry/` | Append-only SQLite 원장(`ledger.py`) 및 스키마 마이그레이션(`migrations/001_init.sql`, `002_skill_proposals_append_only.sql`, `003_eda_append_only.sql`) |
 | `src/adapters/` | `crypto_legacy/` (읽기 전용 데이터 브리지, O0 인벤토리, 기존 노출 임포터), `genomic_wqb/` (no-submit 가드, 모듈 허용목록, Fernet 볼트, headless runner) |
 | `src/research/` | `knowledge/` (FTS5 + 원자 로더 + 자동 시딩 `seed_default_atoms()`), `observation/` (고정 패널 `observation_kind`/`secondary_cells`, Bounded EDA), `hypothesis/` (카드 검증, triage 우선순위 완화, 행동 중복 `behavioral_overlap.py`, spec lock), `map/` (Research Map), `cycle/` (Controller, 구간 분할 실행 `pieces.py`, Autopsy, Full EVRL + Zone B 통합 CLI), `diagnosis/` (절차 회고, 스킬 패치/서명/라이프사이클) |
 | `src/evaluation/` | `sandbox/` (Docker Tier A 이미지·러너·누수 점검), `simulator.py` (IS/OOS 통합 `A1`/`A3` + funding 시뮬레이터), `funding_coverage.py` (빠진 펀딩 정산 검사, 두 Zone 공용), `statistics/` (`mvs.py` `CheckStatus`, `walk_forward.py`, `sample_sufficiency.py`, `bootstrap.py`, `hac_ablation.py`, `cost_models.py` 1.5x/2.0x·`cost_margin`, `nav_accounting.py`, `same_spec_placebo.py`), `own_judge.py` (`required_checks` 게이팅), `cohort.py`, `exposure.py`, `freeze.py`, `freeze_trust.py` (`evidence_grade` H/P), `candidate_report.py`, `zone_b/` (CSPRNG 컷 무작위화·노출 원장 고정·`A1`/`A3` 실행), `synthetic/` |
