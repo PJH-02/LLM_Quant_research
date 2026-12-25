@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from tools import wq_broker as b
+
+
+def request(name="status", **args):
+    return {"command": name, "id": "job-1", "args": args}
+
+
+def build(tmp_path, obj):
+    return b.command(obj, "job-1", tmp_path, tmp_path / "seeds.json")
+
+
+@pytest.mark.parametrize(
+    "name, args, cost",
+    [
+        ("status", {}, 0),
+        ("login", {}, 0),
+        ("catalog", {"datasets": ["opt1", "pv1"], "delay": 0}, 0),
+        ("check", {"expression": "rank(-returns)"}, 1),
+        ("evolve", {"sims": 2, "catalog": "grid.json", "campaign_id": "test"}, 2),
+        ("correlation", {"alpha_id": "abc123"}, 0),
+    ],
+)
+def test_cli_contract(tmp_path, name, args, cost):
+    from silos.worldquant.cli import build_parser
+
+    (tmp_path / "grid.json").write_text("{}", encoding="utf-8")
+    argv, actual = build(tmp_path, request(name, **args))
+    parsed = build_parser().parse_args([*argv, "--wqb-root", str(tmp_path)])
+    assert parsed.command == name and cost == actual
+    if name not in ("login", "status"):
+        assert parsed.live and parsed.account == "wq_rc_main"
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        request("submit"),
+        request(["status"]),
+        request() | {"cmd": "status"},
+        request() | {"args": []},
+        request() | {"id": "other"},
+        request("login", account="other"),
+        request("status", path="anything"),
+        request("check", expression="--zones-config"),
+        request("check", expression="x\nx"),
+        request("check", expression="rank(close)", delay=True),
+        request("correlation", alpha_id="a/../b"),
+        request("catalog", datasets=["pv,other"]),
+        request("catalog", datasets="pv1"),
+        request("catalog", region="../"),
+        request("catalog", universe="ABC\\foo"),
+        request("evolve", campaign_id="x", catalog="grid.json", sims=True),
+        request("evolve", campaign_id="x", catalog="grid.json", sims=0),
+        request("evolve", campaign_id="x", catalog="grid.json", sims="2"),
+        request("evolve", campaign_id="../", catalog="grid.json", sims=1),
+        request("evolve", campaign_id="x", catalog="../grid.json", sims=1),
+        request("evolve", campaign_id="x", catalog="C:grid.json", sims=1),
+        request("evolve", campaign_id="x", catalog="grid.json", sims=1, seeds=["test"]),
+        request("evolve", campaign_id="x", catalog="grid.json", sims=1, seeds_file="p"),
+    ],
+)
+def test_reject(tmp_path, obj):
+    (tmp_path / "grid.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError):
+        build(tmp_path, obj)
+
+
+def test_inline_seeds(tmp_path):
+    (tmp_path / "grid.json").write_text("{}", encoding="utf-8")
+    row = {
+        "expression": "ts_rank(close,10)",
+        "settings": {"region": "USA", "universe": "TOP3000", "delay": 1},
+        "genome": {"source_atom_ids": ["a01"], "economic_idea": "short term reversal"},
+    }
+    obj = request("evolve", campaign_id="c", catalog="grid.json", sims=1, seeds=[row])
+    argv, _ = build(tmp_path, obj)
+    assert json.loads(Path(argv[-1]).read_text(encoding="utf-8")) == [row]
+    row["genome"]["extra"] = "x"
+    with pytest.raises(ValueError):
+        build(tmp_path, obj)
+
+
+def test_bounded_regular_files(tmp_path):
+    path = tmp_path / "grid.json"
+    path.write_bytes(b"ok")
+    assert b.request_bytes(path) == b"ok"
+    path.write_bytes(b"x" * (b.MAX_REQUEST + 1))
+    with pytest.raises(ValueError):
+        b.request_bytes(path)
+    path.write_bytes(b"ok")
+    (tmp_path / "alias").hardlink_to(path)
+    with pytest.raises(ValueError):
+        b.request_bytes(path)
+    with pytest.raises(ValueError):
+        build(tmp_path, request("evolve", campaign_id="c", catalog="grid.json", sims=1))
+    with pytest.raises(ValueError):
+        b.parse(b'{"id":"x","id":"x"}')
+
+
+def test_reparse(tmp_path):
+    path = tmp_path / "link.json"
+    data = tmp_path / "file"
+    data.write_bytes(b"ok")
+    try:
+        path.symlink_to(data)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege required")
+        raise
+    with pytest.raises((OSError, ValueError)):
+        b.request_bytes(path)
+    with pytest.raises(ValueError):
+        build(tmp_path, request("evolve", campaign_id="c", catalog="link.json", sims=1))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows junction")
+def test_junction(tmp_path):
+    import _winapi
+
+    directory = tmp_path / "data"
+    directory.mkdir()
+    (directory / "grid.json").write_bytes(b"ok")
+    link = tmp_path / "redirect.json"
+    _winapi.CreateJunction(str(directory), str(link))
+    with pytest.raises((OSError, ValueError)):
+        b.request_bytes(link)
+    with pytest.raises(ValueError):
+        build(link, request("evolve", campaign_id="c", catalog="grid.json", sims=1))
+
+
+def test_export_round_trip(tmp_path, monkeypatch):
+    root = Path(b.__file__).parents[1]
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, encoding="utf-8"
+    ).strip()
+    pack = tmp_path / "objects"
+    b.export(root, revision, pack, True)
+    monkeypatch.setattr("builtins.input", lambda _: revision)
+    dest = tmp_path / "verified"
+    with pack.open("rb") as stream:
+        b.restore(stream, dest, True)
+    assert (dest / "src/silos/worldquant/cli.py").is_file()
+    assert (dest / "uv.lock").is_file()
+    assert not (dest / ".git").exists()
+
+
+def test_fake_cli(tmp_path):
+    cli = tmp_path / "src/silos/worldquant/cli.py"
+    cli.parent.mkdir(parents=True)
+    cli.write_text(
+        "import json,sys\n"
+        "def main(argv):\n"
+        "    assert argv[0]=='status' and argv[1]=='--wqb-root'\n"
+        "    print('token private', file=sys.stderr)\n"
+        "    print(json.dumps(dict(status='OK', password='private', cookie='private', "
+        "metrics=dict(Sharpe=2.5,token='private'),run_error='https://withpersona.com/private')))\n"
+        "    return 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "silos.py").write_text("raise RuntimeError()", encoding="utf-8")
+    site = tmp_path / ".venv/Lib/site-packages"
+    site.mkdir(parents=True)
+    (site / "bad.pth").write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+    script = tmp_path / "tools/wq_broker.py"
+    script.parent.mkdir()
+    script.write_bytes(Path(b.__file__).read_bytes())
+    reply = b.run_cli(
+        [sys.executable, "-I", "-S", str(script), "cli", "status"],
+        tmp_path,
+        tmp_path,
+        lambda: False,
+    )
+    assert reply == b.result(1, "CLI failed", {"status": "OK", "metrics": {"Sharpe": 2.5}})
+    assert "private" not in json.dumps(reply)
+
+
+def test_face_check(tmp_path, monkeypatch, capsys):
+    module = ModuleType("silos.worldquant.cli")
+
+    def main(argv):
+        print("https://withpersona.com/private", file=sys.stderr)
+        assert sys.stdin.readline() == "q\n"
+        return 1
+
+    module.main = main
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "stdin", sys.stdin)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    assert b.child(tmp_path, ["login"], False) == 1
+    captured = capsys.readouterr()
+    assert "private" in captured.err and captured.out.strip() == "WAITING_FOR_USER"
+    reply = b.run_cli(
+        [sys.executable, "-I", "-c", "print('WAITING_FOR_USER');exit(1)"],
+        tmp_path,
+        tmp_path,
+        lambda: False,
+        True,
+    )
+    assert reply == b.result(1, "WAITING_FOR_USER")
+
+
+def test_stop_running_child(tmp_path):
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        b.run_cli(
+            [sys.executable, "-I", "-c", "import time;time.sleep(60)"],
+            tmp_path,
+            tmp_path,
+            lambda: time.monotonic() > start + 0.1,
+        )
+    assert time.monotonic() - start < 10
+
+
+def test_queue_and_persistent_limits(tmp_path):
+    inbox = tmp_path / "inbox"
+    outbox = tmp_path / "outbox"
+    inbox.mkdir()
+    outbox.mkdir()
+    db_path = tmp_path / "accounting"
+
+    def launch(argv, stop):
+        assert argv[0] == "check" and not stop()
+        (inbox / "STOP").touch()
+        return b.result(1, "CLI failed")
+
+    path = inbox / "job-1.json"
+    path.write_text(json.dumps(request("check", expression="rank(close)")), encoding="utf-8")
+    now = datetime.now(UTC)
+    with closing(sqlite3.connect(db_path)) as db:
+        b.serve(tmp_path, db, tmp_path, 1, 1, now + timedelta(seconds=10), launch)
+    assert json.loads((outbox / path.name).read_text(encoding="utf-8")) == b.result(1, "CLI failed")
+    with closing(sqlite3.connect(db_path)) as db:
+        day = now.date().isoformat()
+        assert b.reserve(db, "job-1", day, 0, 1, 1) == "Reused request ID"
+        assert b.reserve(db, "job-2", day, 1, 1, 1) == "Simulation limit exceeded"
+        assert b.reserve(db, "job-3", day, 2, 1, 10) == "Simulation limit exceeded"
+        assert b.reserve(db, "job-4", "next", 1, 1, 1) is None
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("DELETE FROM requests")
+        (inbox / "STOP").unlink()
+        (outbox / path.name).unlink()
+        b.serve(tmp_path, db, tmp_path, 1, 1, now - timedelta(seconds=1), launch)
+        assert not (outbox / path.name).exists()
+
+
+def test_confirm_and_verify_snapshot(tmp_path, monkeypatch):
+    def oid(kind, data):
+        return hashlib.sha1(f"{kind} {len(data)}\0".encode() + data).digest()
+
+    blob = b"verified"
+    tree = b"100644 uv.lock\0" + oid("blob", blob)
+    commit = b"tree " + oid("tree", tree).hex().encode() + b"\n"
+    pack = b"".join(len(d).to_bytes(4) + d for d in (commit, tree, blob))
+    revision = oid("commit", commit).hex()
+    monkeypatch.setattr("builtins.input", lambda _: revision)
+    dest = tmp_path / "ok"
+    b.restore(io.BytesIO(pack), dest, True)
+    assert (dest / "uv.lock").read_bytes() == blob
+    with pytest.raises(ValueError):
+        b.restore(io.BytesIO(pack[:-1] + b"x"), tmp_path / "bad", True)
+    with pytest.raises(ValueError):
+        b.restore(io.BytesIO(pack), tmp_path / "untrusted", False)
+    monkeypatch.setattr("builtins.input", lambda _: "wrong")
+    with pytest.raises(ValueError):
+        b.restore(io.BytesIO(pack), tmp_path / "wrong", True)

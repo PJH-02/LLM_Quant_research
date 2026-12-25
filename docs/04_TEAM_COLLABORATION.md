@@ -168,3 +168,28 @@ uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-ro
 - 모든 코드 변경은 병합 전 `uv run python tools/dev_gate.py --repo-check --skip-docker` 통과(exit `0`)를 기본 조건으로 합니다.
 - `skills/**/*.md`는 `policies/skill_manifest.yaml`로 SHA-256이 고정되어 있으므로 임의로 편집·이동하지 마세요.
 - `AGENTS.md`(공통 규칙) 및 `CLAUDE.md`(Anthropic 에이전트 보충 규칙)를 항상 우선 준수합니다.
+
+## 6. WQ 브로커 수동 검증 (Windows PowerShell 5.1)
+
+사용자가 직접 시작하는 임시 창이다. 관리자 검증 전에는 실운영에 쓰지 않는다. 일반 권한의 같은 사용자라면 누구든 요청할 수 있다. 전용 PC에서 다른 BRAIN 작업을 끝낸 뒤 시작한다.
+
+1. 신뢰하는 별도 경로에서 검토한 프로젝트와 GenomicWQB의 **전체 40자리 커밋 ID**를 확보한다. 후자는 `2f57dd2`로 시작해야 한다. 일반 권한의 준비용 PC에서 아래처럼 객체 파일 두 개를 만든다. `$projectSha`, `$genomicSha`, `$genomicRepo`는 해당 ID 두 개와 읽기 전용 원본 경로다. 기존 파일에는 덮어쓰지 않는다.
+
+   ```powershell
+   uv run --frozen python tools/wq_broker.py export project . $projectSha project.objects
+   if ($LASTEXITCODE -ne 0) { throw 'project export failed' }
+   uv run --frozen python tools/wq_broker.py export genomic $genomicRepo $genomicSha genomic.objects
+   if ($LASTEXITCODE -ne 0) { throw 'genomic export failed' }
+   ```
+
+2. 관리자 전용 NTFS 폴더 `C:\Program Files\WQBroker`에 검토한 커밋의 `scripts/wq_broker.ps1`, `tools/wq_broker.py`를 파일명 그대로 두고, 신뢰한 `uv.exe`와 두 객체 파일을 둔다. 새 파일로 복사하고 링크나 이동은 쓰지 않는다. **실행 전** 두 스크립트와 uv의 SHA-256을 독립적으로 확보한 값과 대조한다. 브로커 내부 비교는 이미 시작한 코드의 출처를 보증하지 못한다. 시스템용 `C:\Program Files\Python312\python.exe`와 표준 라이브러리, DLL, 부트스트랩 및 상위 폴더의 소유자·쓰기 권한이 Administrators, SYSTEM, TrustedInstaller에만 있는지 확인한다. 사용자용 Python과 uv는 불가하다. 이 준비와 관리자 검증은 사용자가 직접 한다.
+3. 프로필과 기록·화면 공유가 없는 전용 관리자 콘솔에서 다음 한 줄로 실행한다. 일반 사용자가 쓸 수 있는 체크아웃에서 관리자 권한으로 실행하지 않는다. 첫 시험에서 틀린 ID로 중단되는지 보고 다시 시작한다. 두 ID는 각각 독립적으로 확인한 값을 입력한다. 잠긴 휠만 내려받아 새 환경을 만든다. 첫 시험은 요청당 0회, 하루 0회, 5분으로 설정한다. 기본값은 1회, 1회, 15분이며 UTC 자정에 종료한다.
+
+   ```powershell
+   & 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile -File 'C:\Program Files\WQBroker\wq_broker.ps1'
+   ```
+
+4. 표시된 `inbox`에 일반 권한으로 BOM 없는 UTF-8 JSON 임시 파일을 완성한 뒤 같은 폴더에서 `test-1.json`으로 이름을 바꾼다. 내용은 `{"id":"test-1","command":"status","args":{}}`이다. `outbox/test-1.json`에서 종료 코드와 공개 필드만 확인한다. 일반 권한으로 스냅샷, 가상환경, state, outbox, inbox 자체의 ACL을 바꿀 수 없는지 확인한다. 새 창에서 같은 ID가 거절되는지, 한도 0에서 check가 거절되는지, `inbox/STOP`, Ctrl+C, 창 닫기, 만료 후 자식 프로세스가 남지 않는지 확인한다. 로그인 시험은 별도 승인된 때에만 한다. 얼굴 확인 링크는 관리자 콘솔에서만 연다. `WAITING_FOR_USER`이면 인증 후 새 ID로 login을 한 번 더 보낸다.
+5. ID는 소문자·숫자로 시작하고 소문자·숫자·밑줄·하이픈으로 최대 48자다. 파일은 64 KiB 이하이며 계정은 `wq_rc_main`으로 고정한다. status와 login에는 빈 args, check에는 `expression`, correlation에는 `alpha_id`를 넣는다. catalog는 선택적으로 `datasets` 문자열 배열을 받는다. 이 세 명령은 `region`, `universe`, `delay`를 선택할 수 있다. evolve는 `catalog`(Zone C catalogs 안의 JSON 파일명), `campaign_id`, `sims`가 필수다. 선택 인자는 `seed`와 `seeds` 배열이다. 각 시드는 `expression`, `settings`(region, universe, delay), `genome`(source_atom_ids, economic_idea)만 보낸다.
+
+이 브로커가 예약한 횟수만 센다. 실패·중단도 환불하지 않는다. 중단 직전에 접수된 원격 작업은 남을 수 있으므로 재시도 전 원장을 확인한다. `state`를 보존한다. 새 실행 폴더는 자동 삭제하지 않는다. 승인한 커밋과 휠, OS 및 Zone C 권한을 신뢰한다. 요청자 구분, 요청 폭주 방지, 다른 CLI와의 예산 통합은 제공하지 않는다.
