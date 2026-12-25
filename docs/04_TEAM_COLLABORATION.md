@@ -173,14 +173,23 @@ uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-ro
 
 **처음 한 번, 또는 코드를 바꿀 때 (설치)**
 
-1. 브로커 창을 닫는다. 일반 PowerShell에서 저장소 루트로 이동해 아래 줄을 실행한다. 인터넷이 필요하다.
+먼저 Zone C가 있어야 한다. `C:\QuantResearchOS\zones\zone_c` 폴더와 Windows 계정 `wq_user`는 `scripts/bootstrap_zones_windows.ps1`이 만든다([남은 작업](03_REMAINING_WORK.md)의 Zone A/B/C 항목). 없으면 브로커가 시작할 때 오류를 내고 멈춘다.
+
+1. 일반 PowerShell에서 아래 줄을 실행한다. **아무것도 나오지 않아야 한다.** 이름이 하나라도 나오면 설치하지 말고 [티켓](tickets/wq-broker.md)의 HKCU\Environment 항목을 확인한다. 다른 프로그램이 관리자 창에 끼어들 수 있다는 뜻이다.
 
    ```powershell
+   (Get-Item HKCU:\Environment).Property -match '^(COR_|CORECLR_|COMPLUS_)'
+   ```
+
+2. 브로커 창을 닫는다. 같은 PowerShell에서 저장소 폴더로 이동해 준비 명령을 실행한다. 저장소가 다른 곳에 있으면 첫 줄의 경로를 바꾼다. 인터넷이 필요하다. 이전 준비 폴더(`wq-stage-...`)는 이때 지워진다.
+
+   ```powershell
+   cd "$HOME\Desktop\LLM_Quant_research"
    uv run --frozen python tools/wq_broker.py stage
    ```
 
-2. 출력된 `Start-Process ...` 줄을 같은 창에 붙여 넣고 UAC 창에서 "예"를 누른다. 이때 **저장소의 설치 스크립트가 관리자 권한으로 실행된다.** 다른 프로그램이 고칠 수 있는 파일이므로 `scripts/wq_broker_setup.ps1`이 검토한 버전인지 먼저 확인한다.
-3. 두 커밋의 ID, 제목, 날짜가 검토한 버전과 맞으면 `y`를 입력한다. 패키지를 내려받아 설치하므로 몇 분 걸린다. 전용 Python은 보호 폴더 안에만 풀리고, PC에 설치된 Python은 바뀌지 않는다.
+3. 출력된 `Start-Process ...` 줄을 같은 창에 붙여 넣고 UAC 창에서 "예"를 누른다. 이때 **저장소의 설치 스크립트가 관리자 권한으로 실행된다.** 다른 프로그램이 고칠 수 있는 파일이므로 출력된 줄의 `-File` 경로가 위 저장소의 `scripts\wq_broker_setup.ps1`인지, 그 파일이 검토한 버전인지 먼저 확인한다.
+4. 두 커밋의 ID, 제목, 날짜가 검토한 버전과 맞으면 `y`를 입력한다. 패키지를 내려받아 설치하므로 몇 분 걸린다. 전용 Python은 보호 폴더 안에만 풀리고, PC에 설치된 Python은 바뀌지 않는다.
 
 **매번 시작할 때**
 
