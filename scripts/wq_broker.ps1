@@ -3,6 +3,8 @@
 # Start only from a separately trusted, administrator-controlled bootstrap.
 [Environment]::SetEnvironmentVariable('PSModulePath','C:\Windows\System32\WindowsPowerShell\v1.0\Modules','Process')
 Set-StrictMode -Version Latest
+# The window would close with the message otherwise.
+trap { Write-Host "$_"; [void](Read-Host 'Press Enter to close'); exit 1 }
 $ErrorActionPreference = 'Stop'
 $base = 'C:\Program Files\WQBroker'
 $system = 'C:\Windows\System32'
@@ -107,3 +109,4 @@ $env:UV_PYTHON_PREFERENCE = 'only-system'
 Set-Location -LiteralPath $run
 & $python -I -S -B -X utf8 "$base\wq_broker.py" start $run
 if ($LASTEXITCODE -ne 0) { throw "Broker exited with code $LASTEXITCODE" }
+[void](Read-Host 'Press Enter to close')

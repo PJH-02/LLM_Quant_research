@@ -9,6 +9,8 @@ param(
 )
 [Environment]::SetEnvironmentVariable('PSModulePath','C:\Windows\System32\WindowsPowerShell\v1.0\Modules','Process')
 Set-StrictMode -Version Latest
+# The window would close with the message otherwise.
+trap { Write-Host "$_"; [void](Read-Host 'Press Enter to close'); exit 1 }
 $ErrorActionPreference = 'Stop'
 $base = 'C:\Program Files\WQBroker'
 $pythonSha256 = '0eb85c2dfccccf1b17352de4c397f69194035b7d37149eacc16f1147d93de3b8'
@@ -74,7 +76,9 @@ function New-SetupDirectory([string]$Path, [string]$Rules = '') {
 function New-BrokerShortcut([string]$Folder, [string]$Launcher) {
     $path = "$Folder\WQ Broker.lnk"
     $temp = "$Folder\$([Guid]::NewGuid().ToString('N')).lnk"
-    $shell = New-Object -ComObject WScript.Shell
+    # WScript.Shell by class id. COM ignores per-user classes in an elevated process.
+    $class = [Type]::GetTypeFromCLSID([Guid]'72C24DD5-D70A-438B-8A42-98424B88AFB8')
+    $shell = [Activator]::CreateInstance($class)
     $shortcut = $shell.CreateShortcut($temp)
     $shortcut.TargetPath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
     $shortcut.WorkingDirectory = 'C:\Windows\System32'

@@ -699,6 +699,7 @@ def test_launch_boundaries():
             r"[Environment]::SetEnvironmentVariable('PSModulePath',"
             r"'C:\Windows\System32\WindowsPowerShell\v1.0\Modules','Process')"
         )
+        assert text.index("trap {") < text.index("throw")
     assert b.GENOMIC_ID == "2f57dd234a665e372237439860b7d8b650cf51c5"
     assert f"ValidateSet('{b.GENOMIC_ID}')" in setup
     assert f"$pythonSha256 = '{b.PYTHON_SHA256}'" in setup
