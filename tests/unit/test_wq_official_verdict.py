@@ -53,12 +53,19 @@ UNCONFIRMED = {
 
 
 def test_policy_covers_every_name_of_the_real_responses() -> None:
-    known = {*POLICY.required, *POLICY.when_present, *POLICY.informational, *UNCONFIRMED}
-    assert not UNCONFIRMED & {*POLICY.required, *POLICY.when_present, *POLICY.informational}
-    for response in ("check1", "check3"):
+    decided = {
+        *POLICY.required,
+        *POLICY.exactly_one,
+        *POLICY.when_present,
+        *POLICY.informational,
+    }
+    assert not UNCONFIRMED & decided
+    known = decided | UNCONFIRMED
+    for response in ("check1", "check3", "ladder"):
         results = {item["name"]: item["result"] for item in REAL[response]["checks"]}
         assert results.keys() <= known
         assert POLICY.required.keys() <= results.keys()
+        assert len(POLICY.exactly_one.keys() & results.keys()) == 1
         assert {n for n, r in results.items() if r == "WARNING"} <= {
             *POLICY.informational,
             *UNCONFIRMED,
@@ -68,7 +75,7 @@ def test_policy_covers_every_name_of_the_real_responses() -> None:
 def test_real_lists_with_every_blocking_check_passed_name_the_open_question() -> None:
     """Synthetic change of real data: every check passes except the real warnings."""
     kept = POLICY.informational.keys() | UNCONFIRMED
-    for response in ("check1", "check3"):
+    for response in ("check1", "check3", "ladder"):
         checks = [
             item if item["name"] in kept else {"name": item["name"], "result": "PASS"}
             for item in REAL[response]["checks"]
@@ -79,6 +86,10 @@ def test_real_lists_with_every_blocking_check_passed_name_the_open_question() ->
         assert result.report_summary["reason"].startswith("All required checks passed")
         assert "POOL_ORTHOGONAL" in result.report_summary["reason"]
         assert result.report_summary["warnings"] == warned
+        details = result.report_summary["check_details"]
+        assert [(d["name"], d["result"]) for d in details] == [
+            (c["name"], c["result"]) for c in checks
+        ]
         assert result.report_summary["unconfirmed_warnings"] == [
             name for name in warned if name in UNCONFIRMED
         ]
@@ -391,7 +402,7 @@ def test_a_blocking_endpoint_number_shows_limit_and_peers() -> None:
 def test_every_correlation_is_held_to_its_own_limit(name: str, result: str) -> None:
     def with_value(value: Any) -> Any:
         entry = {"name": name, "result": result, "value": value, "limit": 0.5}
-        checks = [{"name": n, "result": "PASS"} for n in POLICY.required]
+        checks = with_required_checks({"checks": []})["checks"]
         return judge({"checks": [*checks, entry]}, requested={"region": "USA", "delay": 1})
 
     for value in (0.5, 0.5387, 1.01, -1.01, 2):
@@ -455,3 +466,85 @@ def test_a_correlation_body_must_belong_to_the_alpha_and_agree_with_its_count() 
                 parse_correlation(kind, {**body, key: "B2"}, "A1", str)
     with pytest.raises(BrainReadError, match="count"):
         parse_correlation("self", correlation_body(0.2) | {"count": 0}, "A1", str)
+
+
+# ------------------------------------------------------------------ the response on two datasets
+
+
+def ladder(**changes: str) -> dict[str, Any]:
+    """The real list with other results. A repeated name changes in every entry."""
+    checks = [
+        {**item, "result": changes.get(item["name"], item["result"])}
+        for item in REAL["ladder"]["checks"]
+    ]
+    return {"checks": checks, "region": "USA", "universe": "TOP3000", "delay": 1}
+
+
+def test_the_real_response_on_two_datasets_is_judged() -> None:
+    names = [item["name"] for item in REAL["ladder"]["checks"]]
+    assert names.count("MATCHES_THEMES") == 2 and "LOW_2Y_SHARPE" not in names
+    result = judge(ladder(), self_corr=0.5408, prod_corr=0.8359)
+    assert result.lifecycle_state is S.CHECKS_FAIL
+    assert result.report_summary["failed_names"] == [
+        "LOW_SHARPE",
+        "LOW_FITNESS",
+        "IS_LADDER_SHARPE",
+    ]
+    assert "MATCHES_THEMES" in result.report_summary["warnings"]  # the worse of the two
+    kept = [d for d in result.report_summary["check_details"] if d["name"] == "MATCHES_THEMES"]
+    assert [d["result"] for d in kept] == ["PASS", "WARNING"]
+    assert "IS_LADDER_SHARPE" in result.check_snapshot.required_checks
+    assert "LOW_2Y_SHARPE" not in result.check_snapshot.required_checks
+
+
+@pytest.mark.parametrize("first", ["PASS", "WARNING", "PENDING", "FAIL", "ERROR"])
+@pytest.mark.parametrize("second", ["PASS", "WARNING", "PENDING", "FAIL", "ERROR"])
+def test_a_repeated_informational_check_counts_with_its_worst_result(
+    first: str, second: str
+) -> None:
+    def twice(one: str, two: str) -> WQEvaluationResult:
+        payload = official()
+        payload["checks"] += [{"name": "MATCHES_THEMES", "result": r} for r in (one, two)]
+        return judge(payload)
+
+    worst = min(first, second, key=["ERROR", "FAIL", "PENDING", "WARNING", "PASS"].index)
+    once = judge(official(MATCHES_THEMES=worst))
+    assert twice(first, second).lifecycle_state is once.lifecycle_state
+    harmless = {first, second} <= {"PASS", "WARNING"}
+    assert (once.lifecycle_state is S.SUBMITTABLE) is harmless
+
+
+@pytest.mark.parametrize(
+    "name", [*POLICY.required, "LOW_2Y_SHARPE", *POLICY.when_present, "POOL_ORTHOGONAL", "NEW"]
+)
+def test_any_other_repeated_check_is_refused(name: str) -> None:
+    payload = official(**{name: "PASS"})
+    assert judge(payload).lifecycle_state is S.SUBMITTABLE
+    payload["checks"].append({"name": name, "result": "PASS"})
+    result = judge(payload)
+    assert result.lifecycle_state is S.CHECK_UNVERIFIED
+    assert f"{name} appears more than once" in result.report_summary["reason"]
+
+
+def test_a_repeated_check_that_the_response_requires_is_refused() -> None:
+    payload = {**official(), "required_checks": ["MATCHES_THEMES"]}
+    payload["checks"] += [{"name": "MATCHES_THEMES", "result": "PASS"}] * 2
+    assert judge(payload).lifecycle_state is S.CHECK_UNVERIFIED
+
+
+def test_exactly_one_of_the_two_sharpe_checks_must_pass() -> None:
+    pair = list(POLICY.exactly_one)
+    assert pair == ["LOW_2Y_SHARPE", "IS_LADDER_SHARPE"]
+    for name in pair:
+        assert judge(official(**{name: "PASS"})).lifecycle_state is S.SUBMITTABLE
+        for bad in ("WARNING", "UNVERIFIED", "ERROR"):
+            assert judge(official(**{name: bad})).lifecycle_state is S.CHECK_UNVERIFIED
+        assert judge(official(**{name: "FAIL"})).lifecycle_state is S.CHECKS_FAIL
+        assert judge(official(**{name: "PENDING"})).lifecycle_state is S.CHECKS_PENDING
+    both = judge(official(LOW_2Y_SHARPE="PASS", IS_LADDER_SHARPE="PASS"))
+    neither = judge(without("LOW_2Y_SHARPE"))
+    for result in (both, neither):
+        assert result.lifecycle_state is S.CHECK_UNVERIFIED
+        assert "exactly one of" in result.report_summary["reason"]
+    other = {**official(IS_LADDER_SHARPE="PASS"), "required_checks": ["LOW_2Y_SHARPE"]}
+    assert judge(other).lifecycle_state is S.CHECK_UNVERIFIED

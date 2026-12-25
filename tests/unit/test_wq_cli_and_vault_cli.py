@@ -21,13 +21,17 @@ import yaml
 from adapters.genomic_wqb import vault
 from adapters.genomic_wqb.module_guard import audit_wqb_no_submit_static
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
+from core.budget import BudgetManager
 from core.cli_adapters import SubprocessCliRunner
+from core.clock import utc_now_iso
 from core.contracts import ZoneId
 from core.exceptions import BudgetExceededError
 from core.paths import REPO_ROOT
+from core.schemas import BudgetDelta, BudgetRequest
 from core.zones import ZonePaths, load_zone_config
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant import cli
+from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 from tests.wq_official import evaluate_completed as evaluate_tier2_submission_checks
 
 _ZONES = REPO_ROOT / "policies" / "zones.yaml"
@@ -318,6 +322,42 @@ def wqb_root(tmp_path: Path) -> Path:
     return root
 
 
+def test_status_counts_simulations_by_both_limits(
+    zone_root: Path, zone_c: ZonePaths, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(_args("status", zone_root)) == 0
+    today = _output(capsys)["simulations_today"]
+    assert today[_RC] == {"limit": 380, "used": 0, "left": 380}  # the budget stops at 95 %
+    assert today[_STD] == {"limit": 200, "used": 0, "left": 200}
+
+    zone_c.root.mkdir(parents=True)
+    ledger = AppendOnlyLedger(zone_c.ledger_db, ZoneId.ZONE_C)
+    ledger.initialize()
+    mirror = WQZoneCLedgerMirror(ledger)
+    budget = BudgetManager(
+        zone_c.root / "zone_c_budget.sqlite", REPO_ROOT / "policies/budget_defaults.yaml"
+    )
+    # Another account's use takes from the common budget. A lost answer counts like the others.
+    for alias, count, lost in ((_RC, 2, False), (_RC, 1, True), (_STD, 199, False)):
+        for number in range(count):
+            mirror.record_simulation(
+                alias,
+                f"/simulations/{alias}{lost}{number}",
+                accepted_at_utc=utc_now_iso(),
+                reservation_id=f"{alias}{lost}{number}",
+                campaign_id="c",
+                expression="rank(close)",
+                settings={},
+                answer_lost=lost,
+            )
+        held = budget.reserve(BudgetRequest(request_id=f"{alias}{lost}", wq_sim_slots=count))
+        budget.settle(held.reservation_id, BudgetDelta(wq_sim_slots=count))
+    assert cli.main(_args("status", zone_root)) == 0
+    today = _output(capsys)["simulations_today"]
+    assert today[_RC] == {"limit": 380, "used": 3, "left": 178}  # 380 - 3 - 199
+    assert today[_STD] == {"limit": 200, "used": 199, "left": 1}
+
+
 def test_status_is_read_only_before_and_after_vault_setup(
     zone_root: Path,
     wqb_root: Path,
@@ -381,7 +421,9 @@ def baseline_args(tmp_path: Path, wqb_root: Path) -> list[str]:
                 "progress:std": {"status": "COMPLETE", "alpha": {"id": "alphastd"}},
                 "progress:rc": {"status": "COMPLETE", "alpha": {"id": "alpharc"}},
             },
-            "harvests": {"alphastd": responses["tier1_passing"]["harvest"]},
+            "harvests": dict.fromkeys(
+                ("alphastd", "alpharc"), responses["tier1_passing"]["harvest"]
+            ),
             "checks": {"alpharc": responses["submittable"]},
             "self_correlations": {"alpharc": 0.24},
             "prod_correlations": {"alpharc": 0.35},

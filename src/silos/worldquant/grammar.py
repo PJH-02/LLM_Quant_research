@@ -25,6 +25,7 @@ _WINDOW_NAMES: Final = frozenset({"d", "days", "lookback", "window"})
 _MATRIX_NAMES: Final = frozenset({"x", "y"})
 _ELLIPSIS: Final = frozenset({"...", "..", "…"})
 _QUOTES: Final = "\"'“”"
+_DISTRIBUTIONS: Final = frozenset({"gaussian", "cauchy", "uniform"})  # written without quotes
 _LITERAL: Final = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)|true|false", re.IGNORECASE)
 _SYMBOL: Final = {"add": "+", "subtract": "-", "multiply": "*", "divide": "/"}
 _NEGATION: Final = re.compile(r"\s*-\s*x\s*")
@@ -43,7 +44,7 @@ _ARITHMETIC_ROLES: Final = frozenset({"combine", "ratio", "arithmetic"})
 _SCALE_FREE: Final = frozenset({"cross_section", "group_norm", "own_history", "comovement"})
 
 # The argument kinds an operator must have to play a role of the policy file. Every role returns
-# a MATRIX. All but dispersion pass a minus sign of their input on to their result.
+# a MATRIX and passes a minus sign of its input on, except dispersion, orthogonal and recency.
 ROLE_SHAPES: Final[dict[str, tuple[ArgKind, ...]]] = {
     "cross_section": ("MATRIX",),
     "group_norm": ("MATRIX", "GROUP"),
@@ -59,6 +60,9 @@ ROLE_SHAPES: Final[dict[str, tuple[ArgKind, ...]]] = {
     "arithmetic": ("MATRIX", "MATRIX"),
     "pointwise": ("MATRIX",),
     "windowed": ("MATRIX", "WINDOW"),
+    "group_center": ("MATRIX", "GROUP"),
+    "orthogonal": ("MATRIX", "MATRIX"),
+    "recency": ("MATRIX", "WINDOW"),
 }
 
 
@@ -157,7 +161,8 @@ def parse_signature(operator: CatalogOperator) -> tuple[Param, ...]:
         names.add(name)
         if has_default and default not in _WINDOW_NAMES:
             quoted = len(default) >= 2 and default[0] in _QUOTES and default[-1] in _QUOTES
-            if not name.isidentifier() or not (quoted or _LITERAL.fullmatch(default)):
+            known = quoted or default in _DISTRIBUTIONS or _LITERAL.fullmatch(default)
+            if not name.isidentifier() or not known:
                 raise GrammarError(f"unclear default in {argument!r}")
             required_over = True
             continue
@@ -198,6 +203,7 @@ class Grammar:
         roles: Mapping[str, tuple[str, ...]],
         commutative: Collection[str] = (),
         min_coverage: float = 0.0,
+        reasons: Mapping[str, str] | None = None,
     ) -> None:
         self._commutative = frozenset(commutative)
         operators = {operator.name for operator in catalog.operators}
@@ -221,9 +227,13 @@ class Grammar:
             try:
                 if "REGULAR" not in operator.scope:
                     raise GrammarError("not usable in a regular alpha")
+                if operator.name not in self.role_of and operator.name in (reasons or {}):
+                    raise GrammarError((reasons or {})[operator.name])
                 signature = parse_signature(operator)
                 if operator.name not in self.role_of:
-                    raise GrammarError("result type and sign unknown: no role in the policy")
+                    raise GrammarError(
+                        "result type and sign unknown: nobody has given it a role yet"
+                    )
                 shape = ROLE_SHAPES[self.role_of[operator.name]]
                 if tuple(p.kind for p in signature) != shape:
                     raise GrammarError(f"arguments differ from its role {shape}")
@@ -328,8 +338,13 @@ class Grammar:
         if role == "comovement":  # a constant offset does not change a correlation
             args = [{term: value for term, value in arg.items() if term} for arg in args]
         texts = [_text(arg) for arg in args]
-        if role in ("ratio", "comovement") and texts[0] == texts[1]:
+        if role in ("ratio", "comovement", "orthogonal") and texts[0] == texts[1]:
             raise GrammarError(f"{node.value} gets the same input twice")
+        if role == "orthogonal":  # y only gives a direction to remove, so its size does not matter
+            return {f"{node.value}({','.join(texts)})": _lead(args[0])}
+        if role == "recency":  # the high of -x is the low of x, so the sign stays in the text
+            minus = "-" if _lead(args[0]) < 0 else ""
+            return {f"{node.value}({minus}{','.join(texts)})": Fraction(1)}
         factor = Fraction(1)
         for index, arg in enumerate(args):
             factor *= 1 / _lead(arg) if role == "ratio" and index == 1 else _lead(arg)
@@ -364,6 +379,10 @@ class Grammar:
                 kept = 1 - numbers[0]
                 return signs[kept], cores[kept]
             return (signs[0] if signs[0] == signs[1] else None), Node("op", "add", cores)
+        if role == "orthogonal":
+            return signs[0], Node("op", node.value, cores)
+        if role == "recency":
+            return (1 if signs[0] == 1 else None), Node("op", node.value, cores)
         sign: int | None = 1
         for factor in signs:
             sign = _times(sign, factor)

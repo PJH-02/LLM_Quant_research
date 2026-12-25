@@ -688,7 +688,7 @@
   },
   {
    "id": "implied_volatility_call_30",
-   "description": "At-the-money option-implied volatility at Call Option strike for 30 days",
+   "description": "Implied volatility of the at-the-money call for the stock with an expiration 30 calendar days from the measurement date",
    "dataset_id": "option8",
    "category": "Option",
    "type": "MATRIX",
@@ -698,7 +698,7 @@
   },
   {
    "id": "implied_volatility_call_120",
-   "description": "At-the-money option-implied volatility at Call Option strike for 120 days",
+   "description": "Implied volatility of the at-the-money call for the stock with an expiration 120 calendar days from the measurement date",
    "dataset_id": "option8",
    "category": "Option",
    "type": "MATRIX",
@@ -708,7 +708,7 @@
   },
   {
    "id": "implied_volatility_put_60",
-   "description": "Put strike implied volatility over sixty days",
+   "description": "Implied volatility of the at-the-money put for the stock with an expiration 60 calendar days from the measurement date",
    "dataset_id": "option8",
    "category": "Option",
    "type": "MATRIX",

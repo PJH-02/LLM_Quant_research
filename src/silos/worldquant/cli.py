@@ -31,7 +31,7 @@ from adapters.genomic_wqb.headless_runner import (
 from adapters.genomic_wqb.live_session import BrainSession, authenticate
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
 from adapters.genomic_wqb.vault import WqbCredentialVault, _git_work_tree, _is_reparse_point
-from core.budget import BudgetManager
+from core.budget import BudgetManager, usable_sim_slots
 from core.cli_adapters import CliInvocationResult, CliRunner, SubprocessCliRunner, sha256_hex
 from core.contracts import CliProvider, JobStatus, SiloId, WQLifecycleState, ZoneId
 from core.exceptions import (
@@ -47,15 +47,32 @@ from core.paths import REPO_ROOT
 from core.schemas import JobResult, PromptJob, WQCheckSnapshot
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from registry.ledger import AppendOnlyLedger
-from silos.worldquant.account_router import AccountRoleError, WQAccountRouter, _parse_accounts
+from silos.worldquant.account_router import (
+    AccountRoleError,
+    WQAccountConfig,
+    WQAccountRouter,
+    _parse_accounts,
+)
 from silos.worldquant.catalog import WQCatalog, load_catalog
-from silos.worldquant.catalog_collect import catalog_status, collect_catalog, partial_path
+from silos.worldquant.catalog_collect import (
+    add_settings,
+    catalog_status,
+    collect_catalog,
+    partial_path,
+)
 from silos.worldquant.evolve import EvolveEngine
 from silos.worldquant.evolve import report_lines as evolve_lines
 from silos.worldquant.evolve_policy import load_policy, load_templates
-from silos.worldquant.judge import WQEvaluationResult
+from silos.worldquant.judge import WQEvaluationResult, load_required_checks
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 from silos.worldquant.reports import RunMode, append_report, read_entries, report_path
+from silos.worldquant.sim_settings import (
+    GRID_NAMES,
+    AllowedSettings,
+    complete_settings,
+    parse_setting,
+    refusal,
+)
 from silos.worldquant.w05_baseline import W05BaselineEngine
 from silos.worldquant.w05_baseline import report_lines as w05_lines
 from silos.worldquant.w1_seeder import (
@@ -128,6 +145,11 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--region", default="USA")
     check.add_argument("--universe", default="TOP3000")
     check.add_argument("--delay", type=int, default=1)
+    check.add_argument(
+        "--catalog-file",
+        type=Path,
+        help="Collected catalogue. Needed for another grid or setting than the default.",
+    )
     correlation = subcommands.add_parser(
         "correlation",
         parents=[config],
@@ -147,6 +169,12 @@ def build_parser() -> argparse.ArgumentParser:
     catalog.add_argument("--account", required=True)
     catalog.add_argument("--datasets", help="Comma-separated dataset ids. Default: all.")
     catalog.add_argument("--out", type=Path)
+    catalog.add_argument(
+        "--add-settings-to",
+        type=Path,
+        metavar="CATALOG",
+        help="Only read the allowed settings, and write a copy of this catalogue with them.",
+    )
     for grid in (correlation, catalog):
         grid.add_argument("--region", default="USA")
         grid.add_argument("--universe", default="TOP3000")
@@ -179,6 +207,25 @@ def build_parser() -> argparse.ArgumentParser:
     evolve.add_argument("--seeds-file", type=Path, help="Candidates written by w1 --out.")
     evolve.add_argument("--seed", type=int, default=0, help="Random seed.")
 
+    for parallel in (w05, evolve):
+        parallel.add_argument(
+            "--parallel",
+            type=int,
+            help=(
+                "Most simulations at once for each account. It can only lower max_concurrent_sims "
+                "of the policy."
+            ),
+        )
+
+    recover = subcommands.add_parser(
+        "recover",
+        parents=[config],
+        allow_abbrev=False,
+        help="Read simulations that BRAIN accepted but whose result was never recorded.",
+    )
+    recover.add_argument("--live", action="store_true", required=True)
+    recover.add_argument("--account", required=True, help="Consultant account that sent them.")
+
     w1 = subcommands.add_parser(
         "w1", parents=[config], allow_abbrev=False, help="Propose candidates from public atoms."
     )
@@ -198,6 +245,15 @@ def build_parser() -> argparse.ArgumentParser:
     w1.add_argument("--delay", type=int, default=1)
     w1.add_argument("--recent-families", action="append", default=[])
     w1.add_argument("--out", type=Path)
+
+    for varied in (check, evolve, w1):
+        varied.add_argument(
+            "--setting",
+            action="append",
+            default=[],
+            metavar="NAME=VALUE",
+            help="A simulation setting such as decay=4. Repeatable. evolve does not vary it then.",
+        )
 
     w2 = subcommands.add_parser(
         "w2", parents=[config], allow_abbrev=False, help="Score a benchmark comparison."
@@ -324,6 +380,32 @@ def _candidate(value: object) -> WQCandidateSpec:
     )
 
 
+def _simulations_today(
+    args: argparse.Namespace, zone: _ZoneC, accounts: dict[str, WQAccountConfig]
+) -> dict[str, dict[str, int]]:
+    """What each account used and may still start, by the two rules that stop a run.
+
+    A database that does not exist yet is not created.
+    """
+    usable = usable_sim_slots(yaml.safe_load(args.budget_defaults.read_text(encoding="utf-8")))
+    together, mirror = usable, None
+    if zone.budget_db.is_file():
+        together = BudgetManager(zone.budget_db, args.budget_defaults).sims_left()
+    if zone.ledger_db.is_file():
+        ledger = AppendOnlyLedger(zone.ledger_db, ZoneId.ZONE_C)
+        ledger.initialize()
+        mirror = WQZoneCLedgerMirror(ledger)
+    found = {}
+    for alias, account in accounts.items():
+        used = mirror.simulations_today(alias) if mirror else 0
+        found[alias] = {
+            "limit": min(account.daily_sim_quota, usable),
+            "used": used,
+            "left": min(max(0, account.daily_sim_quota - used), together),
+        }
+    return found
+
+
 def _status(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     accounts = _parse_accounts(args.accounts_config)
     for path in (args.budget_defaults, args.routing_config):
@@ -350,6 +432,7 @@ def _status(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         },
         "budget_defaults_ok": True,
         "routing_config_ok": True,
+        "simulations_today": _simulations_today(args, zone, accounts),
         "catalogs": catalog_status(zone.paths.root / _CATALOGS),
     }
 
@@ -558,14 +641,31 @@ def _runner(
         return SafeWqbSessionFacade(connect(alias), alias, router.get_account(alias).role)
 
     return HeadlessGenomicRunner(
-        router, client_factory, budget, WQZoneCLedgerMirror(ledger), wqb_root=zone.wqb_root
+        router,
+        client_factory,
+        budget,
+        WQZoneCLedgerMirror(ledger),
+        wqb_root=zone.wqb_root,
+        max_parallel=_parallel(args),
     )
+
+
+def _parallel(args: argparse.Namespace) -> int | None:
+    wanted: int | None = getattr(args, "parallel", None)
+    if wanted is not None:
+        highest = max(a.max_concurrent_sims for a in _parse_accounts(args.accounts_config).values())
+        if not 1 <= wanted <= highest:
+            raise ValueError(f"--parallel must be between 1 and {highest} (wq_accounts.yaml)")
+    return wanted
 
 
 def _check_one(
     runner: HeadlessGenomicRunner, candidate: WQCandidateSpec, campaign: str, account: str
 ) -> dict[str, Any]:
-    (outcome,) = runner.run_batch([candidate], campaign_id=campaign, check_account=account)
+    # The user names this one expression, so an answer that was lost before does not block it.
+    (outcome,) = runner.run_batch(
+        [candidate], campaign_id=campaign, check_account=account, send_lost_again=True
+    )
     result = outcome.tier2_result
     if result is None:
         detail = outcome.tier1_metrics
@@ -593,15 +693,36 @@ def _verdict_output(result: WQEvaluationResult, tier1: dict[str, Any]) -> dict[s
     }
 
 
+def _given_settings(args: argparse.Namespace) -> dict[str, Any]:
+    """The --setting options."""
+    found: dict[str, Any] = {}
+    for text in args.setting:
+        name, value = parse_setting(text)
+        if name in GRID_NAMES or name in found:
+            raise ValueError(f"--setting {name}: give it once, and the grid with its own options")
+        found[name] = value
+    return found
+
+
+def _catalog_grid(catalog: WQCatalog) -> dict[str, Any]:
+    return {name: getattr(catalog, name) for name in GRID_NAMES}
+
+
 def _check(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     zone.check_db_paths(budget=True, outputs=[])
+    grid = {"region": args.region, "universe": args.universe, "delay": args.delay}
+    settings = complete_settings(grid | _given_settings(args))
+    catalog = load_catalog(args.catalog_file) if args.catalog_file is not None else None
+    problem = refusal(
+        settings,
+        catalog.allowed_settings if catalog else None,
+        grid=_catalog_grid(catalog) if catalog else None,
+    )
+    if problem is not None:
+        raise PolicyViolationError(problem)
     candidate = WQCandidateSpec(
         _text(args.expression, "expression"),
-        {
-            "region": _text(args.region, "region"),
-            "universe": _text(args.universe, "universe"),
-            "delay": args.delay,
-        },
+        settings,
         None,
         "smoke",
         "manual",
@@ -628,8 +749,26 @@ def _correlation(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     }
 
 
+def _recover(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
+    zone.check_db_paths(budget=True, outputs=[])
+    rows = _runner(args, zone).recover(args.account)
+    return {
+        "account": args.account,
+        "open_simulations": len(rows),
+        "status_counts": dict(Counter(row["status"] for row in rows)),
+        "simulations": rows,
+        "sim_slots_consumed": 0,
+        "ledger_db": str(zone.ledger_db),
+    }
+
+
 def _catalog(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     directory = zone.paths.root / _CATALOGS
+    known = load_catalog(args.add_settings_to) if args.add_settings_to is not None else None
+    if known is not None:
+        if args.datasets is not None:
+            raise ValueError("--add-settings-to reads no datasets")
+        args.region, args.universe, args.delay = known.region, known.universe, known.delay
     partial = partial_path(directory, args.account, args.region, args.universe, args.delay)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     out = args.out or directory / f"{args.region}_{args.universe}_D{args.delay}_{stamp}.json"
@@ -652,8 +791,11 @@ def _catalog(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     directory.mkdir(parents=True, exist_ok=True)
     out.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_file_lock(lock, timeout_sec=0), exclusive_file_lock(out_lock, timeout_sec=0):
+        reader = PoliteReader(client, wait_sec=_CATALOG_WAIT_SEC, interval_sec=_CATALOG_PAUSE_SEC)
+        if known is not None:
+            return add_settings(reader, known, out)
         return collect_catalog(
-            PoliteReader(client, wait_sec=_CATALOG_WAIT_SEC, interval_sec=_CATALOG_PAUSE_SEC),
+            reader,
             partial=partial,
             out=out,
             region=args.region,
@@ -717,15 +859,38 @@ def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     }
 
 
-def _tried_expressions(ledger: AppendOnlyLedger, catalog: WQCatalog) -> list[str]:
-    """Every expression already checked on this grid, by any command and campaign."""
+def _tried_variants(ledger: AppendOnlyLedger, catalog: WQCatalog) -> Counter[str]:
+    """Settings variants that earlier evolve runs simulated on this grid, by hypothesis."""
     limit = 100_000
-    grid = {"region": catalog.region, "universe": catalog.universe, "delay": catalog.delay}
+    rows = ledger.query_events(filters={"event_type": "WQ_SEARCH_TRIAL"}, limit=limit)
+    if len(rows) == limit:
+        raise ValueError(f"more than {limit} recorded trials: the count would be incomplete")
+    found: Counter[str] = Counter()
+    for row in rows:
+        trial = json.loads(row["payload_json"])
+        if trial.get("kind") != "settings" or not trial["accepted"]:
+            continue
+        if _catalog_grid(catalog).items() <= trial["settings"].items():
+            found.update(set(trial["hypotheses"]))
+    return found
+
+
+def _tried_expressions(ledger: AppendOnlyLedger, catalog: WQCatalog) -> list[str]:
+    """Every expression already sent or checked on this grid, by any command and campaign."""
+    limit = 100_000
+    grid = _catalog_grid(catalog)
     rows = ledger.query_events(table="wq_checks", filters=grid, limit=limit)
     if len(rows) == limit:
         raise ValueError(f"more than {limit} recorded checks: the tried list would be incomplete")
     summaries = [json.loads(row["payload_json"]).get("report_summary", {}) for row in rows]
-    return [s["expression"] for s in summaries if isinstance(s.get("expression"), str)]
+    found = [s["expression"] for s in summaries if isinstance(s.get("expression"), str)]
+    # Also those without a result yet, and those whose answer was lost: never sent again.
+    found += [
+        sim.expression
+        for sim in WQZoneCLedgerMirror(ledger).simulations()
+        if sim.expression and sim.settings and grid.items() <= sim.settings.items()
+    ]
+    return list(dict.fromkeys(found))
 
 
 def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
@@ -735,6 +900,12 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     report = report_path(zone.home / "reports", "wq_evolve", campaign)
     zone.check_db_paths(budget=True, outputs=[report, report.with_suffix(".md")])
     catalog = load_catalog(args.catalog_file)
+    grid = _catalog_grid(catalog)
+    if load_required_checks(grid["region"], grid["delay"], universe=grid["universe"]) is None:
+        raise PolicyViolationError(
+            f"No required checks are known for {grid}, so no alpha there could ever be "
+            "SUBMITTABLE. policies/wq_required_checks.yaml says which evidence is missing"
+        )
     seeds = (
         [_candidate(row) for row in _list(_read_json(args.seeds_file), "seeds")]
         if args.seeds_file is not None
@@ -756,6 +927,8 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         templates=templates,
         w1_seeds=seeds,
         prior_expressions=_tried_expressions(ledger, catalog),
+        fixed_settings=_given_settings(args),
+        prior_variants=_tried_variants(ledger, catalog),
     )
     output = {
         "mode": zone.mode,
@@ -862,12 +1035,21 @@ def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         raise ValueError("no usable Pool A public literature atoms with atom_id found")
 
     catalog = _mapping(_read_json(args.catalog_file), "catalog")
+    allowed: AllowedSettings | None = None
     if "schema_version" in catalog:
         collected = WQCatalog.model_validate_json(args.catalog_file.read_text(encoding="utf-8"))
         grid = (collected.region, collected.universe, collected.delay)
         if grid != (args.region, args.universe, args.delay):
             raise ValueError(f"The catalogue is for {grid}, not for the requested grid")
-        catalog = prompt_catalog(collected)
+        allowed = collected.allowed_settings
+        catalog = {"schema_version": 1, **prompt_catalog(collected)}
+    requested = {"region": args.region, "universe": args.universe, "delay": args.delay}
+    fixed = _given_settings(args)
+    # Without a collected catalogue nothing says that another grid exists, so none is simulated.
+    grid_known = "schema_version" in catalog or args.check_account is None
+    settings = complete_settings(requested | fixed)
+    if problem := refusal(settings, allowed, grid=requested if grid_known else None):
+        raise PolicyViolationError(problem)
     fields = {
         _text(field, "allowed field")
         for field in _list(catalog["allowed_fields"], "allowed_fields")
@@ -908,6 +1090,8 @@ def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         ],
         campaign_id=campaign,
         field_categories=categories,
+        allowed_settings=allowed,
+        fixed_settings=fixed,
     )
     result = gateway.last_result
     if gateway.last_error is not None:
@@ -1083,6 +1267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "login": _login,
             "check": _check,
             "correlation": _correlation,
+            "recover": _recover,
             "catalog": _catalog,
             "w05": _w05,
             "evolve": _evolve,
@@ -1106,7 +1291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         errors = [output[key] for key in ("run_error", "report_error") if output.get(key)]
         if errors:
             raise QuantOSException("; ".join(errors))
-        if args.command == "catalog" and output["failed_datasets"]:
+        if args.command == "catalog" and output.get("failed_datasets"):
             return 1
     except (
         QuantOSException,

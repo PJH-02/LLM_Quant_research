@@ -141,9 +141,9 @@ def run_plain_ga(seed: int, *, correlation_aware: bool = False) -> dict[str, flo
                 if (edited := e._edit(parent.parts[index])) is not None:
                     parts = [*parent.parts]
                     parts[index] = edited[0]
-                    candidate = e._new(parts, (parent.id,), (edited[1],), 0)
+                    candidate = e._new(parts, (edited[1],), parent)
         if candidate is None and (part := e._template_seed()) is not None:
-            candidate = e._new([part], (), (), 0)
+            candidate = e._new([part], ())
         assert candidate is not None
         text = e.grammar.render(candidate.tree)
         if text in seen or e._too_complex(candidate.tree) is not None:

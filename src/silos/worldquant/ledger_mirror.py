@@ -2,21 +2,41 @@
 
 from __future__ import annotations
 
+import json
 import math
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import JsonValue
 
 from core.clock import utc_now_iso
-from core.contracts import SiloId, ZoneId, canonical_json_hash
+from core.contracts import SiloId, WQLifecycleState, ZoneId, canonical_json_hash
 from core.exceptions import ZoneAccessDeniedError
 from core.schemas import LedgerEvent, WQManualSubmitRecord
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant.judge import WQEvaluationResult
 
-__all__ = ["WQZoneCLedgerMirror"]
+__all__ = ["OpenSimulation", "WQZoneCLedgerMirror"]
 
 _SIM_ACCEPTED = "WQ_SIM_ACCEPTED"
+_SIM_UNKNOWN = "WQ_SIM_UNKNOWN"  # sent, but the answer was lost: counted, never sent again
+_SIM_FINISHED = "WQ_SIM_FINISHED"
+_ALL = 100_000
+
+
+@dataclass(frozen=True)
+class OpenSimulation:
+    """A simulation that BRAIN accepted and whose result is not in the ledger.
+
+    With ``answer_lost`` BRAIN only may have accepted it. ``location`` is then a name of our own.
+    """
+
+    location: str
+    accepted_at_utc: str
+    campaign_id: str
+    expression: str | None  # None for simulations recorded before this was written down
+    settings: dict[str, Any] | None
+    answer_lost: bool = False
 
 
 def _require_nonneg_int(value: int, name: str) -> int:
@@ -169,20 +189,26 @@ class WQZoneCLedgerMirror:
         accepted_at_utc: str,
         reservation_id: str,
         campaign_id: str,
+        expression: str,
+        settings: dict[str, Any],
+        answer_lost: bool = False,
     ) -> str:
         """Record that BRAIN accepted one simulation. ``location`` is its path, not a full URL."""
+        kind = _SIM_UNKNOWN if answer_lost else _SIM_ACCEPTED
         _require_nonblank(location, "location")
         payload: dict[str, JsonValue] = {
             "account": _require_nonblank(account_alias, "account_alias"),
             "location": location,
             "reservation_id": _require_nonblank(reservation_id, "reservation_id"),
             "sim_slots_used": 1,
+            "expression": expression,
+            "settings": dict(settings),
         }
-        key = f"wq_sim_accepted:{reservation_id}"
+        key = f"{kind.lower()}:{reservation_id}"
         return self._ledger.append_event(
             LedgerEvent(
                 event_id=key,
-                event_type=_SIM_ACCEPTED,
+                event_type=kind,
                 timestamp=accepted_at_utc,
                 actor="wq_headless_runner",
                 node_id="local",
@@ -198,13 +224,88 @@ class WQZoneCLedgerMirror:
             )
         )
 
-    def simulations_today(self, account_alias: str) -> int:
-        """Simulations that BRAIN accepted from this account today (UTC, as the budget)."""
-        filters = {
-            "event_type": _SIM_ACCEPTED,
-            "correlation_id": _account_day(account_alias, utc_now_iso()),
+    def record_simulation_finished(
+        self,
+        account_alias: str,
+        location: str,
+        *,
+        alpha_id: str | None,
+        state: str,
+        campaign_id: str,
+    ) -> str:
+        """Record that nothing is left to read for this location."""
+        payload: dict[str, JsonValue] = {
+            "account": _require_nonblank(account_alias, "account_alias"),
+            "location": _require_nonblank(location, "location"),
+            "alpha_id": alpha_id,
+            "state": state,
         }
-        return len(self._ledger.query_events(filters=filters, limit=100_000))
+        now_utc = utc_now_iso()
+        key = f"wq_sim_finished:{account_alias}:{location}:{now_utc}"
+        return self._ledger.append_event(
+            LedgerEvent(
+                event_id=key,
+                event_type=_SIM_FINISHED,
+                timestamp=now_utc,
+                actor="wq_headless_runner",
+                node_id="local",
+                campaign_id=campaign_id,
+                silo=SiloId.WQ,
+                spec_hash=canonical_json_hash(payload),
+                policy_version="wqb-live-policy",
+                visibility="ZONE_C",
+                correlation_id=account_alias,
+                idempotency_key=key,
+                payload=payload,
+            )
+        )
+
+    def _payloads(self, event_type: str) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        rows = self._ledger.query_events(filters={"event_type": event_type}, limit=_ALL)
+        if len(rows) == _ALL:
+            raise ValueError(f"more than {_ALL} {event_type} events: the list would be incomplete")
+        return [(row, json.loads(row["payload_json"])) for row in rows]
+
+    def open_simulations(self, account_alias: str) -> list[OpenSimulation]:
+        """Accepted simulations of this account without a recorded result, oldest first."""
+        done = {
+            item["location"]
+            for _, item in self._payloads(_SIM_FINISHED)
+            if item["account"] == account_alias
+        }
+        return [sim for sim in self.simulations(account_alias) if sim.location not in done]
+
+    def simulations(self, account_alias: str | None = None) -> list[OpenSimulation]:
+        """Every simulation that was sent and not refused, with a result or without."""
+        found = [
+            OpenSimulation(
+                item["location"],
+                row["event_timestamp_utc"],
+                row["campaign_id"],
+                item.get("expression"),
+                item.get("settings"),
+                kind == _SIM_UNKNOWN,
+            )
+            for kind in (_SIM_ACCEPTED, _SIM_UNKNOWN)
+            for row, item in self._payloads(kind)
+            if account_alias in (None, item["account"])
+        ]
+        return sorted(found, key=lambda sim: sim.accepted_at_utc)
+
+    def has_final_check(self, alpha_id: str, account_alias: str) -> bool:
+        """Whether a final official answer about this alpha is in the ledger. PENDING is none."""
+        filters = {"alpha_id": alpha_id, "account": account_alias, "source": "OFFICIAL"}
+        rows = self._ledger.query_events(table="wq_checks", filters=filters, limit=_ALL)
+        return any(row["status"] != WQLifecycleState.CHECKS_PENDING.value for row in rows)
+
+    def simulations_today(self, account_alias: str) -> int:
+        """Simulations of this account today (UTC, as the budget), lost answers included."""
+        day = _account_day(account_alias, utc_now_iso())
+        return sum(
+            len(self._ledger.query_events(filters=filters, limit=_ALL))
+            for kind in (_SIM_ACCEPTED, _SIM_UNKNOWN)
+            if (filters := {"event_type": kind, "correlation_id": day})
+        )
 
     def record_manual_submission(
         self,

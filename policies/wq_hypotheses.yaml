@@ -1,8 +1,16 @@
 # Hypotheses for the deterministic seeds of evolve. Each fixes the idea, the direction and the
-# horizon before any simulation. `category` is matched against the catalogue's category, `field`
-# against "<id> <description>" (regular expressions, case ignored). `against` is the second field:
-# the denominator, or the partner of a comovement. Measures: level, change, own_history,
-# dispersion, comovement. Fields that grow with company size only get own_history or a ratio.
+# horizon before any simulation. All patterns are regular expressions, and case is ignored.
+# `category` is matched against the catalogue's category. `field` must match the START of the
+# description, after words such as "Annual" or "Daily": a description opens with the quantity that
+# the field measures, and later words only mention others. `exclude` refuses a match anywhere in
+# "<id> <description>", and so does `not_per_stock` in wq_evolve.yaml for every hypothesis.
+# `against` is the second field: the denominator, or the partner of a comovement. Both sides of a
+# ratio must have the same unit. Measures: level, change, own_history, dispersion, comovement.
+# Fields that grow with company size only get own_history or a ratio.
+# The patterns were written by reading the descriptions of the real USA/TOP3000/delay 1 catalogue
+# of 2026-12-25, never from results or from how many people use a field.
+# `settings` is optional: where the idea starts, and why. It wins over the rule for its horizon in
+# wq_evolve.yaml and is used only when the catalogue lists it as allowed.
 # These are textbook ideas, many of them crowded. They are starting points, not evidence.
 schema_version: 1
 hypotheses:
@@ -11,103 +19,124 @@ hypotheses:
     direction: 1
     horizon: medium
     category: analyst
-    field: '\b(eps|earnings|net income|ebitda?|sales|revenue)\b'
-    exclude: 'deviation|dispersion|number of|count|actual|surprise'
+    field: '(((fx|currency|regime)-adjusted |adjusted )?(mean|median|consensus)\b(?=.*(estimat|forecast|consensus)).*\b(eps|earnings per share|net income|net profit|ebitda?|earnings before interest|sales|revenue)\b|(adjusted |gaap )*(eps|earnings per share|net income|net profit|ebitda?|earnings before interest\b.*|sales|revenue) - (mean|median) of estim)'
+    exclude: '\bago\b|prior|previous|before the|growth|change|revis|(\b|_)ratio|surprise|actual|error|made in|percent|%|\bflash\b|_dif_|4wk|deviation|number|variation|z-?score|guidance|long.term|trailing'
     measures: [own_history]
   - id: estimate_disagreement
     idea: When analysts disagree and shorting is hard, the price reflects the optimists and later falls.
     direction: -1
     horizon: medium
     category: analyst
-    field: 'standard deviation|dispersion'
+    field: '((standard deviation|dispersion)\b(?=.*(estimat|forecast|consensus)).*\b(eps|earnings per share|net income|net profit|ebitda?|earnings before interest|sales|revenue)\b|(adjusted |gaap )*(eps|earnings per share|net income|net profit|ebitda?|earnings before interest\b.*|sales|revenue) - standard deviation of estim)'
+    exclude: '\bago\b|prior|previous|before the|growth|change|revis|(\b|_)ratio|surprise|actual|error|made in|percent|%|\bflash\b|_dif_|4wk'
     measures: [own_history]
   - id: operating_profitability
     idea: Firms that earn more on their assets keep doing so, and prices adjust slowly.
     direction: 1
     horizon: long
     category: fundamental
-    field: 'operating income|gross profit|operating cash flow|cash flow from operations|\bebit'
-    against: {category: fundamental, field: '^assets\b|total assets|assets - total'}
+    field: '(total )?(operating income|operating profit|gross profit|ebitda?\b|earnings before interest)'
+    exclude: '%|\bratio\b|margin|growth|percent|\bper\b|\bchange|divided|average|\bavg\b|highest|non-?operating|discontinued|beginning|year ago|deviation|/total capital|enterprise value|multiple of|over asset|return on|\bdays\b|\binvests\b|domestic|previous|\bprior\b|minus total|per_dil|4wk'
+    against: {category: fundamental, field: '(total assets|assets - total)\b', exclude: '%|\bratio\b|margin|growth|percent|\bper\b|\bchange|divided|average|\bavg\b|highest|non-?operating|discontinued|beginning|year ago|deviation|/total capital|enterprise value|multiple of|over asset|return on|\bdays\b|\binvests\b|domestic|previous|\bprior\b|minus total|per_dil|4wk|managed|management|minus|foreign'}
     measures: [level, own_history]
   - id: earnings_yield
     idea: Investors overpay for growth stories, so high earnings for the price are rewarded.
     direction: 1
     horizon: medium
     category: fundamental
-    field: 'net income|operating income|operating cash flow|cash flow from operations'
-    against: {category: 'price|\bpv', field: 'market cap'}
+    field: '(consolidated |diluted |total )*(net income|net profit|operating income|(net )?cash flow from operat)'
+    exclude: '%|\bratio\b|margin|growth|percent|\bper\b|\bchange|divided|average|\bavg\b|highest|non-?operating|discontinued|beginning|year ago|deviation|/total capital|enterprise value|multiple of|over asset|return on|\bdays\b|\binvests\b|domestic|previous|\bprior\b|minus total|per_dil|4wk|minority|before depreciation|credits from|component'
+    against: {category: '^pv$|price', field: '(total )?market cap(italization)?\b', exclude: '\blog\b|float|constituent'}
     measures: [level, own_history]
+    settings:
+      values: {neutralization: SUBINDUSTRY}
+      reason: Accounting and usual multiples differ between businesses, so only close peers compare.
   - id: asset_growth
     idea: Managers over-invest after good times, so firms with unusually fast asset growth disappoint.
     direction: -1
     horizon: long
     category: fundamental
-    field: '^assets\b|total assets|assets - total|inventor|capital expenditure'
+    field: '(total assets|assets - total|(total )?inventor(y|ies)\b|(total )?capital expenditures?\b)'
+    exclude: '%|\bratio\b|margin|growth|percent|\bper\b|\bchange|divided|average|\bavg\b|highest|non-?operating|discontinued|beginning|year ago|deviation|/total capital|enterprise value|multiple of|over asset|return on|\bdays\b|\binvests\b|domestic|previous|\bprior\b|minus total|per_dil|4wk|managed|management|minus|foreign|other|turnover|raw|finished|work in'
     measures: [own_history]
   - id: short_term_reversal
     idea: Investors who must trade push prices away for days and pay whoever takes the other side.
     direction: -1
     horizon: short
-    category: 'price|\bpv'
-    field: '\breturns?\b'
+    category: '^pv$|price'
+    field: '(total |stock )*returns?\s*($|\.|\(|of the (security|stock)|with extreme values|over a 1-day)'
+    exclude: 'timestamp|calendar'
     measures: [level, own_history]
+    settings:
+      values: {neutralization: SUBINDUSTRY, decay: 4}
+      reason: >-
+        A move that close peers share is news, and the rest is trading pressure. Decay 4 because a
+        signal of days would otherwise change its positions almost every day.
   - id: price_momentum
     idea: News spreads slowly, so stocks that rose over the past year keep rising.
     direction: 1
     horizon: long
-    category: 'price|\bpv'
-    field: '\breturns?\b'
+    category: '^pv$|price'
+    field: '(total |stock )*returns?\s*($|\.|\(|of the (security|stock)|with extreme values|over a 1-day)'
+    exclude: 'timestamp|calendar'
     measures: [level]
+    settings:
+      values: {neutralization: MARKET}
+      reason: Part of momentum is in whole industries, and industry neutralization would remove it.
   - id: low_volatility
     idea: Investors who cannot borrow buy volatile stocks instead and overpay for them.
     direction: -1
     horizon: long
-    category: 'price|\bpv'
-    field: '\breturns?\b'
+    category: '^pv$|price'
+    field: '(total |stock )*returns?\s*($|\.|\(|of the (security|stock)|with extreme values|over a 1-day)'
+    exclude: 'timestamp|calendar'
     measures: [dispersion]
   - id: volume_attention
     idea: Unusual volume makes a stock visible and brings new buyers over the next weeks.
     direction: 1
     horizon: short
-    category: 'price|\bpv'
-    field: '\bvolume\b'
-    exclude: 'price'
+    category: '^pv$|price'
+    field: '((total )?(trading |traded |share )*volume\s*($|\.|\(|of the)|traded volume of|average (daily )?(trading |share )*volume (in|over) (the )?past)'
+    exclude: 'minutes|interval|11:00|1[0-9]:|dollar|auction|_10$'
     measures: [own_history]
   - id: price_volume_agreement
     idea: Price moves that come with volume are crowded and partly reverse.
     direction: -1
     horizon: medium
-    category: 'price|\bpv'
-    field: '\bclose\b|\bvwap\b'
-    against: {category: 'price|\bpv', field: '\bvolume\b', exclude: 'price'}
+    category: '^pv$|price'
+    field: '(close|closing|vwap)( price)?\s*($|\.|of the)|volume.weighted average price\s*($|\.|of the)'
+    exclude: '\bbid|\bask'
+    against: {category: '^pv$|price', field: '((total )?(trading |traded |share )*volume\s*($|\.|\(|of the)|traded volume of|average (daily )?(trading |share )*volume (in|over) (the )?past)', exclude: 'minutes|interval|11:00|1[0-9]:|dollar|auction|_10$'}
     measures: [comovement]
   - id: sentiment_drift
     idea: Prices react too little to good news, so positive sentiment is followed by gains.
     direction: 1
     horizon: short
     category: 'news|sentiment|social'
-    field: 'sentiment|tone'
-    exclude: 'volume|number of|count|buzz'
+    field: '((average|mean|median|overall|composite|aggregated?|net|combined|general|event|story|news|positive|primary|a|z-score of|score|per-stock-day|\((average|mean)\)|\d+-day|representing) +)*(sentiment|tone)\b(?! (volume|count|class|word|phrase|analy))'
+    exclude: 'negative|neutral|deviation|confidence|bound|minimum|\bmin\b|lowest|maximum|\bmax\b|highest|\bcount|\bsum\b|\btotal\b|skew|classif|speciali|focus|stories about|credit|marketing|technical|labor|legal|issues|transcript|insider|earnings|price target|secondary|variant 2|words|_sum_|(event|composite) sentiment score of|news about|editorial|commentar|corporate action|time series value'
     measures: [level, change, own_history]
   - id: attention_overreaction
     idea: Heavy media attention attracts late buyers, and the price later gives it back.
     direction: -1
     horizon: medium
     category: 'news|sentiment|social'
-    field: 'buzz|number of|volume'
+    field: '(total |raw |per-stock-day |relative |normalized |sum of )*((number|count) of (news\b|(pr |usa |djnews |mapped |ravenpack |web )*headlines|views)|(sentiment|tweet|news) volume|buzz\b|story counts?\b|news (article |headline )?count)'
+    exclude: 'negative|positive|insider|earnings|imbalance|without|keyword|words|per story'
     measures: [own_history]
   - id: option_fear
     idea: Informed traders buy options first, so unusually high implied volatility comes before losses.
     direction: -1
     horizon: medium
     category: option
-    field: 'implied volatility'
-    exclude: 'skew'
+    field: '(annualized |mean |average |at-the-money )*implied volatility\b|average of (the at-the-money call and put|ivcall)'
+    exclude: 'vega|(\b|_)ratio|correlation|\bspy|moving average|forecast|deviation|percentile|out-of|in-the-money|skew|subtracting|earning'
     measures: [change, own_history]
   - id: short_pressure
     idea: Short sellers are informed, so unusually high short interest comes before losses.
     direction: -1
     horizon: medium
     category: 'short'
-    field: 'short interest|shares short|days to cover|utili[sz]ation'
+    field: '(current |float |integer |1.100 )*percentile( rank| score)?( \([^)]*\))? of (the (stock|security).s )?(raw,? |unadjusted |\(raw\) )*short interest|share utili[sz]ation|(total )?short interest\b|days to cover|(total )?shares short\b'
+    exclude: 'sector|market.cap|surprise|difference|predict|forecast'
     measures: [own_history]

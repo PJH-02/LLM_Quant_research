@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace as dc_replace
 from pathlib import Path
 from statistics import median
@@ -47,7 +47,7 @@ class SyntheticRunner:
 
     def iter_batch(
         self,
-        candidates: list[WQCandidateSpec],
+        candidates: Iterable[Any],
         *,
         campaign_id: str,
         check_account: str | None = None,
@@ -127,10 +127,15 @@ def seed_spec(expression: str, **changes: Any) -> WQCandidateSpec:
     )
 
 
-def bare(e: EvolveEngine, expression: str) -> tuple[Node, Candidate, str]:
-    """Arguments of ``_simulate`` for one expression without a hypothesis."""
-    tree = e.grammar.parse(expression)
-    return tree, Candidate("c1", (), tree), "seed"
+def bare(e: EvolveEngine, expression: str) -> Candidate:
+    """A candidate without a hypothesis."""
+    return Candidate("c1", (), e.grammar.parse(expression))
+
+
+def simulate(e: EvolveEngine, expression: str) -> tuple[WQSimOutcome, Any]:
+    spec = WQCandidateSpec(expression, dict(GRID), None, "bare", "evolve")
+    (outcome,) = e._runner.iter_batch([spec], campaign_id="test", check_account=RC)
+    return outcome, e._measure(outcome)
 
 
 def policy(**changes: Any) -> EvolvePolicy:
@@ -159,6 +164,7 @@ def signature(
         ("max", "max(x, y, ..)", ["x", "y"]),
         ("ts_backfill", 'ts_backfill(x,lookback = d, k=1, ignore="NAN")', ["x", "lookback"]),
         ("ts_quantile", "ts_quantile(x,d, driver=“gaussian” )", ["x", "d"]),
+        ("quantile", "quantile(x, driver = gaussian, sigma = 1.0)", ["x"]),
         ("reverse", " - x", ["x"]),
     ],
 )
@@ -188,7 +194,7 @@ def test_argument_kinds() -> None:
     [
         ("less", "input1 < input2"),
         ("if_else", "if_else(input1, input2, input 3)"),
-        ("quantile", "quantile(x, driver = gaussian, sigma = 1.0)"),
+        ("quantile", "quantile(x, driver = something, sigma = 1.0)"),
         ("bucket", 'bucket(rank(x), range="0, 1, 0.1" or buckets = "2,5")'),
         ("group_mean", "group_mean(x, weight, group)"),
         ("kth_element", "kth_element(x, d, k)"),
@@ -214,11 +220,11 @@ def test_unclear_definitions_are_refused(name: str, definition: str) -> None:
 
 
 def test_excluded_operators_are_listed_with_a_reason() -> None:
-    grammar = Grammar(CATALOG, POLICY.roles, POLICY.commutative)
-    unclear = {"less", "if_else", "kth_element", "quantile", "bucket", "group_mean", "combo_a"}
-    no_role = {"abs", "max", "signed_power"}
-    assert set(grammar.excluded) == unclear | no_role
-    assert all("no role" in grammar.excluded[name] for name in no_role)
+    grammar = Grammar(CATALOG, POLICY.roles, POLICY.commutative, 0.0, POLICY.exclusion_reasons)
+    explained = {"less", "if_else", "kth_element", "bucket", "group_mean"}
+    explained |= {"abs", "max", "signed_power"}
+    assert set(grammar.excluded) == explained | {"combo_a"}
+    assert all(grammar.excluded[n] == POLICY.exclusion_reasons[n] for n in explained)
     assert "regular" in grammar.excluded["combo_a"]
     assert all(grammar.excluded.values())
     assert "SYMBOL" in grammar.excluded_fields["ticker"]
@@ -230,15 +236,15 @@ def with_fields(*extra: dict[str, Any]) -> WQCatalog:
     return WQCatalog.model_validate(raw | {"fields": [*raw["fields"], *(base | e for e in extra)]})
 
 
-def test_unknown_result_types_and_unusable_names_are_listed() -> None:
+def test_unusable_names_are_listed() -> None:
     raw = with_fields(
         *({"id": name} for name in ("a-b", "true", "NaN", "class", "rank"))
     ).model_dump()
-    bucket = next(o for o in raw["operators"] if o["name"] == "bucket")
-    bucket["definition"] = "bucket(x)"  # readable, but the result is a GROUP
+    new = next(o for o in raw["operators"] if o["name"] == "bucket")
+    new |= {"name": "brand_new", "definition": "brand_new(x)"}  # readable, but nobody judged it
     e = engine(catalog=WQCatalog.model_validate(raw))
     result = e.run(1)
-    assert "result type" in result["excluded_operators"]["bucket"]
+    assert "result type" in result["excluded_operators"]["brand_new"]
     names = {"a-b", "true", "NaN", "class", "rank", "ticker", "rare_income"}
     listed = result["excluded_fields"]
     assert {name for row in listed.values() for name in row["fields"]} == names
@@ -389,7 +395,7 @@ def test_parse_and_render(text: str, written: str) -> None:
     [
         "rank(unknown_field)",
         "made_up(close)",
-        "quantile(close)",  # excluded operator
+        "abs(close)",  # excluded operator
         "rank(nws_sentiment)",  # VECTOR without a reduction
         "vec_avg(close)",
         "group_rank(close, volume)",
@@ -437,6 +443,8 @@ def test_role_shape_mismatch_excludes_the_operator() -> None:
         {"horizons": {"short": [21, 5], "medium": [63], "long": [252]}},
         {"roles": {"cross_section": ["rank"]}},
         {"outer_windows": [5, 504]},
+        {"excluded_operators": [{"reason": "r", "operators": ["rank"]}]},
+        {"excluded_operators": [{"reason": "", "operators": ["abs"]}]},
     ],
 )
 def test_policy_is_validated(change: dict[str, Any]) -> None:
@@ -547,7 +555,7 @@ def test_final_check_compares_a_candidate_with_its_hypothesis(
     expression: str, broken: bool
 ) -> None:
     e = engine(w1_seeds=[seed_spec("-rank(ts_mean(returns, 5))")])
-    candidate = e._new([e._w1[0][0]], (), (), 0)
+    candidate = e._new([e._w1[0][0]], ())
     assert not e._broken(candidate)
     assert e._broken(rebuilt(e, candidate, expression)) is broken
 
@@ -588,9 +596,9 @@ def test_lint_refusals_and_cache_hits_are_no_simulations() -> None:
     ]
 
     def iter_batch(*args: Any, **kwargs: Any) -> Iterator[WQSimOutcome]:
-        (outcome,) = good(*args, **kwargs)
-        change = changes[len(e.trials)]
-        yield dc_replace(outcome, **change, sim_slots_consumed=0 if change else 1)
+        for outcome in good(*args, **kwargs):
+            change = changes[len(e.trials)]
+            yield dc_replace(outcome, **change, sim_slots_consumed=0 if change else 1)
 
     e._runner.iter_batch = iter_batch  # type: ignore[method-assign]
     result = e.run(3)
@@ -622,15 +630,15 @@ def test_result_survives_a_ledger_that_cannot_be_written(
 
 
 def test_finished_trials_survive_a_later_crash() -> None:
-    e = engine(lambda _: {"sharpe": 1.6})
-    inner = e._runner.iter_batch
+    seen: list[str] = []
 
-    def crash(*args: Any, **kwargs: Any) -> Any:
-        if len(e._runner.calls) == 2:  # type: ignore[attr-defined]
+    def score(expression: str) -> dict[str, Any]:
+        seen.append(expression)
+        if len(seen) == 3:
             raise RuntimeError("lost connection")
-        return inner(*args, **kwargs)
+        return {"sharpe": 1.6}
 
-    e._runner.iter_batch = crash  # type: ignore[method-assign]
+    e = engine(score)
     result = e.run(9)
     (trial,) = result["trials"]
     assert "lost connection" in result["run_error"] and not e.reports
@@ -673,6 +681,8 @@ def test_every_simulation_is_recorded_with_how_it_was_made() -> None:
     calls = e._runner.calls  # type: ignore[attr-defined]
     assert [t["expression"] for t in recorded] == [c.expression for c in calls]
     assert [t["kind"] for t in recorded] == [c.genome["origin"] for c in calls]
+    # This catalogue lists no allowed settings, so none are tried.
+    assert result["by_kind"].pop("settings")["trials"] == 0
     assert set(result["by_kind"]) == {"seed", "mutation", "crossover", "robustness"}
     for kind, row in result["by_kind"].items():
         mine = [t for t in recorded if t["kind"] == kind]
@@ -700,11 +710,11 @@ def test_lost_simulations_count_as_trials_without_a_sharpe() -> None:
 
 def test_parents_are_drawn_evenly_over_niches() -> None:
     e = engine()
-    _, m = e._simulate(*bare(e, "rank(ts_mean(close, 5))"))
+    _, m = simulate(e, "rank(ts_mean(close, 5))")
     assert m is not None
-    crowd = [bare(e, f"rank(ts_mean({f}, 5))")[1] for f in ("close", "volume", "vwap", "returns")]
+    crowd = [bare(e, f"rank(ts_mean({f}, 5))") for f in ("close", "volume", "vwap", "returns")]
     e._fronts = {e.niche(crowd[0].tree): [(c, m) for c in crowd]}
-    single = bare(e, "rank(ts_zscore(cap, 63))")[1]
+    single = bare(e, "rank(ts_zscore(cap, 63))")
     e._fronts[e.niche(single.tree)] = [(single, m)]
     picked = Counter(str(e._pick_parent()[0]) for _ in range(1000))  # type: ignore[index]
     assert len(picked) == 2 and min(picked.values()) > 430
@@ -851,7 +861,7 @@ def test_a_warning_beside_another_open_point_does_not_breed(given: dict[str, Any
 
 def test_pass_without_correlation_is_not_verified() -> None:
     e = engine()
-    outcome, m = e._simulate(*bare(e, "rank(ts_mean(close, 5))"))
+    outcome, m = simulate(e, "rank(ts_mean(close, 5))")
     assert m is not None and outcome.tier2_result is not None
     summary = outcome.tier2_result.report_summary | {"prod_corr": None}
     passed = WQLifecycleState.SUBMITTABLE
@@ -861,7 +871,7 @@ def test_pass_without_correlation_is_not_verified() -> None:
 
 def test_front_keeps_trade_offs_only() -> None:
     e = engine()
-    _, m = e._simulate(*bare(e, "rank(close)"))
+    _, m = simulate(e, "rank(close)")
     assert m is not None
     better = dc_replace(m, metrics=m.metrics | {"Sharpe": 1.0})
     trade = dc_replace(m, metrics=m.metrics | {"Sharpe": 1.2, "Turnover": 0.6})
@@ -875,10 +885,14 @@ def test_budget_exhaustion_keeps_the_finished_trials() -> None:
     e = engine()
     inner = e._runner.iter_batch
 
-    def limited(*args: Any, **kwargs: Any) -> Any:
-        if len(e.trials) == 2:
-            raise BudgetExceededError("daily limit")
-        return inner(*args, **kwargs)
+    def limited(candidates: Iterable[Any], **kwargs: Any) -> Any:
+        def until_refused() -> Iterator[Any]:
+            for spec in candidates:
+                if len(e.trials) == 2:
+                    raise BudgetExceededError("daily limit")
+                yield spec
+
+        return inner(until_refused(), **kwargs)  # type: ignore[arg-type]
 
     e._runner.iter_batch = limited  # type: ignore[method-assign]
     result = e.run(10)
@@ -943,7 +957,8 @@ def test_invalid_neighbour_costs_nothing_and_blocks_the_report(bad: str) -> None
     real = e._neighbours
     e._neighbours = lambda tree: [real(tree)[0], tree if bad == "center" else same]  # type: ignore[method-assign]
     result = e.run(3)
-    assert result["trials"][0]["robustness"] == {"verdict": "UNVERIFIED", "neighbours": []}
+    check = result["trials"][0]["robustness"]
+    assert (check["verdict"], check["neighbours"]) == ("UNVERIFIED", [])
     assert result["sims_for_robustness"] == 0 and not e.reports
 
 
@@ -1038,7 +1053,7 @@ def test_command_reports_and_remembers(
     assert [t["kind"] for t in trials] == ["seed", "robustness", "robustness"] * 2
     assert all(t["sharpe"] == 1.8 and t["passed"] for t in trials)
     kinds = {kind: row["trials"] for kind, row in first["by_kind"].items()}
-    assert kinds == {"seed": 1, "mutation": 0, "crossover": 0, "robustness": 2}
+    assert kinds == {"seed": 1, "mutation": 0, "crossover": 0, "settings": 0, "robustness": 2}
     report = Path(first["report_path"])
     assert report.is_relative_to(load_zone_config(
         REPO_ROOT / "policies" / "zones.yaml", override_root=tmp_path / "zones"

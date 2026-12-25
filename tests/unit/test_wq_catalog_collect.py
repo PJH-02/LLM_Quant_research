@@ -110,9 +110,9 @@ def test_complete_catalogue_and_status(
 ) -> None:
     code, result, progress = run()
     assert code == 0 and result["status"] == "COMPLETE"
-    assert (result["fields"], result["operators"], result["requests"]) == (172, 1, 7)
+    assert (result["fields"], result["operators"], result["requests"]) == (172, 1, 8)
     assert "elapsed_seconds" in result and "minutes left" in progress
-    assert clock.sleeps == [1.5] * 6
+    assert clock.sleeps == [1.5] * 7
     catalog = load_catalog(Path(result["path"]))
     assert catalog.missing_datasets == () and len(catalog.fields) == 172
     assert {f.type for f in catalog.fields} == {"MATRIX", "VECTOR", "GROUP"}
@@ -130,7 +130,7 @@ def test_rate_limits_with_and_without_retry_after(
 ) -> None:
     brain.on[("ds1", 50)] = [(429, None, {"Retry-After": "37"}), (429, None, {}), (429, None, {})]
     code, result, _ = run()
-    assert code == 0 and result["fields"] == 172 and result["requests"] == 10
+    assert code == 0 and result["fields"] == 172 and result["requests"] == 11
     assert [s for s in clock.sleeps if s != 1.5] == [37.0, 5.0, 10.0]
 
 
@@ -223,7 +223,7 @@ def test_an_old_partial_is_not_mixed_in(brain: Brain, run: Callable[..., Any]) -
     header = json.dumps({**json.loads(header), "started_at_utc": old})
     partial.write_text("\n".join([header, *rest]) + "\n", encoding="utf-8")
     code, result, progress = run()
-    assert code == 0 and "too old" in progress and result["requests"] == 7
+    assert code == 0 and "too old" in progress and result["requests"] == 8
 
 
 def test_output_stays_in_zone_c_and_is_never_overwritten(

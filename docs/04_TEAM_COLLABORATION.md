@@ -168,3 +168,67 @@ uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-ro
 - 모든 코드 변경은 병합 전 `uv run python tools/dev_gate.py --repo-check --skip-docker` 통과(exit `0`)를 기본 조건으로 합니다.
 - `skills/**/*.md`는 `policies/skill_manifest.yaml`로 SHA-256이 고정되어 있으므로 임의로 편집·이동하지 마세요.
 - `AGENTS.md`(공통 규칙) 및 `CLAUDE.md`(Anthropic 에이전트 보충 규칙)를 항상 우선 준수합니다.
+
+## 6. WQ 브로커 사용법
+
+**처음 한 번, 또는 코드를 바꿀 때 (설치)**
+
+먼저 Zone C가 있어야 한다. `C:\QuantResearchOS\zones\zone_c` 폴더와 Windows 계정 `wq_user`는 `scripts/bootstrap_zones_windows.ps1`이 만든다([남은 작업](03_REMAINING_WORK.md)의 Zone A/B/C 항목). 없으면 브로커가 시작할 때 오류를 내고 멈춘다.
+
+1. 일반 PowerShell에서 아래 줄을 실행한다. **아무것도 나오지 않아야 한다.** 이름이 하나라도 나오면 설치하지 말고 [티켓](tickets/wq-broker.md)의 HKCU\Environment 항목을 확인한다. 다른 프로그램이 관리자 창에 끼어들 수 있다는 뜻이다.
+
+   ```powershell
+   (Get-Item HKCU:\Environment).Property -match '^(COR_|CORECLR_|COMPLUS_)'
+   ```
+
+2. 브로커 창을 닫는다. 같은 PowerShell에서 저장소 폴더로 이동해 준비 명령을 실행한다. 저장소가 다른 곳에 있으면 첫 줄의 경로를 바꾼다. 인터넷이 필요하다. 이전 준비 폴더(`wq-stage-...`)는 이때 지워진다.
+
+   ```powershell
+   cd "$HOME\Desktop\LLM_Quant_research"
+   uv run --frozen python tools/wq_broker.py stage
+   ```
+
+3. 출력된 `Start-Process ...` 줄을 같은 창에 붙여 넣고 UAC 창에서 "예"를 누른다. 이때 **저장소의 설치 스크립트가 관리자 권한으로 실행된다.** 다른 프로그램이 고칠 수 있는 파일이므로 출력된 줄의 `-File` 경로가 위 저장소의 `scripts\wq_broker_setup.ps1`인지, 그 파일이 검토한 버전인지 먼저 확인한다.
+4. 두 커밋의 ID, 제목, 날짜가 검토한 버전과 맞으면 `y`를 입력한다. 패키지를 내려받아 설치하므로 몇 분 걸린다. 전용 Python은 보호 폴더 안에만 풀리고, PC에 설치된 Python은 바뀌지 않는다.
+
+**매번 시작할 때**
+
+탐색기 주소창에 `C:\Program Files\WQBroker\Start`를 입력하고 **WQ Broker**를 더블클릭한다. UAC 창에서 "예"를 누른 뒤 Enter를 세 번 누르면 요청당 1회, 하루 1회, 12시간으로 시작한다. 원하면 각 질문에 다른 값을 넣는다. 한도는 380회까지(CLI가 하루 400회의 95%에서 멈춘다), 시간은 168시간까지 된다. 이 폴더는 탐색기 즐겨찾기에 고정해도 되지만, 바로 가기 파일은 바탕 화면이나 작업 표시줄로 복사하지 않는다. 복사본은 다른 프로그램이 바꿀 수 있다.
+
+**얼굴 확인**
+
+브로커 창에 링크가 나오면 브라우저에서 열어 확인을 마치고, **그 창에서 Enter**를 누른다. 끝낼 때까지 다음 요청은 기다린다. 링크가 나온 뒤 30분 안에 끝내지 않으면 로그인이 끝나고 다음 요청으로 넘어간다. 그때는 에이전트에게 로그인을 다시 요청하게 한다. 그만두려면 `q`를 입력한다. 창이 닫힌 뒤에 얼굴 확인을 마쳤어도 다음 로그인이 이어받는다. 에이전트는 먼저 `<ID>.json`에서 `WAITING_FOR_USER`를 받고, 로그인이 끝나면 `<ID>.final.json`에서 최종 결과를 받는다.
+
+**중지**
+
+브로커 창에서 Ctrl+C를 누르거나 inbox에 빈 `STOP` 파일을 만든다. 실행 중인 작업이 결과를 저장하도록 최대 2분 기다린다. 실행 중이던 시뮬레이션은 답의 `unread_simulations`에 나오고, 다음에 `recover`를 요청하면 횟수를 쓰지 않고 결과를 읽는다. 창을 바로 닫으면 저장할 시간이 없다. 종료 시각이 되면 새 요청만 받지 않고 실행 중인 요청은 끝까지 마친다.
+
+**에이전트가 요청하는 방법**
+
+저장소 폴더의 일반 창에서 `tools/wq_request.py`를 쓴다. 관리자 권한이 필요 없다. 요청을 보내고, 답을 기다려 출력한다.
+
+```powershell
+uv run --frozen python tools/wq_request.py status
+uv run --frozen python tools/wq_request.py login --timeout 1800
+uv run --frozen python tools/wq_request.py check --args-file check.json
+```
+
+`check.json`에는 인자만 쓴다. `catalog`에는 `status`에 나온 카탈로그 파일 이름을 넣는다.
+
+```json
+{"expression": "rank(ts_mean(close, 20))", "catalog": "USA_TOP3000_D1_....json", "settings": {"decay": 4, "neutralization": "SECTOR"}}
+```
+
+기본 대기 시간은 10분이다. 시간이 지나도 요청은 남아 있으므로 **다시 보내지 말고** 화면에 나온 `--wait <ID>`로 답을 기다린다. `evolve`는 `--timeout`을 길게 준다.
+
+명령은 `status`, `login`, `catalog`, `check`, `evolve`, `correlation`, `recover`이고 전체 형식과 오류 코드는 [티켓](tickets/wq-broker.md)에 있다. 제출 명령은 없다. 제출은 직접 한다.
+
+**알아둘 점**
+
+- 같은 Windows 사용자로 실행되는 모든 프로그램이 한도 안에서 요청할 수 있다. 로그인은 한 시간에 6번까지다.
+- 하루 한도는 UTC 자정(한국 오전 9시)에 초기화된다. 자정을 넘겨 끝난 요청은 새 날의 한도에도 계산된다.
+- 하루 한도에는 실제로 쓴 횟수만 남는다. 다만 중간에 멈추거나 원인을 모르는 오류로 끝난 요청은 요청한 횟수를 모두 쓴 것으로 센다.
+- 브로커 없이 직접 실행한 시뮬레이션도 계정의 하루 횟수에 들어간다. 남은 횟수보다 많이 요청하면 시작하지 않고 `QUOTA_USED`로 답한다.
+- 답이 없는 요청은 inbox에 남아 다음 시작 때 실행된다. 필요 없으면 시작 전에 지운다.
+- 브로커 창 안을 마우스로 클릭하면 화면이 멈출 수 있다. Esc를 누르면 다시 움직인다.
+- 해시나 권한 오류가 나면 다시 시도하지 말고 [티켓](tickets/wq-broker.md)을 확인한다.

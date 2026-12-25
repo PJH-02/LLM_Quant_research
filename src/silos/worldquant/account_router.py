@@ -31,6 +31,7 @@ class WQAccountConfig:
     default_universe: str
     default_delay: int
     daily_sim_quota: int
+    max_concurrent_sims: int = 1
 
 
 def _require_bool(entry: dict[str, Any], key: str, alias: str) -> bool:
@@ -90,6 +91,12 @@ def _parse_accounts(accounts_yaml: Path) -> dict[str, WQAccountConfig]:
         default_delay = _require_nonneg_int(entry, "default_delay", alias)
         daily_sim_quota = _require_nonneg_int(entry, "daily_sim_quota", alias)
 
+        concurrent = entry.get("max_concurrent_sims", 1)
+        if type(concurrent) is not int or concurrent < 1:
+            raise PolicyViolationError(
+                f"account {alias!r}.max_concurrent_sims must be a positive integer"
+            )
+
         accounts[alias] = WQAccountConfig(
             alias=alias,
             role=role,
@@ -99,6 +106,7 @@ def _parse_accounts(accounts_yaml: Path) -> dict[str, WQAccountConfig]:
             default_universe=default_universe,
             default_delay=default_delay,
             daily_sim_quota=daily_sim_quota,
+            max_concurrent_sims=concurrent,
         )
     if not accounts:
         raise PolicyViolationError(f"no accounts configured in {accounts_yaml}")

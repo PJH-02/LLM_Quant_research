@@ -49,14 +49,24 @@ SAFE_FACADE_METHODS: tuple[str, ...] = (
     "accessible_datasets",
     "submit_simulation",
     "poll",
+    "poll_once",
+    "reload_session",
     "cancel",
     "harvest_alpha",
+    "simulation_options",
     "check_alpha",
     "read_self_correlation",
     "read_prod_correlation",
     "get_json",
 )
 ACCOUNT_ROLES: frozenset[str] = frozenset({"research_consultant", "standard"})
+
+_ENDED = (
+    "COMPLETE",
+    "WARNING",
+    "ERROR",
+    "FAIL",
+)  # statuses after which a simulation stays as it is
 
 _MAX_UNQUOTE_ROUNDS = 8
 _GUARD_MARK = "_w0_nosubmit_guarded"
@@ -329,6 +339,12 @@ class SafeWqbSessionFacade:
         session = self._client.session
         return session.retry_after if isinstance(session, BrainSession) else None
 
+    @property
+    def answer_lost(self) -> bool:
+        """The last simulation was sent and BRAIN may have taken it, but its answer is missing."""
+        session = self._client.session
+        return isinstance(session, BrainSession) and session.unanswered_post
+
     def explain(self, value: object) -> str:
         """BRAIN text through the secret filter. The only way it may reach a message."""
         session = self._client.session
@@ -355,8 +371,14 @@ class SafeWqbSessionFacade:
     def submit_simulation(self, *args: Any, **kwargs: Any) -> Any:
         if not isinstance(self._client.session, BrainSession):
             return self._client.submit_simulation(*args, **kwargs)
-        # Do not replay an ambiguous POST on a network timeout.
-        location = self._client.submit_simulation(*args, **kwargs, _retry_net=True)
+        # The pinned client must never send a POST again by itself: after a 401 it would forget
+        # that a timeout may hide an accepted job. Only a certain 401 or 403 is repeated, here.
+        session = self._client.session
+        session.status, session.unanswered_post = None, False
+        once = {"_retry_auth": True, "_retry_net": True}
+        location = self._client.submit_simulation(*args, **kwargs, **once)
+        if location is None and session.status in (401, 403) and self.reload_session():
+            location = self._client.submit_simulation(*args, **kwargs, **once)
         if not location or location == "RATE_LIMITED":
             return location
         url = urljoin("https://api.worldquantbrain.com/", location)
@@ -366,6 +388,7 @@ class SafeWqbSessionFacade:
             or target.netloc != "api.worldquantbrain.com"
             or not target.path.startswith("/simulations/")
         ):
+            session.unanswered_post = True  # it exists, but nobody can read it
             raise PolicyViolationError("Invalid BRAIN simulation Location")
         assert_not_submit_url(url)
         return url
@@ -375,6 +398,21 @@ class SafeWqbSessionFacade:
         if isinstance(self._client.session, BrainSession) and isinstance(result, dict):
             result["message"] = self._client.session.explain(result.get("message"))
         return result
+
+    def poll_once(self, progress_url: str) -> tuple[Any, bool]:
+        """One read of a simulation and whether it has ended. Never waits and never cancels."""
+        if not isinstance(self._client.session, BrainSession):
+            return self.poll(progress_url), True
+        target = urlsplit(progress_url)
+        body = self.get_json(target.path + (f"?{target.query}" if target.query else ""), 0)
+        if not isinstance(body, dict):
+            return None, False
+        message = self._client.session.explain(body.get("message"))
+        return {**body, "message": message}, body.get("status") in _ENDED
+
+    def reload_session(self) -> bool:
+        """Read the session file again, in case another process has just logged in."""
+        return bool(self._client._load_session())
 
     def simulation_details(self, progress_url: str) -> str:
         """Why a finished simulation failed, from one more read of its own progress URL."""
@@ -398,7 +436,22 @@ class SafeWqbSessionFacade:
         return self._client.cancel(*args, **kwargs)
 
     def harvest_alpha(self, *args: Any, **kwargs: Any) -> Any:
-        return self._client.harvest_alpha(*args, **kwargs)
+        """The pinned parser drops the settings that BRAIN reports, so they are added here."""
+        harvest = self._client.harvest_alpha(*args, **kwargs)
+        session = self._client.session
+        if isinstance(session, BrainSession) and isinstance(harvest, dict):
+            harvest = {**harvest, "settings": session.alpha_settings}
+        return harvest
+
+    def simulation_options(self) -> Any:
+        """OPTIONS /simulations: what this account may simulate. None without a JSON answer."""
+        response = self._client.session.options(
+            "https://api.worldquantbrain.com/simulations", timeout=45
+        )
+        try:
+            return response.json() if response.ok else None
+        except ValueError:
+            return None
 
     def check_alpha(self, *args: Any, **kwargs: Any) -> Any:
         return self._client.check_alpha(*args, **kwargs)

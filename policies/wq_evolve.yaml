@@ -1,11 +1,27 @@
 # Every number of the evolve search (src/silos/worldquant/evolve.py), each with its reason.
-# None of them was fitted to BRAIN results; change one only with a written reason.
+# None of them was fitted to the results of this search; change one only with a written reason.
 schema_version: 1
 
-settings:                       # The same for every candidate: settings are not searched, so they cannot be tuned.
+settings:                       # Where every hypothesis starts, unless a rule below or its own entry says more.
   neutralization: INDUSTRY      # Client default, also what the w05 control arm uses when nothing is chosen.
-  decay: 0                      # Client default; smoothing belongs in the expression, where it is visible.
+  decay: 0                      # Client default.
   truncation: 0.08              # Client default limit on a single stock.
+
+# Settings vary only when the catalogue holds BRAIN's list of allowed values.
+settings_by_horizon:            # Chosen from the idea before any result.
+  short:
+    values: {decay: 4}
+    reason: >-
+      A signal of days changes its positions almost every day. GenomicWQB measured a turnover of
+      100% at decay 0 and 62% at decay 4, and BRAIN's limit is 70%.
+settings_search:                # Ordered. A settings mutation and the test of a pass move one step.
+  decay: [0, 2, 4, 8, 16]       # Each step about doubles; a finer step would only fit noise.
+  neutralization: [MARKET, SECTOR, INDUSTRY, SUBINDUSTRY]  # From the widest group to the narrowest.
+  # truncation is not here: GenomicWQB measured the same result from 0.05 to 0.15. The risk
+  # neutralizations are not here: they have no order, and GenomicWQB saw them wipe out reversals.
+  # Both can be proposed in a W1 seed or given with --setting.
+max_settings_variants: 2        # Per hypothesis, earlier runs included: enough to correct one poor start, too few to tune.
+settings_share: 0.15            # Of the children. Mostly the idea should change, not its packaging.
 
 complexity:
   max_depth: 6                  # One crossover: add > reverse > normaliser > measure > ratio > vector reduction.
@@ -20,6 +36,29 @@ horizons:                       # Week, month, quarter, half-year, year: no othe
 
 outer_windows: [3, 504]         # Used only to test the robustness of 5 and 252; never searched or reported.
 min_coverage: 0.5               # Below half the universe the result describes the coverage, not the idea.
+# Fields that hold no value of one stock: labels, members of a list, funds, groups, records about
+# an author or a story, and outputs of another model. Matched anywhere in "<id> <description>".
+not_per_stock:
+  - '\bindicator\b|membership|cluster|constituent index|classification|grouping|specifies whether|\bflag\b'
+  - '\bfunds?\b|\betfs?\b|\bindex\b|\basia|\beurope'
+  - '(sector|industry|group)[- ]level|for (the )?(sub-?)?(industry|sector)|aggregated (within|at)'
+  - 'timestamp|time of day|across all assets|by an account|predicted'
+# The unit of a field, read from its description. A ratio needs two amounts or two values per share.
+units:
+  per_share: '\bper\b.*\bshare\b|\beps\b'
+  relative: '\bratio\b|margin|growth|percent|%|divided by|\bchange\b'
+# Fields without a value on a day without an event. BRAIN holds no position in a stock without a
+# value, so the positions would come and go. And a new value every day turns a rank over: pure noise
+# gives a turnover of 134%, with gaps up to 194%. So such a field is filled with its last value and
+# then averaged, before the hypothesis measures it. Chosen by the kind of field, the first match.
+event_fields:
+  - category: news|sentiment|social
+    types: [MATRIX, VECTOR]
+    fill: 21                    # After a month without any news there is no sentiment to trade on.
+    mean: {short: 5, medium: 21, long: 21}  # A week for an idea of days, a month for a slower one.
+  - category: ""
+    types: [VECTOR]             # One entry per report. It stays valid until the next one.
+    fill: 252                   # A year, because some are yearly. No averaging: it changes rarely.
 related_field_min: 0.3          # Shared description words that make a W1 seed's field replaceable by another.
 max_similarity: 0.8             # Swapping rank for zscore scores exactly 0.8 and is not a new idea.
 correlation_limit: 0.7          # BRAIN's own limit, also the runner's review limit.
@@ -42,22 +81,65 @@ min_neighbour_sharpe_ratio: 0.7 # A real effect loses little when its look-back 
 
 # Which operators may be used, and as what. The catalogue does not say what an operator returns or
 # what it does to a minus sign, so an operator without a role here is excluded and listed. Every
-# listed operator returns a MATRIX and passes the sign of x on; only dispersion ignores the sign.
+# listed operator returns a MATRIX and passes the sign of x on. The exceptions: dispersion ignores
+# the sign, orthogonal passes on that of x only, and recency has no direction for a reversed x.
 roles:
-  cross_section: [rank, zscore]            # Bounded scale, so two ideas can be added.
+  cross_section: [rank, zscore, quantile]  # Bounded scale, so two ideas can be added. quantile ranks first.
   group_norm: [group_rank, group_zscore]   # The same inside a group.
-  level: [ts_mean, ts_decay_linear]        # Smoothed level.
+  level: [ts_mean, ts_decay_linear, ts_median]  # Smoothed level. One extreme day does not move a median.
   change: [ts_delta, ts_av_diff]           # In field units: only for fields without a company-size scale.
-  own_history: [ts_zscore, ts_rank]        # Free of scale.
+  own_history: [ts_zscore, ts_rank, ts_scale]  # Free of scale. ts_scale: place between the low and the high.
   dispersion: [ts_std_dev]
   comovement: [ts_corr]
   vector_reduce: [vec_avg, vec_sum]
   ratio: [divide]
   combine: [add]                           # Not multiply: the product of two reversed ideas flips the sign.
   reverse: [reverse]
-  # The last three are only read in W1 seeds and earlier checks, never generated.
+  # The others are read in W1 seeds and earlier checks. ts_backfill also prepares event_fields.
   arithmetic: [subtract, multiply]
-  pointwise: [winsorize, normalize, scale]
-  windowed: [ts_backfill, ts_sum]
+  pointwise: [winsorize, normalize, scale, hump]  # hump: positions change only when x moves enough.
+  windowed: [ts_backfill, ts_sum, ts_delay]       # ts_delay: leave out the latest days, as in momentum.
+  group_center: [group_neutralize]         # Minus the group mean, in the units of x.
+  orthogonal: [vector_neut]                # What is left of x without y, such as a signal without size.
+  recency: [ts_arg_max, ts_arg_min]        # Days since the high or the low. No sign tells which is good.
+# Why the other operators are not used. Judged by BRAIN's definition text of 2026-12-25 alone.
+excluded_operators:
+  - reason: gives only true or false, so it needs trading conditions, and evolve does not search for those
+    operators: [and, or, not, is_nan, less, less_equal, greater, greater_equal, equal, not_equal]
+  - reason: >-
+      needs a true-or-false condition as input. A threshold in a condition is one more number that
+      can be fitted to the past
+    operators: [if_else, trade_when]
+  - reason: >-
+      BRAIN's text does not say what it returns ("various parameters", or only "conducts the
+      regression"). vector_neut and ts_corr cover the clear part of the idea
+    operators: [ts_regression, regression_neut]
+  - reason: makes or changes groups. evolve compares stocks inside sector, industry and subindustry only
+    operators: [bucket, densify, group_cartesian_product]
+  - reason: every stock of a group gets the same value, so it cannot tell the stocks of a group apart
+    operators: [group_mean, group_median]
+  - reason: drops the sign or the size of its input, so the direction of the hypothesis is lost
+    operators: [abs, sign, power, sqrt, inverse]
+  - reason: only reshapes the values without changing their order, and the ranking after it undoes that
+    operators: [log, s_log_1p, signed_power]
+  - reason: gives nearly the same result as an operator that is used (ts_rank, group_rank, ts_corr, winsorize)
+    operators: [ts_quantile, group_scale, group_normalize, ts_covariance, truncate]
+  - reason: takes the higher or the lower of two inputs, so one of two ideas silently disappears
+    operators: [max, min]
+  - reason: removes stocks above or below a fixed number, which would have to be fitted to the past
+    operators: [left_tail, right_tail]
+  - reason: says something about gaps and updates of the data, not about the company
+    operators: [ts_count_nans, days_from_last_change, last_diff_value, vec_count]
+  - reason: fills a gap with another value than the stock's own last one, or with a value chosen by position
+    operators: [group_backfill, kth_element]
+  - reason: >-
+      uses only the extremes or the spread of one day's entries. No hypothesis here is about them
+    operators: [vec_min, vec_max, vec_range, vec_stddev]
+  - reason: needs a number without a natural value, which would have to be fitted. The decay setting does this job
+    operators: [ts_decay_exp_window, ts_target_tvr_decay, ts_delta_limit]
+  - reason: a product of past values flips its sign with every negative value
+    operators: [ts_product]
+  - reason: not a signal of a stock (a day counter, or the turnover of a position)
+    operators: [ts_step, inst_tvr]
 commutative: [add, multiply, ts_corr]
 group_fields: [sector, industry, subindustry]

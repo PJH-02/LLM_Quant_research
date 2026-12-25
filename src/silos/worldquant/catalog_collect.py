@@ -26,8 +26,9 @@ from adapters.genomic_wqb.brain_reads import BrainReadError, BrainStopError, Pol
 from core.clock import utc_now_iso
 from core.exceptions import PolicyViolationError
 from silos.worldquant.catalog import CatalogField, CatalogOperator, WQCatalog, load_catalog
+from silos.worldquant.sim_settings import AllowedSettings, SettingsError, parse_options
 
-__all__ = ["catalog_status", "collect_catalog", "partial_path"]
+__all__ = ["add_settings", "catalog_status", "collect_catalog", "partial_path"]
 
 _PAGE = 50
 _QUERY_CAP = 10_000
@@ -153,6 +154,21 @@ def _operators(reader: PoliteReader) -> list[CatalogOperator]:
     return operators
 
 
+def _allowed_settings(
+    reader: PoliteReader, region: str
+) -> tuple[AllowedSettings | None, str | None]:
+    """The allowed settings, or why there are none. Then only the defaults can be simulated."""
+    body = reader.read(lambda client: client.simulation_options())
+    try:
+        if reader.client.request_error or body is None:
+            raise SettingsError(reader.client.request_error or "BRAIN returned no JSON")
+        return parse_options(body, region), None
+    except SettingsError as exc:
+        reason = reader.client.explain(str(exc))
+        _say(f"No allowed settings: {reason}. Only the default settings can be simulated.")
+        return None, reason
+
+
 def _field(reader: PoliteReader, row: dict[str, Any], dataset: str) -> CatalogField:
     owner, category = row.get("dataset"), row.get("category")
     name = reader.client.explain(row.get("id"))[:100]
@@ -241,6 +257,7 @@ def collect_catalog(
                 raise BrainReadError(f"/data-sets: {name} has no usable fieldCount")
             listed[name] = size
         header = state.start(operators, listed)
+    allowed, settings_error = _allowed_settings(reader, region)
     available: dict[str, int] = header["datasets"]
     for name, kept in list(state.fields.items()):
         try:
@@ -300,6 +317,7 @@ def collect_catalog(
         operators=tuple(CatalogOperator(**item) for item in header["operators"]),
         fields=tuple(fields.values()),
         missing_datasets=tuple(missing),
+        allowed_settings=allowed,
     )
     _write_new(out, catalog)
     if not missing:
@@ -313,9 +331,24 @@ def collect_catalog(
         "datasets": len(wanted) - len(failures),
         "failed_datasets": failures,
         "missing_dataset_count": len(missing),
+        "settings_error": settings_error,
         "fields_in_two_datasets": repeated,
         "requests": reader.requests,
         "elapsed_seconds": round(time.monotonic() - began, 1),
+    }
+
+
+def add_settings(reader: PoliteReader, catalog: WQCatalog, out: Path) -> dict[str, Any]:
+    """A copy of ``catalog`` with the settings that BRAIN allows now. Needs one request."""
+    allowed, reason = _allowed_settings(reader, catalog.region)
+    if allowed is None:
+        raise PolicyViolationError(f"No allowed settings, so nothing was written. {reason}")
+    _write_new(out, catalog.model_copy(update={"allowed_settings": allowed}))
+    return {
+        "status": "SETTINGS_ADDED",
+        "path": str(out),
+        "allowed_settings": allowed.model_dump(mode="json"),
+        "requests": reader.requests,
     }
 
 
@@ -338,6 +371,7 @@ def catalog_status(directory: Path) -> dict[str, Any]:
                 "operators": len(catalog.operators),
                 "fields": len(catalog.fields),
                 "missing_datasets": len(catalog.missing_datasets),
+                "allowed_settings": catalog.allowed_settings is not None,
             }
         )
     return {

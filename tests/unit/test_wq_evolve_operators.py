@@ -1,0 +1,108 @@
+"""evolve: what every operator of the real catalogue may do, and why the others are left out."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from silos.worldquant.catalog import WQCatalog
+from silos.worldquant.grammar import GrammarError, walk
+from tests.unit.test_wq_evolve import CATALOG, POLICY, engine, seed_spec
+
+OPERATORS = json.loads(
+    (Path(__file__).parents[1] / "fixtures/wq/real_operators.json").read_text(encoding="utf-8")
+)["operators"]
+REAL = WQCatalog.model_validate(
+    CATALOG.model_dump() | {"operators": [o | {"description": ""} for o in OPERATORS]}
+)
+SEED_ONLY = {"hump", "ts_delay", "group_neutralize", "vector_neut", "ts_arg_max", "ts_arg_min"}
+GENERATED = {"ts_median", "ts_scale", "quantile"}
+
+
+def test_every_real_operator_has_a_role_or_a_reason() -> None:
+    e = engine(catalog=REAL)
+    names = {o["name"] for o in OPERATORS}
+    assert len(OPERATORS) == len(names) == 85
+    assert e.grammar.signatures.keys() == e.grammar.role_of.keys()  # every role fits its text
+    assert SEED_ONLY | GENERATED <= e.grammar.signatures.keys()
+    assert e.grammar.excluded == {n: POLICY.exclusion_reasons[n] for n in e.grammar.excluded}
+    assert names == e.grammar.signatures.keys() | e.grammar.excluded.keys()
+    assert POLICY.exclusion_reasons.keys() <= names  # no reason for a name that does not exist
+
+
+def test_only_the_simple_operators_are_generated() -> None:
+    used: set[str] = set()
+    for seed in range(25):
+        e = engine(catalog=REAL, seed=seed)
+        for trial in e.run(12)["trials"]:
+            tree = e.grammar.parse(trial["expression"])
+            used |= {n.value for _, n in walk(tree) if n.kind == "op"}
+    assert used >= GENERATED
+    assert not used & SEED_ONLY
+
+
+@pytest.mark.parametrize(
+    ("text", "direction"),
+    [
+        ("rank(ts_median(close, 21))", 1),
+        ("-rank(ts_scale(close, 21))", -1),
+        ("quantile(-ts_mean(close, 21))", -1),
+        ("hump(-rank(ts_mean(close, 21)))", -1),
+        ("rank(ts_delay(ts_sum(returns, 252), 21))", 1),
+        ("rank(group_neutralize(-ts_mean(close, 21), industry))", -1),
+        ("vector_neut(-rank(ts_mean(close, 21)), rank(cap))", -1),
+        ("vector_neut(rank(ts_mean(close, 21)), -rank(cap))", 1),  # the sign of y has no effect
+        ("rank(ts_arg_max(close, 252))", 1),
+        ("-rank(ts_arg_max(close, 252))", -1),
+        ("rank(ts_arg_max(-close, 252))", None),
+        ("rank(ts_arg_min(close - vwap, 252))", None),
+    ],
+)
+def test_direction_of_a_seed(text: str, direction: int | None) -> None:
+    e = engine(catalog=REAL)
+    assert e.grammar.signed(e.grammar.parse(text))[0] == direction
+    e = engine(catalog=REAL, w1_seeds=[seed_spec(text)])
+    if direction is None:
+        assert "direction" in e.rejected_seeds[0]["reason"]
+    else:
+        assert e._w1[0][0].hypothesis.direction == direction
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "vector_neut(rank(close), rank(2 * close))",
+        "rank(vector_neut(close, 1))",
+        "rank(vector_neut(close, vwap) - vector_neut(close, 3 * vwap))",
+        "rank(ts_arg_max(close, 21) - ts_arg_max(2 * close, 21))",
+        "rank(ts_arg_max(5, 21))",
+        "rank(group_neutralize(2, industry))",
+        "rank(ts_delay(close, 5) - ts_delay(close, 5))",
+        "vector_neut(close, industry)",
+        "group_neutralize(close, volume)",
+        "hump(close, hump=0.5)",
+    ],
+)
+def test_constant_or_mistyped_uses_are_refused(text: str) -> None:
+    with pytest.raises(GrammarError):
+        engine(catalog=REAL).grammar.parse(text)
+
+
+def test_the_high_of_a_reversed_input_is_another_thing() -> None:
+    engine(catalog=REAL).grammar.parse("rank(ts_arg_max(close, 21) - ts_arg_max(-close, 21))")
+    engine(catalog=REAL).grammar.parse("rank(ts_delay(close, 5) - close)")
+
+
+def test_recency_is_its_own_structure() -> None:
+    e = engine(catalog=REAL)
+    niche = e.niche(e.grammar.parse("rank(ts_arg_max(close, 252))"))
+    assert (niche.structure, niche.horizon) == ("recency", "long")
+
+
+def test_reasons_are_sentences_for_a_person() -> None:
+    for reason in set(POLICY.exclusion_reasons.values()):
+        assert len(reason.split()) >= 6
+        assert not re.search(r"MATRIX|VECTOR|infix|argument|signature", reason)

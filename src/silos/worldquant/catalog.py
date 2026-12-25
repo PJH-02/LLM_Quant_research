@@ -7,6 +7,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from silos.worldquant.sim_settings import AllowedSettings
+
 __all__ = ["CatalogField", "CatalogOperator", "WQCatalog", "load_catalog"]
 
 FieldType = Literal["MATRIX", "VECTOR", "GROUP", "SYMBOL", "UNIVERSE"]
@@ -46,6 +48,8 @@ class WQCatalog(_Strict):
     operators: tuple[CatalogOperator, ...] = Field(min_length=1)
     fields: tuple[CatalogField, ...] = Field(min_length=1)
     missing_datasets: tuple[str, ...]
+    # None: collected before settings could vary, or BRAIN answered in an unknown shape.
+    allowed_settings: AllowedSettings | None = None
 
     @model_validator(mode="after")
     def _unique(self) -> WQCatalog:
@@ -55,6 +59,8 @@ class WQCatalog(_Strict):
         ):
             if len(set(names)) != len(names):
                 raise ValueError(f"duplicate {label} in the catalog")
+        if self.allowed_settings is not None and self.allowed_settings.region != self.region:
+            raise ValueError("the allowed settings belong to another region")
         return self
 
 

@@ -25,7 +25,8 @@ __all__ = [
 
 GRID_KEYS = ("region", "universe", "delay")
 _CORRELATION_CHECKS = frozenset({"SELF_CORRELATION", "PROD_CORRELATION", "POWER_POOL_CORRELATION"})
-_RESULTS = frozenset({"PASS", "FAIL", "PENDING", "WARNING", "ERROR", "UNVERIFIED"})
+_WORST_FIRST = ("ERROR", "FAIL", "UNVERIFIED", "PENDING", "WARNING", "PASS")
+_RESULTS = frozenset(_WORST_FIRST)
 _AT_SUBMISSION = "UNVERIFIABLE_WITHOUT_SUBMIT"
 _CORR_TOO_HIGH = "CORR_TOO_HIGH"
 _FALLBACK_FLAGS = frozenset({"is_summary_fallback", "summary_fallback", "fallback"})
@@ -131,6 +132,7 @@ class CheckResponse:
     malformed_numbers: tuple[str, ...] = ()
     fallback: bool = False
     problems: tuple[str, ...] = ()
+    repeated: tuple[str, ...] = ()  # ``checks`` has the worst result, ``details`` every entry
 
     def named(self, result: str) -> list[str]:
         return [name for name, value in self.checks.items() if value == result]
@@ -138,7 +140,8 @@ class CheckResponse:
     @property
     def waits_for_correlation(self) -> bool:
         """BRAIN still calculates a correlation and nothing else has settled the verdict."""
-        settled = self.problems or self.named("FAIL")
+        repeated = any(map(is_correlation_check, self.repeated))
+        settled = self.problems or repeated or self.named("FAIL")
         return not settled and any(map(is_correlation_check, self.named("PENDING")))
 
 
@@ -205,6 +208,7 @@ def read_check_response(
     details: list[dict[str, Any]] = []
     peers: list[str] = []
     malformed: list[str] = []
+    repeated: list[str] = []
     corr_failed = False
     for item in _check_list(body, problems):
         name = identifier(item.get("name")) if isinstance(item, dict) else None
@@ -212,7 +216,7 @@ def read_check_response(
             problems.append("a check has no usable name")
             continue
         if name in checks:
-            problems.append(f"{name} appears twice")
+            repeated.append(name)
         raw = item.get("result")
         raw = raw.strip().upper() if isinstance(raw, str) else ""
         at_submission = flag(item, "submit_only", f"{name}: ")
@@ -227,7 +231,7 @@ def read_check_response(
             result = "UNVERIFIED" if at_submission else "ERROR"
         if result == "ERROR":
             problems.append(f"{name} is ERROR or has an unknown result")
-        checks.setdefault(name, result)
+        checks[name] = min(checks.get(name, result), result, key=_WORST_FIRST.index)
 
         known = raw in _RESULTS or raw in (_CORR_TOO_HIGH, _AT_SUBMISSION)
         detail: dict[str, Any] = {"name": name, "result": raw if known else result}
@@ -267,6 +271,7 @@ def read_check_response(
         malformed_numbers=tuple(dict.fromkeys(malformed)),
         fallback=has_fallback_marker(body),
         problems=tuple(dict.fromkeys(problems)),
+        repeated=tuple(dict.fromkeys(repeated)),
     )
 
 

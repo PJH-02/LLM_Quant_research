@@ -68,27 +68,36 @@ class WQEvaluationResult:
 
 
 class RequiredChecks(BaseModel):
-    """What the official checks of one region/delay mean (policies/wq_required_checks.yaml)."""
+    """What the official checks of one grid mean (policies/wq_required_checks.yaml)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
 
     region: str = Field(min_length=1)
     delay: int = Field(ge=0)
+    universes: list[str] = Field(min_length=1)
     evidence_date: str = Field(min_length=1)
     evidence_source: str = Field(min_length=1)
     correlation_limit: float = Field(gt=0, le=1)
     required: dict[str, str] = Field(min_length=1)
+    exactly_one: dict[str, str]
     when_present: dict[str, str]
     informational: dict[str, str]
 
     @model_validator(mode="after")
     def _one_group_per_name(self) -> RequiredChecks:
-        names = [*self.required, *self.when_present, *self.informational]
+        names = [*self.required, *self.exactly_one, *self.when_present, *self.informational]
         if len(set(names)) != len(names):
             raise ValueError("a check name may be in only one group")
         if not {"SELF_CORRELATION", "PROD_CORRELATION"} <= self.required.keys():
             raise ValueError("both correlation checks must be required")
+        if len(self.exactly_one) == 1:
+            raise ValueError("exactly_one needs at least two names")
         return self
+
+    def always(self, response: CheckResponse) -> list[str]:
+        """Every name that must be PASS, with the one of ``exactly_one`` that BRAIN sent."""
+        sent = [name for name in self.exactly_one if name in response.checks]
+        return [*self.required, *(sent or self.exactly_one)]
 
 
 class _RequiredChecksPolicy(BaseModel):
@@ -105,7 +114,7 @@ def _read_policy(path: Path) -> _RequiredChecksPolicy:
 
 
 def load_required_checks(
-    region: object, delay: object, path: Path = _REQUIRED_CHECKS_PATH
+    region: object, delay: object, path: Path = _REQUIRED_CHECKS_PATH, *, universe: object = None
 ) -> RequiredChecks | None:
     """The rules for one grid, or None when no real response has been seen for it."""
     policy = _read_policy(path)
@@ -114,7 +123,9 @@ def load_required_checks(
     grids = [grid for grid in policy.grids if (grid.region, grid.delay) == (region, delay)]
     if len(grids) > 1:
         raise ValueError(f"{path.name} lists {region}/delay {delay} more than once")
-    return grids[0] if grids else None
+    if not grids or (universe is not None and universe not in grids[0].universes):
+        return None
+    return grids[0]
 
 
 def evaluate_tier1_metrics(
@@ -218,7 +229,7 @@ def _decide(
 
     SUBMITTABLE is the last line, after every way to refuse it.
     """
-    required = {*(policy.required if policy else ()), *response.required}
+    required = {*(policy.always(response) if policy else ()), *response.required}
     blocking = required | {"SELF_CORRELATION", "PROD_CORRELATION"}
     blocking |= policy.when_present.keys() if policy else set()
     informational = policy.informational.keys() - blocking if policy else set()
@@ -231,6 +242,11 @@ def _decide(
     problems = [
         *response.problems,
         *(f"{name}: value or limit is not a number" for name in unusable),
+        *(
+            f"{name} appears more than once"
+            for name in response.repeated
+            if name not in informational
+        ),
     ]
     if problems:
         return WQLifecycleState.CHECK_UNVERIFIED, f"Response refused: {'; '.join(problems)}", []
@@ -241,7 +257,8 @@ def _decide(
     unconfirmed = [n for n in response.named("WARNING") if n not in blocking | informational]
     notes = [f"Contradiction: {text}" for text in contradictions]
     if policy is None:
-        grid = f"{response.grid.get('region')}/delay {response.grid.get('delay')}"
+        names = [str(v) for k, v in response.grid.items() if k != "delay"]
+        grid = "/".join([*names, f"delay {response.grid.get('delay')}"])
         notes.append(
             f"No required checks are known for {grid} (policies/wq_required_checks.yaml), "
             "so it can never be SUBMITTABLE"
@@ -268,7 +285,12 @@ def _decide(
     if policy is None:
         return verdict(WQLifecycleState.CHECK_UNVERIFIED)
     pending = response.named("PENDING")
-    gaps = [f"{name} is missing" for name in sorted(required - response.checks.keys())]
+    choice = set(policy.exactly_one)
+    expected = {*policy.required, *response.required}
+    gaps = [f"{name} is missing" for name in sorted(expected - response.checks.keys())]
+    if choice and len(sent := sorted(choice & response.checks.keys())) != 1:
+        found = f"{' and '.join(sent) or 'none'} in the response"
+        gaps.append(f"exactly one of {', '.join(sorted(choice))} is expected, {found}")
     gaps += [f"{name} is WARNING" for name in response.named("WARNING") if name in blocking]
     gaps += [
         f"{name} is PENDING and not in the policy"
@@ -328,7 +350,11 @@ def evaluate_tier2_submission_checks(
 
     checked_at_utc = utc_now_iso()
     response = read_check_response(check_response, alpha_id, requested)
-    policy = load_required_checks(response.grid.get("region"), response.grid.get("delay"))
+    policy = load_required_checks(
+        response.grid.get("region"),
+        response.grid.get("delay"),
+        universe=response.grid.get("universe"),
+    )
     fallback = response.fallback or is_summary_fallback not in (None, False)
 
     errors = list(verification_errors)
@@ -356,7 +382,9 @@ def evaluate_tier2_submission_checks(
         blocked_ids += [
             peer for peer, value in self_peers if value >= self_limit and peer not in blocked_ids
         ]
-    required = list(dict.fromkeys([*(policy.required if policy else ()), *response.required]))
+    required = list(
+        dict.fromkeys([*(policy.always(response) if policy else ()), *response.required])
+    )
     # The snapshot has no WARNING, and W2 and the diagnoser read UNVERIFIED as a technical fault.
     # A warning on a check that blocks is one. Others stay in warnings and check_details, which
     # the ledger row keeps as well.

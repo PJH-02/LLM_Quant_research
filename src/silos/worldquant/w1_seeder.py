@@ -28,6 +28,13 @@ from core.schemas import BudgetRequest, JobResult, LedgerEvent, PromptJob
 from core.work_dir import process_work_dir
 from silos.worldquant.catalog import CatalogField, WQCatalog
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
+from silos.worldquant.sim_settings import (
+    GRID_NAMES,
+    AllowedSettings,
+    SettingsError,
+    complete_settings,
+    refusal,
+)
 
 _LOG = logging.getLogger(__name__)
 _MAX_DEPTH = 8
@@ -122,6 +129,10 @@ class WQTemplateDraft:
     expected_behavior: str
     family: str
     source_atom_ids: list[str]
+    # Simulation settings that the idea needs, with the reason. skills/wq/template.md does not
+    # offer them yet: it asks for exactly the keys above.
+    settings: dict[str, Any] | None = None
+    settings_reason: str | None = None
 
 
 @dataclass(frozen=True, config=_DRAFT_CONFIG)
@@ -468,6 +479,22 @@ def _atom_id(atom: dict[str, Any]) -> str | None:
     return None
 
 
+def _draft_settings(
+    draft: WQTemplateDraft, grid: dict[str, Any], allowed: AllowedSettings | None
+) -> dict[str, Any]:
+    """What the draft sets beyond ``grid``, or SettingsError when it may not."""
+    if draft.settings is None and draft.settings_reason is None:
+        return {}
+    if not draft.settings or draft.settings_reason is None:
+        raise SettingsError("settings and settings_reason belong together")
+    if taken := sorted(draft.settings.keys() & (grid.keys() | set(GRID_NAMES))):
+        raise SettingsError(f"{', '.join(taken)} is fixed by the caller")
+    complete = complete_settings({**grid, **draft.settings})
+    if (problem := refusal(complete, allowed, grid=grid)) is not None:
+        raise SettingsError(problem)
+    return {name: complete[name] for name in draft.settings}
+
+
 def draft_to_candidates(
     draft: WQTemplateDraft,
     *,
@@ -477,6 +504,7 @@ def draft_to_candidates(
     field_categories: dict[str, str] | None = None,
     source_atom_ids: Collection[str] = (),
     source_tag: str = "w1_diagnosis",
+    allowed_settings: AllowedSettings | None = None,
 ) -> list[WQCandidateSpec]:
     """Validate a W1 draft against caller-supplied catalogs before it can seed."""
     fields, ops = set(draft.fields), set(draft.operators)
@@ -494,20 +522,29 @@ def draft_to_candidates(
                 draft.expected_behavior,
                 draft.family,
                 draft.source_atom_ids,
+                draft.settings,
+                draft.settings_reason,
             )
         )
     ):
         return []
+    try:
+        chosen = _draft_settings(draft, settings, allowed_settings)
+    except SettingsError as exc:
+        _LOG.warning("A draft was dropped because of its settings: %s", exc)
+        return []
+    reason = {"settings_reason": draft.settings_reason} if chosen else {}
     return [
         WQCandidateSpec(
             expression=expression,
-            settings=settings.copy(),
+            settings={**settings, **chosen},
             family=draft.family,
             source_tag=source_tag,
             genome={
                 "source_atom_ids": list(draft.source_atom_ids),
                 "family": draft.family,
                 "economic_idea": draft.economic_idea,
+                **reason,
             },
         )
         for expression in _expanded_expressions(draft)
@@ -676,7 +713,10 @@ class W1KnowledgeSeeder:
         recent_families: list[str],
         campaign_id: str,
         field_categories: dict[str, str] | None = None,
+        allowed_settings: AllowedSettings | None = None,
+        fixed_settings: dict[str, Any] | None = None,
     ) -> list[WQCandidateSpec]:
+        """``fixed_settings`` come from the user and go into every candidate."""
         atoms = [atom for atom in filter_public_atoms_for_wq(public_atoms) if "atom_id" in atom]
         if not atoms:
             return []
@@ -686,8 +726,12 @@ class W1KnowledgeSeeder:
             for field, category in (field_categories or {}).items()
             if field in allowed_fields
         }
-        settings = {"region": region, "universe": universe, "delay": delay}
+        grid = {"region": region, "universe": universe, "delay": delay}
+        settings = grid | (fixed_settings or {})
+        offered = allowed_settings.for_prompt() if allowed_settings is not None else {}
+        choices = {name: value for name, value in offered.items() if name not in settings}
         context = settings | {
+            **({"allowed_settings": choices} if choices else {}),
             "public_atoms": atoms,
             "allowed_fields": sorted(allowed_fields),
             "allowed_ops": sorted(allowed_ops),
@@ -721,6 +765,7 @@ class W1KnowledgeSeeder:
                         field_categories=categories,
                         source_atom_ids=atom_ids,
                         source_tag="w1_knowledge",
+                        allowed_settings=allowed_settings,
                     )
                     if accepted:
                         candidates.extend(accepted)

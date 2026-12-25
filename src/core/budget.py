@@ -115,6 +115,12 @@ class _Capacity:
         return (self.used + extra) / self.limit * 100.0
 
 
+def usable_sim_slots(defaults: dict[str, Any]) -> int:
+    """Simulations a day until the hard stop, from the parsed budget defaults."""
+    slots = _validate_limits({"wq_sim_slots": defaults["wq_sim"]["daily_sim_slots"]})
+    return int(slots["wq_sim_slots"] * float(defaults["hard_stop_threshold_pct"]) / 100)
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -202,6 +208,7 @@ class BudgetManager:
         self._sim_limit = _validate_limits({"wq_sim_slots": defaults["wq_sim"]["daily_sim_slots"]})[
             "wq_sim_slots"
         ]
+        self._usable_sims = usable_sim_slots(defaults)
         self._db_path = db_path
         self._ledger = ledger
         self._lock = RLock()
@@ -426,6 +433,12 @@ class BudgetManager:
         with self._transaction(write=False) as conn:
             resources, _, _ = self._capacities(conn, campaign_id, _now())
         return [self._throttle(kind, action, resources[kind]) for kind, _, action in _RESOURCES]
+
+    def sims_left(self) -> int:
+        """Simulations that every account together may still start on this UTC day."""
+        with self._transaction(write=False) as conn:
+            resources, _, _ = self._capacities(conn, "default", _now())
+        return max(0, self._usable_sims - int(resources["WQ_SIM"][0].used))
 
     def _check_capacity(
         self, conn: sqlite3.Connection, req: BudgetRequest, campaign_id: str, now: datetime

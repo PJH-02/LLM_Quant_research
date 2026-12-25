@@ -320,10 +320,10 @@ def test_success_survives_an_error_on_a_later_candidate(
     env.brain.check = SUBMITTABLE_CHECK
     real = env.runner._tier1
 
-    def tier1(candidate: WQCandidateSpec, *args: Any) -> Any:
-        if candidate.expression != expr(3):
+    def tier1(task: Any, *args: Any) -> Any:
+        if task.spec.expression != expr(3):
             raise error
-        return real(candidate, *args)
+        return real(task, *args)
 
     monkeypatch.setattr(env.runner, "_tier1", tier1)
     env.feed([spec(3), spec(4), spec(5)])
@@ -773,13 +773,9 @@ def test_run_batch_deep_clean_official_payload_stays_submittable(env: Env) -> No
     assert out.tier2_result.lifecycle_state is WQLifecycleState.SUBMITTABLE
 
 
-def test_an_exhausted_consultant_gets_no_extra_simulation(
-    env: Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_an_exhausted_consultant_stops_the_first_simulation_too(env: Env) -> None:
     env.brain.check = SUBMITTABLE_CHECK
     env.router.read_usage_from(lambda alias: 100 if alias == RC else 0)
-    [out] = env.runner.run_batch([spec(3)], campaign_id="c1")
-    assert [a for a, m in env.brain.calls if m == "submit_simulation"] == [STD]
-    assert out.sim_slots_consumed == 1 and out.tier2_result is not None
-    assert out.tier2_result.lifecycle_state is WQLifecycleState.CHECK_UNVERIFIED
-    assert "daily simulations" in out.tier1_metrics["error"]
+    with pytest.raises(BudgetExceededError, match="daily simulations"):
+        env.runner.run_batch([spec(3)], campaign_id="c1")
+    assert [a for a, m in env.brain.calls if m == "submit_simulation"] == []

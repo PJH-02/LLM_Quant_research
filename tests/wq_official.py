@@ -15,12 +15,15 @@ def with_required_checks(payload: dict[str, Any]) -> dict[str, Any]:
     """Add USA/delay 1 and a PASS for every required check that the payload does not name."""
     policy = load_required_checks("USA", 1)
     assert policy is not None
+    single = next(iter(policy.exactly_one))
 
     def complete(checks: Any) -> Any:
         if isinstance(checks, dict):
-            return {name: "PASS" for name in policy.required} | checks
+            wanted = [*policy.required, *([] if policy.exactly_one.keys() & checks else [single])]
+            return {name: "PASS" for name in wanted} | checks
         named = [item.get("name") for item in checks if isinstance(item, dict)]
-        extra = [{"name": n, "result": "PASS"} for n in policy.required if n not in named]
+        wanted = [*policy.required, *([] if policy.exactly_one.keys() & {*named} else [single])]
+        extra = [{"name": n, "result": "PASS"} for n in wanted if n not in named]
         return type(checks)([*checks, *extra])
 
     result = {"region": "USA", "delay": 1, **payload}
