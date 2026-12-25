@@ -666,6 +666,12 @@ def _require_own_event(
                 "campaign_id": str(card.campaign_id),
                 "silo": card.silo.value,
                 "spec_hash": compute_spec_hash(card),
+                "visibility": "LOCAL",
+                "attempt": 1,
+                "schema_version": "1.0",
+                "causation_id": None,
+                "correlation_id": None,
+                "supersedes_event_id": None,
             }.items()
         )
         or ledger_payload(row) != payload

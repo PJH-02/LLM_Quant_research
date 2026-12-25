@@ -113,6 +113,14 @@ COLUMNS = {
     "silo": "WQ",
     "spec_hash": "a" * 64,
 }
+ENVELOPE = {
+    "visibility": "PUBLIC",
+    "attempt": 9,
+    "schema_version": "9.9",
+    "causation_id": "another-cause",
+    "correlation_id": "another-correlation",
+    "supersedes_event_id": "another-event",
+}
 
 
 def test_untouched_publication_resumes(published: tuple[Case, FrozenBundle13]) -> None:
@@ -127,6 +135,7 @@ def test_untouched_publication_resumes(published: tuple[Case, FrozenBundle13]) -
     ("column", "value"),
     [
         *COLUMNS.items(),
+        *ENVELOPE.items(),
         ("event_id", "another-event"),
         ("event_timestamp_utc", BEFORE_OUTCOME),
         ("event_timestamp_utc", AFTER_NOW),
@@ -314,6 +323,7 @@ def test_resume_keeps_the_published_annotations_and_attempt_counts(case: Case) -
     ("column", "value"),
     [
         *COLUMNS.items(),
+        *ENVELOPE.items(),
         ("event_id", "another-event"),
         ("event_timestamp_utc", FINALIZED),
     ],
