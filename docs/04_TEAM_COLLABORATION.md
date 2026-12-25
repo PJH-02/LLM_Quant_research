@@ -171,22 +171,43 @@ uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-ro
 
 ## 6. WQ 브로커 사용법
 
-**처음 한 번, 또는 코드를 바꿀 때** 브로커를 종료하고 일반 PowerShell에서 저장소 루트로 이동한다.
+**처음 한 번, 또는 코드를 바꿀 때 (설치)**
 
-```powershell
-uv run --frozen python tools/wq_broker.py stage
+1. 브로커 창을 닫는다. 일반 PowerShell에서 저장소 루트로 이동해 아래 줄을 실행한다. 인터넷이 필요하다.
+
+   ```powershell
+   uv run --frozen python tools/wq_broker.py stage
+   ```
+
+2. 출력된 `Start-Process ...` 줄을 같은 창에 붙여 넣고 UAC 창에서 "예"를 누른다. 이때 **저장소의 설치 스크립트가 관리자 권한으로 실행된다.** 다른 프로그램이 고칠 수 있는 파일이므로 `scripts/wq_broker_setup.ps1`이 검토한 버전인지 먼저 확인한다.
+3. 두 커밋의 ID, 제목, 날짜가 검토한 버전과 맞으면 `y`를 입력한다. 패키지를 내려받아 설치하므로 몇 분 걸린다. 전용 Python은 보호 폴더 안에만 풀리고, PC에 설치된 Python은 바뀌지 않는다.
+
+**매번 시작할 때**
+
+탐색기 주소창에 `C:\Program Files\WQBroker\Start`를 입력하고 **WQ Broker**를 더블클릭한다. UAC 창에서 "예"를 누른 뒤 Enter를 세 번 누르면 요청당 1회, 하루 1회, 12시간으로 시작한다. 원하면 각 질문에 다른 값을 넣는다. 한도는 계정의 하루 한도까지, 시간은 168시간까지 된다. 이 폴더는 탐색기 즐겨찾기에 고정해도 되지만, 바로 가기 파일은 바탕 화면이나 작업 표시줄로 복사하지 않는다. 복사본은 다른 프로그램이 바꿀 수 있다.
+
+**얼굴 확인**
+
+브로커 창에 링크가 나오면 브라우저에서 열어 확인을 마치고, **그 창에서 Enter**를 누른다. 끝낼 때까지 다음 요청은 기다린다. 그만두려면 `q`를 입력한다.
+
+**중지**
+
+브로커 창에서 Ctrl+C를 누르거나 inbox에 빈 `STOP` 파일을 만든다. 실행 중인 작업이 결과를 저장하도록 최대 2분 기다린다. 창을 바로 닫으면 저장할 시간이 없다. 종료 시각이 되면 새 요청만 받지 않고 실행 중인 요청은 끝까지 마친다.
+
+**에이전트가 요청하는 방법**
+
+폴더는 항상 같다. inbox는 `C:\Program Files\WQBroker\inbox`, outbox는 `C:\Program Files\WQBroker\outbox`이다. 다른 이름(예: `check-001.tmp`)으로 다 쓴 다음 `check-001.json`으로 이름을 바꾼다. 결과는 outbox의 같은 이름 파일에 나온다. ID는 한 번만 쓸 수 있고, outbox에 같은 이름이 있으면 새 ID를 쓴다.
+
+```json
+{"id": "check-001", "command": "check", "args": {"expression": "rank(-returns)", "region": "USA", "universe": "TOP3000", "delay": 1}}
 ```
 
-출력된 명령을 관리자 PowerShell에 붙여 넣는다. 이때 **일반 사용자가 수정할 수 있는 저장소의 설치 스크립트가 관리자 권한으로 실행된다.** 실행 전에 `scripts/wq_broker_setup.ps1`의 출처를 확인한다. 두 커밋의 전체 ID, 제목, 날짜가 검토한 버전과 맞으면 `y`를 한 번 입력한다. 기존 사용량과 이전 실행 폴더는 보존된다.
+명령은 `status`, `login`, `catalog`, `check`, `evolve`, `correlation`이고 전체 형식과 오류 코드는 [티켓](tickets/wq-broker.md)에 있다. 제출 명령은 없다. 제출은 직접 한다.
 
-**매번 시작할 때** 관리자 PowerShell에서 아래 한 줄을 실행한다. Enter를 세 번 누르면 요청당 1회, 하루 1회, 12시간으로 시작한다. 두 한도는 계정의 하루 한도까지 설정할 수 있다. 종료 시각은 UTC 기준 `YYYY-MM-DD HH:MM`으로, 실행 시간은 최대 168시간까지 숫자로 입력한다. UTC 자정(한국 오전 9시)에 새 요청의 하루 한도가 초기화된다. 진행 중인 요청은 시작한 날에 계산한다.
+**알아둘 점**
 
-```powershell
-& 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile -File 'C:\Program Files\WQBroker\wq_broker.ps1'
-```
-
-표시된 inbox에 요청을 넣으면 outbox에 결과가 생긴다. 같은 Windows 사용자로 실행 중인 프로그램도 요청할 수 있다. 얼굴 확인이 필요하면 관리자 창에서만 링크를 열고 인증 후 새 ID로 login을 다시 요청한다. 제출은 직접 한다.
-
-**중지** Ctrl+C를 누르거나 inbox 안에 빈 `STOP` 파일을 만든다. 창을 닫아도 종료된다. 직전에 접수된 작업은 남을 수 있으니 다시 요청하기 전에 원장을 확인한다.
-
-**문제가 생기면** 시스템 Python 3.12가 없을 때는 화면에 나온 공식 설치 안내를 따른다. 해시나 권한 오류가 나면 실행을 멈추고 [점검표](tickets/wq-broker.md)를 확인한다.
+- 같은 Windows 사용자로 실행되는 모든 프로그램이 한도 안에서 요청할 수 있다. 로그인은 한 시간에 6번까지다.
+- 하루 한도는 UTC 자정(한국 오전 9시)에 초기화된다. 자정을 넘겨 끝난 요청은 새 날의 한도에도 계산된다.
+- 답이 없는 요청은 inbox에 남아 다음 시작 때 실행된다. 필요 없으면 시작 전에 지운다.
+- 브로커 창 안을 마우스로 클릭하면 화면이 멈출 수 있다. Esc를 누르면 다시 움직인다.
+- 해시나 권한 오류가 나면 다시 시도하지 말고 [티켓](tickets/wq-broker.md)을 확인한다.

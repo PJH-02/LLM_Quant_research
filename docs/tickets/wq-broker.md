@@ -1,14 +1,138 @@
 # WQ broker · task_a9f0a648f184
 
-## Review remediation task_b77a1fe0ded0
+Current state after the review of 1e6a9e5 (FAIL: 1 BLOCKER, 9 MAJOR). User steps are in
+docs/04 section 6. Older records are at the end and no longer describe the code.
 
-Baseline 1e6a9e5 had no changes or diff diagnostics. Handle B1, M1–M9 and
-m1–m5, m7–m9 in this ticket's existing scope. Keep the six commands, frozen
-dependencies, isolated user-started console and no submission. No src edits,
-external checkout, elevation, protected state, live access, Docker or software
-installation. Use the scoped commands below, fake CLI and temporary paths.
-Add static launch-order, pin and access checks, test error filtering, stop,
-midnight, throttling and artifact integrity. Parse both scripts in PS 5.1.
+## Request format
+
+One UTF-8 file without BOM, at most 64 KiB, in `C:\Program Files\WQBroker\inbox`, named
+`<id>.json`. Write it under another ending and rename it. An id has 1 to 48 lower-case letters,
+digits, `-` or `_`, starts with a letter or digit and is used once.
+
+`{"id": "<id>", "command": "<command>", "args": {...}}`
+
+| command | args (optional ones in brackets) | simulations |
+| --- | --- | --- |
+| status | none | 0 |
+| login | [account] | 0, at most 6 per hour |
+| catalog | [datasets, region, universe, delay] | 0 |
+| check | expression, [region, universe, delay] | 1 |
+| correlation | alpha_id, [region, universe, delay] | 0 |
+| evolve | catalog (file name in Zone C catalogs), campaign_id, sims, [seed, seeds] | sims |
+
+The only account is wq_rc_main. A seed has expression, settings (exactly region, universe, delay)
+and genome (source_atom_ids, economic_idea). There is no submission command.
+
+## Reply format
+
+`C:\Program Files\WQBroker\outbox\<id>.json` with id, finished_utc, exit_code, error, error_text,
+notices and output. `error` is null or one of these codes. `notices` lists codes of the same kind
+found inside the output, for example a 429 in one trial of a run that went on.
+
+| code | meaning |
+| --- | --- |
+| LOGIN_REQUIRED | send a login request |
+| WAITING_FOR_USER | the user must finish the face check in the window; later requests wait |
+| LOGIN_FAILED, LOGIN_LIMIT | wrong credentials; too many logins in the last hour |
+| RATE_LIMITED | HTTP 429, try later |
+| QUOTA_USED | the CLI's own daily or campaign budget is used up |
+| LIMIT_EXCEEDED | more than the user allowed at the start |
+| ACCESS_DENIED | HTTP 403, a permission or the session |
+| BRAIN_UNREACHABLE | timeout or no connection |
+| INVALID_REQUEST | error_text says which part; use a new id |
+| INTERRUPTED | STOP, Ctrl+C or a closed window; output holds what was saved |
+| CLI_FAILED, INVALID_OUTPUT | anything else, see error_text |
+
+Texts that may hold a link, credential, cookie or token are replaced by a note. Fields that the
+broker does not know are left out and named in `omitted`. The full text is in the window only.
+
+## Adding commands or settings
+
+In tools/wq_broker.py: ARGUMENTS, the check in command(), and FIELDS or DATA for new output.
+For PJH-02/wq-parallel (44cd9c1) that is `parallel` on evolve, `recover` with cost 0, and the
+output names proposal, results_known_at_proposal, completion, unfinished, open_simulations,
+simulations and status_counts. Its BRAIN_BUSY already maps to RATE_LIMITED. Then update
+brokerSha256 in the setup script, which a unit test compares, and run setup again.
+
+## Decisions
+
+- Python: the setup unpacks python 3.12.10 from nuget.org into its own release folder. The
+  package is published by the Python Software Foundation and documented by
+  [python.org](https://docs.python.org/3.12/using/windows.html#the-nuget-org-packages) for
+  machines without a system-wide install. The pinned SHA-256 belongs to the file whose SHA-512
+  equals the packageHash in NuGet's catalogue, and python.exe and python312.dll carry a valid
+  signature of the foundation. The user's per-user 3.12.2 is not touched.
+- m8: python.org documents that per-user and all-users installs can both exist and that the
+  launcher prefers per-user ones. It does not say what the all-users 3.12.10 installer does to
+  an existing per-user 3.12.2. No installer is used, so the question no longer matters here.
+- Start check: every file name, link and hard link, the content of our code, the client and
+  Python's binaries, but only size and time of the libraries. Hashing all 0.5 GB took 298 s the
+  first time and 22 s the second time on this PC, the present check 5 to 7 s under load.
+- Limits: a request counts for its UTC day of admission. If it ends on another day, the
+  simulations it reports (or its full amount if it reports none) count for that day as well.
+- The end time stops admission. STOP and Ctrl+C close the input of the CLI, which raises
+  KeyboardInterrupt there. After 120 s it is ended. A login ends with the session.
+
+## What the user trusts, and gaps that remain
+
+- **The setup script is started from the writable checkout and cannot check itself.** It is
+  trusted like brain_session.ps1 today. It checks everything else against fixed hashes and the
+  ids that the user confirms.
+- **HKCU\Environment.** Windows gives an elevated process the user's variables before any script
+  line runs. A program of the user can set .NET profiler variables (COR_ENABLE_PROFILING,
+  COR_PROFILER, COR_PROFILER_PATH) there and so load its own DLL into the elevated PowerShell.
+  Neither the shortcut nor the script can prevent this. Before setup, look at the output of
+  `Get-Item HKCU:\Environment`: no name should start with COR_, CORECLR_ or COMPLUS_.
+- Any program of the user can place its own shortcut with the same name elsewhere. Start only
+  from the Start folder. The UAC window shows the command line under "Show more details".
+- Any program of the user can use the allowance, read results, queue logins, stop the broker or
+  hold files open. A reply that stays locked for 10 s ends the broker. Its copy is then in the
+  run folder.
+- Administrators, the system, the approved commits, the locked packages and the content of
+  Zone C are trusted. At start the owner and write permissions of C:\QuantResearchOS, zones and
+  zone_c are checked, not each file below.
+- Closing the window or a crash ends the CLI at once. The request is answered INTERRUPTED at
+  the next start, without its results. The ledger has the accepted simulations. The share of
+  such a request that ran after midnight is not counted for the new day.
+- An interrupt that arrives while the CLI writes its report or its last line can still lose
+  that output, as in the CLI itself.
+
+## Face check: what is missing in src
+
+The user presses Enter in the window, and the CLI completes the link that it showed, without
+asking for a new one. If the login ends before that (q, STOP, closed window), the next login asks
+BRAIN for a new link, and a face check that was finished meanwhile is lost. To complete it first,
+`authenticate()` in src/adapters/genomic_wqb/live_session.py would need, for `login=True` and
+before `client.authenticate()`: read `client.pending_persona(resolve=False)`; if it has an
+`inquiry`, call `client.complete_persona(inquiry=...)`; on success save the session and return;
+otherwise go on as now. Whether that result carries the inquiry must be checked in the pinned
+client.
+
+## Checks by hand (not run yet)
+
+1. Setup: cancel once and see that nothing was written. Then confirm. Time it. Change one byte
+   of a staged file in a copy and see it refused.
+2. As the normal user: the Start folder opens in Explorer, files can be added to inbox but not
+   folders, outbox can be read but not written, release and state cannot be opened.
+3. The shortcut asks for elevation and shows the questions within seconds. Start it twice: the
+   second window reports the lock.
+4. With limits 0: status, an unknown command, a reused id, a symbolic link in inbox.
+5. STOP and Ctrl+C during a request, and closing the window. No python.exe is left.
+6. Live, after approval: a login with a face check. Only this shows whether BRAIN accepts the
+   Enter, how long a link stays valid, and that no link reaches the outbox.
+
+## Commands
+
+```powershell
+$env:PYTHONUTF8=1; $env:OMP_NUM_THREADS=2; $env:POLARS_MAX_THREADS=4
+uv run --frozen pytest -q tests/unit/test_wq_broker.py
+uv run --frozen ruff check
+uv run --frozen ruff format --check
+uv run --frozen mypy src tools
+```
+
+# History
+
 
 ## Follow-up task_6b278b986a28
 
@@ -43,56 +167,6 @@ $tokens=$null; $errors=$null
 if ($errors) { throw $errors }
 git diff --check
 ```
-
-## Setup and update acceptance (task_6b278b986a28)
-
-**Trust the checkout setup script before launching it elevated.** The script
-cannot authenticate itself. Check the printed command, its script and both
-full Git IDs against a trusted review. An independently checked copy on
-protected media is safer if the checkout can change between review and launch.
-The subject and date identify the commit, not its trustworthiness. Use a
-private, clean, 64-bit Windows PowerShell 5.1 console without transcription.
-The user's Windows session, OS, system Python tree and DLLs, approved code,
-dependencies, Zone C and existing broker state must be trusted.
-
-1. Run the non-admin stage command from docs/04. It exports HEAD and the
-   pinned external server Python files and downloads the [uv 0.11.2 Windows
-   x64 wheel](https://pypi.org/project/uv/0.11.2/#files). Verify SHA-256
-   `d4dbcecf6daca8605f46fba232f49e9b49d06ebe3b9cba5e59e608c5be03890e`.
-   The installer only prints instructions for the [official x64 Python installer](https://www.python.org/downloads/release/python-31210/)
-   when missing. Verify the PSF signature, [all-user options](https://docs.python.org/3.12/using/windows.html)
-   and local patch policy. Confirm no software is installed automatically.
-2. Compare displayed subjects, dates and full IDs. Cancel and verify no
-   new files. Change a staged object, module or wheel in a disposable copy
-   and expect rejection before activation. A project commit changing
-   tools/wq_broker.py must update the setup script's brokerSha256 to the raw
-   LF Git blob's SHA-256 in the same commit. The unit test enforces this.
-3. Confirm Administrators ownership and no standard-user writes to the
-   bootstrap, Python tree, state, session root, snapshot, venv or outbox.
-   Check both NTFS effective rights and ordinary access. Standard user
-   access should allow inbox files and outbox reads only. Try the setup
-   again during a run and expect a lock error. After stopping, repeat setup
-   and check previous usage, IDs and old run folders. Existing ACLs must
-   remain unchanged. Activation replaces files individually with the receipt
-   last. Retry setup after interruption. Failed staging folders, temporary
-   exports and previous snapshots may remain for manual cleanup.
-4. Start with zero limits. Rename a complete UTF-8 (no BOM) temporary
-   inbox file to test-1.json containing
-   `{"id":"test-1","command":"status","args":{}}`. Check outbox privacy,
-   link rejection including file symlinks, duplicate IDs after restart,
-   interrupted work and no orphan after stop, expiry or console close.
-   Ensure both explicit and default GenomicWQB roots use the protected
-   snapshot. Test live login only under separate approval. Confirm that
-   Persona links never enter outbox and a new login ID resumes the check.
-5. Request schema and limits:
-   IDs start with a lowercase ASCII letter or digit, then lowercase letters,
-   digits, hyphens or underscores, at most 48 characters. UTF-8 files up to
-   64 KiB. Only wq_rc_main. status and login take empty args. check requires
-   expression, correlation requires alpha_id and catalog accepts datasets.
-   All three accept region, universe and delay. evolve requires catalog
-   (Zone C catalogs filename), campaign_id and sims. Optional seed and seeds
-   array. Each seed has expression, settings (region, universe, delay) and
-   genome (source_atom_ids and economic_idea).
 
 ## Follow-up review record
 
@@ -165,39 +239,3 @@ implementation. No additional worker or provider was used.
   dependency download was tested. Run the repository gate without the Docker
   exclusion later on a suitable host, including Tier A sandbox and canary
   tests. The dispatch permitted only this pytest file.
-
-### Trust boundaries and residual risks
-
-The operator must already have a trustworthy Windows session, private console,
-administrator-owned bootstrap, system Python 3.12 and uv. This machine's
-discovered user-profile tools are unsuitable. The script cannot authenticate
-itself or protect startup before it runs. ACL checks do not audit every DLL,
-registry setting, handle, tool dependency, descendant ACL or Zone C file. A
-compromised administrator, system, approved commit, lockfile, wheel or existing
-session store is outside this boundary. Git runs only in unprivileged export.
-The independent full hashes matter, especially for the short external pin.
-Only runtime project inputs and top-level server Python files are exported.
-The snapshot policy root is rewritten locally. Confirm the pinned modules
-need no other resources. A missing binary wheel or job assignment fails closed.
-
-Any process running as this user can consume the granted allowance, request
-login, read public results, race or flood the inbox, or stop the broker. The
-queue does not authenticate writers or cap non-simulation calls, disk usage
-or trusted CLI output size. Only the reviewed CLI's typed output fields are
-published. Free text, detailed diagnostics and unknown fields are omitted.
-This assumes the approved CLI puts no secrets into public IDs or measurements.
-Login stderr goes to the private console. Keep screen recording and transcripts
-off. Challenge resumption depends on the pinned client's pending state.
-
-Limits count requested work at admission, rely on the trusted CLI's simulation
-bound and local clock, and exclude other clients. Stop, expiry or window close
-can terminate an in-flight CLI before final ledger writes or outbox publication.
-An accepted remote simulation may survive. No refund, cancellation or automatic
-retry is attempted. Reconcile before retrying. Preserve state across upgrades.
-Old snapshots, request files and seed files require operator retention decisions.
-
-Suggested docs/03 wording for the coordinator:
-
-> WQ 브로커는 오프라인 단위 검증을 마쳤다. 교차 계열 리뷰와
-> docs/04의 관리자 창 검증(독립 해시, NTFS 권한, 고정 모듈, 얼굴 인증,
-> 중단 및 원장 대조) 전까지 실운영을 보류한다. 제출은 계속 수동이다.
