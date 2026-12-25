@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import secrets
 import sys
 from collections.abc import Mapping
@@ -96,6 +97,8 @@ GUARD_CODES: Final[frozenset[str]] = frozenset(
         "F_AUTH_APPROVER",
         "F_AUTH_BINDING",
         "F_ALREADY_FROZEN",
+        "F_ANCHOR_PATH",
+        "F_ANCHOR_UNPINNED",
         "F_FROZEN_NOT_UNIQUE",
         "F_PENDING",
         "F_IS_VERDICT",
@@ -799,6 +802,11 @@ def read_frozen(
         approved["signed_at_utc"],
         utc_time(row["event_timestamp_utc"]),
     )
+    pinned = stored.get("trust_anchors_path")
+    if not isinstance(pinned, str):
+        raise FreezeApprovalError(code="F_ANCHOR_UNPINNED")
+    if os.path.normcase(pinned) != os.path.normcase(str(anchors.source)):
+        raise FreezeApprovalError(code="F_ANCHOR_PATH")
     return RecordedFreeze(row, card, cohort, auth, evidence)
 
 
@@ -951,6 +959,8 @@ class FreezeWorkflow:
                     "bundle": bundle_plain(bundle),
                     "bundle_digest": bundle_digest(bundle),
                     "authorization": authorization.envelope(),
+                    # Every later step must verify against this same file (``read_frozen``).
+                    "trust_anchors_path": str(anchors.source),
                 },
             )
         return bundle

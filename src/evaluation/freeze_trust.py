@@ -257,6 +257,7 @@ class HandoffInvalidError(PolicyViolationError):
 class TrustAnchors:
     zone_b_handoff_keys: Mapping[str, Ed25519PublicKey]
     human_approvers: Mapping[str, Ed25519PublicKey]
+    source: Path | None = None  # the file the keys were read from
 
 
 class _UniqueKeysLoader(yaml.SafeLoader):
@@ -343,7 +344,9 @@ def load_trust_anchors(path: Path) -> TrustAnchors:
         if _reserved(identifier.removeprefix("human:")) or _reserved(name):
             raise TrustAnchorError(code="T_ANCHOR_RESERVED_NAME")
         add(human_keys, identifier, key)
-    return TrustAnchors(MappingProxyType(handoff_keys), MappingProxyType(human_keys))
+    return TrustAnchors(
+        MappingProxyType(handoff_keys), MappingProxyType(human_keys), path.resolve()
+    )
 
 
 @dataclass(frozen=True)

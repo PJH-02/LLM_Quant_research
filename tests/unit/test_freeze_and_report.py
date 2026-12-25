@@ -1037,7 +1037,7 @@ def test_report_rejects_actual_rejected_outcome(case: Case) -> None:
     before = case.state()
     with pytest.raises(SchemaValidationError) as exc:
         case.report(bundle)
-    assert exc.value.code == "R_OUTCOME"
+    assert exc.value.code == "R_OUTCOME_NOT_READY"
     assert case.state() == before
 
 
@@ -1648,7 +1648,7 @@ def test_report_refuses_two_outcomes_even_if_first_is_authentic(case: Case) -> N
     before = case.state()
     with pytest.raises(SchemaValidationError) as exc:
         case.report(bundle)
-    assert exc.value.code == "R_OUTCOME"
+    assert exc.value.code == "R_OUTCOME_COUNT"
     assert case.state() == before
 
 
@@ -1674,7 +1674,9 @@ def test_report_refuses_unauthorized_ready_event_metadata(
 ) -> None:
     bundle = case.ready()
     target = make_case(case.root / "other", shared_keys=(case.key, case.human))
-    _copy_sole_freeze(target, case.record())
+    _copy_sole_freeze(
+        target, {**case.record(), "trust_anchors_path": str(target.anchors.resolve())}
+    )
     row = case.a.query_events(filters={"event_type": OUTCOME_EVENT_TYPE})[0]
     append_card_event(
         target.a,
