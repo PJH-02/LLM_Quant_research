@@ -217,6 +217,7 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --catalog
 - [ ] `T2_01`: `ZoneBAuditSink` 정체성 재검사와 `os.open` 사이 TOCTOU(`MINOR-3`) 보강
 - [ ] `T2_02`: cohort 등록 증명에 `record_idempotency.created_at_utc` 사용, cohort 트리거를 마이그레이션으로 이관, `_writer`/`_reader` 비공개 속성 참조 제거
 - [ ] `T2_03`: 위조 `REPORTED` 이벤트 기반 publication 재개 차단, 에러 코드 세분화, 사용된 `trust_anchors` 경로를 원장에 고정, 미테스트 sub-clause 보강
+- [ ] `src/evaluation/exposure.py`·`src/research/diagnosis/skill_lifecycle.py` 원장 시각 검증: 두 모듈 모두 호출자가 지정할 수 있는 `created_at_utc`(`mandates`/`verdicts`/`exposures`, `skill_proposals`)를 신뢰하고 있으며(`assert_mandate_change_authorized`, `SkillLifecycleManager`), 현재 `src/`와 `tools/`에는 호출자가 없음. 각 코드를 연결·사용하기 전에 `record_idempotency.created_at_utc` 등 원장이 직접 기록한 시각을 쓰도록 먼저 수정 필요(`exposure.py`는 키 없는 `mandates` 처리 기준 결정, `skill_lifecycle.py`는 주입 시계와 원장 시각의 정합 필요).
 - [ ] `T3_01`: T1B_07 Triage `similar_link` 생산자 연결, S16/P14b/unknown-route/unmeasured ratio 등 MINOR/NIT 보강
 - [ ] `T3_02`: `skill_lifecycle._commit` 선점 검증 정리, `skill_authorization._as_authorization` 비문자열 `signature_b64` 에러 코드 정비, `test_guard_inventory` AST 정적 확인
 - [ ] `T3_04`: judge 불일치 `CHECKS_FAIL` 스냅샷의 `CORR_BLOCKED` 분모 처리 보강

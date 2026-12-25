@@ -263,6 +263,7 @@ def make_case(root: Path, *, exposed: bool = False, strategy_text: str | None = 
             "seed": 7,
             "data_manifest_id": "synthetic-is",
         },
+        idempotency_key="is-run",
     )
     a.insert_record(
         "verdicts",

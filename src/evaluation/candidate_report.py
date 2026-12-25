@@ -114,6 +114,7 @@ GUARD_CODES: Final[frozenset[str]] = frozenset(
         "R_PATH_EXISTS",
         "R_PATH_SUFFIX",
         "R_ATTEMPTS_MOVED",  # another process recorded an attempt or a run meanwhile: retry
+        "R_RUN_KEY",  # a campaign run lacks a unique ledger-clock record_idempotency entry
         "R_REPORTED_EVENT",  # the REPORTED event is not one this module wrote
         "R_PUBLISHED_TAMPERED",  # the files differ from the digests in the event
         "R_PUBLISHED_CONTENT",  # the files match the event but not the ledger's evidence
@@ -389,41 +390,51 @@ def _count_attempts(
 ) -> tuple[dict[str, Any], int]:
     """Attempts without a run, and the last run of the campaign that was taken into account.
 
+    Every run in the campaign must carry a unique ``record_idempotency`` row with a valid
+    ledger-clock timestamp; otherwise ``SchemaValidationError(code="R_RUN_KEY")`` is raised before
+    any report file or ``REPORTED`` row is written and on every resume.
+
     With ``reported``, a recorded REPORTED event, the counts are those of that moment. Events have
     one order. Runs have their own, so the event names the last run it saw, and the ledger-clock
     times on the event and each run's ``record_idempotency`` row leave a forger no other choice
-    (``ValueError``). A run without a unique ``record_idempotency`` row is refused rather than
-    guessed.
+    (``ValueError``).
     """
     campaign = str(card.campaign_id)
     runs = conn.execute(
-        "SELECT seq_id, execution_status, payload_json FROM runs "
+        "SELECT seq_id, run_id, execution_status, payload_json FROM runs "
         "WHERE campaign_id = ? ORDER BY seq_id",
         (campaign,),
     ).fetchall()
+    recorded_at: dict[int, datetime] = {}
+    for item in conn.execute(
+        "SELECT ri.row_seq_id, r.run_id, ri.created_at_utc "
+        "FROM record_idempotency ri "
+        "JOIN runs r ON r.seq_id = ri.row_seq_id "
+        "WHERE ri.table_name = 'runs' AND r.campaign_id = ?",
+        (campaign,),
+    ):
+        seq_id = int(item["row_seq_id"])
+        label = f"run_id={item['run_id']} seq_id={seq_id}"
+        if seq_id in recorded_at:
+            raise SchemaValidationError(code="R_RUN_KEY", field=label)
+        try:
+            recorded_at[seq_id] = utc_time(item["created_at_utc"])
+        except (TypeError, ValueError):
+            raise SchemaValidationError(code="R_RUN_KEY", field=label) from None
+    for row in runs:
+        if row["seq_id"] not in recorded_at:
+            raise SchemaValidationError(
+                code="R_RUN_KEY", field=f"run_id={row['run_id']} seq_id={row['seq_id']}"
+            )
     seen = runs[-1]["seq_id"] if runs else 0
     before = None
     if reported is not None:
         before, seen = reported["seq_id"], ledger_payload(reported)[RUNS_SEEN]
         if type(seen) is not int or seen not in {0, *(row["seq_id"] for row in runs)}:
             raise ValueError(RUNS_SEEN)
-        recorded_at: dict[int, datetime] = {}
-        for item in conn.execute(
-            "SELECT ri.row_seq_id, ri.created_at_utc "
-            "FROM record_idempotency ri "
-            "JOIN runs r ON r.seq_id = ri.row_seq_id "
-            "WHERE ri.table_name = 'runs' AND r.campaign_id = ?",
-            (campaign,),
-        ):
-            seq_id = int(item["row_seq_id"])
-            if seq_id in recorded_at:
-                raise ValueError(RUNS_SEEN)
-            recorded_at[seq_id] = utc_time(item["created_at_utc"])
         at = utc_time(reported["created_at_utc"])
         for row in runs:
-            created = recorded_at.get(row["seq_id"])
-            if created is None:
-                raise ValueError(RUNS_SEEN)
+            created = recorded_at[row["seq_id"]]
             if created > at if row["seq_id"] <= seen else created < at:
                 raise ValueError(RUNS_SEEN)
         runs = [row for row in runs if row["seq_id"] <= seen]

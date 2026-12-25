@@ -441,7 +441,7 @@ def test_resume_refuses_backdated_runs_inserted_after_reported(
     before = case.state()
     with pytest.raises(SchemaValidationError) as exc:
         case.report(bundle)
-    assert exc.value.code == "R_REPORTED_EVENT"
+    assert exc.value.code == ("R_REPORTED_EVENT" if keyed else "R_RUN_KEY")
     assert case.state() == before
 
 
@@ -488,16 +488,53 @@ def test_honest_resume_uses_idempotency_time_not_caller_created_at_utc(
     assert results["attempts_without_run"] == {"family": 1, "campaign": 1, "complete": False}
 
 
-def test_resume_refuses_a_run_without_idempotency_proof(case: Case) -> None:
-    """A run row with no record_idempotency entry has no ledger clock proof and is refused."""
+def test_report_refuses_a_run_without_idempotency_proof(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A keyless run is refused before any file or REPORTED row is written, including on a race."""
     bundle = case.ready()
+    saved = case.root / "before_unkeyed.sqlite"
+    _copy(case.a.db_path, saved)
+
     _run(case, "unkeyed-run", "some-attempt", keyed=False)
-    markdown, sidecar, payload = _unrecorded(case, bundle)
-    _forge_reported(case, payload, markdown, sidecar)
     before = case.state()
     with pytest.raises(SchemaValidationError) as exc:
         case.report(bundle)
-    assert exc.value.code == "R_REPORTED_EVENT"
+    assert exc.value.code == "R_RUN_KEY"
+    assert "unkeyed-run" in str(exc.value)
+    assert not list(case.root.glob("report.*"))
+    assert not case.a.query_events(filters={"event_type": "REPORTED"})
+    assert case.state() == before
+
+    # Even if a keyless run arrives concurrently right before REPORTED commits, files are cleaned up.
+    _copy(saved, case.a.db_path)
+    append = reporting.append_card_event
+
+    def inject_unkeyed(*args: Any, **kwargs: Any) -> str:
+        if kwargs["event_type"] == "REPORTED":
+            _run(case, "raced-unkeyed", "some-attempt", keyed=False)
+        return append(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reporting, "append_card_event", inject_unkeyed)
+        with pytest.raises(SchemaValidationError) as exc:
+            case.report(bundle)
+    assert exc.value.code == "R_RUN_KEY"
+    assert "raced-unkeyed" in str(exc.value)
+    assert not list(case.root.glob("report.*"))
+    assert not case.a.query_events(filters={"event_type": "REPORTED"})
+
+
+def test_resume_refuses_a_run_without_idempotency_proof(case: Case) -> None:
+    """A keyless run inserted after REPORTED is also refused with the same guard naming the run."""
+    bundle = case.ready()
+    case.report(bundle)
+    _run(case, "late-unkeyed-run", "some-attempt", keyed=False)
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_RUN_KEY"
+    assert "late-unkeyed-run" in str(exc.value)
     assert case.state() == before
 
 
