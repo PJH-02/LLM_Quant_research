@@ -12,7 +12,15 @@ import pytest
 from silos.worldquant.catalog import WQCatalog
 from silos.worldquant.evolve import EvolveEngine
 from silos.worldquant.grammar import Node, walk
-from tests.unit.test_wq_evolve import CATALOG, TEMPLATES, engine, policy, seed_spec, with_fields
+from tests.unit.test_wq_evolve import (
+    CATALOG,
+    TEMPLATES,
+    engine,
+    policy,
+    rebuilt,
+    seed_spec,
+    with_fields,
+)
 
 type Row = tuple[str, str, str]  # id, category, description
 BY_ID = {t.id: t for t in TEMPLATES}
@@ -137,15 +145,28 @@ def test_both_sides_of_a_ratio_have_the_same_unit() -> None:
     assert "same unit" in e.unusable_templates["earnings_yield"]
 
 
-def test_a_w1_field_is_not_swapped_for_a_field_that_is_not_per_stock() -> None:
-    rest = "consensus estimate revenue annual company"
-    extra = rows(("est_a", "Analyst", rest), ("est_b", "Analyst", f"{rest} index constituent"))
-    e = engine(
-        catalog=with_fields(*extra, *rows(("est_c", "Analyst", f"{rest} total"))),
-        w1_seeds=[seed_spec("rank(ts_mean(est_a, 63))")],
+def test_a_w1_field_is_swapped_only_for_a_copy_of_itself() -> None:
+    total = "Total assets"
+    extra = rows(
+        ("tot", "Fundamental", total),
+        ("tot_2", "Fundamental", "total  assets."),
+        ("tot_fast_d1", "Fundamental", total),
+        ("tot_3", "Fundamental", "Total current assets"),
+        ("accruals", "Fundamental", "Comprehensive Accruals / Total Assets"),
+        ("other", "Fundamental", total),  # the same words, but nothing shows the same number
+        ("blank", "Fundamental", ""),
+        ("blank_2", "Fundamental", ""),
     )
-    assert e._w1[0][0].hypothesis.pools[0] >= {"est_a", "est_c"}
-    assert "est_b" not in e._w1[0][0].hypothesis.pools[0]
+    seeds = [seed_spec(f"rank(ts_mean({name}, 21))") for name in ("tot", "volume", "blank")]
+    e = engine(catalog=with_fields(*extra), w1_seeds=seeds)
+    pools = [part.hypothesis.pools for part, _ in e._w1]
+    assert pools == [({"tot", "tot_2", "tot_fast_d1"},), ({"volume"},), ({"blank"},)]
+    part = e._w1[1][0]
+    assert e._replacements(part.hypothesis, "volume") == []
+    e._limit = 60
+    e._set_caps()
+    swapped = rebuilt(e, e._new([part], ()), "rank(ts_mean(vwap, 21))")
+    assert e._broken(swapped)
 
 
 # ------------------------------------------------------------------ event fields

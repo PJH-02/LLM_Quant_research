@@ -59,7 +59,6 @@ event_fields:
   - category: ""
     types: [VECTOR]             # One entry per report. It stays valid until the next one.
     fill: 252                   # A year, because some are yearly. No averaging: it changes rarely.
-related_field_min: 0.3          # Shared description words that make a W1 seed's field replaceable by another.
 max_similarity: 0.8             # Swapping rank for zscore scores exactly 0.8 and is not a new idea.
 correlation_limit: 0.7          # BRAIN's own limit, also the runner's review limit.
 min_parent_sharpe: 0.0          # At or below zero the data contradict the fixed direction; no sign flip.

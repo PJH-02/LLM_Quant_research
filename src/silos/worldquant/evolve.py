@@ -66,6 +66,7 @@ _PREFIX: Final = re.compile(
     r"|value of (?:annual|quarterly) field:\s*)*",
     re.IGNORECASE,
 )
+_COPY: Final = re.compile(r"(?:_fast_d1|_v?\d+)+$")  # the end of the name of a second copy
 _FILL: Final = "ts_backfill"
 _SMOOTH: Final = "ts_mean"
 _KINDS: Final = ("seed", "mutation", "crossover", "settings", "robustness")  # how it was made
@@ -821,12 +822,21 @@ class EvolveEngine:
         return {name: complete[name] for name in own}, reason.strip()
 
     def _related(self, field: CatalogField) -> frozenset[str]:
+        """Copies of a W1 field. Only the same description under the same name shows one quantity.
+
+        Shared words do not: volume is no price, and assets are no ratio to assets.
+        """
+
+        def copy_of(f: CatalogField) -> tuple[str, str]:
+            return _COPY.sub("", f.id), _plain(f.description)
+
         related = {
             f.id
             for f in self.grammar.fields.values()
             if f.category == field.category
             and f.type == field.type
-            and self._field_similarity(f.id, field.id) >= self._policy.related_field_min
+            and f.description.strip()
+            and copy_of(f) == copy_of(field)
             and self._per_stock(f)
         }
         return frozenset(related | {field.id})
