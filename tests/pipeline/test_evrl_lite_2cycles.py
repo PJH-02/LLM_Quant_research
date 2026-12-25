@@ -199,7 +199,6 @@ def _build_synthetic_data_root(root: Path) -> Path:
                     dense_ts = [dense_start + timedelta(minutes=i) for i in range(11 * 1440)]
                     walk = 100.0 + np.cumsum(dense_rng.normal(0.0, 0.05, len(dense_ts)))
                     frame = pl.concat([frame, _frame(symbol, dense_ts, walk)])
-                bar_rows.append(frame)
                 is_fund_ts: list[datetime] = []
                 cur = datetime(year, month, 1, 0, 0, tzinfo=UTC)
                 nxt = (
@@ -211,6 +210,17 @@ def _build_synthetic_data_root(root: Path) -> Path:
                     is_fund_ts.append(cur)
                     cur += timedelta(hours=8)
                 fund_rows.append(_funding(symbol, is_fund_ts))
+                # A run needs a bar at every settlement. The sparse strategy orders on those of
+                # days 3-15, so they get the next minute too, and the last one an exit. Every
+                # added bar has the entry price: a position held across them earns nothing.
+                added = {*is_fund_ts}
+                for day in range(days + 1, 16):
+                    base = datetime(year, month, day, 0, 0, tzinfo=UTC)
+                    added |= {
+                        base + timedelta(minutes=m) for m in (1, 60, 61)[: 3 if day == 15 else 1]
+                    }
+                new = sorted(added - {*frame["ts"]})
+                bar_rows.append(pl.concat([frame, _frame(symbol, new, [100.0 + idx] * len(new))]))
             for name, frames in (("kline_1m", bar_rows), ("funding", fund_rows)):
                 out = root / "is" / name / "venue=binance_um" / f"month={ym}"
                 out.mkdir(parents=True, exist_ok=True)

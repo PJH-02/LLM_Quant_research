@@ -30,7 +30,7 @@ import numpy.typing as npt
 import polars as pl
 
 from core.contracts import assert_market_clock
-from core.exceptions import LookaheadViolationError
+from core.exceptions import HostStartFailedError, LookaheadViolationError
 
 __all__ = [
     "LEAKAGE_ATOL",
@@ -617,6 +617,8 @@ def audit_strategy_leakage(
         future_ok, future_detail = run_future_perturbation_test(
             signal_fn, bars, cuts, seed=seed, full=signals
         )
+    except HostStartFailedError:
+        raise  # not the strategy's doing, so there is nothing to report about it
     except Exception as exc:  # noqa: BLE001 - strategy code can raise arbitrary exceptions
         future_ok = False
         future_detail = f"future_perturbation: INCOMPLETE ({type(exc).__name__}: {exc})"

@@ -18,7 +18,18 @@ class LookaheadViolationError(QuantOSException):
 
 
 class BudgetExceededError(QuantOSException):
-    """A request exceeds an available resource budget."""
+    """A request exceeds an available resource budget; ``provider`` is the CLI it concerns."""
+
+    def __init__(self, message: str, provider: str | None = None) -> None:
+        self.provider = provider
+        super().__init__(message)
+
+
+class HostStartFailedError(QuantOSException):
+    """The host could not start a sandbox process, so the strategy never ran.
+
+    Raised by the trusted parent only; nothing that a strategy does may lead to it.
+    """
 
 
 class CliQuotaExhaustedError(QuantOSException):

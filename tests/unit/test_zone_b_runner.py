@@ -1082,6 +1082,98 @@ def test_explicit_replay_interruption_leaves_coverage_insufficient(
     assert "test interrupted the explicit future perturbation replay" in audit
 
 
+# --------------------------------------------------------------------------------------
+# a child process that the host could not start says nothing about the strategy
+# --------------------------------------------------------------------------------------
+
+_DLL_INIT_FAILED = 0xC0000142 - 2**32  # as the C int that os._exit takes
+
+
+def _failing_start(monkeypatch: pytest.MonkeyPatch, failing: int, how: str) -> None:
+    """Let the host fail to start child number ``failing`` (0 is the main run)."""
+    popen = subprocess.Popen
+    started: list[int] = []
+
+    def start(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        started.append(1)
+        if len(started) - 1 != failing:
+            return popen(cmd, *args, **kwargs)
+        if how == "refused":
+            raise OSError("the paging file is too small")
+        return popen(
+            [sys.executable, "-I", "-c", f"import os; os._exit({_DLL_INIT_FAILED})"],
+            *args,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+
+
+def _run_and_judge(env: _Env, source: str) -> tuple[dict[str, Any], VerdictRecord]:
+    cohort = _cohort()
+    files = _prepare(env, cohort, {"cand-1": source})
+    result = _run(_subprocess_runner(env, cuts=3), files, cohort, "cand-1")
+    verdict = _judge(env).evaluate_cohort(
+        cohort=cohort, sim_results={"cand-1": result}, zone_b_ledger=env.ledger_b
+    )["cand-1"]
+    with pytest.raises(PolicyViolationError, match="attempt"):  # spent, and never retried
+        _run(_subprocess_runner(env), files, cohort, "cand-1")
+    assert len(_events(env.ledger_b, "ZONE_B_ATTEMPT_CLAIMED")) == 1
+    return result, verdict
+
+
+@pytest.mark.parametrize("how", ["died", "refused"])
+@pytest.mark.parametrize("failing", [0, 1, 6])  # 6: a perturbed run inside the leakage audit
+def test_a_host_start_failure_is_no_result_of_the_strategy(
+    env: _Env, monkeypatch: pytest.MonkeyPatch, failing: int, how: str
+) -> None:
+    _failing_start(monkeypatch, failing, how)
+    result, verdict = _run_and_judge(env, _LONG_STRATEGY)
+    assert result["error"] == "HOST_START_FAILED" and result["execution_status"] == "INVALID"
+    assert result["leakage_audit_passed"] is None and result["metrics"] == {}
+    assert (verdict.execution_status, verdict.evidence_status, verdict.decision) == (
+        ExecutionStatus.INVALID,
+        None,
+        None,
+    )
+    assert verdict.failure_tags == ["HOST_START_FAILED", "EXPOSURE_UNVERIFIED"]
+    assert lifecycle_after_zone_b_verdict(verdict) is OwnLifecycleState.INVALID
+
+
+def test_a_host_start_failure_survives_a_failed_audit_write(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(*_: Any) -> str:
+        raise ZoneAccessDeniedError("no audit")
+
+    monkeypatch.setattr(runner_module.ZoneBAuditSink, "write_json", refused)
+    _failing_start(monkeypatch, 1, "died")
+    result, verdict = _run_and_judge(env, _LONG_STRATEGY)
+    assert result["error"] == "HOST_START_FAILED" and result["audit_ref"] is None
+    assert REDACTED_STRATEGY_ERROR not in verdict.failure_tags
+
+
+@pytest.mark.parametrize("place", ["import", "call", "replay"])
+def test_a_strategy_cannot_forge_a_host_start_failure(env: _Env, place: str) -> None:
+    die = f"os.close(1) or os._exit({_DLL_INIT_FAILED})"
+    source = (
+        "import os\nimport polars as pl\n"
+        + (f"{die}\n" if place == "import" else "")
+        + "def compute_forecast(b):\n"
+        + {
+            "import": "",
+            "call": f"    {die}\n",
+            "replay": f"    b.height < {_N_BARS} and ({die})\n",
+        }[place]
+        + "    return b.select('ts').with_columns(pl.lit(1.0).alias('target_position'))\n"
+    )
+    result, verdict = _run_and_judge(env, source)
+    assert result["execution_status"] == "INVALID"
+    blamed = LOOKAHEAD_COVERAGE_INSUFFICIENT if place == "replay" else REDACTED_STRATEGY_ERROR
+    assert result["error"] == blamed and blamed in verdict.failure_tags
+    assert "HOST_START_FAILED" not in verdict.failure_tags
+
+
 def test_active_cut_placement() -> None:
     ts = np.arange(_N_BARS, dtype=np.int64) * _HOUR_MS
     positions = np.zeros(_N_BARS)

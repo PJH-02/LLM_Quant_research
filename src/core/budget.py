@@ -445,15 +445,18 @@ class BudgetManager:
                 if not any(getattr(req, field) > 0 for field in fields):
                     continue
                 projected = resources[kind]
+            limited = provider.value if provider and kind == "MODEL_CLI" else None
             if self._throttle(kind, action, projected).blocked_actions:
-                raise BudgetExceededError(f"{kind} is at its hard-throttle threshold")
+                raise BudgetExceededError(f"{kind} is at its hard-throttle threshold", limited)
             for capacity in projected:
                 extra = getattr(req, capacity.field)
                 if extra and (
                     capacity.used + extra > capacity.limit
                     or capacity.percentage(extra) > self._hard_stop
                 ):
-                    raise BudgetExceededError(f"{kind} would exceed the limit for {capacity.field}")
+                    raise BudgetExceededError(
+                        f"{kind} would exceed the limit for {capacity.field}", limited
+                    )
 
     def reserve(self, req: BudgetRequest, *, campaign_id: str = "default") -> BudgetReservation:
         campaign_id = _identifier(campaign_id)
@@ -523,7 +526,9 @@ class BudgetManager:
                 raise ValueError("actual CLI provider does not match the reservation")
             for field in _AMOUNT_FIELDS:
                 if getattr(actual, field) > row[field]:
-                    raise BudgetExceededError(f"actual {field} exceeds reserved amount")
+                    raise BudgetExceededError(
+                        f"actual {field} exceeds reserved amount", row["cli_provider"]
+                    )
             self._settle_row(conn, row, actual, status, _now())
         self._deliver_events()
 
