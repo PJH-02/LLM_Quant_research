@@ -11,7 +11,7 @@ import pytest
 
 from silos.worldquant.catalog import WQCatalog
 from silos.worldquant.evolve import EvolveEngine
-from silos.worldquant.grammar import Node, walk
+from silos.worldquant.grammar import GrammarError, Node, walk
 from tests.unit.test_wq_evolve import (
     CATALOG,
     TEMPLATES,
@@ -203,7 +203,7 @@ def test_generated_event_fields_are_filled_and_smoothed() -> None:
         ),
         (  # the average is the idea here
             "rank(ts_mean(ts_backfill(vec_sum(nws_item_volume), 21), 5))",
-            "rank(ts_mean(ts_mean(ts_backfill(vec_sum(nws_item_volume), lookback=21), 5), 5))",
+            "rank(ts_mean(ts_mean(add(vec_sum(nws_item_volume), 0, filter=true), 5), 5))",
         ),
         ("rank(ts_rank(net_income, 63))", "rank(ts_rank(net_income, 63))"),
     ],
@@ -248,6 +248,64 @@ def test_variation_leaves_the_preparation_alone() -> None:
         inside = [n.value for _, n in walk(tree.args[0].args[0]) if n.kind != "field"]
         assert inside == ["ts_mean", "ts_backfill", "21", "21"]
     assert "rank -> zscore" in seen
+
+
+def test_a_missing_count_carries_no_old_attention() -> None:
+    """Whether BRAIN has no story or no coverage that day is unknown. Old stories are not new."""
+    fields = rows(
+        ("heads", "News", "Raw count of mapped RavenPack Web headlines per stock-day (D1)"),
+        ("arts", "News", "Total number of news articles considered for the entity."),
+        ("norm", "News", "News headline count normalized by a reference or average value."),
+        ("tone", "News", "Average sentiment of the number of news items"),
+    )
+    e = engine(catalog=with_fields(*fields))
+
+    def text(name: str, reducer: str | None = None) -> str:
+        return e.grammar.render(e._operand(name, "medium", reducer))
+
+    assert text("heads") == "ts_mean(add(heads, 0, filter=true), 21)"
+    assert text("arts") == "ts_mean(add(arts, 0, filter=true), 21)"
+    assert text("nws_item_volume", "vec_sum").startswith("ts_mean(add(vec_sum(nws_item_volume), 0")
+    for name in ("norm", "tone", "scl_buzz"):  # zero would be a statement about these
+        assert text(name) == f"ts_mean(ts_backfill({name}, lookback=21), 21)"
+
+    tree = e.grammar.parse("rank(ts_rank(ts_mean(add(heads, 0, filter=true), 21), 63))")
+    assert e._idea(tree) == e.grammar.parse("rank(ts_rank(heads, 63))")
+    assert e.grammar.parse(e.grammar.render(tree)) == tree
+    assert e._too_complex(tree) is None
+    moved, _ = e._neighbours(tree)
+    assert "filter=true), 21), 21)" in e.grammar.render(moved)
+
+
+def test_a_seed_that_fills_a_count_is_changed_and_says_so() -> None:
+    e = engine(w1_seeds=[seed_spec("rank(ts_rank(ts_backfill(vec_sum(nws_item_volume), 60), 63))")])
+    part, changes = e._w1[0]
+    assert "ts_backfill" not in e.grammar.render(part.tree) and any("60" in c for c in changes)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rank(add(close, 1, filter=true))",
+        "rank(add(close, volume, filter=true))",
+        "rank(add(close, 0, filter=false))",
+        "rank(add(close, 0, filter=1))",
+        "rank(subtract(close, 0, filter=true))",
+        "rank(zero_fill(close))",
+        "rank(add(1, 0, filter=true))",
+    ],
+)
+def test_only_the_zero_for_a_missing_day_may_be_written(text: str) -> None:
+    with pytest.raises(GrammarError):
+        engine().grammar.parse(text)
+
+
+def test_without_that_option_counts_cannot_be_used() -> None:
+    raw = CATALOG.model_dump()
+    next(o for o in raw["operators"] if o["name"] == "add")["definition"] = "add(x, y), x + y"
+    e = engine(catalog=WQCatalog.model_validate(raw))
+    assert "filter" in e.grammar.excluded_fields["nws_item_volume"]
+    assert "scl_buzz" in e.grammar.fields and e.run(6)["trials"]
 
 
 def test_the_kind_of_field_decides_the_preparation() -> None:

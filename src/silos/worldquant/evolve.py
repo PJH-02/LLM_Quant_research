@@ -30,7 +30,15 @@ from core.contracts import WQLifecycleState
 from core.exceptions import BudgetExceededError
 from silos.worldquant.catalog import CatalogField, WQCatalog
 from silos.worldquant.evolve_policy import EventFields, EvolvePolicy, HypothesisTemplate
-from silos.worldquant.grammar import ROLE_SHAPES, Grammar, GrammarError, Node, replace, walk
+from silos.worldquant.grammar import (
+    ROLE_SHAPES,
+    ZERO_FILL,
+    Grammar,
+    GrammarError,
+    Node,
+    replace,
+    walk,
+)
 from silos.worldquant.sim_settings import (
     GRID_NAMES,
     SettingsError,
@@ -76,6 +84,19 @@ _SWAPPABLE: Final = _NORMALISERS | {*_MEASURES, "vector_reduce", "ratio"}
 def _plain(text: str) -> str:
     """The text without case, extra white space and closing punctuation. Only that is ignored."""
     return " ".join(text.split()).casefold().rstrip(" .!?,;:…。")
+
+
+def _quantity(field: CatalogField) -> str:
+    """The description from the quantity on."""
+    text = field.description.strip()
+    return text[_PREFIX.match(text).end() :]  # type: ignore[union-attr]
+
+
+def _filled(node: Node, rule: EventFields) -> Node:
+    """``node`` with a value on the days without an event."""
+    if not rule.fill:
+        return Node("op", ZERO_FILL, (node,))
+    return Node("op", _FILL, (node, Node("window", str(rule.fill))))
 
 
 @dataclass(frozen=True)
@@ -262,11 +283,13 @@ class EvolveEngine:
             policy.exclusion_reasons,
         )
         self._events = self._event_rules()
-        for role, name in (("windowed", _FILL), ("level", _SMOOTH)):
-            if name not in self.grammar.by_role[role]:
-                for f in self._events:
+        for f, rule in self._events.items():
+            for name in (_FILL if rule.fill else ZERO_FILL, _SMOOTH):
+                if name not in self.grammar.signatures:
                     self.grammar.fields.pop(f, None)
-                    self.grammar.excluded_fields[f] = f"has days without a value, needs {name}"
+                    needed = "add with filter" if name == ZERO_FILL else name
+                    self.grammar.excluded_fields[f] = f"has days without a value, needs {needed}"
+                    break
         self._words = {
             f.id: frozenset(
                 re.findall(r"[a-z]{3,}", f"{f.id} {f.description}".lower().replace("_", " "))
@@ -470,7 +493,12 @@ class EvolveEngine:
         found = {}
         for f in self.grammar.fields.values():
             for rule in self._policy.event_fields:
-                if f.type in rule.types and re.search(rule.category, f.category, re.IGNORECASE):
+                if (
+                    f.type in rule.types
+                    and re.search(rule.category, f.category, re.IGNORECASE)
+                    and re.match(rule.field, _quantity(f), re.IGNORECASE)
+                    and not (rule.exclude and re.search(rule.exclude, f.description, re.IGNORECASE))
+                ):
                     found[f.id] = rule
                     break
         return found
@@ -482,7 +510,7 @@ class EvolveEngine:
             node = Node("op", reducer, (node,))
         if (rule := self._events.get(name)) is None:
             return node
-        node = Node("op", _FILL, (node, Node("window", str(rule.fill))))
+        node = _filled(node, rule)
         if horizon in rule.mean:
             node = Node("op", _SMOOTH, (node, Node("window", str(rule.mean[horizon]))))
         return node
@@ -498,13 +526,13 @@ class EvolveEngine:
         days = None
         if smoothed and node.kind == "op" and node.value == _SMOOTH:
             days, node = node.args[1].value, node.args[0]
-        if node.kind != "op" or node.value != _FILL:
+        if node.kind != "op" or node.value not in (_FILL, ZERO_FILL):
             return None
         if (name := self._source(node.args[0])) is None:
             return None
         rule = self._events[name]
         known = days is None or days in {str(n) for n in rule.mean.values()}
-        return name if known and node.args[1].value == str(rule.fill) else None
+        return name if known and node == _filled(node.args[0], rule) else None
 
     def _operands(self, tree: Node) -> dict[tuple[int, ...], str]:
         """The place and field of every prepared operand."""
@@ -530,15 +558,17 @@ class EvolveEngine:
         return tree
 
     def _filled(self, tree: Node) -> tuple[Node, list[str]]:
-        """The same expression with the fixed look-back wherever a seed fills an event field."""
+        """The same expression with the fixed filling wherever a seed fills an event field."""
         changes = []
         for path, node in list(walk(tree)):
             if node.kind != "op" or node.value != _FILL:
                 continue
-            name, given = self._source(node.args[0]), node.args[1].value
-            if name is not None and given != (fixed := str(self._events[name].fill)):
-                tree = replace(tree, (*path, 1), Node("window", fixed))
-                changes.append(f"{_FILL} of {name} {given} -> {fixed} (fixed)")
+            if (name := self._source(node.args[0])) is None:
+                continue
+            if node != (fixed := _filled(node.args[0], self._events[name])):
+                tree = replace(tree, path, fixed)
+                before, after = self.grammar.render(node), self.grammar.render(fixed)
+                changes.append(f"{before} -> {after} (fixed)")
         return tree, changes
 
     def _prepared(self, tree: Node, horizon: str) -> tuple[Node, list[str]]:
@@ -622,10 +652,9 @@ class EvolveEngine:
         for f in sorted(self.grammar.fields.values(), key=lambda f: (f.category, f.id)):
             if not re.search(category, f.category, re.IGNORECASE):
                 continue
-            text, quantity = f"{f.id} {f.description}", f.description.strip()
-            quantity = quantity[_PREFIX.match(quantity).end() :]  # type: ignore[union-attr]
+            text = f"{f.id} {f.description}"
             if (
-                re.match(field, quantity, re.IGNORECASE)
+                re.match(field, _quantity(f), re.IGNORECASE)
                 and not (exclude and re.search(exclude, text, re.IGNORECASE))
                 and self._per_stock(f)
             ):

@@ -17,7 +17,16 @@ from typing import Final, Literal
 
 from silos.worldquant.catalog import CatalogField, CatalogOperator, WQCatalog
 
-__all__ = ["Grammar", "GrammarError", "Node", "Param", "parse_signature", "replace", "walk"]
+__all__ = [
+    "ZERO_FILL",
+    "Grammar",
+    "GrammarError",
+    "Node",
+    "Param",
+    "parse_signature",
+    "replace",
+    "walk",
+]
 
 ArgKind = Literal["MATRIX", "VECTOR", "GROUP", "WINDOW"]
 
@@ -46,6 +55,9 @@ _SCALE_FREE: Final = frozenset({"cross_section", "group_norm", "own_history", "c
 _SHIFT_FREE: Final = _SCALE_FREE | {"change", "dispersion", "group_center", "recency"}
 # By BRAIN's text the result lies between 0 and 1, so a reversed input gives 1 - y and not -y.
 _ZERO_TO_ONE: Final = frozenset({"rank", "group_rank", "ts_rank", "ts_scale"})
+# ``add(x, 0, filter=true)``: x, and 0 where it has no value ("treat NaNs as 0 before summing").
+# The only optional argument that is ever written, so it gets a name of its own in the trees.
+ZERO_FILL: Final = "zero_fill"
 _CONSTANT, _DAILY = 1, 2  # an added number: the same always, or the same for all stocks of a day
 
 # The argument kinds an operator must have to play a role of the policy file. Every role returns
@@ -198,6 +210,20 @@ def _text(terms: Mapping[str, Fraction]) -> str:
     return "+".join(f"{factor / _lead(terms)}*{term}" for term, factor in sorted(terms.items()))
 
 
+def _fills_with_zero(call: ast.Call) -> bool:
+    if len(call.args) != 2 or len(call.keywords) != 1:
+        return False
+    zero, (option,) = call.args[1], call.keywords
+    return (
+        isinstance(zero, ast.Constant)
+        and type(zero.value) is int
+        and zero.value == 0
+        and option.arg == "filter"
+        and isinstance(option.value, ast.Name)
+        and option.value.id == "true"
+    )
+
+
 def _reversed(tree: Node) -> bool:
     """Whether a minus sign acts on data anywhere, also where two of them cancel."""
     return any(
@@ -257,6 +283,12 @@ class Grammar:
                 self.excluded[operator.name] = str(exc)
             else:
                 self.signatures[operator.name] = signature
+        add = next(
+            (o for o in catalog.operators if o.name in self.signatures and o.name == "add"), None
+        )
+        if add is not None and re.search(r"\bfilter\s*=\s*false\b", add.definition):
+            self.role_of[ZERO_FILL] = "pointwise"
+            self.signatures[ZERO_FILL] = (Param("x", "MATRIX"),)
         self.by_role = {
             role: tuple(name for name in names if name in self.signatures)
             for role, names in roles.items()
@@ -278,6 +310,8 @@ class Grammar:
         texts = [self.render(arg) for arg in node.args]
         if node.value == "reverse":
             return f"-{texts[0]}"
+        if node.value == ZERO_FILL:
+            return f"add({texts[0]}, 0, filter=true)"
         written = [
             f"{param.name}={text}" if param.by_keyword else text
             for param, text in zip(params, texts, strict=True)
@@ -498,7 +532,9 @@ class Grammar:
         raise GrammarError(f"unsupported syntax {type(node).__name__}")
 
     def _read_call(self, name: str, node: ast.Call, depth: int) -> Node:
-        params = self.signatures.get(name)
+        if name == "add" and ZERO_FILL in self.signatures and _fills_with_zero(node):
+            return Node("op", ZERO_FILL, (self._read(node.args[0], depth),))
+        params = self.signatures.get(name) if name != ZERO_FILL else None
         if params is None:
             raise GrammarError(
                 f"operator {name!r}: {self.excluded.get(name, 'not in the catalogue')}"

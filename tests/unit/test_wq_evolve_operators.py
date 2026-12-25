@@ -29,7 +29,8 @@ def test_every_real_operator_has_a_role_or_a_reason() -> None:
     assert e.grammar.signatures.keys() == e.grammar.role_of.keys()  # every role fits its text
     assert SEED_ONLY | GENERATED <= e.grammar.signatures.keys()
     assert e.grammar.excluded == {n: POLICY.exclusion_reasons[n] for n in e.grammar.excluded}
-    assert names == e.grammar.signatures.keys() | e.grammar.excluded.keys()
+    # zero_fill is no name of BRAIN: it stands for add(x, 0, filter=true).
+    assert names | {"zero_fill"} == e.grammar.signatures.keys() | e.grammar.excluded.keys()
     assert POLICY.exclusion_reasons.keys() <= names  # no reason for a name that does not exist
 
 

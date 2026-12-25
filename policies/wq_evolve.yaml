@@ -51,7 +51,18 @@ units:
 # value, so the positions would come and go. And a new value every day turns a rank over: pure noise
 # gives a turnover of 134%, with gaps up to 194%. So such a field is filled with its last value and
 # then averaged, before the hypothesis measures it. Chosen by the kind of field, the first match.
+# A count is not filled that way: ten stories on one day would count again on each day without any.
+# Whether such a day had no story or BRAIN had no coverage cannot be told from the catalogue. Zero
+# says only that no attention was recorded. Relative and normalized counts are still filled with
+# their last value, because zero would be a statement about them. So old attention can last up to
+# 21 days there, and so for counts whose text does not say what is counted. How BRAIN averages over missing days is not documented either.
 event_fields:
+  - category: news|sentiment|social
+    types: [MATRIX, VECTOR]
+    field: '(total |raw |daily |per-stock-day |sum of )*((number|count) of (unique |mapped |usa |djnews |ravenpack |web |pr |news )*(news|headlines|articles|stories|items|posts|tweets|messages|mentions|views)\b|(news |story |article |headline |tweet |post )+counts?\b)'
+    exclude: 'normali[sz]ed|relative|average|\bmean\b|ratio|percent|%|deviation|z-?score|\blog\b'
+    fill: 0                     # A missing day counts as zero.
+    mean: {short: 5, medium: 21, long: 21}  # As below.
   - category: news|sentiment|social
     types: [MATRIX, VECTOR]
     fill: 21                    # After a month without any news there is no sentiment to trade on.
