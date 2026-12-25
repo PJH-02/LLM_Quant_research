@@ -44,7 +44,12 @@ from typing import IO, Final, Literal
 import polars as pl
 
 from core.contracts import ZoneId
-from core.exceptions import PolicyViolationError, QuantOSException, ZoneAccessDeniedError
+from core.exceptions import (
+    HostStartFailedError,
+    PolicyViolationError,
+    QuantOSException,
+    ZoneAccessDeniedError,
+)
 from core.paths import REPO_ROOT as _REPO_ROOT
 from core.zones import ZonePaths, load_zone_config
 
@@ -453,14 +458,20 @@ def _run_bounded(
     timeout_sec: float,
     on_timeout: Callable[[], str] | None = None,
 ) -> _BoundedRun:
-    """Run ``cmd`` with stdout discarded and stderr drained into a fixed-size tail."""
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        env=_docker_env(),
-    )
+    """Run ``cmd`` with stdout discarded and stderr drained into a fixed-size tail.
+
+    Only a process that was never created raises ``HostStartFailedError``.
+    """
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=_docker_env(),
+        )
+    except OSError as exc:
+        raise HostStartFailedError(f"{type(exc).__name__}: {exc}") from exc
     stream = proc.stderr
     if stream is None:  # pragma: no cover - Popen always creates the pipe requested above
         proc.kill()
@@ -883,10 +894,13 @@ class DockerTierARunner:
             run = _run_bounded(
                 cmd, timeout_sec=timeout, on_timeout=lambda: self._force_remove(name)
             )
-        except OSError as exc:
-            reason = f"cannot start docker: {type(exc).__name__}: {exc}"
+        except HostStartFailedError as exc:
+            reason = f"cannot start docker: {exc}"
             failed = self._fail("RUNTIME_ERROR", started, NO_EXIT_CODE, reason, "", output)
             return replace(failed, host_start_failed=True)
+        except OSError as exc:
+            reason = f"cannot run docker: {type(exc).__name__}: {exc}"
+            return self._fail("RUNTIME_ERROR", started, NO_EXIT_CODE, reason, "", output)
         notes = "; ".join(run.notes)
         if run.timed_out or run.returncode is None:
             reason = f"timed out after {timeout}s; {notes}"

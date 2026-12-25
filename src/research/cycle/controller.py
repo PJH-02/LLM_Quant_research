@@ -1877,6 +1877,8 @@ class CycleController:
                         if exc.returncode in HOST_START_EXIT_CODES:
                             raise HostStartFailedError(str(exc)) from exc
                         raise
+                    except OSError as exc:
+                        raise HostStartFailedError(f"cannot start the process: {exc}") from exc
                     signals = pl.read_parquet(work / "signals.parquet")
                     audit = json.loads((work / "audit.json").read_text(encoding="utf-8"))
                 metadata["leakage_audit"] = audit

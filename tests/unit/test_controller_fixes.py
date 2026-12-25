@@ -687,15 +687,18 @@ def test_a_host_start_failure_is_not_a_result_of_the_card(
     assert len(controller.ledger.query_events(table="exposures")) == 1
 
 
+@pytest.mark.parametrize(
+    "error", [subprocess.CalledProcessError(0xC0000142, "python"), OSError("not enough memory")]
+)
 def test_a_host_start_failure_offline_is_not_a_result_of_the_card(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
     controller = cli.build_controller(
         MANDATE, tmp_path / "a.sqlite", offline_fixture=True, memory=plan_memory("parallel", 16.0)
     )
 
     def died(cmd: list[str], **_: Any) -> Any:
-        raise subprocess.CalledProcessError(0xC0000142, "python")
+        raise error
 
     monkeypatch.setattr(subprocess, "run", died)
     result = controller.run_cycle(1, use_sandbox=False)
@@ -703,6 +706,8 @@ def test_a_host_start_failure_offline_is_not_a_result_of_the_card(
     states = {o["state"] for o in result["card_outcomes"]}
     assert "HOST_START_FAILED" in states
     assert controller.ledger.query_events(table="verdicts") == []
+    stops = [e["event_type"] for e in controller.ledger.query_events()]
+    assert "HOST_START_FAILED" in stops
 
 
 def _not_judged(controller: CycleController, result: dict[str, Any]) -> None:
