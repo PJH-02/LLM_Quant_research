@@ -625,6 +625,9 @@ FIELDS = frozenset(
     error_kind error measured robustness verdict neighbours locations checked_at_utc lineage idea
     sub_universe_check selection simulations_before_in_run simulations_in_run_after_robustness
     distinct_hypotheses_tried_in_run checks_in_ledger_before_run
+    slots proposal results_known_at_proposal completion varied reused settings_search
+    settings_variants_of_its_hypotheses not_read settings_error
+    open_simulations simulations location accepted_at_utc
     """,
     )
 )
@@ -635,6 +638,7 @@ DATA = frozenset(
         """
     metrics settings failed_datasets by_kind skipped_before_simulation correlation_limits
     high_correlations excluded_operators unusable_templates
+    fixed_settings settings_reasons allowed_settings status_counts
     """,
     )
 )

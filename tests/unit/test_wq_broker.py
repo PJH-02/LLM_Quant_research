@@ -422,6 +422,58 @@ def test_real_evolve_output_passes():
     assert output["submittable"] and reply["output"] == json.loads(json.dumps(output))
 
 
+def test_recovery_and_settings_output_passes():
+    """The shapes of recover, catalog --add-settings-to, status, and of a lost or stopped run."""
+    unknown = "The answer was lost, so it is unknown whether BRAIN runs this simulation."
+    settings = {"region": "USA", "universe": "TOP3000", "delay": 1, "decay": 4}
+    row = {
+        "location": "/simulations/4aBcD1eFgH2iJkL3mNoP",
+        "accepted_at_utc": "2024-12-25T00:00:00Z",
+    }
+    lost = {"error_kind": "unknown", "error": unknown, "slots": 1, "accepted": True}
+    pair = "exactly one of IS_LADDER_SHARPE, LOW_2Y_SHARPE is expected, none in the response"
+    allowed = {"region": "USA", "choices": {"nanHandling": ["ON"]}, "ranges": {"decay": [0, 512]}}
+    outputs = [
+        {
+            "open_simulations": 2,
+            "status_counts": {"JUDGED": 1, "UNKNOWN": 1},
+            "simulations": [
+                row | {"status": "JUDGED", "expression": "rank(close)", "metrics": {"Sharpe": 1.0}},
+                row | {"location": "unknown:" + "0a" * 16, "status": "UNKNOWN", "reason": unknown},
+            ],
+            "sim_slots_consumed": 0,
+        },
+        {"status": "SETTINGS_ADDED", "allowed_settings": allowed, "requests": 1},
+        {"catalogs": {"finished": [{"region": "USA", "allowed_settings": True}]}},
+        {"lifecycle_state": "CHECK_UNVERIFIED", "reason": pair, "not_read": ["self: timeout"]},
+        {
+            "trials": [
+                lost | {"locations": ["unknown:" + "0a" * 16], "settings": settings},
+                {
+                    "unfinished": True,
+                    "locations": [row["location"]],
+                    "robustness": {
+                        "verdict": "NOT_FINISHED",
+                        "settings": "one step around decay, truncation",
+                        "neighbours": [{"varied": "settings", "settings": settings}],
+                    },
+                },
+            ],
+            "by_kind": {"robustness": {"trials": 1, "median_sharpe": None}},
+        },
+    ]
+    for output in outputs:
+        assert b.answer(0, json.dumps(output).encode(), "")["output"] == output
+
+
+@pytest.mark.parametrize("key", ["settings", "fixed_settings", "allowed_settings", "location"])
+def test_new_fields_hide_secrets(key):
+    secret = "https://worldquantbrain.withpersona.com/verify?inquiry-id=inq_x"
+    output = {key: {"decay": secret, "session_token": "zq9", "x": ["Bearer abc"]}}
+    shown = json.dumps(b.answer(0, json.dumps(output).encode(), "")["output"])
+    assert not any(text in shown for text in ("withpersona", "zq9", "Bearer"))
+
+
 def broker_child(folder, body):
     """A copy of the module that runs ``body`` as the CLI's main(argv)."""
     cli = folder / "src/silos/worldquant/cli.py"
