@@ -774,6 +774,26 @@ def test_publish_builds_and_activates_a_release(tmp_path, monkeypatch):
     assert b.prepare(tmp_path) == project
 
 
+def test_stage_reads_the_client_folder_and_drops_only_its_own_leftovers(tmp_path):
+    root = Path(b.__file__).parents[1]
+    policy = (root / "policies/wq_accounts.yaml").read_text(encoding="utf-8")
+    assert f'"{b.client_checkout(root).as_posix()}"' in policy
+    (tmp_path / "policies").mkdir()
+    (tmp_path / "policies/wq_accounts.yaml").write_text("accounts: []", encoding="utf-8")
+    with pytest.raises(ValueError, match="genomic_wqb_root"):
+        b.client_checkout(tmp_path)
+
+    setup = (root / "scripts/wq_broker_setup.ps1").read_text(encoding="utf-8-sig")
+    inputs = setup.split("$inputs = @(", 1)[1].split(")", 1)[0]
+    assert {name.strip("'") for name in inputs.split(",")} == b.STAGED
+    for folder, name in (("wq-stage-a", "uv.whl"), ("wq-stage-b", "notes.txt"), ("mine", "uv.whl")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / name).touch()
+    b.drop_old_stages(tmp_path)
+    assert not (tmp_path / "wq-stage-a").exists()
+    assert (tmp_path / "wq-stage-b/notes.txt").exists() and (tmp_path / "mine/uv.whl").exists()
+
+
 def test_setup_pin_and_wheel(tmp_path):
     module = Path(b.__file__)
     setup = module.parents[1] / "scripts/wq_broker_setup.ps1"

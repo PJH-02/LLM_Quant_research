@@ -179,13 +179,37 @@ PYTHON_URL = "https://api.nuget.org/v3-flatcontainer/python/3.12.10/python.3.12.
 PYTHON_SHA256 = "0eb85c2dfccccf1b17352de4c397f69194035b7d37149eacc16f1147d93de3b8"
 
 
+STAGED = {"project.objects", "genomic.objects", "wq_broker.py", "uv.whl", "python.nupkg"}
+
+
+def client_checkout(root: Path) -> Path:
+    """The folder of the pinned client as policies/wq_accounts.yaml names it."""
+    text = (root / "policies/wq_accounts.yaml").read_text(encoding="utf-8")
+    found = re.findall(r'(?m)^genomic_wqb_root: *("[^"\n]+") *$', text)
+    require(len(found) == 1, "genomic_wqb_root in policies/wq_accounts.yaml")
+    return Path(json.loads(found[0]))
+
+
+def drop_old_stages(temp: Path) -> None:
+    """Earlier staging folders, 40 MB each. One that holds anything else stays."""
+    for folder in temp.glob("wq-stage-*"):
+        if reparse(folder.lstat()) or not folder.is_dir():
+            continue
+        if {item.name for item in folder.iterdir()} <= STAGED:
+            shutil.rmtree(folder)
+            print("Deleted the earlier staging folder", folder)
+        else:
+            print("Left alone, it holds other files:", folder)
+
+
 def stage() -> None:
     """Produce untrusted input for the elevated setup. Never invoke this elevated."""
     from urllib.request import urlopen
 
     require(sys.platform == "win32" and not ctypes.windll.shell32.IsUserAnAdmin())
     root = Path(__file__).resolve().parents[1]
-    genomic = Path.home() / "Desktop/GenomicWQB"
+    genomic = client_checkout(root)
+    drop_old_stages(Path(tempfile.gettempdir()))
     scratch = Path(tempfile.mkdtemp(prefix="wq-stage-"))
 
     def git(repo: Path, *args: str) -> bytes:
