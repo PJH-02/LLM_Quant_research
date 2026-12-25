@@ -318,6 +318,21 @@ def card_lock(ledger: AppendOnlyLedger, card_id: str, version: int | None = None
     return directory / f"own_{kind}_{identifier}{suffix}.lock"
 
 
+def fixed_columns_match(row: Mapping[str, Any]) -> bool:
+    """Whether the columns that are the same in every ``append_card_event`` row have that value."""
+    return all(
+        row[column] == value
+        for column, value in {
+            "visibility": "LOCAL",
+            "attempt": 1,
+            "schema_version": "1.0",
+            "causation_id": None,
+            "correlation_id": None,
+            "supersedes_event_id": None,
+        }.items()
+    )
+
+
 def append_card_event(
     ledger: AppendOnlyLedger,
     card: HypothesisCard,
@@ -786,6 +801,7 @@ def read_frozen(
         and row["node_id"] == card.card_id
         and row["campaign_id"] == card.campaign_id
         and row["silo"] == card.silo.value
+        and fixed_columns_match(row)
     ):
         raise FreezeApprovalError(code="F_AUTH_BINDING")
     try:
@@ -896,6 +912,7 @@ def outcome_matches(
         and row["campaign_id"] == card.campaign_id
         and row["silo"] == card.silo.value
         and row["spec_hash"] == compute_spec_hash(card)
+        and fixed_columns_match(row)
         and canonical_json_hash(ledger_payload(row)) == canonical_json_hash(dict(expected))
     )
 

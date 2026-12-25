@@ -41,6 +41,7 @@ from evaluation.freeze import (
     append_card_event,
     card_identity,
     card_lock,
+    fixed_columns_match,
     ledger_payload,
     outcome_matches,
     outcome_payload,
@@ -702,14 +703,9 @@ def _require_own_event(
                 "campaign_id": str(card.campaign_id),
                 "silo": card.silo.value,
                 "spec_hash": compute_spec_hash(card),
-                "visibility": "LOCAL",
-                "attempt": 1,
-                "schema_version": "1.0",
-                "causation_id": None,
-                "correlation_id": None,
-                "supersedes_event_id": None,
             }.items()
         )
+        or not fixed_columns_match(row)
         or ledger_payload(row) != payload
         or not since <= recorded_at <= until
     ):

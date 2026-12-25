@@ -637,10 +637,11 @@ def test_next_research_before_any_report_is_refused(case: Case) -> None:
 
 # --------------------------------------------------------------------------- outcome and path
 @pytest.mark.parametrize(
-    ("column", "value"), [*COLUMNS.items(), ("event_timestamp_utc", EVALUATED)]
+    ("column", "value"),
+    [*COLUMNS.items(), *ENVELOPE.items(), ("event_timestamp_utc", EVALUATED)],
 )
 def test_each_outcome_event_field_is_checked(
-    published: tuple[Case, FrozenBundle13], column: str, value: str
+    published: tuple[Case, FrozenBundle13], column: str, value: Any
 ) -> None:
     case, bundle = published
     with _altered(case, OUTCOME_EVENT_TYPE, column, value):
@@ -756,10 +757,11 @@ def test_anchors_without_a_file_never_match_a_pinned_path(
 
 # --------------------------------------------------------------------------- FROZEN
 @pytest.mark.parametrize(
-    ("column", "value"), [item for item in COLUMNS.items() if item[0] != "spec_hash"]
+    ("column", "value"),
+    [*(item for item in COLUMNS.items() if item[0] != "spec_hash"), *ENVELOPE.items()],
 )
 def test_each_frozen_event_field_is_checked(
-    published: tuple[Case, FrozenBundle13], column: str, value: str
+    published: tuple[Case, FrozenBundle13], column: str, value: Any
 ) -> None:
     case, bundle = published
     with _altered(case, "FROZEN", column, value):
