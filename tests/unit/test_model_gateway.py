@@ -629,6 +629,37 @@ def test_extract_json_text_skips_deeply_nested_candidates() -> None:
     assert detect_quota_exhaustion(deep_object, "", 0, patterns) is False
 
 
+def test_exit_zero_deeply_nested_json_with_429_is_unparseable_not_quota(tmp_path: Path) -> None:
+    patterns = list(cli_adapters.DEFAULT_QUOTA_PATTERNS)
+    deep_429 = '{"a":' * 2000 + '{"code": 429}' + "}" * 2000
+    fenced_deep_429 = f"```json\n{deep_429}\n```"
+    deep_array = "[" * 2000 + "]" * 2000
+
+    # Exit-0 too-deep JSON containing data value 429 is unparseable, not quota exhaustion.
+    assert detect_quota_exhaustion(deep_429, "", 0, patterns) is False
+    assert detect_quota_exhaustion(fenced_deep_429, "", 0, patterns) is False
+
+    # Real quota messages are still found (outside fence, on stderr, or on non-zero exit).
+    assert (
+        detect_quota_exhaustion(
+            f"Error 429: rate limit\n```json\n{deep_array}\n```", "", 0, patterns
+        )
+        is True
+    )
+    assert detect_quota_exhaustion(deep_429, "Error 429: rate limit", 0, patterns) is True
+    assert detect_quota_exhaustion(deep_429, "", 1, patterns) is True
+
+    # End-to-end through ModelGateway: unparseable repair -> TECHNICAL_FAILURE, no quota breaker.
+    budget = MockBudget()
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout=deep_429, code=0))
+    result = gateway(tmp_path, runner, budget).execute_job(
+        make_job(), "p", SCHEMA, work_dir=tmp_path
+    )
+    assert result.status is JobStatus.TECHNICAL_FAILURE
+    assert not budget.exhausted
+    assert [c[0] for c in runner.calls] == [CliProvider.CLAUDE, CliProvider.CLAUDE]
+
+
 def test_exit_zero_non_object_output_scans_stdout_for_quota() -> None:
     patterns = list(cli_adapters.DEFAULT_QUOTA_PATTERNS)
     assert detect_quota_exhaustion("429", "", 0, patterns)

@@ -109,20 +109,51 @@ class CliRunner(Protocol):
     ) -> CliInvocationResult: ...
 
 
-def extract_json_text(stdout: str) -> str | None:
-    """Return the JSON *object* text in stdout (plain or fenced), or None if there is none."""
+def _extract_json_or_residual(stdout: str) -> tuple[str | None, str]:
+    """Return ``(json_text, scannable_stdout)`` omitting too-deep JSON payloads from quota scans."""
     stripped = stdout.strip()
-    candidates = [stripped, *(match.strip() for match in _FENCE.findall(stdout))]
-    for candidate in candidates:
+    stripped_too_deep = False
+    if stripped:
+        try:
+            parsed = json.loads(stripped)
+        except RecursionError:
+            stripped_too_deep = True
+        except ValueError:
+            pass
+        else:
+            if isinstance(parsed, dict):
+                return stripped, ""
+    deep_spans: list[tuple[int, int]] = []
+    for match in _FENCE.finditer(stdout):
+        candidate = match.group(1).strip()
         if not candidate:
             continue
         try:
             parsed = json.loads(candidate)
-        except (ValueError, RecursionError):
+        except RecursionError:
+            deep_spans.append(match.span())
+            continue
+        except ValueError:
             continue
         if isinstance(parsed, dict):
-            return candidate
-    return None
+            return candidate, ""
+    if stripped_too_deep:
+        return None, ""
+    if not deep_spans:
+        return None, stdout
+    parts: list[str] = []
+    cursor = 0
+    for start, end in deep_spans:
+        parts.append(stdout[cursor:start])
+        cursor = end
+    parts.append(stdout[cursor:])
+    return None, "\n".join(parts)
+
+
+def extract_json_text(stdout: str) -> str | None:
+    """Return the JSON *object* text in stdout (plain or fenced), or None if there is none."""
+    text, _ = _extract_json_or_residual(stdout)
+    return text
 
 
 def _pattern_regex(pattern: str) -> re.Pattern[str]:
@@ -134,9 +165,13 @@ def detect_quota_exhaustion(
     stdout: str, stderr: str, exit_code: int, patterns: Sequence[str]
 ) -> bool:
     """Detect quota errors without flagging a healthy structured JSON answer."""
-    if exit_code == 0 and extract_json_text(stdout) is not None:
-        return False
-    haystack = f"{stderr}\n{stdout}"
+    if exit_code == 0:
+        extracted, residual_stdout = _extract_json_or_residual(stdout)
+        if extracted is not None:
+            return False
+        haystack = f"{stderr}\n{residual_stdout}"
+    else:
+        haystack = f"{stderr}\n{stdout}"
     return any(_pattern_regex(pattern).search(haystack) for pattern in patterns)
 
 
