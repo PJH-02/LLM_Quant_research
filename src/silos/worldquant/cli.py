@@ -27,6 +27,7 @@ from adapters.genomic_wqb.headless_runner import (
     HeadlessGenomicRunner,
     WQCandidateSpec,
     WQSimOutcome,
+    each_outcome,
 )
 from adapters.genomic_wqb.live_session import BrainSession, authenticate
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
@@ -150,6 +151,22 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Collected catalogue. Needed for another grid or setting than the default.",
     )
+    check.add_argument(
+        "--repeat-lost",
+        action="store_true",
+        help=(
+            "Only for a person who has looked in BRAIN: send an expression again whose answer was "
+            "lost. It may cost a second simulation."
+        ),
+    )
+    check.add_argument(
+        "--collect-evidence",
+        action="store_true",
+        help=(
+            "Also simulate on a grid that policies/wq_required_checks.yaml does not know, to see "
+            "its official checks. The result can never be SUBMITTABLE."
+        ),
+    )
     correlation = subcommands.add_parser(
         "correlation",
         parents=[config],
@@ -189,6 +206,11 @@ def build_parser() -> argparse.ArgumentParser:
     w05.add_argument("--rounds", type=int, default=1)
     w05.add_argument("--start-round", type=int, default=1)
     w05.add_argument("--seeds-file", type=Path)
+    w05.add_argument(
+        "--catalog-file",
+        type=Path,
+        help="Collected catalogue. Without it only the default settings are simulated.",
+    )
     w05.add_argument("--reports-dir", type=Path)
 
     evolve = subcommands.add_parser(
@@ -621,9 +643,40 @@ def _ledger_and_budget(
     return ledger, BudgetManager(zone.budget_db, args.budget_defaults, ledger=ledger)
 
 
+# Why complete settings must not be simulated, or None.
+_Refusal = Callable[[dict[str, Any]], str | None]
+
+
+def _no_simulation(settings: dict[str, Any]) -> str:
+    return "This command sends no simulation"
+
+
+def _unknown_grid(settings: dict[str, Any]) -> str | None:
+    if load_required_checks(settings["region"], settings["delay"], universe=settings["universe"]):
+        return None
+    grid = {name: settings[name] for name in GRID_NAMES}
+    return (
+        f"No required checks are known for {grid}, so no alpha there could ever be "
+        "SUBMITTABLE. policies/wq_required_checks.yaml says which evidence is missing"
+    )
+
+
+def _send_rule(catalog: WQCatalog | None, *, collect_evidence: bool = False) -> _Refusal:
+    """The rule for every simulation: a value that BRAIN offers, on a grid with known checks."""
+    allowed = catalog.allowed_settings if catalog else None
+    grid = _catalog_grid(catalog) if catalog else None
+
+    def refuse(settings: dict[str, Any]) -> str | None:
+        problem = refusal(settings, allowed, grid=grid)
+        return problem or (None if collect_evidence else _unknown_grid(settings))
+
+    return refuse
+
+
 def _runner(
     args: argparse.Namespace,
     zone: _ZoneC,
+    refuse_settings: _Refusal,
     state: tuple[AppendOnlyLedger, BudgetManager] | None = None,
 ) -> HeadlessGenomicRunner:
     if args.live:
@@ -645,6 +698,7 @@ def _runner(
         client_factory,
         budget,
         WQZoneCLedgerMirror(ledger),
+        refuse_settings=refuse_settings,
         wqb_root=zone.wqb_root,
         max_parallel=_parallel(args),
     )
@@ -660,20 +714,50 @@ def _parallel(args: argparse.Namespace) -> int | None:
 
 
 def _check_one(
-    runner: HeadlessGenomicRunner, candidate: WQCandidateSpec, campaign: str, account: str
+    runner: HeadlessGenomicRunner,
+    candidate: WQCandidateSpec,
+    campaign: str,
+    account: str,
+    *,
+    repeat_lost: bool = False,
 ) -> dict[str, Any]:
-    # The user names this one expression, so an answer that was lost before does not block it.
-    (outcome,) = runner.run_batch(
-        [candidate], campaign_id=campaign, check_account=account, send_lost_again=True
+    """Simulate and judge one candidate.
+
+    An error after a simulation was sent is returned as ``run_error``, with what was used.
+    """
+    outcomes: list[WQSimOutcome] = []
+    error: str | None = None
+    batch = runner.iter_batch(
+        [candidate], campaign_id=campaign, check_account=account, send_lost_again=repeat_lost
     )
-    result = outcome.tier2_result
-    if result is None:
-        detail = outcome.tier1_metrics
-        raise PolicyViolationError(str(detail.get("error") or detail.get("lint_issues")))
-    return {
-        **_verdict_output(result, outcome.tier1_metrics),
-        "sim_slots_consumed": outcome.sim_slots_consumed,
+    try:
+        each_outcome(batch, outcomes.append)
+    except (Exception, KeyboardInterrupt) as exc:
+        if not outcomes or not outcomes[0].sim_slots_consumed:
+            raise
+        notes = " ".join(
+            filter(None, [str(exc), *getattr(exc, "__notes__", [])])
+        )  # they name the location
+        error = f"{type(exc).__name__}: {notes}"
+    (outcome,) = outcomes
+    detail, result = outcome.tier1_metrics, outcome.tier2_result
+    output: dict[str, Any] = {
+        "expression": candidate.expression,
+        "lifecycle_state": outcome.tier1_state.value,
     }
+    try:
+        if result is None:
+            raise PolicyViolationError(str(detail.get("error") or detail.get("lint_issues")))
+        output = _verdict_output(result, detail)
+    except PolicyViolationError as exc:
+        if not outcome.sim_slots_consumed:
+            raise
+        error = error or str(exc)
+    output["sim_slots_consumed"] = outcome.sim_slots_consumed
+    if "answer_lost" in detail:
+        output["error_kind"] = "unknown"  # charged, but BRAIN may not have taken it
+    output |= {key: detail[key] for key in ("locations", "unfinished") if key in detail}
+    return output | ({"run_error": error} if error else {})
 
 
 def _verdict_output(result: WQEvaluationResult, tier1: dict[str, Any]) -> dict[str, Any]:
@@ -713,13 +797,13 @@ def _check(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     grid = {"region": args.region, "universe": args.universe, "delay": args.delay}
     settings = complete_settings(grid | _given_settings(args))
     catalog = load_catalog(args.catalog_file) if args.catalog_file is not None else None
-    problem = refusal(
-        settings,
-        catalog.allowed_settings if catalog else None,
-        grid=_catalog_grid(catalog) if catalog else None,
-    )
-    if problem is not None:
+    refuse = _send_rule(catalog, collect_evidence=args.collect_evidence)
+    if (problem := refuse(settings)) is not None:
+        if problem == _unknown_grid(settings):
+            problem += ". check --collect-evidence simulates there to see one"
         raise PolicyViolationError(problem)
+    if unknown := _unknown_grid(settings):
+        print(f"Collecting evidence only. {unknown}", file=sys.stderr, flush=True)
     candidate = WQCandidateSpec(
         _text(args.expression, "expression"),
         settings,
@@ -727,16 +811,16 @@ def _check(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         "smoke",
         "manual",
     )
-    runner = _runner(args, zone)
+    runner = _runner(args, zone, refuse)
     return {
-        **_check_one(runner, candidate, "wq_smoke", args.account),
+        **_check_one(runner, candidate, "wq_smoke", args.account, repeat_lost=args.repeat_lost),
         "ledger_db": str(zone.ledger_db),
     }
 
 
 def _correlation(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     zone.check_db_paths(budget=True, outputs=[])
-    result, tier1 = _runner(args, zone).check_existing(
+    result, tier1 = _runner(args, zone, _no_simulation).check_existing(
         args.alpha_id,
         account=args.account,
         settings={"region": args.region, "universe": args.universe, "delay": args.delay},
@@ -751,7 +835,7 @@ def _correlation(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
 
 def _recover(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     zone.check_db_paths(budget=True, outputs=[])
-    rows = _runner(args, zone).recover(args.account)
+    rows = _runner(args, zone, _no_simulation).recover(args.account)
     return {
         "account": args.account,
         "open_simulations": len(rows),
@@ -820,7 +904,11 @@ def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         if args.seeds_file is not None
         else None
     )
-    runner = _runner(args, zone)
+    refuse = _send_rule(load_catalog(args.catalog_file) if args.catalog_file else None)
+    for seed in seeds or []:
+        if problem := refuse(complete_settings(seed.settings)):
+            raise PolicyViolationError(f"Seed {seed.expression}: {problem}")
+    runner = _runner(args, zone, refuse)
     engine = W05BaselineEngine(runner, wqb_root=zone.wqb_root, reports_dir=reports, mode=zone.mode)
     rounds: list[dict[str, Any]] = []
     run_error: str | None = None
@@ -901,11 +989,8 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     zone.check_db_paths(budget=True, outputs=[report, report.with_suffix(".md")])
     catalog = load_catalog(args.catalog_file)
     grid = _catalog_grid(catalog)
-    if load_required_checks(grid["region"], grid["delay"], universe=grid["universe"]) is None:
-        raise PolicyViolationError(
-            f"No required checks are known for {grid}, so no alpha there could ever be "
-            "SUBMITTABLE. policies/wq_required_checks.yaml says which evidence is missing"
-        )
+    if problem := _unknown_grid(grid):
+        raise PolicyViolationError(problem)
     seeds = (
         [_candidate(row) for row in _list(_read_json(args.seeds_file), "seeds")]
         if args.seeds_file is not None
@@ -917,7 +1002,7 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     WQAccountRouter(args.accounts_config, budget).assert_tier2_allowed(args.account)
     mirror = WQZoneCLedgerMirror(ledger)
     engine = EvolveEngine(
-        _runner(args, zone, (ledger, budget)),
+        _runner(args, zone, _send_rule(catalog), (ledger, budget)),
         catalog,
         account=args.account,
         campaign_id=campaign,
@@ -1048,7 +1133,12 @@ def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     # Without a collected catalogue nothing says that another grid exists, so none is simulated.
     grid_known = "schema_version" in catalog or args.check_account is None
     settings = complete_settings(requested | fixed)
-    if problem := refusal(settings, allowed, grid=requested if grid_known else None):
+
+    def refuse(settings: dict[str, Any]) -> str | None:
+        problem = refusal(settings, allowed, grid=requested if grid_known else None)
+        return problem or _unknown_grid(settings)
+
+    if problem := refuse(settings):
         raise PolicyViolationError(problem)
     fields = {
         _text(field, "allowed field")
@@ -1105,15 +1195,20 @@ def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    checked = {}
+    checked: dict[str, Any] = {}
     if args.check_account is not None:
         if not candidates:
             raise PolicyViolationError(
                 "WQ_TEMPLATE returned no valid proposals. No simulation run."
             )
-        checked["check"] = _check_one(
-            _runner(args, zone, (ledger, budget)), candidates[0], campaign, args.check_account
+        checked["check"] = check = _check_one(
+            _runner(args, zone, refuse, (ledger, budget)),
+            candidates[0],
+            campaign,
+            args.check_account,
         )
+        if "run_error" in check:
+            checked["run_error"] = check["run_error"]
     return {
         **checked,
         "mode": "live" if args.live else "offline",

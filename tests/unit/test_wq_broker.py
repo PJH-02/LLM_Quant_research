@@ -33,6 +33,7 @@ def build(tmp_path, obj):
         ("login", {}, 0),
         ("catalog", {"datasets": ["opt1", "pv1"], "delay": 0}, 0),
         ("check", {"expression": "rank(-returns)"}, 1),
+        ("check", {"expression": "rank(close)", "collect_evidence": True}, 1),
         ("evolve", {"sims": 2, "catalog": "grid.json", "campaign_id": "test"}, 2),
         ("correlation", {"alpha_id": "abc123"}, 0),
         ("recover", {}, 0),
@@ -93,6 +94,8 @@ def test_the_argument_table_fits_the_cli():
     assert commands.keys() - b.ARGUMENTS.keys() == {"w05", "w1", "w2"}
     for name, allowed in b.ARGUMENTS.items():
         options = {action.dest for action in commands[name]._actions} - kept_back
+        if name == "check":  # only a person at the CLI may pay for a lost simulation again
+            options.remove("repeat_lost")
         assert {renamed.get(option, option) for option in options} == allowed, name
 
 
@@ -109,6 +112,8 @@ def test_the_argument_table_fits_the_cli():
         request("check", expression="--zones-config"),
         request("check", expression="x\nx"),
         request("check", expression="rank(close)", delay=True),
+        request("check", expression="rank(close)", repeat_lost=True),
+        request("check", expression="rank(close)", collect_evidence="yes"),
         request("correlation", alpha_id="a/../b"),
         request("catalog", datasets=["pv,other"]),
         request("catalog", datasets="pv1"),
@@ -479,7 +484,9 @@ def broker_child(folder, body):
     cli = folder / "src/silos/worldquant/cli.py"
     cli.parent.mkdir(parents=True)
     cli.write_text(
-        "import json,sys,time\ndef main(argv):\n    open('started', 'w').close()\n" + body,
+        # Written a moment later, so that a stop finds the body already at work.
+        "import json,sys,time,threading\ndef main(argv):\n"
+        "    threading.Timer(0.3, lambda: open('started', 'w').close()).start()\n" + body,
         encoding="utf-8",
     )
     script = folder / "tools/wq_broker.py"
@@ -743,6 +750,19 @@ def test_a_stopped_run_names_every_simulation_in_flight(tmp_path):
     )
     reply = b.run_cli([*argv, "evolve"], tmp_path, (tmp_path / "started").exists)
     assert reply["unread_simulations"] == [f"/simulations/{name}" for name in "abc"]
+    assert reply["unknown_simulations"] == ["unknown:0a"]
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_lost_answer_is_a_field_of_the_reply(tmp_path, code):
+    """Also when the command went on, as evolve does."""
+    row = {"sim_slots_consumed": 1, "error_kind": "unknown", "locations": ["unknown:" + "0a" * 16]}
+    text = "PolicyViolationError: BRAIN request timed out. The answer was lost"
+    body = f"    print({json.dumps(json.dumps(row))})\n    print({text!r}, file=sys.stderr)\n"
+    argv = broker_child(tmp_path, body + f"    return {code}\n")
+    reply = b.run_cli([*argv, "check"], tmp_path, lambda: False)
+    assert reply["unknown_simulations"] == row["locations"] and reply["output"] == row
+    assert reply["error"] == ("BRAIN_UNREACHABLE" if code else None)
 
 
 def today(used, left=400):
@@ -1295,6 +1315,36 @@ def test_continues_across_midnight(tmp_path, monkeypatch):
         assert b.reserve(db, "more", "2025-01-01", 1, 1, 2) == "LIMIT_EXCEEDED"
 
 
+@pytest.mark.parametrize(
+    ("reply", "days", "carried"),
+    [
+        (b.result(0, None, {"sim_slots_consumed": 1}), 1, 1),
+        (b.result(1, "INTERRUPTED", {"sim_slots_consumed": 1}), 1, 4),
+        (b.result(1, "LOGIN_REQUIRED", {"sim_slots_consumed": 1}), 1, 4),
+        (b.result(1, "INTERRUPTED", {"sim_slots_consumed": 1}), 2, 4),
+    ],
+)
+def test_an_uncertain_end_keeps_the_reservation_on_every_day(
+    tmp_path, monkeypatch, reply, days, carried
+):
+    now = datetime(2024, 12, 30, 23, 59, 59, tzinfo=UTC)
+    monkeypatch.setattr(b, "datetime", type("Clock", (), {"now": staticmethod(lambda zone: now)}))
+    (tmp_path / "grid.json").write_text("{}", encoding="utf-8")
+    asked = request("evolve", campaign_id="c", catalog="grid.json", sims=4)
+
+    def launch(argv):
+        nonlocal now
+        now += timedelta(days=days - 1, seconds=2)
+        return reply
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE requests(id TEXT PRIMARY KEY, day TEXT, cost INTEGER)")
+        b.process(asked, "job-1", db, tmp_path, tmp_path / "s", 4, 4, launch, lambda: today(0))
+        found = db.execute("SELECT day, cost FROM requests ORDER BY day").fetchall()
+    later = [("2024-12-31", carried), ("2025-01-01", carried)][:days]
+    assert found == [("2024-12-30", 4), *later]
+
+
 def test_end_time():
     now = datetime(2024, 2, 28, 18, tzinfo=UTC)
     assert b.deadline("", now) == now + timedelta(hours=12)
@@ -1311,6 +1361,7 @@ def test_the_start_question_offers_what_the_cli_allows():
     asked = []
     b.limits(Path(b.__file__).parents[1], lambda text: asked.append(text) or "")
     assert "(0..380)" in asked[0] and "(0..380)" in asked[1]
+    assert "running request goes on" in asked[2]
 
 
 @pytest.mark.parametrize("quota", [0, 7])

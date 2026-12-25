@@ -337,6 +337,7 @@ def _offline_context(tmp_path: Path) -> tuple[Any, ...]:
         budget,
         mirror,
         wqb_root=stub_root,
+        refuse_settings=lambda _: None,
     )
     return responses, budget, router, ledger, mirror, runner, brain, stub_root
 

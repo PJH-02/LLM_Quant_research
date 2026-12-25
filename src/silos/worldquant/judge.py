@@ -332,12 +332,14 @@ def evaluate_tier2_submission_checks(
     prod_corr: float | None = None,
     self_peers: tuple[tuple[str, float], ...] = (),
     verification_errors: tuple[str, ...] = (),
+    identity_problems: tuple[str, ...] = (),
     policy_version: str = "wqb-live-policy",
 ) -> WQEvaluationResult:
     """UD-04 Fail-Closed Tier-2 evaluation; only research_consultant accounts may run it.
 
     ``check_response`` is the raw /check body. ``requested`` holds the simulation settings, which
-    the body may confirm but not contradict.
+    the body may confirm but not contradict. With ``identity_problems`` it is not known which alpha
+    was checked, so no other verdict than CHECK_UNVERIFIED is possible.
     """
     if account_role != "research_consultant":
         raise AccountRoleError(
@@ -371,6 +373,8 @@ def evaluate_tier2_submission_checks(
     only_warnings: list[str] = []
     if fallback:
         source, reason = "FALLBACK", "The response is a summary fallback, not an official check"
+    elif identity_problems:
+        reason = f"Not shown to be the alpha that was asked for: {'; '.join(identity_problems)}"
     else:
         lifecycle_state, reason, only_warnings = _decide(response, policy, high, errors)
         if lifecycle_state is not WQLifecycleState.CHECK_UNVERIFIED:
@@ -443,6 +447,8 @@ def evaluate_tier2_submission_checks(
         report_summary["high_correlations"] = list(high)
     if only_warnings:  # everything else is verified
         report_summary["unconfirmed_warnings"] = only_warnings
+    if identity_problems:
+        report_summary["identity_problems"] = list(identity_problems)
     if verification_errors:
         report_summary["verification_errors"] = list(verification_errors)
     return WQEvaluationResult(

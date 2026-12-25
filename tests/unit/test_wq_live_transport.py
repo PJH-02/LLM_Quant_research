@@ -41,6 +41,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def described(
+    checks: list[dict[str, Any]],
+    settings: dict[str, Any] = DEFAULT_SETTINGS,
+    code: str = "rank(-returns)",
+) -> dict[str, Any]:
+    """The parts of GET /alphas/A1 that are read."""
+    identity = {"id": "A1", "type": "REGULAR", "regular": {"code": code}, "settings": settings}
+    return {**identity, "is": {**METRICS, "checks": checks}}
+
+
 class Wire:
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -101,13 +111,14 @@ class Wire:
         own: Any = 0.23,
         prod: Any = 0.31,
         harvest: dict[str, Any] = PASS,
+        settings: dict[str, Any] = DEFAULT_SETTINGS,
+        code: str = "rank(-returns)",
     ) -> None:
         self.add("OPTIONS", SIM)
         self.add("POST", SIM, 201, Location="/simulations/1")
         self.add("GET", SIM + "/1", body={"progress": 0.5}, **{"Retry-After": "1"})
         self.add("GET", SIM + "/1", body={"status": "WARNING", "alpha": "A1"})
-        settings = dict(DEFAULT_SETTINGS)
-        self.add("GET", ALPHA, body={"settings": settings, "is": {**METRICS, "checks": [harvest]}})
+        self.add("GET", ALPHA, body=described([harvest], settings, code))
         self.correlations(own, prod)
         self.add("GET", ALPHA + "/check", 429)
         self.add("GET", ALPHA + "/check", body=check)
@@ -378,7 +389,7 @@ def test_w1_checks_first_candidate_using_defaults(
     wire: Wire, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     wire.login(capsys)
-    wire.simulation({"is": {"checks": [PASS]}})
+    wire.simulation({"is": {"checks": [PASS]}}, code="rank(ts_mean(returns, 3))")
     draft = {
         "economic_idea": "Temporary price pressure reverses.",
         "fields": ["returns"],
@@ -542,8 +553,7 @@ def test_a_simulation_waits_for_a_slot_and_then_runs(
     wire.add("POST", SIM, 429, **{"Retry-After": "90"})
     wire.add("POST", SIM, 201, Location="/simulations/1")
     wire.add("GET", SIM + "/1", body={"status": "COMPLETE", "alpha": "A1"})
-    done = {**METRICS, "checks": [PASS]}
-    wire.add("GET", ALPHA, body={"settings": dict(DEFAULT_SETTINGS), "is": done})
+    wire.add("GET", ALPHA, body=described([PASS]))
     wire.correlations()
     wire.add("GET", ALPHA + "/check", body=_pending())
     assert wire.run(CHECK) == 0
@@ -618,7 +628,7 @@ def test_recover_judges_nothing_twice_and_closes_failures(
             reservation_id=name,
             campaign_id="c",
             expression="rank(-returns)",
-            settings=SETTINGS,
+            settings=dict(DEFAULT_SETTINGS),
         )
     wire.add("OPTIONS", SIM)
     wire.add("GET", SIM + "/a", body={"status": "COMPLETE", "alpha": "A1"})
@@ -877,14 +887,11 @@ def test_every_failure_after_acceptance_shows_the_location(
         monkeypatch.setattr(WQZoneCLedgerMirror, "record_simulation", broken)
     else:
         monkeypatch.setattr(headless_runner.SafeWqbSessionFacade, "poll_once", broken)
-    if failure == "interrupt":
-        with pytest.raises(KeyboardInterrupt) as caught:
-            wire.run(CHECK)
-        assert "/simulations/1, 1 slot used" in caught.value.__notes__[0]
-    else:
-        assert wire.run(CHECK) == 1
-        error = capsys.readouterr().err
-        assert "OSError: disk full (accepted by BRAIN as /simulations/1, 1 slot used)" in error
+    assert wire.run(CHECK) == 1
+    shown = capsys.readouterr()
+    text = "KeyboardInterrupt:" if failure == "interrupt" else "OSError: disk full"
+    assert f"{text} (accepted by BRAIN as /simulations/1, 1 slot used)" in shown.err
+    assert json.loads(shown.out)["locations"] == ["/simulations/1"]
     recorded = _ledger_events(wire, "WQ_SIM_ACCEPTED")
     assert len(recorded) == (0 if failure == "ledger" else 1)
     (settled,) = _ledger_events(wire, "SETTLE")

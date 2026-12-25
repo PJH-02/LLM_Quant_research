@@ -197,9 +197,8 @@ class World:
             client = self.client("x", "y", BrainSession(login=False), False)
             return SafeWqbSessionFacade(client, alias, self.router.get_account(alias).role)
 
-        return HeadlessGenomicRunner(
-            self.router, connect, self.budget, self.mirror, wqb_root=self.root, **options
-        )
+        options = {"wqb_root": self.root, "refuse_settings": lambda _: None} | options
+        return HeadlessGenomicRunner(self.router, connect, self.budget, self.mirror, **options)
 
     def outcomes(self, count: int, **options: Any) -> Any:
         options = {"campaign_id": "c", "check_account": RC} | options

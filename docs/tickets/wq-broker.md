@@ -60,6 +60,14 @@ it is written at the next start). No other request gets a final file.
 BRAIN had accepted, after STOP, Ctrl+C or a lost session. It lists their locations. Send `recover`
 (after a login if needed). They are paid for, so do not send the same expressions again.
 
+`check` refuses a region, universe or delay that policies/wq_required_checks.yaml does not list.
+With `"collect_evidence": true` it simulates there, only to see the official checks: the result
+can never be SUBMITTABLE.
+
+`unknown_simulations` lists simulations whose answer was lost. Each is charged, and BRAIN may or
+may not run it. No request sends such an expression again: a `check` or `evolve` leaves it out,
+and only the user, who can look in BRAIN, may use the CLI's own `check --repeat-lost`.
+
 | code | meaning |
 | --- | --- |
 | LOGIN_REQUIRED | send a login request |
@@ -104,7 +112,8 @@ setup script, which a unit test compares too, and run setup again.
   first time and 22 s the second time on this PC, the present check 5 to 7 s under load.
 - Limits: a request counts for its UTC day of admission with the most that it can start. For
   evolve that is `sims`, which includes the robustness runs. If it ends on another day, the
-  simulations it reports (or its full amount if it reports none) count for that day as well.
+  simulations it reports count for every later day as well. After any error, or without such a
+  number, its full amount does.
 - The CLI's quota: its budget stops at 95 % of 400 a day over all accounts, so the start question
   offers 380. The broker reads what is left from `status` (`simulations_today`) before each
   request that simulates, and refuses one that the CLI could not finish. That count includes

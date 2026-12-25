@@ -277,6 +277,7 @@ class W05BaselineEngine:
         learned = 0
         slots = 0
         lost: list[dict[str, Any]] = []  # accepted by BRAIN, but without a complete result
+        not_sent: dict[str, int] = {}  # by reason
         run_error: str | None = None
 
         def handle(outcome: WQSimOutcome) -> None:
@@ -285,6 +286,9 @@ class W05BaselineEngine:
             state = self._final_state(outcome)
             counts[state.value] = counts.get(state.value, 0) + 1
             slots += outcome.sim_slots_consumed
+            if "error" in outcome.tier1_metrics and not outcome.sim_slots_consumed:
+                reason = str(outcome.tier1_metrics["error"])
+                not_sent[reason] = not_sent.get(reason, 0) + 1
             if "locations" in outcome.tier1_metrics:
                 lost.append(
                     {
@@ -329,6 +333,7 @@ class W05BaselineEngine:
             "state_counts": counts,
             "sim_slots_consumed": slots,
             "lost": lost,
+            "not_sent": not_sent,
             "bandit_updates": learned,
             "dormant_families": dict(self.dormant_families),
             "directed_queue": len(self.directed_queue),

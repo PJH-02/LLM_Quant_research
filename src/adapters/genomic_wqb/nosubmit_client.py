@@ -20,9 +20,9 @@ from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any, NoReturn, cast
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote, urlsplit
 
-from adapters.genomic_wqb.live_session import BrainSession, safe_text
+from adapters.genomic_wqb.live_session import BrainSession, safe_text, simulation_url
 from core.exceptions import PolicyViolationError, SubmitForbiddenError
 
 __all__ = [
@@ -345,6 +345,12 @@ class SafeWqbSessionFacade:
         session = self._client.session
         return isinstance(session, BrainSession) and session.unanswered_post
 
+    @property
+    def accepted_location(self) -> str | None:
+        """Address of the last simulation if BRAIN accepted it, also when its call was cut short."""
+        session = self._client.session
+        return session.accepted_location if isinstance(session, BrainSession) else None
+
     def explain(self, value: object) -> str:
         """BRAIN text through the secret filter. The only way it may reach a message."""
         session = self._client.session
@@ -374,21 +380,16 @@ class SafeWqbSessionFacade:
         # The pinned client must never send a POST again by itself: after a 401 it would forget
         # that a timeout may hide an accepted job. Only a certain 401 or 403 is repeated, here.
         session = self._client.session
-        session.status, session.unanswered_post = None, False
+        session.status = session.accepted_location = None
+        session.unanswered_post = False
         once = {"_retry_auth": True, "_retry_net": True}
         location = self._client.submit_simulation(*args, **kwargs, **once)
         if location is None and session.status in (401, 403) and self.reload_session():
             location = self._client.submit_simulation(*args, **kwargs, **once)
         if not location or location == "RATE_LIMITED":
             return location
-        url = urljoin("https://api.worldquantbrain.com/", location)
-        target = urlsplit(url)
-        if (
-            target.scheme != "https"
-            or target.netloc != "api.worldquantbrain.com"
-            or not target.path.startswith("/simulations/")
-        ):
-            session.unanswered_post = True  # it exists, but nobody can read it
+        url = simulation_url(location)
+        if url is None:  # it exists, but nobody can read it, so it counts as unanswered
             raise PolicyViolationError("Invalid BRAIN simulation Location")
         assert_not_submit_url(url)
         return url
@@ -436,12 +437,16 @@ class SafeWqbSessionFacade:
         return self._client.cancel(*args, **kwargs)
 
     def harvest_alpha(self, *args: Any, **kwargs: Any) -> Any:
-        """The pinned parser drops the settings that BRAIN reports, so they are added here."""
-        harvest = self._client.harvest_alpha(*args, **kwargs)
+        return self._client.harvest_alpha(*args, **kwargs)
+
+    @property
+    def described_alpha(self) -> dict[str, Any] | None:
+        """The alpha as BRAIN described it to the last request, which the pinned parser drops.
+
+        Empty if that request described none. None for an offline fixture, which has no BRAIN.
+        """
         session = self._client.session
-        if isinstance(session, BrainSession) and isinstance(harvest, dict):
-            harvest = {**harvest, "settings": session.alpha_settings}
-        return harvest
+        return session.alpha if isinstance(session, BrainSession) else None
 
     def simulation_options(self) -> Any:
         """OPTIONS /simulations: what this account may simulate. None without a JSON answer."""

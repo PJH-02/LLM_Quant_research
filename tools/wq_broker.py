@@ -50,7 +50,7 @@ GRID = {"region", "universe", "delay"}
 ARGUMENTS = {
     "status": set(),
     "login": {"account"},
-    "check": GRID | {"account", "expression", "catalog", "settings"},
+    "check": GRID | {"account", "expression", "catalog", "settings", "collect_evidence"},
     "correlation": GRID | {"account", "alpha_id"},
     "recover": {"account"},
     "catalog": GRID | {"account", "datasets", "add_settings_to"},
@@ -592,6 +592,9 @@ def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[
             argv += ["--catalog-file", catalogue(args["catalog"], catalogs, "catalog")]
         expression(args.get("expression"))
         argv.append("--expression=" + args["expression"])
+        if "collect_evidence" in args:
+            require(args["collect_evidence"] is True, "collect_evidence, expected true")
+            argv.append("--collect-evidence")
         return argv, 1
     if name == "correlation":
         require(matches("[A-Za-z0-9]{1,32}", args.get("alpha_id")), "alpha_id")
@@ -655,6 +658,7 @@ SECRET_TEXT = re.compile(
 # enough to look like a key. Only a "path" may hold it.
 COLLECTED = r"[A-Z]{3}_[A-Z][A-Z0-9_]{1,31}_D[01]_[0-9]{8}T[0-9]{12}Z\.json"
 PLACE = re.compile(r"/simulations/[A-Za-z0-9_-]{1,64}")
+LOST = re.compile(r"unknown:[A-Za-z0-9_-]{1,80}")  # a name of the CLI's own
 RECOVER = "Send recover to read the simulations that BRAIN still has"
 HIDDEN = "[hidden: may hold a link or private data, see the broker window]"
 # Texts of this repository's CLI and transport. The first match names the error.
@@ -724,9 +728,13 @@ def codes(text: str) -> list[str]:
     return [code for code, pattern in ERRORS if re.search(pattern, text)]
 
 
-def unread(output: Any, text: str) -> list[str]:
-    """Simulations that BRAIN accepted and whose result this command did not read."""
-    found = PLACE.findall(text)
+def unread(output: Any, text: str) -> Json:
+    """Simulations that were used without a result, as fields of the reply.
+
+    BRAIN accepted the unread ones, and recover reads them. Of the unknown ones the answer was
+    lost: each counts as one used, and only the user can look for it in BRAIN.
+    """
+    found, unknown = PLACE.findall(text), LOST.findall(text)
     pending = [output]
     while pending:
         item = pending.pop()
@@ -734,9 +742,12 @@ def unread(output: Any, text: str) -> list[str]:
             pending += item
         elif isinstance(item, dict):
             pending += item.values()
+            places = item.get("locations", [])
+            unknown += [p for p in places if matches(LOST.pattern, p)]
             if item.get("unfinished") is True:
-                found += [p for p in item.get("locations", []) if matches(PLACE.pattern, p)]
-    return sorted(set(found))
+                found += [p for p in places if matches(PLACE.pattern, p)]
+    lists = {"unread_simulations": found, "unknown_simulations": unknown}
+    return {name: sorted(set(places)) for name, places in lists.items() if places}
 
 
 def result(code: int | None, error: str | None, output: Json | None = None, text: str = "") -> Json:
@@ -845,10 +856,9 @@ def run_cli(
             "error": "INTERRUPTED",
             "error_text": f"Stopped by the user. {how}{RECOVER}. {reply['error_text'] or ''}".strip(),
         }
-    if waiting is None and reply["error"]:
+    if waiting is None:
         stopped = errors[-1] if errors and "KeyboardInterrupt" in errors[-1] else ""
-        if places := unread(reply["output"], stopped):
-            reply["unread_simulations"] = places
+        reply |= unread(reply["output"], stopped)
     return reply
 
 
@@ -894,7 +904,8 @@ def process(
     launch: Callable[[list[str]], Json],
     usage: Callable[[], Json],
 ) -> Json:
-    day = datetime.now(UTC).date().isoformat()
+    first = datetime.now(UTC).date()
+    day = first.isoformat()
     refusal, argv, cost = "", [""], 0
     try:
         if isinstance(request, Exception):
@@ -924,13 +935,18 @@ def process(
         return result(None, "QUOTA_USED", None, f"{text}, with those of other programs counted")
     print("Running", rid, json.dumps(request, ensure_ascii=True), flush=True)
     reply = launch(argv)
-    today = datetime.now(UTC).date().isoformat()
-    if cost and today != day:
-        # Which part ran after midnight is unknown here, so all of it counts for today as well.
+    last = datetime.now(UTC).date()
+    if cost and last != first:
+        # Which part ran after midnight is unknown here, so all of it counts for each later day as
+        # well. Only a request that ended without an error proves that it used less than asked.
         used = (reply["output"] or {}).get("sim_slots_consumed")
-        carried = min(cost, used) if type(used) is int and used >= 0 else cost
+        carried = cost
+        if reply["error"] is None and type(used) is int and used >= 0:
+            carried = min(cost, used)
         with db:  # no request id contains @
-            db.execute("INSERT INTO requests VALUES(?,?,?)", (f"{rid}@{today}", today, carried))
+            for number in range(1, (last - first).days + 1):
+                later = (first + timedelta(days=number)).isoformat()
+                db.execute("INSERT INTO requests VALUES(?,?,?)", (f"{rid}@{later}", later, carried))
     elif before and reply["error"] in UNDERSTOOD and (after := today_of(usage())):
         # The CLI writes every simulation down before it waits for it, a lost answer included.
         used = (reply["output"] or {}).get("sim_slots_consumed")
@@ -1060,7 +1076,8 @@ def serve(
             text = "The broker ended during this login. Send a new one"
             publish_reply(rid, result(None, "INTERRUPTED", None, text), FINAL)
 
-    print(f"Ready until {end.isoformat()}. Inbox {inbox} Outbox {outbox}", flush=True)
+    print(f"New requests until {end.isoformat()}. Inbox {inbox} Outbox {outbox}", flush=True)
+    print("A request that runs then goes on and may still simulate. Ctrl+C stops it.", flush=True)
     while not closed():
         for path in inbox.iterdir():
             if closed():
@@ -1189,7 +1206,10 @@ def limits(project: Path, prompt: Callable[[str], str]) -> tuple[int, int, datet
 
     limit, daily = choose("request"), choose("UTC day")
     while True:
-        value = prompt("End time UTC (YYYY-MM-DD HH:MM) or hours 1..168 [12]: ").strip()
+        value = prompt(
+            "End time for new requests, a running request goes on and may still simulate. "
+            "UTC (YYYY-MM-DD HH:MM) or hours 1..168 [12]: "
+        ).strip()
         try:
             return limit, daily, deadline(value, datetime.now(UTC))
         except (ValueError, OverflowError):

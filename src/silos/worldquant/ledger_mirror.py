@@ -292,11 +292,22 @@ class WQZoneCLedgerMirror:
         ]
         return sorted(found, key=lambda sim: sim.accepted_at_utc)
 
-    def has_final_check(self, alpha_id: str, account_alias: str) -> bool:
-        """Whether a final official answer about this alpha is in the ledger. PENDING is none."""
+    def has_final_check(
+        self, alpha_id: str, account_alias: str, *, expression: str, settings: dict[str, Any]
+    ) -> bool:
+        """Whether a final official answer about exactly this request is in the ledger.
+
+        PENDING is none, and neither is an answer for another expression or setting.
+        """
         filters = {"alpha_id": alpha_id, "account": account_alias, "source": "OFFICIAL"}
-        rows = self._ledger.query_events(table="wq_checks", filters=filters, limit=_ALL)
-        return any(row["status"] != WQLifecycleState.CHECKS_PENDING.value for row in rows)
+        for row in self._ledger.query_events(table="wq_checks", filters=filters, limit=_ALL):
+            payload = json.loads(row["payload_json"])
+            code = payload.get("report_summary", {}).get("expression")
+            same = isinstance(code, str) and "".join(code.split()) == "".join(expression.split())
+            final = row["status"] != WQLifecycleState.CHECKS_PENDING.value
+            if final and same and payload.get("settings") == settings:
+                return True
+        return False
 
     def simulations_today(self, account_alias: str) -> int:
         """Simulations of this account today (UTC, as the budget), lost answers included."""
