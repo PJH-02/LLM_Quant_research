@@ -18,7 +18,7 @@ if ($PSScriptRoot -ne $base -or -not [Environment]::Is64BitProcess -or
 [Environment]::CurrentDirectory = $system
 Set-Location -LiteralPath $system
 foreach ($key in @([Environment]::GetEnvironmentVariables().Keys)) {
-    if ($key -notin @('SystemRoot', 'windir', 'SystemDrive')) {
+    if ($key -notin @('SystemRoot', 'windir', 'SystemDrive', 'PSModulePath')) {
         [Environment]::SetEnvironmentVariable($key, $null, 'Process')
     }
 }

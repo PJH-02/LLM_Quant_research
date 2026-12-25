@@ -29,7 +29,7 @@ $system = 'C:\Windows\System32'
 [Environment]::CurrentDirectory = $system
 Set-Location -LiteralPath $system
 foreach ($key in @([Environment]::GetEnvironmentVariables().Keys)) {
-    if ($key -notin @('SystemRoot','windir','SystemDrive')) {
+    if ($key -notin @('SystemRoot','windir','SystemDrive','PSModulePath')) {
         [Environment]::SetEnvironmentVariable($key, $null, 'Process')
     }
 }
