@@ -157,7 +157,10 @@ class _Task:
 
     def outcome(self) -> WQSimOutcome:
         if "error" in self.metrics and self.accepted:
-            self.metrics["locations"] = [location for _, location in self.accepted]
+            places = [location for _, location in self.accepted]
+            self.metrics["locations"] = places
+            if any(p not in self.closed and not p.startswith("unknown:") for p in places):
+                self.metrics["unfinished"] = True  # recover can still read it
         return WQSimOutcome(
             candidate=self.spec,
             tier1_account=self.account,

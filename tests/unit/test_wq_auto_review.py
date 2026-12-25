@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from adapters.genomic_wqb.headless_runner import WQSimOutcome
 from core.contracts import WQLifecycleState
 from silos.worldquant.sim_settings import DEFAULT_SETTINGS
 from tests.unit import test_wq_live_transport, test_wq_parallel
@@ -223,3 +224,28 @@ def test_the_same_settings_in_the_official_answer_change_nothing(passing: World)
     (outcome,) = list(passing.outcomes(1))
     assert outcome.tier2_result is not None
     assert outcome.tier2_result.lifecycle_state is S.SUBMITTABLE
+
+
+# ------------------------------------------------------------------ 8: an expired session
+
+
+def test_every_open_simulation_of_a_lost_session_is_unfinished(world: World) -> None:
+    answer = world.brain.answer
+
+    def third_is_refused(method: str, path: str, sent: Any) -> Any:
+        if method == "GET" and path == f"{SIM}/3":
+            return 401, None, {}
+        return answer(method, path, sent)
+
+    world.brain.answer = third_is_refused  # type: ignore[method-assign]
+    found, error = drain(world.outcomes(3))
+    assert "Session expired" in str(error)
+    marked: list[WQSimOutcome] = [o for o in found if o.tier1_metrics.get("unfinished")]
+    assert sorted(o.tier1_metrics["locations"][0] for o in marked) == places(world)
+    assert len(marked) == 3
+
+
+def test_a_simulation_that_only_recover_can_read_is_unfinished(world: World) -> None:
+    reported(world, id="Z9")
+    (outcome,) = list(world.outcomes(1))
+    assert outcome.tier1_metrics["unfinished"] is True and places(world) == [f"{SIM}/1"]
