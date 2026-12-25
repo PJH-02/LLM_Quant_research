@@ -13,12 +13,15 @@ import math
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -27,6 +30,11 @@ from typing import Any, BinaryIO
 
 ZONE = Path("C:/QuantResearchOS/zones/zone_c")
 MAX_REQUEST = 64 * 1024
+# After STOP or Ctrl+C. The CLI returns with every accepted location once its current HTTP call
+# ends, and then writes its report. A login has nothing to save.
+GRACE_SEC = 120.0
+LOGIN_GRACE_SEC = 10.0
+WAITING = "WAITING_FOR_USER"
 ID = r"[a-z0-9][a-z0-9_-]{0,47}"
 NAME = r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}"
 CATALOG = NAME + r"\.json"
@@ -236,8 +244,14 @@ def extract_uv(staging: Path) -> None:
 
 
 def inventory(folder: Path) -> str:
-    """Cover names and content, including unexpected files. Never traverse redirections."""
+    """Cover every name, including unexpected files. Never traverse redirections.
+
+    Our code, the client and Python's own binaries are hashed. The 0.5 GB of libraries would take
+    minutes at every start, so size and time stand for them: uv checked their content against the
+    lock file, and only administrators can write here.
+    """
     manifest = hashlib.sha256()
+    venv, lib = folder / "project/.venv", folder / "python/tools/Lib"
 
     def visit(path: Path) -> None:
         info = path.lstat()
@@ -249,7 +263,9 @@ def inventory(folder: Path) -> str:
                 visit(child_path)
         else:
             require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
-            manifest.update(b"F" + digest(path).encode())
+            library = path.is_relative_to(venv) or path.is_relative_to(lib)
+            seen = f"{info.st_size} {info.st_mtime_ns}" if library else digest(path)
+            manifest.update(b"F" + seen.encode())
 
     for name in ("python", "project", "GenomicWQB"):
         visit(folder / name)
@@ -287,7 +303,7 @@ def activate(staging: Path, home: Path) -> None:
 def prepare(home: Path) -> Path:
     ids = parse((home / "approved.json").read_bytes())
     require(matches("release-[0-9a-f]{32}", ids["release"]) and ids["genomic"] == GENOMIC_ID)
-    release = home / ids["release"]
+    release = home / str(ids["release"])
     require(not reparse(release.lstat()))
     require(Path(sys.executable) == release / "python/tools/python.exe")
     require(inventory(release) == ids["inventory"])
@@ -636,34 +652,86 @@ def answer(code: int, data: bytes, text: str) -> Json:
     return result(code, error, output, text if code else "")
 
 
-def run_cli(argv: list[str], cwd: Path, stop: Callable[[], bool], console: bool = False) -> Json:
-    with subprocess.Popen(
+def run_cli(
+    argv: list[str],
+    cwd: Path,
+    stop: Callable[[], bool],
+    waiting: Callable[[], None] | None = None,
+    grace: float = GRACE_SEC,
+) -> Json:
+    """Run one command. ``waiting`` marks a login, which talks to the administrator's window.
+
+    The child is in its own process group, so Ctrl+C in the window reaches only the broker.
+    To interrupt, the broker closes the child's input. See ``interrupt_on_eof``.
+    """
+    output: list[bytes] = []
+    errors: deque[str] = deque(maxlen=1)
+    challenged = threading.Event()
+
+    def read_output(stream: BinaryIO) -> None:
+        for line in stream:
+            if waiting is not None and line.strip() == WAITING.encode():
+                challenged.set()
+            else:
+                output.append(line)
+
+    def read_errors(stream: BinaryIO) -> None:
+        for raw in stream:
+            if line := printable(raw.decode("utf-8", "replace")):
+                errors.append(line)
+                print(line, flush=True)  # in full, but only in the administrator's window
+
+    child = subprocess.Popen(
         argv,
         cwd=cwd,
+        stdin=None if waiting else subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stdin=None if console else subprocess.DEVNULL,
-        stderr=None if console else subprocess.PIPE,
-    ) as child:
-        try:
-            while not stop():
-                try:
-                    data, errors = child.communicate(timeout=0.25)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-            else:
-                raise KeyboardInterrupt
-        except BaseException:
-            if child.poll() is None:
+        stderr=None if waiting else subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+    )
+    readers = [
+        threading.Thread(target=target, args=(stream,), daemon=True)
+        for target, stream in ((read_output, child.stdout), (read_errors, child.stderr))
+        if stream is not None
+    ]
+    for reader in readers:
+        reader.start()
+    told = killed = False
+    kill_at: float | None = None
+    try:
+        while child.poll() is None:
+            if waiting and challenged.is_set() and not told:
+                told = True
+                waiting()
+            if kill_at is None:
+                if stop():
+                    kill_at = time.monotonic() + grace
+                    print(f"Stopping. Up to {grace:.0f} s to save results.", flush=True)
+                    if child.stdin:
+                        child.stdin.close()
+            elif time.monotonic() >= kill_at and not killed:
+                killed = True
                 child.kill()
-            child.communicate()
-            raise
-    if console and data.strip() == b"WAITING_FOR_USER":
-        return result(child.returncode, "WAITING_FOR_USER")
-    lines = [printable(line) for line in (errors or b"").decode("utf-8", "replace").splitlines()]
-    for line in lines:  # in full, but only in the administrator's window
-        print(line, flush=True)
-    return answer(child.returncode, data, lines[-1] if lines else "")
+            time.sleep(0.05)
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait()
+        for reader in readers:
+            reader.join()
+        for stream in (child.stdin, child.stdout, child.stderr):
+            if stream:
+                stream.close()
+    if waiting and challenged.is_set() and not told:
+        waiting()
+    reply = answer(child.returncode, b"".join(output), errors[-1] if errors else "")
+    if kill_at is not None and child.returncode:
+        how = f"It did not finish within {grace:.0f} s and was ended. " if killed else ""
+        reply |= {
+            "error": "INTERRUPTED",
+            "error_text": f"Stopped by the user. {how}{reply['error_text'] or ''}".strip(),
+        }
+    return reply
 
 
 def reserve(
@@ -681,10 +749,15 @@ def reserve(
     return "LIMIT_EXCEEDED" if refused else None
 
 
+# Runs one command. The callables tell it when to stop, and report a login that needs the user.
+Launch = Callable[[list[str], Callable[[], bool], Callable[[], None]], Json]
+
+
 def process(
     path: Path,
     db: sqlite3.Connection,
     catalogs: Path,
+    seeds: Path,
     limit: int,
     daily: int,
     launch: Callable[[list[str]], Json],
@@ -692,7 +765,7 @@ def process(
     rid = path.stem
     try:
         request = parse(request_bytes(path))
-        argv, cost = command(request, rid, catalogs, path.parent.parent / f"seed-{rid}.json")
+        argv, cost = command(request, rid, catalogs, seeds)
     except (OSError, TypeError, ValueError, RecursionError) as exc:
         reason = reserve(db, rid, datetime.now(UTC).date().isoformat(), 0, limit, daily)
         text = f"{type(exc).__name__}: {exc}. Send it again under a new id"
@@ -707,16 +780,18 @@ def process(
 
 
 def serve(
+    home: Path,
     run: Path,
     db: sqlite3.Connection,
     catalogs: Path,
     limit: int,
     daily: int,
     end: datetime,
-    launch: Callable[[list[str], Callable[[], bool]], Json],
+    launch: Launch,
+    halt: threading.Event,
 ) -> None:
-    inbox = run / "inbox"
-    outbox = run / "outbox"
+    """Admit requests until the end time, STOP or ``halt``. A running one outlives the end time."""
+    inbox, outbox = home / "inbox", home / "outbox"
     until = time.monotonic() + (end - datetime.now(UTC)).total_seconds()
     db.executescript("""
         CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, day TEXT, cost INTEGER);
@@ -725,42 +800,48 @@ def serve(
         CREATE TRIGGER IF NOT EXISTS permanent BEFORE DELETE ON requests
           BEGIN SELECT RAISE(ABORT,'immutable'); END;
     """)
-    active = None
+    (inbox / "STOP").unlink(missing_ok=True)  # the folder is the same for every start
 
     def stopped() -> bool:
-        now = datetime.now(UTC)
-        return now >= end or time.monotonic() >= until or os.path.lexists(inbox / "STOP")
+        return halt.is_set() or os.path.lexists(inbox / "STOP")
 
-    def guarded(argv: list[str]) -> Json:
-        if stopped():
-            raise KeyboardInterrupt
-        return launch(argv, stopped)
+    def closed() -> bool:
+        return stopped() or datetime.now(UTC) >= end or time.monotonic() >= until
 
-    print(
-        f"Ready until {end.isoformat()}. Inbox {inbox} Outbox {outbox}",
-        flush=True,
-    )
-    try:
-        while not stopped():
-            for path in inbox.iterdir():
-                if stopped():
-                    return
-                if not matches(ID + r"\.json", path.name) or path.is_reserved():
-                    continue
-                dest = outbox / path.name
-                if dest.exists():
-                    continue
-                active = path.stem
-                reply = process(path, db, catalogs, limit, daily, guarded)
-                temp = outbox / "reply.tmp"
-                temp.write_text(json.dumps(reply, allow_nan=False), encoding="utf-8")
-                temp.replace(dest)
-                active = None
-            time.sleep(0.25)
-    except KeyboardInterrupt:
-        print("Stop requested", flush=True)
-    finally:
-        print("Broker stopped. Active request:", active or "none", flush=True)
+    def handle(path: Path) -> None:
+        answered = False
+
+        def publish(reply: Json) -> None:
+            nonlocal answered
+            answered = True
+            temp = outbox / "reply.tmp"
+            temp.write_text(json.dumps(reply, allow_nan=False), encoding="utf-8")
+            temp.replace(outbox / path.name)
+
+        def waiting() -> None:
+            text = "Face check needed in the broker window. Later requests wait for it"
+            publish(result(None, WAITING, None, text))
+
+        def guarded(argv: list[str]) -> Json:
+            # Only a login, which needs the user, may not outlast the end time.
+            return launch(argv, closed if argv[0] == "login" else stopped, waiting)
+
+        reply = process(path, db, catalogs, run / f"seed-{path.stem}.json", limit, daily, guarded)
+        if not answered:
+            publish(reply)
+        print("Finished", path.stem, reply["error"] or "OK", flush=True)
+
+    print(f"Ready until {end.isoformat()}. Inbox {inbox} Outbox {outbox}", flush=True)
+    while not closed():
+        for path in inbox.iterdir():
+            if closed():
+                break
+            if not matches(ID + r"\.json", path.name) or path.is_reserved():
+                continue
+            if not (outbox / path.name).exists():
+                handle(path)
+        time.sleep(0.25)
+    print("Broker stopped. Requests without a reply stay for the next start.", flush=True)
 
 
 def use_snapshot(project: Path) -> None:
@@ -768,31 +849,40 @@ def use_snapshot(project: Path) -> None:
     sys.path[:0] = [str(project / "src"), str(project / ".venv/Lib/site-packages")]
 
 
-def child(project: Path, argv: list[str], resume: bool) -> int:
+def interrupt_on_eof() -> None:
+    """In the child: closed input means Ctrl+C. Raised here, it also wakes a sleeping CLI."""
+    os.read(0, 1)
+    signal.raise_signal(signal.SIGINT)
+
+
+def child(project: Path, argv: list[str]) -> int:
     use_snapshot(project)
     from silos.worldquant.cli import main
 
-    # The CLI requires a real private console. Answer q on a challenge.
-    # Only another explicit login may try completing it once.
+    # The user answers in the administrator's window, so the CLI completes the link it showed.
     class LoginInput:
+        console = sys.stdin
         prompted = False
 
         def isatty(self) -> bool:
-            return sys.__stdin__ is not None and sys.__stdin__.isatty()
+            return self.console.isatty()
 
         def readline(self) -> str:
-            attempt = resume and not self.prompted
-            self.prompted = True
-            return "\n" if attempt else "q\n"
+            if not self.prompted:
+                self.prompted = True
+                print(WAITING, flush=True)
+            return self.console.readline()
 
-    login = LoginInput()
     if argv[0] == "login":
         require(sys.stdin.isatty() and sys.stderr.isatty())
-        sys.stdin = login
-    code = main([*argv, "--wqb-root", str(project.parent / "GenomicWQB")])
-    if code and login.prompted:
-        print("WAITING_FOR_USER")
-    return code
+        sys.stdin = LoginInput()
+    try:
+        if argv[0] != "login":
+            threading.Thread(target=interrupt_on_eof, daemon=True).start()
+        return main([*argv, "--wqb-root", str(project.parent / "GenomicWQB")])
+    except KeyboardInterrupt as exc:  # the notes name a simulation that BRAIN accepted
+        print(" ".join(["KeyboardInterrupt", *getattr(exc, "__notes__", [])]), file=sys.stderr)
+        return 130
 
 
 def contain_children() -> int:
@@ -868,29 +958,20 @@ def start(run: Path) -> None:
         project = prepare(home)
         use_snapshot(project)
         limit, daily, end = limits(project, input)
-        pending = False
         catalogs = ZONE / "catalogs"
 
-        def launch(argv: list[str], stop: Callable[[], bool]) -> Json:
-            nonlocal pending
-            login = argv[0] == "login"
-            prefix = [
-                sys.executable,
-                "-I",
-                "-S",
-                "-B",
-                "-X",
-                "utf8",
-                str(project / "tools/wq_broker.py"),
-                "resume" if pending and login else "cli",
-            ]
-            reply = run_cli([*prefix, *argv], project, stop, login)
-            if login:
-                pending = reply["error"] == "WAITING_FOR_USER"
-            return reply
+        def launch(argv: list[str], stop: Callable[[], bool], waiting: Callable[[], None]) -> Json:
+            script = str(project / "tools/wq_broker.py")
+            prefix = [sys.executable, "-I", "-S", "-B", "-X", "utf8", script, "cli"]
+            if argv[0] == "login":
+                return run_cli([*prefix, *argv], project, stop, waiting, LOGIN_GRACE_SEC)
+            return run_cli([*prefix, *argv], project, stop)
 
+        halt = threading.Event()
+        for number in (signal.SIGINT, signal.SIGBREAK):
+            signal.signal(number, lambda *_: halt.set())
         with closing(sqlite3.connect(state / "requests.sqlite")) as db:
-            serve(home, db, catalogs, limit, daily, end, launch)
+            serve(home, run, db, catalogs, limit, daily, end, launch, halt)
 
 
 if __name__ == "__main__":
@@ -906,7 +987,7 @@ if __name__ == "__main__":
     elif mode == "publish":
         folder = Path(__file__).parent
         publish(folder, folder.parent, *args)
-    elif mode in ("cli", "resume"):
-        raise SystemExit(child(Path(__file__).parents[1], args, mode == "resume"))
+    elif mode == "cli":
+        raise SystemExit(child(Path(__file__).parents[1], args))
     else:
         raise SystemExit("Unknown mode")

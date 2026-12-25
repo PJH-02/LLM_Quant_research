@@ -6,6 +6,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -289,41 +290,144 @@ def test_real_evolve_output_passes():
     assert output["submittable"] and reply["output"] == json.loads(json.dumps(output))
 
 
-def test_face_check(tmp_path, monkeypatch, capsys):
+def broker_child(folder, body):
+    """A copy of the module that runs ``body`` as the CLI's main(argv)."""
+    cli = folder / "src/silos/worldquant/cli.py"
+    cli.parent.mkdir(parents=True)
+    cli.write_text(
+        "import json,sys,time\ndef main(argv):\n    open('started', 'w').close()\n" + body,
+        encoding="utf-8",
+    )
+    script = folder / "tools/wq_broker.py"
+    script.parent.mkdir()
+    script.write_bytes(Path(b.__file__).read_bytes())
+    return [sys.executable, "-I", "-S", str(script), "cli"]
+
+
+def test_face_check_waits_for_the_user(tmp_path, monkeypatch, capsys):
     module = ModuleType("silos.worldquant.cli")
+    answers = io.StringIO("\nq\n")
+    monkeypatch.setattr(answers, "isatty", lambda: True)
 
     def main(argv):
         print("https://withpersona.com/private", file=sys.stderr)
-        assert sys.stdin.readline() == "q\n"
+        assert sys.stdin.isatty()
+        assert [sys.stdin.readline(), sys.stdin.readline()] == ["\n", "q\n"]
         return 1
 
     module.main = main
     monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(sys, "path", sys.path.copy())
-    monkeypatch.setattr(sys, "stdin", sys.stdin)
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdin", answers)
     monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
-    assert b.child(tmp_path, ["login"], False) == 1
+    assert b.child(tmp_path, ["login"]) == 1
     captured = capsys.readouterr()
-    assert "private" in captured.err and captured.out.strip() == "WAITING_FOR_USER"
-    reply = b.run_cli(
-        [sys.executable, "-I", "-c", "print('WAITING_FOR_USER');exit(1)"],
+    assert "private" in captured.err and captured.out.strip() == b.WAITING
+
+    # The reply goes out while the login is still open.
+    told = []
+    code = "import time;print('WAITING_FOR_USER',flush=True);time.sleep(1);print('{\"status\":\"OK\"}')"
+    argv = [sys.executable, "-I", "-c", code]
+    reply = b.run_cli(argv, tmp_path, lambda: False, lambda: told.append(time.monotonic()))
+    assert time.monotonic() - told[0] > 0.5
+    assert reply == b.result(0, None, {"status": "OK"})
+
+
+def test_stop_lets_the_cli_save(tmp_path):
+    argv = broker_child(
         tmp_path,
-        lambda: False,
-        True,
+        "    try:\n"
+        "        time.sleep(60)\n"
+        "    except KeyboardInterrupt:\n"
+        "        time.sleep(0.5)\n"
+        "        print(json.dumps({'submittable': [{'alpha_id': 'A1'}], 'run_error': 'x'}))\n"
+        "        return 1\n",
     )
-    assert reply == b.result(1, "WAITING_FOR_USER")
-
-
-def test_stop_running_child(tmp_path):
     start = time.monotonic()
-    with pytest.raises(KeyboardInterrupt):
-        b.run_cli(
-            [sys.executable, "-I", "-c", "import time;time.sleep(60)"],
-            tmp_path,
-            lambda: time.monotonic() > start + 0.1,
-        )
-    assert time.monotonic() - start < 10
+    reply = b.run_cli([*argv, "evolve"], tmp_path, (tmp_path / "started").exists)
+    assert time.monotonic() - start < 30
+    assert reply["error"] == "INTERRUPTED"
+    assert reply["output"]["submittable"] == [{"alpha_id": "A1"}]
+
+
+def test_stop_ends_a_cli_that_hangs(tmp_path):
+    argv = broker_child(
+        tmp_path,
+        "    while True:\n"
+        "        try:\n"
+        "            time.sleep(60)\n"
+        "        except KeyboardInterrupt:\n"
+        "            pass\n",
+    )
+    start = time.monotonic()
+    reply = b.run_cli([*argv, "check"], tmp_path, (tmp_path / "started").exists, grace=2)
+    assert 2 <= time.monotonic() - start < 30
+    assert reply["error"] == "INTERRUPTED" and "was ended" in reply["error_text"]
+
+
+def test_interrupt_names_the_accepted_simulation(tmp_path):
+    argv = broker_child(
+        tmp_path,
+        "    exc = KeyboardInterrupt()\n"
+        "    exc.add_note('(accepted by BRAIN as /simulations/abc, 1 slot used)')\n"
+        "    try:\n"
+        "        time.sleep(60)\n"
+        "    except KeyboardInterrupt:\n"
+        "        raise exc\n",
+    )
+    reply = b.run_cli([*argv, "check"], tmp_path, (tmp_path / "started").exists)
+    assert reply["error"] == "INTERRUPTED" and "/simulations/abc" in reply["error_text"]
+
+
+def serve(home, db, limit, daily, end, launch, halt=None):
+    b.serve(home, home, db, home, limit, daily, end, launch, halt or threading.Event())
+
+
+@pytest.mark.parametrize("name", ["check", "login"])
+def test_end_time_stops_admission_only(tmp_path, name):
+    for folder in ("inbox", "outbox"):
+        (tmp_path / folder).mkdir()
+    args = {"expression": "rank(close)"} if name == "check" else {}
+    for rid in ("a", "b"):
+        payload = request(name, **args) | {"id": rid}
+        (tmp_path / "inbox" / (rid + ".json")).write_text(json.dumps(payload), encoding="utf-8")
+    end = datetime.now(UTC) + timedelta(seconds=1)
+    seen = []
+
+    def launch(argv, stop, waiting):
+        while datetime.now(UTC) < end + timedelta(seconds=0.2):
+            time.sleep(0.05)
+        seen.append(stop())
+        return b.result(0, None, {"status": "OK"})
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        serve(tmp_path, db, 1, 9, end, launch)
+    assert seen == [name == "login"]  # only a login ends with the session
+    assert [p.name for p in (tmp_path / "outbox").iterdir()] == ["a.json"]
+
+
+def test_halt_and_old_stop_file(tmp_path):
+    for folder in ("inbox", "outbox"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "inbox/STOP").touch()  # left over from the last session
+    (tmp_path / "inbox/a.json").write_text(json.dumps(request("login") | {"id": "a"}), "utf-8")
+    halt = threading.Event()
+
+    def launch(argv, stop, waiting):
+        waiting()
+        reply = json.loads((tmp_path / "outbox/a.json").read_text(encoding="utf-8"))
+        assert reply["error"] == b.WAITING and not stop()
+        halt.set()
+        assert stop()
+        return b.result(1, "INTERRUPTED")
+
+    end = datetime.now(UTC) + timedelta(seconds=20)
+    with closing(sqlite3.connect(":memory:")) as db:
+        serve(tmp_path, db, 1, 1, end, launch, halt)
+    assert datetime.now(UTC) < end
+    # One reply per id: the one that asked for the user stays.
+    reply = json.loads((tmp_path / "outbox/a.json").read_text(encoding="utf-8"))
+    assert reply["error"] == b.WAITING
 
 
 def test_queue_and_persistent_limits(tmp_path):
@@ -333,7 +437,7 @@ def test_queue_and_persistent_limits(tmp_path):
     outbox.mkdir()
     db_path = tmp_path / "accounting"
 
-    def launch(argv, stop):
+    def launch(argv, stop, waiting):
         assert argv[0] == "check" and not stop()
         (inbox / "STOP").touch()
         return b.result(1, "CLI_FAILED")
@@ -342,7 +446,7 @@ def test_queue_and_persistent_limits(tmp_path):
     path.write_text(json.dumps(request("check", expression="rank(close)")), encoding="utf-8")
     now = datetime.now(UTC)
     with closing(sqlite3.connect(db_path)) as db:
-        b.serve(tmp_path, db, tmp_path, 1, 1, now + timedelta(seconds=10), launch)
+        serve(tmp_path, db, 1, 1, now + timedelta(seconds=10), launch)
     assert json.loads((outbox / path.name).read_text(encoding="utf-8")) == b.result(1, "CLI_FAILED")
     with closing(sqlite3.connect(db_path)) as db:
         day = now.date().isoformat()
@@ -354,7 +458,7 @@ def test_queue_and_persistent_limits(tmp_path):
             db.execute("DELETE FROM requests")
         (inbox / "STOP").unlink()
         (outbox / path.name).unlink()
-        b.serve(tmp_path, db, tmp_path, 1, 1, now - timedelta(seconds=1), launch)
+        serve(tmp_path, db, 1, 1, now - timedelta(seconds=1), launch)
         assert not (outbox / path.name).exists()
 
 
@@ -511,7 +615,7 @@ def test_continues_across_midnight(tmp_path, monkeypatch):
     queue("before")
     days = []
 
-    def launch(argv, stopped):
+    def launch(argv, stopped, waiting):
         nonlocal now
         days.append(now.date().isoformat())
         if len(days) == 1:
@@ -523,7 +627,7 @@ def test_continues_across_midnight(tmp_path, monkeypatch):
         return b.result(0, None, {"status": "OK"})
 
     with closing(sqlite3.connect(":memory:")) as db:
-        b.serve(tmp_path, db, tmp_path, 1, 1, end, launch)
+        serve(tmp_path, db, 1, 1, end, launch)
         assert days == ["2024-12-31", "2025-01-01"]
         assert db.execute("SELECT day,cost FROM requests ORDER BY day").fetchall() == [
             (day, 1) for day in days
