@@ -118,7 +118,7 @@ def extract_json_text(stdout: str) -> str | None:
             continue
         try:
             parsed = json.loads(candidate)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(parsed, dict):
             return candidate

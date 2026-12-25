@@ -617,6 +617,18 @@ def test_extract_json_text_handles_multi_fence_and_scalars() -> None:
     assert extract_json_text("```\n[1,2]\n```") is None
 
 
+def test_extract_json_text_skips_deeply_nested_candidates() -> None:
+    deep_array = "[" * 2000 + "]" * 2000
+    deep_object = '{"a":' * 2000 + "{}" + "}" * 2000
+    assert extract_json_text(deep_array) is None
+    assert extract_json_text(deep_object) is None
+    mixed = f'```json\n{deep_array}\n```\n```json\n{{"status": "OK"}}\n```'
+    assert extract_json_text(mixed) == '{"status": "OK"}'
+    patterns = list(cli_adapters.DEFAULT_QUOTA_PATTERNS)
+    assert detect_quota_exhaustion(deep_array, "Error 429: rate limit", 0, patterns) is True
+    assert detect_quota_exhaustion(deep_object, "", 0, patterns) is False
+
+
 def test_exit_zero_non_object_output_scans_stdout_for_quota() -> None:
     patterns = list(cli_adapters.DEFAULT_QUOTA_PATTERNS)
     assert detect_quota_exhaustion("429", "", 0, patterns)
