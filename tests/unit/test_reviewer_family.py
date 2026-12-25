@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
 from core.clock import utc_iso
 from core.contracts import CliProvider
+from core.exceptions import BudgetExceededError
 from core.host_memory import plan_memory
 from core.model_gateway import ModelGateway
-from core.schemas import JobResult, LessonRecord, PromptJob
+from core.schemas import BudgetRequest, JobResult, LessonRecord, PromptJob
 from research.cycle.autopsy import AutopsyAndLessonExtractor
 from research.cycle.cli import build_controller
 from research.cycle.controller import CycleController
@@ -68,13 +72,26 @@ def test_audit_pauses_the_cycle_instead_of_using_the_implementer_family(
     assert "falsification_audit" not in jobs
 
 
+def _daily_calls_used_up(controller: CycleController) -> None:
+    provider = controller._gateway.reviewer_provider()
+    with contextlib.suppress(BudgetExceededError):
+        for _ in range(200):
+            controller._skills.budget.reserve(
+                BudgetRequest(request_id=uuid4().hex, cli_provider=provider, calls=1)
+            )
+
+
+@pytest.mark.parametrize("use_up", [_only_openai_left, _daily_calls_used_up])
 def test_autopsy_without_another_family_keeps_the_verdict_lesson(
-    controller: CycleController, jobs: list[str], monkeypatch: pytest.MonkeyPatch
+    controller: CycleController,
+    jobs: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    use_up: Callable[[CycleController], None],
 ) -> None:
     autopsy = AutopsyAndLessonExtractor.run_autopsy
 
     def exhausted(self: AutopsyAndLessonExtractor, **kwargs: Any) -> LessonRecord:
-        _only_openai_left(controller)
+        use_up(controller)
         return autopsy(self, **kwargs)
 
     monkeypatch.setattr(AutopsyAndLessonExtractor, "run_autopsy", exhausted)

@@ -506,6 +506,44 @@ def test_a_reviewer_lost_during_the_cycle_pauses_before_the_implementation(
     assert "implement_and_debug" not in jobs and not heights
 
 
+def _use_calls(controller: CycleController, provider: CliProvider, calls: int) -> None:
+    """Spend so many of the 200 calls a day; at 190 (95%) the budget refuses the next one."""
+    spent = BudgetRequest(request_id="spent", cli_provider=provider, calls=calls)
+    controller._skills.budget.reserve(spent, campaign_id=controller.mandate.campaign_id)
+
+
+def test_a_repair_beyond_the_daily_calls_pauses_and_keeps_the_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: list[str]
+) -> None:
+    # The fake CLI answers the review with source code, so the review needs a repair call.
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    test = controller._test
+
+    def one_call_left(impl: Any, seed: int) -> Any:
+        _use_calls(controller, controller._gateway.reviewer_provider(), 189)
+        return test(impl, seed)
+
+    monkeypatch.setattr(controller, "_test", one_call_left)
+    result = _one_card_cycle(controller, monkeypatch)
+    assert result["status"] == "PAUSED_QUOTA" and "MODEL_CLI" in result["reason"]
+    assert jobs[-1] == "falsification_audit"
+    ledger = controller.ledger
+    assert len(ledger.query_events(filters={"event_type": "CYCLE_PAUSED_QUOTA"})) == 1
+    assert len(_attempts(controller)) == 1
+    assert len(ledger.query_events(table="exposures")) == 1
+    assert ledger.query_events(table="runs") == ledger.query_events(table="cards") == []
+
+
+def test_a_first_call_beyond_the_daily_calls_pauses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: list[str]
+) -> None:
+    controller, heights = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    _use_calls(controller, controller._gateway.select_route("ENGINEER")[0], 190)
+    result = _one_card_cycle(controller, monkeypatch)
+    assert result["status"] == "PAUSED_QUOTA" and "MODEL_CLI" in result["reason"]
+    assert "implement_and_debug" not in jobs and not heights
+
+
 # --------------------------------------------------------------------------------------
 # Missing bars inside the window that a Card cannot be judged without
 # --------------------------------------------------------------------------------------

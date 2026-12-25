@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -67,6 +69,18 @@ class ArtifactRejectedError(SchemaValidationError):
 
     A CLI failure (exit code, timeout) is a plain ``SchemaValidationError`` instead.
     """
+
+
+@contextmanager
+def _call_limit_as_quota(provider: CliProvider) -> Iterator[None]:
+    """Report a reached call limit as an exhausted quota: either way the cycle has to wait.
+
+    Not for a prompt over its token budget, which waiting does not cure.
+    """
+    try:
+        yield
+    except BudgetExceededError as exc:
+        raise CliQuotaExhaustedError(provider.value, detail=str(exc)) from exc
 
 
 def stage_reached(verdict: VerdictRecord) -> int:
@@ -147,10 +161,8 @@ class SkillRunner:
             calls=1,
             session_wall_sec=_CALL_TIMEOUT_SEC,
         )
-        try:
+        with _call_limit_as_quota(provider):
             self.budget.require_capacity(call, campaign_id=self.mandate.campaign_id)
-        except BudgetExceededError as exc:
-            raise CliQuotaExhaustedError(provider.value, detail=str(exc)) from exc
 
     def run(
         self,
@@ -176,12 +188,13 @@ class SkillRunner:
         provider, model, _ = self.gateway.select_route(role, exclude_family=exclude_family)
         job_id = f"{skill}_{uuid4().hex}"
         timeout = _CALL_TIMEOUT_SEC
-        reservation = self.budget.reserve(
-            BudgetRequest(
-                request_id=job_id, cli_provider=provider, calls=1, session_wall_sec=timeout
-            ),
-            campaign_id=self.mandate.campaign_id,
-        )
+        with _call_limit_as_quota(provider):
+            reservation = self.budget.reserve(
+                BudgetRequest(
+                    request_id=job_id, cli_provider=provider, calls=1, session_wall_sec=timeout
+                ),
+                campaign_id=self.mandate.campaign_id,
+            )
         schema = {
             "type": "object",
             "required": ["status"],
@@ -238,7 +251,8 @@ class SkillRunner:
                 output_schema=schema,
                 cli_provider=provider.value,
             )
-            with process_work_dir("evrl-prompt-") as directory:
+            # The gateway reserves each repair and each other CLI it falls back to.
+            with process_work_dir("evrl-prompt-") as directory, _call_limit_as_quota(provider):
                 result = self.gateway.execute_job(
                     job,
                     compiled.text(),
