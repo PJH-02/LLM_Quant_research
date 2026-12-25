@@ -159,14 +159,15 @@ def test_export_round_trip(tmp_path):
     assert not (dest / ".git").exists()
 
 
-def test_fake_cli(tmp_path):
+def test_fake_cli(tmp_path, capsys):
     cli = tmp_path / "src/silos/worldquant/cli.py"
     cli.parent.mkdir(parents=True)
     cli.write_text(
         "import json,sys\n"
         "def main(argv):\n"
         "    assert argv[0]=='status' and argv[1]=='--wqb-root'\n"
-        "    print('token private', file=sys.stderr)\n"
+        "    print('older line', file=sys.stderr)\n"
+        "    print('Not logged in or session expired. Run login --account x', file=sys.stderr)\n"
         "    print(json.dumps(dict(status='OK', password='private', cookie='private', "
         "metrics=dict(Sharpe=2.5,token='private'),run_error='https://withpersona.com/private')))\n"
         "    return 1\n",
@@ -182,11 +183,110 @@ def test_fake_cli(tmp_path):
     reply = b.run_cli(
         [sys.executable, "-I", "-S", str(script), "cli", "status"],
         tmp_path,
-        tmp_path,
         lambda: False,
     )
-    assert reply == b.result(1, "CLI failed", {"status": "OK", "metrics": {"Sharpe": 2.5}})
-    assert "private" not in json.dumps(reply)
+    assert reply == {
+        "exit_code": 1,
+        "error": "LOGIN_REQUIRED",
+        "error_text": "Not logged in or session expired. Run login --account x",
+        "notices": [],
+        "output": {
+            "status": "OK",
+            "metrics": {"Sharpe": 2.5},
+            "run_error": b.HIDDEN,
+            "omitted": ["cookie", "password"],
+        },
+    }
+    assert "older line" in capsys.readouterr().out
+    script.write_text("print('no json')", encoding="utf-8")
+    argv = [sys.executable, "-I", "-S", str(script)]
+    assert b.run_cli(argv, tmp_path, lambda: False)["error"] == "INVALID_OUTPUT"
+
+
+@pytest.mark.parametrize(
+    ("line", "code"),
+    [
+        ("PolicyViolationError: Not logged in or session expired. Run login", "LOGIN_REQUIRED"),
+        ("PolicyViolationError: Persona pending. Run login --account x", "LOGIN_REQUIRED"),
+        ("PolicyViolationError: BRAIN HTTP 401. Check permissions or run", "LOGIN_REQUIRED"),
+        ("PolicyViolationError: BRAIN HTTP 403. Check permissions or run", "ACCESS_DENIED"),
+        ("PolicyViolationError: BRAIN concurrency or rate limit (HTTP 429).", "RATE_LIMITED"),
+        ("PolicyViolationError: Account x has used its daily simulations", "QUOTA_USED"),
+        ("BudgetExceededError: WQ would exceed the limit for wq_sim_slots", "QUOTA_USED"),
+        ("PolicyViolationError: BRAIN request timed out", "BRAIN_UNREACHABLE"),
+        ("PolicyViolationError: BRAIN login failed. Check credentials.", "LOGIN_FAILED"),
+        ("ValueError: other", "CLI_FAILED"),
+        ("", "CLI_FAILED"),
+    ],
+)
+def test_error_codes(line, code):
+    reply = b.answer(1, b"", line)
+    assert reply["error"] == code and reply["error_text"] == (line or None)
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "see https://worldquantbrain.withpersona.com/verify?inquiry-id=inq_x",
+        "inquiry inq_abc",
+        "user someone@example.invalid",
+        "Set-Cookie: t=abc",
+        "token: abc",
+        '{"token":"abc"}',
+        "Authorization: Basic abc",
+        "eyJhbGciOiJIUzI1NiJ9.e30.x",
+        "key Zk3" + "aB9" * 14,
+    ],
+)
+def test_private_text_never_leaves(secret):
+    assert b.clean(secret) == b.HIDDEN
+    reply = b.answer(1, json.dumps({"reason": secret, "metrics": {"x": secret}}).encode(), secret)
+    assert secret not in json.dumps(reply) and reply["error_text"] == b.HIDDEN
+
+
+def test_output_keeps_what_the_next_step_needs():
+    trial = {
+        "expression": "group_rank(ts_mean(anl4_adjusted_netincome_ft_very_long_field_name,20),x)",
+        "reason": "LOW_2Y_SHARPE failed",
+        "error_kind": "refused",
+        "error": "BRAIN concurrency or rate limit (HTTP 429). Retry later.",
+        "metrics": {"Sharpe": 1.5, "Return": 0.1},
+        "hypotheses": ["h1"],
+        "robustness": {"verdict": "LONE_SPIKE", "neighbours": [{"expression": "rank(close)"}]},
+    }
+    output = {
+        "stop_reason": "BUDGET: WQ would exceed the limit for wq_sim_slots",
+        "run_error": "ValueError: x",
+        "submittable": [{"settings": {"region": "USA", "decay": 4, "truncation": 0.08}}],
+        "trials": [trial],
+        "failed_datasets": {"pv1": "received 3 fields, but /data-sets announces 4"},
+        "check_details": [{"name": "LOW_2Y_SHARPE", "result": "FAIL", "value": 1.1, "limit": 1.6}],
+    }
+    reply = b.answer(0, json.dumps(output).encode(), "")
+    assert reply["output"] == output and reply["error"] is None
+    assert reply["notices"] == ["QUOTA_USED", "RATE_LIMITED"]
+    reply = b.answer(0, b'{"vault":{"key":1},"metrics":{"x":NaN,"token":"abc"}}', "")
+    assert reply["output"] == {"metrics": {"x": "[not finite]"}, "omitted": ["vault"]}
+    json.dumps(reply, allow_nan=False)
+
+
+def test_every_verdict_field_is_known():
+    from silos.worldquant.judge import evaluate_tier2_submission_checks
+
+    verdict = evaluate_tier2_submission_checks("A1", b.ACCOUNT, "research_consultant", None)
+    assert "omitted" not in b.public(verdict.report_summary)
+
+
+def test_real_evolve_output_passes():
+    from tests.unit.test_wq_evolve import engine
+
+    search = engine(lambda _: {"sharpe": 1.6})
+    output = search.run(12) | {"submittable": search.reports}
+    reply = b.answer(0, json.dumps(output).encode(), "")
+    # Only the long lists of unused catalogue fields stay behind.
+    assert reply["output"].pop("omitted") == ["excluded_fields"]
+    del output["excluded_fields"]
+    assert output["submittable"] and reply["output"] == json.loads(json.dumps(output))
 
 
 def test_face_check(tmp_path, monkeypatch, capsys):
@@ -209,7 +309,6 @@ def test_face_check(tmp_path, monkeypatch, capsys):
     reply = b.run_cli(
         [sys.executable, "-I", "-c", "print('WAITING_FOR_USER');exit(1)"],
         tmp_path,
-        tmp_path,
         lambda: False,
         True,
     )
@@ -221,7 +320,6 @@ def test_stop_running_child(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         b.run_cli(
             [sys.executable, "-I", "-c", "import time;time.sleep(60)"],
-            tmp_path,
             tmp_path,
             lambda: time.monotonic() > start + 0.1,
         )
@@ -238,19 +336,19 @@ def test_queue_and_persistent_limits(tmp_path):
     def launch(argv, stop):
         assert argv[0] == "check" and not stop()
         (inbox / "STOP").touch()
-        return b.result(1, "CLI failed")
+        return b.result(1, "CLI_FAILED")
 
     path = inbox / "job-1.json"
     path.write_text(json.dumps(request("check", expression="rank(close)")), encoding="utf-8")
     now = datetime.now(UTC)
     with closing(sqlite3.connect(db_path)) as db:
         b.serve(tmp_path, db, tmp_path, 1, 1, now + timedelta(seconds=10), launch)
-    assert json.loads((outbox / path.name).read_text(encoding="utf-8")) == b.result(1, "CLI failed")
+    assert json.loads((outbox / path.name).read_text(encoding="utf-8")) == b.result(1, "CLI_FAILED")
     with closing(sqlite3.connect(db_path)) as db:
         day = now.date().isoformat()
-        assert b.reserve(db, "job-1", day, 0, 1, 1) == "Reused request ID"
-        assert b.reserve(db, "job-2", day, 1, 1, 1) == "Simulation limit exceeded"
-        assert b.reserve(db, "job-3", day, 2, 1, 10) == "Simulation limit exceeded"
+        assert b.reserve(db, "job-1", day, 0, 1, 1) == "REUSED_ID"
+        assert b.reserve(db, "job-2", day, 1, 1, 1) == "LIMIT_EXCEEDED"
+        assert b.reserve(db, "job-3", day, 2, 1, 10) == "LIMIT_EXCEEDED"
         assert b.reserve(db, "job-4", "next", 1, 1, 1) is None
         with pytest.raises(sqlite3.IntegrityError):
             db.execute("DELETE FROM requests")
@@ -322,11 +420,11 @@ def test_start_reuses_the_verified_release(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("built again at start"))
     assert b.prepare(tmp_path) == release / "project"
 
-    for path in contents:  # any changed file, also inside Lib and the packages (m6)
+    for path, data in contents.items():  # any changed file, also inside Lib and the packages (m6)
         path.write_bytes(b"changed")
         with pytest.raises(ValueError):
             b.prepare(tmp_path)
-        path.write_bytes(contents[path])
+        path.write_bytes(data)
     added = release / "project/.venv/Lib/site-packages/extra.py"
     added.touch()
     with pytest.raises(ValueError):

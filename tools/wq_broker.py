@@ -44,9 +44,9 @@ ARGUMENTS = {
 Json = dict[str, Any]
 
 
-def require(ok: object) -> None:
+def require(ok: object, what: str = "broker input") -> None:
     if not ok:
-        raise ValueError("invalid broker input")
+        raise ValueError(f"invalid {what}")
 
 
 def matches(pattern: str, text: object) -> bool:
@@ -400,44 +400,53 @@ def request_bytes(path: Path) -> bytes:
         return data
 
 
-def integer(value: object, low: int, high: int) -> int:
+def integer(value: object, low: int, high: int, what: str = "integer") -> int:
     if type(value) is not int or not low <= value <= high:
-        raise ValueError("integer out of range")
+        raise ValueError(f"invalid {what}, expected {low} to {high}")
     return value
 
 
 def expression(value: object) -> None:
-    require(matches(r"[A-Za-z0-9_ ().,+*/<>=!?:&|-]{1,2048}", value))
-    require(isinstance(value, str) and value.strip() and "--" not in value and ".." not in value)
+    require(matches(r"[A-Za-z0-9_ ().,+*/<>=!?:&|-]{1,2048}", value), "expression")
+    require(
+        isinstance(value, str) and value.strip() and "--" not in value and ".." not in value,
+        "expression",
+    )
 
 
 def grid(args: Json) -> None:
-    require(matches(r"[A-Z]{3}", args.get("region", "USA")))
-    require(matches(r"[A-Z][A-Z0-9_]{1,31}", args.get("universe", "TOP3000")))
-    integer(args.get("delay", 1), 0, 1)
+    require(matches(r"[A-Z]{3}", args.get("region", "USA")), "region")
+    require(matches(r"[A-Z][A-Z0-9_]{1,31}", args.get("universe", "TOP3000")), "universe")
+    integer(args.get("delay", 1), 0, 1, "delay")
 
 
 def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[str], int]:
-    require(set(request) == {"id", "command", "args"} and request["id"] == rid)
+    require(
+        set(request) == {"id", "command", "args"} and request["id"] == rid, "id, command or args"
+    )
     name, args = request["command"], request["args"]
-    require(isinstance(args, dict) and isinstance(name, str))
-    require(name in ARGUMENTS and args.keys() <= ARGUMENTS[name])
+    require(isinstance(args, dict) and isinstance(name, str), "command or args")
+    require(name in ARGUMENTS, "command")
+    require(args.keys() <= ARGUMENTS[name], f"argument, {name} takes {sorted(ARGUMENTS[name])}")
     if name == "status":
         return [name], 0
-    require(args.get("account", ACCOUNT) == ACCOUNT)
+    require(args.get("account", ACCOUNT) == ACCOUNT, "account")
     argv = [name, "--account", ACCOUNT]
     if name == "login":
         return argv, 0
     argv.append("--live")
     if name == "evolve":
-        require(matches(NAME, args.get("campaign_id")))
-        require(matches(CATALOG, args.get("catalog")) and not Path(args["catalog"]).is_reserved())
+        require(matches(NAME, args.get("campaign_id")), "campaign_id")
+        require(
+            matches(CATALOG, args.get("catalog")) and not Path(args["catalog"]).is_reserved(),
+            "catalog",
+        )
         path = catalogs / args["catalog"]
         for parent in (catalogs, *catalogs.parents):
             require(not reparse(parent.lstat()) and not parent.is_symlink())
         regular(path)
-        cost = integer(args.get("sims"), 1, 2**31 - 1)
-        seed = integer(args.get("seed", 0), 0, 2**32 - 1)
+        cost = integer(args.get("sims"), 1, 2**31 - 1, "sims")
+        seed = integer(args.get("seed", 0), 0, 2**32 - 1, "seed")
         argv += [
             "--catalog-file",
             str(path),
@@ -450,24 +459,36 @@ def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[
         ]
         if "seeds" in args:
             rows = args["seeds"]
-            require(isinstance(rows, list) and 1 <= len(rows) <= 128)
+            require(isinstance(rows, list) and 1 <= len(rows) <= 128, "seeds")
             for row in rows:
-                require(isinstance(row, dict) and set(row) == {"expression", "settings", "genome"})
+                require(
+                    isinstance(row, dict) and set(row) == {"expression", "settings", "genome"},
+                    "seed",
+                )
                 expression(row["expression"])
-                require(isinstance(row["settings"], dict) and row["settings"].keys() == GRID)
+                require(
+                    isinstance(row["settings"], dict) and row["settings"].keys() == GRID,
+                    "seed settings",
+                )
                 grid(row["settings"])
                 genome = row["genome"]
                 require(
-                    isinstance(genome, dict) and set(genome) == {"source_atom_ids", "economic_idea"}
+                    isinstance(genome, dict)
+                    and set(genome) == {"source_atom_ids", "economic_idea"},
+                    "genome",
                 )
                 atoms = genome["source_atom_ids"]
-                require(isinstance(atoms, list) and atoms and all(matches(NAME, a) for a in atoms))
+                require(
+                    isinstance(atoms, list) and atoms and all(matches(NAME, a) for a in atoms),
+                    "source_atom_ids",
+                )
                 idea = genome["economic_idea"]
                 require(
                     isinstance(idea, str)
                     and idea.strip()
                     and idea.isprintable()
-                    and len(idea) <= 500
+                    and len(idea) <= 500,
+                    "economic_idea",
                 )
             with seeds.open("x", encoding="utf-8") as out:
                 json.dump(rows, out)
@@ -481,135 +502,141 @@ def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[
         argv.append("--expression=" + args["expression"])
         return argv, 1
     if name == "correlation":
-        require(matches("[A-Za-z0-9]{1,32}", args.get("alpha_id")))
+        require(matches("[A-Za-z0-9]{1,32}", args.get("alpha_id")), "alpha_id")
         argv += ["--alpha-id", args["alpha_id"]]
     if name == "catalog" and "datasets" in args:
         names = args["datasets"]
-        require(isinstance(names, list) and 1 <= len(names) <= 128)
-        require(all(matches(NAME, n) for n in names))
+        require(isinstance(names, list) and 1 <= len(names) <= 128, "datasets")
+        require(all(matches(NAME, n) for n in names), "datasets")
         argv += ["--datasets", ",".join(names)]
     return argv, 0
 
 
-# Allow known fields and values. Never relay arbitrary error bodies or free text.
-NUMERIC = {
-    "operators",
-    "fields",
-    "datasets",
-    "missing_dataset_count",
-    "requests",
-    "elapsed_seconds",
-    "missing_datasets",
-    "delay",
-    "sim_slots_consumed",
-    "self_corr",
-    "prod_corr",
-    "correlation",
-    "slots",
-    "attempts",
-    "reported",
-    "sims_requested",
-    "sims_for_search",
-    "sims_for_robustness",
-    "random_seed",
-    "distinct_hypotheses",
-    "distinct_niches",
-    "sharpe",
-    "returns",
-    "turnover",
-    "fitness",
-    "drawdown",
-    "margin",
-    "longCount",
-    "shortCount",
-    "Sharpe",
-    "Returns",
-    "Turnover",
-    "Fitness",
-    "Drawdown",
-    "Margin",
-    "value",
-    "limit",
-}
-LABELS = {
-    "OK",
-    "authenticated",
-    "INCOMPLETE",
-    "COMPLETE",
-    "SUBSET",
-    "live",
-    "SIMS_USED",
-    "NO_NEW_CANDIDATE",
-    "GENERATED",
-    "SYNTAX_VALID",
-    "SIMULATED",
-    "METRIC_CHECKED",
-    "SUBMISSION_CHECKED",
-    "SUBMITTABLE",
-    "REPORTED",
-    "CHECKS_PENDING",
-    "CHECK_UNVERIFIED",
-    "UNVERIFIABLE_WITHOUT_SUBMIT",
-    "CHECKS_FAIL",
-    "CORR_BLOCKED",
-    "PASS",
-    "FAIL",
-    "WARNING",
-    "PENDING",
-    "ERROR",
-}
+# What leaves Zone C. Known CLI fields pass with their text cleaned, anything else is only named
+# under "omitted". New CLI fields are added here.
+FIELDS = frozenset(
+    re.findall(
+        r"\w+",
+        """
+    account account_alias lifecycle_state status state mode source reason result name value limit
+    submit_only ledger_exists wqb_server_exists budget_defaults_ok routing_config_ok
+    catalogs finished unfinished path region universe delay collected_at_utc operators fields
+    datasets missing_datasets missing_dataset_count fields_in_two_datasets requests elapsed_seconds
+    alpha_id expression is_summary_fallback self_corr prod_corr self_corr_note correlation
+    failed_names warnings unconfirmed_warnings verification_errors corr_blocked_ids
+    check_details most_correlated sim_slots_consumed
+    campaign_id random_seed submittable unconfirmed report_path report_error run_error stop_reason
+    sims_requested attempts sims_for_search sims_for_robustness distinct_hypotheses distinct_niches
+    rounds generation proposed_seeds proposed_children simulated effective_niches trials reported
+    prior_checks prior_checks_outside_grammar rejected_w1_seeds
+    categories_without_template direction horizon field_categories id evolve_id kind niche hypotheses parents changes accepted slots
+    error_kind error measured robustness verdict neighbours locations checked_at_utc lineage idea
+    sub_universe_check selection simulations_before_in_run simulations_in_run_after_robustness
+    distinct_hypotheses_tried_in_run checks_in_ledger_before_run
+    """,
+    )
+)
+# Their keys are data themselves: metric, setting, dataset, check or reason names.
+DATA = frozenset(
+    re.findall(
+        r"\w+",
+        """
+    metrics settings failed_datasets by_kind skipped_before_simulation correlation_limits
+    high_correlations excluded_operators unusable_templates
+    """,
+    )
+)
+SECRET_NAME = re.compile(
+    r"(?i)pass(word|wd)|cookie|token|secret|credential|persona|inquiry|authorization|e-?mail"
+)
+SECRET_TEXT = re.compile(
+    r"(?i:https?:|www\.|withpersona|inquiry|\binq_|passw(or)?d|cookie|authorization|bearer\s"
+    r"|token[\"']?\s*[:=])|@|\beyJ"
+    # A long run of mixed letters and digits may be a key. Field names are lower case.
+    r"|(?=[\w.+=-]*[A-Z])(?=[\w.+=-]*[a-z])(?=[\w.+=-]*[0-9])[\w.+=-]{40,}"
+)
+HIDDEN = "[hidden: may hold a link or private data, see the broker window]"
+# Texts of this repository's CLI and transport. The first match names the error.
+ERRORS = (
+    ("QUOTA_USED", r"used its daily simulations|BudgetExceededError|BUDGET: "),
+    ("RATE_LIMITED", r"HTTP 429|BrainBusyError"),
+    ("LOGIN_REQUIRED", r"Not logged in|[Ss]ession expired|Persona (pending|expired)|HTTP 401"),
+    ("ACCESS_DENIED", r"HTTP 403"),
+    ("LOGIN_FAILED", r"BRAIN login failed"),
+    ("BRAIN_UNREACHABLE", r"BRAIN request timed out|BRAIN connection failed"),
+)
 
 
-def public(obj: Json, catalogs: Path) -> Json:
-    result: Json = {}
-    for key, value in obj.items():
-        if key in NUMERIC and type(value) in (int, float) and math.isfinite(value):
-            result[key] = value
-        elif key in {
-            "ledger_exists",
-            "wqb_server_exists",
-            "budget_defaults_ok",
-            "routing_config_ok",
-            "is_summary_fallback",
-            "accepted",
-            "measured",
-        }:
-            if type(value) is bool:
-                result[key] = value
-        elif key in {"status", "mode", "state", "lifecycle_state", "result", "stop_reason"}:
-            if isinstance(value, str) and value in LABELS:
-                result[key] = value
-        elif (
-            key in {"alpha_id", "name"}
-            and matches("[A-Za-z0-9]{1,32}" if key == "alpha_id" else "[A-Z_]{1,64}", value)
-            or key == "account"
-            and value == ACCOUNT
-        ):
-            result[key] = value
-        elif key == "path" and isinstance(value, str):
-            path = Path(value)
-            if path.parent == catalogs and matches(CATALOG, path.name):
-                result[key] = value
-        elif key in {"metrics", "settings", "catalogs"} and isinstance(value, dict):
-            result[key] = public(value, catalogs)
-        elif key in {
-            "finished",
-            "submittable",
-            "trials",
-            "check_details",
-            "unconfirmed",
-        } and isinstance(value, list):
-            result[key] = [public(row, catalogs) for row in value if isinstance(row, dict)]
-    return result
+def printable(text: str) -> str:
+    """One line without terminal control characters."""
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())
 
 
-def result(code: int | None, error: str | None, output: Json | None = None) -> Json:
-    return {"exit_code": code, "error": error, "output": output}
+def clean(text: str) -> str:
+    text = printable(text)
+    if SECRET_TEXT.search(text):
+        return HIDDEN
+    return text if len(text) <= 4000 else text[:4000] + " [cut]"
 
 
-def run_cli(
-    argv: list[str], cwd: Path, catalogs: Path, stop: Callable[[], bool], console: bool = False
-) -> Json:
+def plain(value: Any) -> Any:
+    if isinstance(value, str):
+        return clean(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return "[not finite]"
+    if isinstance(value, list):
+        return [plain(item) for item in value]
+    if isinstance(value, dict):
+        return {clean(key): plain(v) for key, v in value.items() if not SECRET_NAME.search(key)}
+    return value
+
+
+def public(value: Any) -> Any:
+    if isinstance(value, list):
+        return [public(item) for item in value]
+    if not isinstance(value, dict):
+        return plain(value)
+    shown = {
+        key: plain(item) if key in DATA else public(item)
+        for key, item in value.items()
+        if key in FIELDS | DATA
+    }
+    omitted = sorted(
+        key if matches("[a-z0-9_]{1,40}", key) else HIDDEN for key in value.keys() - shown.keys()
+    )
+    return shown | ({"omitted": omitted} if omitted else {})
+
+
+def codes(text: str) -> list[str]:
+    return [code for code, pattern in ERRORS if re.search(pattern, text)]
+
+
+def result(code: int | None, error: str | None, output: Json | None = None, text: str = "") -> Json:
+    """``error`` is a fixed code. ``notices`` are the codes of problems inside the output."""
+    return {
+        "exit_code": code,
+        "error": error,
+        "error_text": clean(text) if text else None,
+        "notices": codes(json.dumps(output, ensure_ascii=False)) if output else [],
+        "output": output,
+    }
+
+
+def answer(code: int, data: bytes, text: str) -> Json:
+    """The reply for a finished CLI. ``text`` is the last line of its error output."""
+    output, problem = None, ""
+    if data.strip():
+        try:
+            output = public(parse(data))
+        except (TypeError, ValueError, RecursionError) as exc:
+            problem = type(exc).__name__
+    if not code and output is None:
+        return result(code, "INVALID_OUTPUT", None, problem or "The CLI printed no result")
+    error = next(iter(codes(text)), "CLI_FAILED") if code else None
+    return result(code, error, output, text if code else "")
+
+
+def run_cli(argv: list[str], cwd: Path, stop: Callable[[], bool], console: bool = False) -> Json:
     with subprocess.Popen(
         argv,
         cwd=cwd,
@@ -620,7 +647,7 @@ def run_cli(
         try:
             while not stop():
                 try:
-                    data, _ = child.communicate(timeout=0.25)
+                    data, errors = child.communicate(timeout=0.25)
                     break
                 except subprocess.TimeoutExpired:
                     continue
@@ -633,12 +660,10 @@ def run_cli(
             raise
     if console and data.strip() == b"WAITING_FOR_USER":
         return result(child.returncode, "WAITING_FOR_USER")
-    try:
-        output = public(parse(data), catalogs)
-        require(output)
-    except (TypeError, ValueError, RecursionError, OverflowError):
-        return result(child.returncode, "CLI failed" if child.returncode else "Invalid CLI output")
-    return result(child.returncode, "CLI failed" if child.returncode else None, output)
+    lines = [printable(line) for line in (errors or b"").decode("utf-8", "replace").splitlines()]
+    for line in lines:  # in full, but only in the administrator's window
+        print(line, flush=True)
+    return answer(child.returncode, data, lines[-1] if lines else "")
 
 
 def reserve(
@@ -647,13 +672,13 @@ def reserve(
     with db:
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT 1 FROM requests WHERE id=?", (rid,)).fetchone():
-            return "Reused request ID"
+            return "REUSED_ID"
         used = db.execute(
             "SELECT coalesce(sum(cost),0) FROM requests WHERE day=?", (day,)
         ).fetchone()[0]
         refused = cost > limit or (cost > 0 and used + cost > daily)
         db.execute("INSERT INTO requests VALUES(?,?,?)", (rid, day, 0 if refused else cost))
-    return "Simulation limit exceeded" if refused else None
+    return "LIMIT_EXCEEDED" if refused else None
 
 
 def process(
@@ -668,9 +693,10 @@ def process(
     try:
         request = parse(request_bytes(path))
         argv, cost = command(request, rid, catalogs, path.parent.parent / f"seed-{rid}.json")
-    except (OSError, TypeError, ValueError, RecursionError):
+    except (OSError, TypeError, ValueError, RecursionError) as exc:
         reason = reserve(db, rid, datetime.now(UTC).date().isoformat(), 0, limit, daily)
-        return result(None, reason or "Invalid request")
+        text = f"{type(exc).__name__}: {exc}. Send it again under a new id"
+        return result(None, reason or "INVALID_REQUEST", None, "" if reason else text)
     # The admission date owns the whole reservation, including any work still
     # running at midnight. Never mutate or reset a prior day's ledger entries.
     reason = reserve(db, rid, datetime.now(UTC).date().isoformat(), cost, limit, daily)
@@ -858,7 +884,7 @@ def start(run: Path) -> None:
                 str(project / "tools/wq_broker.py"),
                 "resume" if pending and login else "cli",
             ]
-            reply = run_cli([*prefix, *argv], project, catalogs, stop, login)
+            reply = run_cli([*prefix, *argv], project, stop, login)
             if login:
                 pending = reply["error"] == "WAITING_FOR_USER"
             return reply
