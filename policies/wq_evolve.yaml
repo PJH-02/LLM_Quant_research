@@ -51,6 +51,9 @@ units:
 # value, so the positions would come and go. And a new value every day turns a rank over: pure noise
 # gives a turnover of 134%, with gaps up to 194%. So such a field is filled with its last value and
 # then averaged, before the hypothesis measures it. Chosen by the kind of field, the first match.
+# Limit for counts of news and views: whether a missing day means no news or no coverage is not
+# known. The last count is carried on for up to that many days, so a single busy day can stay in the
+# average longer than the attention lasted. Read such a result as slow attention, not as a daily count.
 event_fields:
   - category: news|sentiment|social
     types: [MATRIX, VECTOR]
