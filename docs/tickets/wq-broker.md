@@ -38,7 +38,8 @@ it is written at the next start). No other request gets a final file.
 | code | meaning |
 | --- | --- |
 | LOGIN_REQUIRED | send a login request |
-| WAITING_FOR_USER | the user must finish the face check in the window; later requests wait; read `<id>.final.json` next |
+| WAITING_FOR_USER | the user must finish the face check in the window; later requests wait, at most 30 minutes; read `<id>.final.json` next |
+| FACE_CHECK_TIMEOUT | only in `<id>.final.json`: the face check was not finished within 30 minutes of the link. The login ended and later requests run; those that need a session say LOGIN_REQUIRED. Send a new login when the user is there |
 | LOGIN_FAILED | BRAIN refused the login itself, for example wrong credentials; do not repeat it |
 | LOGIN_LIMIT | too many logins in the last hour |
 | RATE_LIMITED | HTTP 429, try later |
@@ -110,7 +111,7 @@ brokerSha256 in the setup script, which a unit test compares, and run setup agai
 ## Face check: what is missing in src
 
 The user presses Enter in the window, and the CLI completes the link that it showed, without
-asking for a new one. If the login ends before that (q, STOP, closed window), the next login asks
+asking for a new one. If the login ends before that (q, 30 minutes, STOP, closed window), the next login asks
 BRAIN for a new link, and a face check that was finished meanwhile is lost. To complete it first,
 `authenticate()` in src/adapters/genomic_wqb/live_session.py would need, for `login=True` and
 before `client.authenticate()`: read `client.pending_persona(resolve=False)`; if it has an

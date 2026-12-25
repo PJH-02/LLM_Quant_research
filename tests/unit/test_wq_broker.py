@@ -333,8 +333,9 @@ def broker_child(folder, body):
 
 def test_face_check_waits_for_the_user(tmp_path, monkeypatch, capsys):
     module = ModuleType("silos.worldquant.cli")
-    answers = io.StringIO("\nq\n")
-    monkeypatch.setattr(answers, "isatty", lambda: True)
+    console = io.StringIO()
+    monkeypatch.setattr(console, "isatty", lambda: True)
+    monkeypatch.setattr(b, "read_line", iter(["\n", "q\n"]).__next__)
 
     def main(argv):
         print("https://withpersona.com/private", file=sys.stderr)
@@ -345,7 +346,7 @@ def test_face_check_waits_for_the_user(tmp_path, monkeypatch, capsys):
     module.main = main
     monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(sys, "path", sys.path.copy())
-    monkeypatch.setattr(sys, "stdin", answers)
+    monkeypatch.setattr(sys, "stdin", console)
     monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
     assert b.child(tmp_path, ["login"]) == 1
     captured = capsys.readouterr()
@@ -405,7 +406,8 @@ def main(argv):
         return 1
 
 sys.modules["silos.worldquant.cli"] = types.SimpleNamespace(main=main)
-sys.stdin = Keyboard("q\\n")
+sys.stdin = Keyboard()
+wq_broker.read_line = lambda: "q\\n"
 raise SystemExit(wq_broker.child(Path({str(root)!r}), ["login"]))
 """
     told = []
@@ -415,6 +417,82 @@ raise SystemExit(wq_broker.child(Path({str(root)!r}), ["login"]))
     assert (PERSONA in window) == persona == bool(told)
     assert reply["error"] == code and text in reply["error_text"]
     assert "withpersona" not in json.dumps(reply) and "inq_" not in json.dumps(reply)
+
+
+def test_an_unanswered_face_check_lets_later_requests_run(tmp_path, monkeypatch, capsys):
+    """The real authenticate() with a fake clock and a user who never comes."""
+    from adapters.genomic_wqb.live_session import authenticate
+    from core.exceptions import PolicyViolationError
+
+    class Clock:
+        now = 1000.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    class Client:
+        session = None
+        persona_required = True
+        persona_url = "https://api.worldquantbrain.com/authentication/persona"
+
+        def authenticate(self):
+            return False
+
+        def pending_persona(self, resolve):
+            return {"persona_url": PERSONA, "inquiry": "inq_private"}
+
+    def main(argv):
+        try:
+            authenticate(Client(), b.ACCOUNT, login=argv[0] == "login")
+        except PolicyViolationError as exc:
+            print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+
+    clock, never = Clock(), threading.Event()
+    module = ModuleType("silos.worldquant.cli")
+    module.main = main
+    console = io.StringIO()
+    monkeypatch.setattr(console, "isatty", lambda: True)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "stdin", console)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setattr(b, "time", clock)
+    monkeypatch.setattr(b, "read_line", lambda: never.wait(30) and "")
+    monkeypatch.setattr(b, "interrupt_on_eof", lambda: None)
+    for folder in ("inbox", "outbox"):
+        (tmp_path / folder).mkdir()
+    check = request("check", expression="rank(close)")
+    for rid, payload in (("a", request("login")), ("b", check)):
+        (tmp_path / f"inbox/{rid}.json").write_text(json.dumps(payload | {"id": rid}), "utf-8")
+    took = {}
+
+    def launch(argv, stop, waiting):
+        began = clock.now
+        if argv[0] == "login":
+            waiting()
+        else:
+            (tmp_path / "inbox/STOP").touch()
+        code = b.child(Path(b.__file__).parents[1], argv)
+        took[argv[0]] = clock.now - began
+        return b.answer(code, b"", capsys.readouterr().err.splitlines()[-1])
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        serve(tmp_path, db, 1, 1, datetime.now(UTC) + timedelta(hours=2), launch)
+    never.set()
+    assert 30 * 60 <= took["login"] < 30 * 60 + 1 and took["check"] == 0
+    replies = {
+        path.name: json.loads(path.read_text(encoding="utf-8"))
+        for path in (tmp_path / "outbox").glob("*.json")
+    }
+    assert replies["a.json"]["error"] == b.WAITING
+    assert replies["a.final.json"]["error"] == "FACE_CHECK_TIMEOUT"
+    assert "not finished within 30 minutes" in replies["a.final.json"]["error_text"]
+    assert replies["b.json"]["error"] == "LOGIN_REQUIRED"
+    assert "withpersona" not in json.dumps(replies)
 
 
 def test_a_login_ended_at_the_link_does_not_leak_it(tmp_path, capfd):

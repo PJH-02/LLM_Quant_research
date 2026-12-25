@@ -37,6 +37,7 @@ GRACE_SEC = 120.0
 LOGIN_GRACE_SEC = 10.0
 WAITING = "WAITING_FOR_USER"
 FINAL = ".final.json"  # how a login ended that was answered WAITING. No request id has a dot.
+FACE_CHECK_SEC = 30 * 60  # from the link until the login gives up and later requests run
 SETTLE_SEC = 2.0  # an unreadable request that no longer changes for so long is refused
 PUBLISH_SEC = 10.0  # how long another program may keep a new reply file open
 LOGINS_PER_HOUR = 6
@@ -606,6 +607,7 @@ COLLECTED = r"[A-Z]{3}_[A-Z][A-Z0-9_]{1,31}_D[01]_[0-9]{8}T[0-9]{12}Z\.json"
 HIDDEN = "[hidden: may hold a link or private data, see the broker window]"
 # Texts of this repository's CLI and transport. The first match names the error.
 ERRORS = (
+    ("FACE_CHECK_TIMEOUT", r"Face check not finished"),
     ("QUOTA_USED", r"used its daily simulations|BudgetExceededError|BUDGET: "),
     ("RATE_LIMITED", r"HTTP 429|BrainBusyError|BRAIN_BUSY"),
     (
@@ -923,7 +925,8 @@ def serve(
             with db:
                 db.execute("INSERT INTO waiting VALUES(?)", (path.stem,))
             text = (
-                "Face check needed in the broker window. Later requests wait for it. "
+                "Face check needed in the broker window. Later requests wait for it, "
+                f"at most {FACE_CHECK_SEC // 60} minutes. "
                 f"How this login ends will be in {path.stem}{FINAL}"
             )
             publish_reply(path.stem, result(None, WAITING, None, text))
@@ -974,6 +977,11 @@ def interrupt_on_eof() -> None:
     signal.raise_signal(signal.SIGINT)
 
 
+def read_line() -> str:
+    """One line of the console. Unlike sys.stdin, a read still open does not disturb the exit."""
+    return os.read(0, 1024).decode("ascii", "replace")
+
+
 def child(project: Path, argv: list[str]) -> int:
     use_snapshot(project)
     from silos.worldquant.cli import main
@@ -981,27 +989,40 @@ def child(project: Path, argv: list[str]) -> int:
     # The user answers in the administrator's window, so the CLI completes the link it showed.
     class LoginInput:
         console = sys.stdin
-        prompted = False
+        until: float | None = None
+        expired = False
 
         def isatty(self) -> bool:
             return self.console.isatty()
 
         def readline(self) -> str:
-            if not self.prompted:
-                self.prompted = True
+            if self.until is None:
+                self.until = time.monotonic() + FACE_CHECK_SEC
                 print(WAITING, flush=True)
-            return self.console.readline()
+            lines: list[str] = []
+            threading.Thread(target=lambda: lines.append(read_line()), daemon=True).start()
+            while not lines:
+                if time.monotonic() >= self.until:
+                    self.expired = True
+                    return ""  # as closed input: the CLI ends the login itself
+                time.sleep(0.1)
+            return lines[0]
 
+    keyboard = LoginInput()
     if argv[0] == "login":
         require(sys.stdin.isatty())
-        sys.stdin = LoginInput()
+        sys.stdin = keyboard
         # A pipe, so that the broker can name the error. It shows every line in its own window,
         # which start() has checked, and the reply gets only the last line, cleaned.
         vars(sys.stderr)["isatty"] = lambda: True
     try:
         if argv[0] != "login":
             threading.Thread(target=interrupt_on_eof, daemon=True).start()
-        return main([*argv, "--wqb-root", str(project.parent / "GenomicWQB")])
+        code = main([*argv, "--wqb-root", str(project.parent / "GenomicWQB")])
+        if keyboard.expired:  # the last line names the error
+            text = f"Face check not finished within {FACE_CHECK_SEC // 60} minutes. Login ended"
+            print(text, file=sys.stderr, flush=True)
+        return code
     except KeyboardInterrupt as exc:  # the notes name a simulation that BRAIN accepted
         print(" ".join(["KeyboardInterrupt", *getattr(exc, "__notes__", [])]), file=sys.stderr)
         return 130
