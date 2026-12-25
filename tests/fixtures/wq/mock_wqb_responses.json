@@ -28,10 +28,52 @@
     }
   },
   "pending": {
+    "region": "USA",
+    "delay": 1,
     "checks": [
       {
         "name": "LOW_SHARPE",
         "result": "PENDING"
+      },
+      {
+        "name": "LOW_FITNESS",
+        "result": "PASS"
+      },
+      {
+        "name": "LOW_TURNOVER",
+        "result": "PASS"
+      },
+      {
+        "name": "HIGH_TURNOVER",
+        "result": "PASS"
+      },
+      {
+        "name": "CONCENTRATED_WEIGHT",
+        "result": "PASS"
+      },
+      {
+        "name": "LOW_SUB_UNIVERSE_SHARPE",
+        "result": "PASS"
+      },
+      {
+        "name": "LOW_2Y_SHARPE",
+        "result": "PASS"
+      },
+      {
+        "name": "SELF_CORRELATION",
+        "result": "PASS"
+      },
+      {
+        "name": "PROD_CORRELATION",
+        "result": "PASS"
+      },
+      {
+        "name": "DATA_DIVERSITY",
+        "result": "PASS"
+      },
+      {
+        "name": "REGULAR_SUBMISSION",
+        "result": "PASS"
       }
     ],
     "required_checks": [
@@ -76,6 +118,8 @@
     ]
   },
   "submittable": {
+    "region": "USA",
+    "delay": 1,
     "checks": [
       {
         "name": "LOW_SHARPE",
@@ -84,15 +128,53 @@
       {
         "name": "SELF_CORR",
         "result": "PASS"
+      },
+      {
+        "name": "LOW_FITNESS",
+        "result": "PASS"
+      },
+      {
+        "name": "LOW_TURNOVER",
+        "result": "PASS"
+      },
+      {
+        "name": "HIGH_TURNOVER",
+        "result": "PASS"
+      },
+      {
+        "name": "CONCENTRATED_WEIGHT",
+        "result": "PASS"
+      },
+      {
+        "name": "LOW_SUB_UNIVERSE_SHARPE",
+        "result": "PASS"
+      },
+      {
+        "name": "LOW_2Y_SHARPE",
+        "result": "PASS"
+      },
+      {
+        "name": "SELF_CORRELATION",
+        "result": "PASS"
+      },
+      {
+        "name": "PROD_CORRELATION",
+        "result": "PASS"
+      },
+      {
+        "name": "DATA_DIVERSITY",
+        "result": "PASS"
+      },
+      {
+        "name": "REGULAR_SUBMISSION",
+        "result": "PASS"
       }
     ],
     "required_checks": [
       "LOW_SHARPE",
       "SELF_CORR"
     ],
-    "region": "USA",
     "universe": "TOP3000",
-    "delay": 1,
     "sharpe": 1.8,
     "settings": {
       "neutralization": "INDUSTRY"

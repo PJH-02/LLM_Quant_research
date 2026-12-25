@@ -1,0 +1,63 @@
+# Every number of the evolve search (src/silos/worldquant/evolve.py), each with its reason.
+# None of them was fitted to BRAIN results; change one only with a written reason.
+schema_version: 1
+
+settings:                       # The same for every candidate: settings are not searched, so they cannot be tuned.
+  neutralization: INDUSTRY      # Client default, also what the w05 control arm uses when nothing is chosen.
+  decay: 0                      # Client default; smoothing belongs in the expression, where it is visible.
+  truncation: 0.08              # Client default limit on a single stock.
+
+complexity:
+  max_depth: 6                  # One crossover: add > reverse > normaliser > measure > ratio > vector reduction.
+  max_nodes: 18                 # Room for two short ideas, not for a third.
+  max_fields: 3                 # One ratio and one single field; more is a mixture without a story.
+  max_constants: 1              # Only a written seed can hold a constant; one can still be read by a person.
+
+horizons:                       # Week, month, quarter, half-year, year: no other look-back is possible.
+  short: [5, 21]
+  medium: [63, 126]
+  long: [252]
+
+outer_windows: [3, 504]         # Used only to test the robustness of 5 and 252; never searched or reported.
+min_coverage: 0.5               # Below half the universe the result describes the coverage, not the idea.
+related_field_min: 0.3          # Shared description words that make a W1 seed's field replaceable by another.
+max_similarity: 0.8             # Swapping rank for zscore scores exactly 0.8 and is not a new idea.
+correlation_limit: 0.7          # BRAIN's own limit, also the runner's review limit.
+min_parent_sharpe: 0.0          # At or below zero the data contradict the fixed direction; no sign flip.
+
+objectives:                     # Pareto dominance, no weights. Correlation is always the last objective (lower).
+  Sharpe: higher                # Risk-adjusted return.
+  Turnover: lower               # Cheaper to hold; also stops high turnover from buying Sharpe.
+  Drawdown: lower               # Separates steady results from one lucky period.
+
+# The shares limit what is searched. Robustness simulations of a pass count towards --sims only.
+generation_size: 6              # Small, so that results steer the next step within a daily budget.
+max_category_share: 0.33        # At least three field categories in every run that has them.
+max_structure_share: 0.33       # At least three expression structures in every run that has them.
+seed_share: 0.34                # Rounded up: 3 new hypotheses in a full generation of 6.
+max_lineage_depth: 3            # After three changes little of the first hypothesis is left.
+crossover_share: 0.25           # Mostly one idea at a time; a joined idea is harder to explain.
+max_draws: 200                  # Failed proposals before a generation is called exhausted (no simulation).
+min_neighbour_sharpe_ratio: 0.7 # A real effect loses little when its look-back moves one step.
+
+# Which operators may be used, and as what. The catalogue does not say what an operator returns or
+# what it does to a minus sign, so an operator without a role here is excluded and listed. Every
+# listed operator returns a MATRIX and passes the sign of x on; only dispersion ignores the sign.
+roles:
+  cross_section: [rank, zscore]            # Bounded scale, so two ideas can be added.
+  group_norm: [group_rank, group_zscore]   # The same inside a group.
+  level: [ts_mean, ts_decay_linear]        # Smoothed level.
+  change: [ts_delta, ts_av_diff]           # In field units: only for fields without a company-size scale.
+  own_history: [ts_zscore, ts_rank]        # Free of scale.
+  dispersion: [ts_std_dev]
+  comovement: [ts_corr]
+  vector_reduce: [vec_avg, vec_sum]
+  ratio: [divide]
+  combine: [add]                           # Not multiply: the product of two reversed ideas flips the sign.
+  reverse: [reverse]
+  # The last three are only read in W1 seeds and earlier checks, never generated.
+  arithmetic: [subtract, multiply]
+  pointwise: [winsorize, normalize, scale]
+  windowed: [ts_backfill, ts_sum]
+commutative: [add, multiply, ts_corr]
+group_fields: [sector, industry, subindustry]

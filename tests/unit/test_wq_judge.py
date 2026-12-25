@@ -13,18 +13,15 @@ import yaml
 
 from core.budget import BudgetManager
 from core.contracts import WQLifecycleState, ZoneId
-from core.exceptions import BudgetExceededError, ZoneAccessDeniedError
+from core.exceptions import BudgetExceededError, PolicyViolationError, ZoneAccessDeniedError
 from core.schemas import BudgetRequest
 from core.zones import load_zone_config
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant.account_router import AccountRoleError, WQAccountRouter
-from silos.worldquant.judge import (
-    WQEvaluationResult,
-    evaluate_tier1_metrics,
-    evaluate_tier2_submission_checks,
-)
+from silos.worldquant.judge import WQEvaluationResult, evaluate_tier1_metrics
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 from silos.worldquant.manual_submit_cli import main as manual_submit_main
+from tests.wq_official import evaluate_completed as evaluate_tier2_submission_checks
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ACCOUNTS_YAML = _REPO_ROOT / "policies" / "wq_accounts.yaml"
@@ -51,12 +48,17 @@ def test_account_router_tier1_uses_all_and_tier2_requires_rc(tmp_path: Path) -> 
     budget_mgr = _make_budget_mgr(tmp_path)
     router = WQAccountRouter(_ACCOUNTS_YAML, budget_mgr)
 
+    used = {"wq_rc_main": 0}
+    with pytest.raises(PolicyViolationError, match="no record"):
+        router.pick_tier1_sim_account("USA", 1)
+    router.read_usage_from(lambda alias: used.get(alias, 0))
+
     # Tier-1 picks account with largest remaining sim quota (wq_rc_main has 400 vs 200).
     tier1_first = router.pick_tier1_sim_account("USA", 1)
     assert tier1_first == "wq_rc_main"
 
     # Consume 250 slots on wq_rc_main -> remaining 150 < 200 on wq_std_worker_1.
-    router.record_sim_usage("wq_rc_main", 250)
+    used["wq_rc_main"] = 250
     tier1_second = router.pick_tier1_sim_account("USA", 1)
     assert tier1_second == "wq_std_worker_1"
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -22,11 +23,12 @@ from adapters.genomic_wqb.module_guard import audit_wqb_no_submit_static
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
 from core.cli_adapters import SubprocessCliRunner
 from core.contracts import ZoneId
+from core.exceptions import BudgetExceededError
 from core.paths import REPO_ROOT
 from core.zones import ZonePaths, load_zone_config
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant import cli
-from silos.worldquant.judge import evaluate_tier2_submission_checks
+from tests.wq_official import evaluate_completed as evaluate_tier2_submission_checks
 
 _ZONES = REPO_ROOT / "policies" / "zones.yaml"
 _FIXTURES = REPO_ROOT / "tests" / "fixtures" / "wq"
@@ -376,13 +378,13 @@ def baseline_args(tmp_path: Path, wqb_root: Path) -> list[str]:
         {
             "simulations": [{"progress_url": "progress:std"}, {"progress_url": "progress:rc"}],
             "polls": {
-                "progress:std": {"status": "COMPLETE", "alpha": {"id": "alpha-std"}},
-                "progress:rc": {"status": "COMPLETE", "alpha": {"id": "alpha-rc"}},
+                "progress:std": {"status": "COMPLETE", "alpha": {"id": "alphastd"}},
+                "progress:rc": {"status": "COMPLETE", "alpha": {"id": "alpharc"}},
             },
-            "harvests": {"alpha-std": responses["tier1_passing"]["harvest"]},
-            "checks": {"alpha-rc": responses["submittable"]},
-            "self_correlations": {"alpha-rc": 0.24},
-            "prod_correlations": {"alpha-rc": 0.35},
+            "harvests": {"alphastd": responses["tier1_passing"]["harvest"]},
+            "checks": {"alpharc": responses["submittable"]},
+            "self_correlations": {"alpharc": 0.24},
+            "prod_correlations": {"alpharc": 0.35},
         },
     )
     account_path = tmp_path / "accounts.yaml"
@@ -438,22 +440,86 @@ def test_w05_offline_full_rounds(
     assert clients == [(_STD, "standard"), (_RC, "research_consultant")]
     (report_path,) = map(Path, result["submittable_reports"])
     assert report_path.is_relative_to(zone_c.root)
-    assert "Manual submission only" in report_path.read_text(encoding="utf-8")
+    text = report_path.read_text(encoding="utf-8")
+    assert "OFFLINE TEST" in text and not re.search("submit(?!table)", text, re.IGNORECASE)
     report = json.loads(report_path.with_suffix(".json").read_text(encoding="utf-8"))
     assert [(x["account_alias"], x["alpha_id"]) for x in report["submittable"]] == [
-        (_RC, "alpha-rc")
+        (_RC, "alpharc")
     ]
 
-    ledger = _read_ledger(zone_c)
+    # Nothing of an offline run reaches the files that a live run reads.
+    assert result["ledger_db"] == str(zone_c.root / "offline" / zone_c.ledger_db.name)
+    assert {path.name for path in zone_c.root.iterdir()} == {"offline"}
+    ledger = AppendOnlyLedger(Path(result["ledger_db"]), ZoneId.ZONE_C)
+    ledger.initialize()
     (row,) = ledger.query_events(table="wq_checks")
     assert (row["account"], row["alpha_id"], row["status"], row["source"]) == (
         _RC,
-        "alpha-rc",
+        "alpharc",
         "SUBMITTABLE",
         "OFFICIAL",
     )
     assert len(ledger.query_events(filters={"event_type": "WQ_EVALUATION"})) == 1
     assert ledger.query_events(table="wq_submission_history") == []
+
+
+@pytest.mark.parametrize("option", ["--ledger-db", "--reports-dir", "--budget-db"])
+def test_w05_offline_refuses_live_files(
+    option: str,
+    baseline_args: list[str],
+    zone_root: Path,
+    zone_c: ZonePaths,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = zone_c.root / "zone_c_ledger.sqlite"
+    assert cli.main(_args("w05", zone_root, *baseline_args, option, str(target))) == 1
+    _error(capsys, "is not usable in offline mode")
+    assert not zone_root.exists()
+
+
+def test_w05_stops_spending_when_its_report_cannot_be_saved(
+    baseline_args: list[str],
+    zone_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def no_disk(*_: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("silos.worldquant.reports._replace", no_disk)
+    assert cli.main(_args("w05", zone_root, *baseline_args, "--rounds", "2")) == 1
+    captured = capsys.readouterr()
+    (only,) = json.loads(captured.out)["rounds"]
+    assert only["submittable"][0]["alpha_id"] == "alpharc" and "disk full" in captured.err
+
+
+def test_w05_prints_earlier_rounds_when_a_later_one_fails(
+    baseline_args: list[str],
+    zone_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    real = cli.W05BaselineEngine.run_round
+
+    def run_round(self: Any, *, round_num: int, **kwargs: Any) -> Any:
+        if round_num == 4:
+            raise BudgetExceededError("daily limit")
+        return real(self, round_num=round_num, **kwargs)
+
+    monkeypatch.setattr(cli.W05BaselineEngine, "run_round", run_round)
+    assert cli.main(_args("w05", zone_root, *baseline_args)) == 1
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert result["rounds"][0]["submittable"][0]["alpha_id"] == "alpharc"
+    assert "daily limit" in result["run_error"] and "daily limit" in captured.err
+
+
+def test_live_never_opens_an_offline_directory(
+    zone_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for root in (zone_root / "zone_c" / "offline", zone_root / "Offline" / "nested"):
+        assert cli.main(_args("status", root)) == 1
+        _error(capsys, "is not usable in live mode")
 
 
 @pytest.mark.parametrize("option", ["--ledger-db", "--reports-dir", "--budget-db"])
@@ -707,7 +773,7 @@ def _benchmark_spec() -> dict[str, Any]:
         "time_block_id": "TB1",
     }
     eval_result = evaluate_tier2_submission_checks(
-        "alpha-rc",
+        "alpharc",
         _RC,
         "research_consultant",
         {
@@ -722,7 +788,7 @@ def _benchmark_spec() -> dict[str, Any]:
                 {
                     "candidate": _seed(),
                     "tier1_account": _STD,
-                    "tier1_alpha_id": "alpha-std",
+                    "tier1_alpha_id": "alphastd",
                     "tier1_state": "METRIC_CHECKED",
                     "tier1_metrics": {"Sharpe": 1.8},
                     "tier2_result": {

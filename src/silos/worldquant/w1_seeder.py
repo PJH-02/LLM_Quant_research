@@ -26,12 +26,14 @@ from core.model_gateway import ModelGateway
 from core.paths import REPO_ROOT
 from core.schemas import BudgetRequest, JobResult, LedgerEvent, PromptJob
 from core.work_dir import process_work_dir
+from silos.worldquant.catalog import CatalogField, WQCatalog
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 
 _LOG = logging.getLogger(__name__)
 _MAX_DEPTH = 8
 _MAX_DATA_DEPTH = 32
 _MAX_CANDIDATES_PER_TEMPLATE = 8
+_PROMPT_FIELDS = 120
 _DEFAULT_SKILL_DIR = REPO_ROOT / "skills" / "wq"
 _Skill = Literal["WQ_TEMPLATE", "WQ_FAILURE_DIAGNOSIS"]
 _SKILL_FILES: dict[_Skill, str] = {
@@ -132,6 +134,35 @@ _TEMPLATES: TypeAdapter[_TemplateBatch] = TypeAdapter(_TemplateBatch)
 
 class ZoneIsolationFilterError(PermissionError):
     """An atom carries restricted research material or ambiguous provenance."""
+
+
+def prompt_catalog(catalog: WQCatalog) -> dict[str, Any]:
+    """A bounded part of a collected catalogue, in the shape of wq_starter_catalog.json.
+
+    Categories take turns, and within one the best covered and most used fields come first.
+    Only MATRIX fields: the prompt cannot say which fields are vectors or groups, so the
+    operators that need those are left out as well.
+    """
+    by_category: dict[str, list[CatalogField]] = {}
+    for field in catalog.fields:
+        if field.type == "MATRIX" and _IDENTIFIER.fullmatch(field.id):
+            by_category.setdefault(field.category or "uncategorized", []).append(field)
+    for group in by_category.values():
+        group.sort(key=lambda f: (-(f.coverage or 0), -(f.user_count or 0), f.id))
+    turns = itertools.zip_longest(*(by_category[name] for name in sorted(by_category)))
+    ordered = [field for turn in turns for field in turn if field is not None]
+    chosen = ordered[:_PROMPT_FIELDS]
+    return {
+        "allowed_fields": [field.id for field in chosen],
+        "allowed_ops": [
+            op.name
+            for op in catalog.operators
+            if "REGULAR" in op.scope
+            and _IDENTIFIER.fullmatch(op.name)
+            and not op.name.startswith(("vec_", "group_"))
+        ],
+        "field_categories": {f.id: f.category for f in chosen if f.category},
+    }
 
 
 def _label(value: Any) -> str:

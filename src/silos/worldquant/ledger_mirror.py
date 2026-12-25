@@ -16,6 +16,8 @@ from silos.worldquant.judge import WQEvaluationResult
 
 __all__ = ["WQZoneCLedgerMirror"]
 
+_SIM_ACCEPTED = "WQ_SIM_ACCEPTED"
+
 
 def _require_nonneg_int(value: int, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -27,6 +29,10 @@ def _require_nonblank(value: str, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-blank string")
     return value
+
+
+def _account_day(account_alias: str, now_utc: str) -> str:
+    return f"{account_alias}:{now_utc[:10]}"
 
 
 class WQZoneCLedgerMirror:
@@ -133,6 +139,72 @@ class WQZoneCLedgerMirror:
             payload=event_payload,
         )
         return self._ledger.append_event(event)
+
+    def record_search_trial(self, trial: dict[str, JsonValue], *, campaign_id: str) -> str:
+        """Append how one expression was made and how it did, also when BRAIN never ran it."""
+        now_utc = utc_now_iso()
+        spec_hash = canonical_json_hash(trial)
+        key = f"wq_search_trial:{campaign_id}:{now_utc}:{spec_hash}"
+        event = LedgerEvent(
+            event_id=f"wq_trial_{canonical_json_hash({'key': key})}",
+            event_type="WQ_SEARCH_TRIAL",
+            timestamp=now_utc,
+            actor="wq_evolve",
+            node_id="local",
+            campaign_id=campaign_id,
+            silo=SiloId.WQ,
+            spec_hash=spec_hash,
+            policy_version="wq-evolve",
+            visibility="ZONE_C",
+            idempotency_key=key,
+            payload=trial,
+        )
+        return self._ledger.append_event(event)
+
+    def record_simulation(
+        self,
+        account_alias: str,
+        location: str,
+        *,
+        accepted_at_utc: str,
+        reservation_id: str,
+        campaign_id: str,
+    ) -> str:
+        """Record that BRAIN accepted one simulation. ``location`` is its path, not a full URL."""
+        _require_nonblank(location, "location")
+        payload: dict[str, JsonValue] = {
+            "account": _require_nonblank(account_alias, "account_alias"),
+            "location": location,
+            "reservation_id": _require_nonblank(reservation_id, "reservation_id"),
+            "sim_slots_used": 1,
+        }
+        key = f"wq_sim_accepted:{reservation_id}"
+        return self._ledger.append_event(
+            LedgerEvent(
+                event_id=key,
+                event_type=_SIM_ACCEPTED,
+                timestamp=accepted_at_utc,
+                actor="wq_headless_runner",
+                node_id="local",
+                campaign_id=campaign_id,
+                silo=SiloId.WQ,
+                spec_hash=canonical_json_hash(payload),
+                policy_version="wqb-live-policy",
+                visibility="ZONE_C",
+                # Ledger queries match whole values only, so the day is part of the value.
+                correlation_id=_account_day(account_alias, accepted_at_utc),
+                idempotency_key=key,
+                payload=payload,
+            )
+        )
+
+    def simulations_today(self, account_alias: str) -> int:
+        """Simulations that BRAIN accepted from this account today (UTC, as the budget)."""
+        filters = {
+            "event_type": _SIM_ACCEPTED,
+            "correlation_id": _account_day(account_alias, utc_now_iso()),
+        }
+        return len(self._ledger.query_events(filters=filters, limit=100_000))
 
     def record_manual_submission(
         self,

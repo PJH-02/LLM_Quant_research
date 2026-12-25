@@ -34,6 +34,7 @@ from silos.worldquant.w1_seeder import (
     validate_generator_grammar,
 )
 from skills.wq import WQ_FAILURE_DIAGNOSIS, WQ_TEMPLATE, load_skill
+from tests.wq_official import with_required_checks
 
 SKILL_DIR = Path(__file__).resolve().parents[2] / "skills" / "wq"
 
@@ -462,18 +463,23 @@ def official_result(
     attempt: int = 1,
     fallback: bool = False,
 ) -> WQEvaluationResult:
+    payload = {
+        "checks": [{"name": name, "result": status} for name, status in checks.items()],
+        "required_checks": list(checks),
+        "region": "USA",
+        "universe": "TOP3000",
+        "delay": 1,
+    }
+    if "FAIL" not in checks.values():
+        payload = with_required_checks(payload)
     evaluation = evaluate_tier2_submission_checks(
         "alpha-one",
         "rc-one",
         "research_consultant",
-        {
-            "checks": [{"name": name, "result": status} for name, status in checks.items()],
-            "required_checks": list(checks),
-            "region": "USA",
-            "universe": "TOP3000",
-            "delay": 1,
-        },
+        payload,
         is_summary_fallback=fallback,
+        self_corr=0.1,
+        prod_corr=0.1,
     )
     checked_at = f"2026-01-01T00:00:{attempt:02d}Z"
     return replace(

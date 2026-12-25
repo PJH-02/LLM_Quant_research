@@ -10,7 +10,20 @@ from urllib.parse import urlsplit
 import requests
 
 from core.exceptions import PolicyViolationError
-from silos.worldquant.judge import _is_summary_fallback_response
+from silos.worldquant.check_response import has_fallback_marker
+
+
+def safe_text(value: object, secrets: tuple[object, ...] = ()) -> str:
+    """BRAIN text that may be shown, or a note that it was hidden. Never the hidden text."""
+    if not isinstance(value, str):
+        return "" if value is None else f"message hidden: it is a {type(value).__name__}"
+    if re.search(r"(?i)https?://", value):
+        return "message hidden: contained a link"
+    if re.search(r"(?i)password|cookie|token\s*[:=]|authorization|inquiry|@", value) or any(
+        secret and str(secret) in value for secret in secrets
+    ):
+        return "message hidden: contained private session data"
+    return " ".join(value.split())[:400]
 
 
 class BrainSession(requests.Session):
@@ -20,18 +33,14 @@ class BrainSession(requests.Session):
         super().__init__()
         self.login = login
         self.error: str | None = None
+        self.status: int | None = None
+        self.retry_after: str | None = None
 
-    def message(self, value: object) -> str:
-        if not isinstance(value, str):
-            return ""
-        # Only show simulation diagnostics. Never log HTTP bodies, headers or URLs.
-        if re.search(r"(?i)https?://|password|cookie|token\s*[:=]|authorization|inquiry|@", value):
-            return ""
-        if isinstance(self.auth, requests.auth.HTTPBasicAuth):
-            for secret in (self.auth.username, self.auth.password):
-                if secret and str(secret) in value:
-                    return ""
-        return " ".join(value.split())[:400]
+    def explain(self, value: object) -> str:
+        auth = self.auth
+        if isinstance(auth, requests.auth.HTTPBasicAuth):
+            return safe_text(value, (auth.username, auth.password))
+        return safe_text(value)
 
     def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
         target = urlsplit(request.url or "")
@@ -39,7 +48,7 @@ class BrainSession(requests.Session):
             raise PolicyViolationError("Refused non-BRAIN request")
         if request.method == "POST" and target.path == "/authentication" and not self.login:
             raise PolicyViolationError("Session expired. Run login first.")
-        self.error = None
+        self.error = self.status = self.retry_after = None
         try:
             response = super().send(request, **kwargs)
         except requests.Timeout:
@@ -48,6 +57,8 @@ class BrainSession(requests.Session):
         except requests.RequestException:
             self.error = "BRAIN connection failed"
             raise
+        self.status = response.status_code
+        self.retry_after = response.headers.get("Retry-After")
         if response.status_code == 429:
             self.error = "BRAIN concurrency or rate limit (HTTP 429). Retry later."
         elif response.status_code in (401, 403):
@@ -63,7 +74,7 @@ class BrainSession(requests.Session):
                     body = body.get("message") or body.get("detail") or body.get("regular")
                 if isinstance(body, list) and body:
                     body = body[0]
-                if detail := self.message(body):
+                if detail := self.explain(body):
                     self.error += f": {detail}"
         elif response.headers.get("Retry-After"):
             self.error = "BRAIN calculation pending (Retry-After)"
@@ -76,7 +87,7 @@ class BrainSession(requests.Session):
             else:
                 if (
                     not isinstance(data, dict)
-                    or _is_summary_fallback_response(data, False)
+                    or has_fallback_marker(data)
                     or str(data.get("status", "")).upper() in {"ERROR", "PENDING", "UNVERIFIED"}
                     or isinstance(data.get("max"), bool)
                 ):

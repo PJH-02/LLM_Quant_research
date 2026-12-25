@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import random
-import re
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +22,7 @@ from adapters.genomic_wqb.headless_runner import (
 )
 from core.contracts import WQLifecycleState
 from core.paths import REPO_ROOT as _REPO_ROOT
+from silos.worldquant.reports import RunMode, append_report, report_path
 
 __all__ = ["DORMANT_THRESHOLD", "W05BaselineEngine"]
 
@@ -36,12 +36,23 @@ _UNLEARNABLE = frozenset(
     }
 )
 _TURNOVER_DIRECTIVES = ("decay", "smoothing")
-_SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 def _mutation_class(spec: WQCandidateSpec) -> str:
     genome = spec.genome or {}
     return str(genome.get("directive") or genome.get("origin") or spec.source_tag)
+
+
+def report_lines(number: int, e: dict[str, Any]) -> list[str]:
+    return [
+        f"## {number}. {e['alpha_id']}",
+        f"- account_alias: `{e['account_alias']}`",
+        f"- checked_at_utc: `{e['checked_at_utc']}`",
+        f"- expression: `{e['expression']}`",
+        f"- settings: `{json.dumps(e['settings'], sort_keys=True)}`",
+        f"- snapshot: `{json.dumps(e['snapshot'], sort_keys=True)}`",
+        "",
+    ]
 
 
 class W05BaselineEngine:
@@ -51,12 +62,14 @@ class W05BaselineEngine:
         *,
         wqb_root: Path | None = None,
         reports_dir: Path | None = None,
+        mode: RunMode = "live",
         datafield_palette: dict[str, Any] | list[str] | None = None,
     ) -> None:
         module_guard.install_import_guard()
         self._runner = runner
         self._wqb_root = wqb_root
         self._reports_dir = reports_dir if reports_dir is not None else _REPO_ROOT / "reports"
+        self._mode = mode
         self._palette = self._palette_fields(datafield_palette)
         self._genome_models = module_guard.load_pure_module("genome_models", wqb_root=wqb_root)
         self._bandit = module_guard.load_pure_module("bandit", wqb_root=wqb_root)
@@ -69,7 +82,6 @@ class W05BaselineEngine:
         self._dormant_classes: dict[str, set[str]] = {}  # family -> every dormant class
         self.directed_queue: list[WQCandidateSpec] = []
         self._streak: dict[str, tuple[str, int]] = {}  # family -> (check, consecutive failures)
-        self._submittable: dict[str, list[dict[str, Any]]] = {}
 
     @staticmethod
     def _palette_fields(palette: dict[str, Any] | list[str] | None) -> list[str]:
@@ -235,11 +247,12 @@ class W05BaselineEngine:
 
     # ------------------------------------------------------------------ reporting
 
-    def _write_report(self, campaign_id: str, outcome: WQSimOutcome) -> Path:
+    @staticmethod
+    def _report_entry(outcome: WQSimOutcome) -> dict[str, Any]:
         result = outcome.tier2_result
         if result is None:
             raise ValueError("SUBMITTABLE outcome without a Tier-2 result")
-        entry: dict[str, Any] = {
+        return {
             "expression": outcome.candidate.expression,
             "settings": outcome.candidate.settings,
             "account_alias": result.account_alias,
@@ -247,34 +260,6 @@ class W05BaselineEngine:
             "checked_at_utc": result.checked_at_utc,
             "snapshot": result.check_snapshot.model_dump(mode="json"),
         }
-        entries = self._submittable.setdefault(campaign_id, [])
-        entries.append(entry)
-        safe = _SAFE_NAME.sub("_", campaign_id)
-        self._reports_dir.mkdir(parents=True, exist_ok=True)
-        json_path = self._reports_dir / f"wq_submittable_{safe}.json"
-        md_path = self._reports_dir / f"wq_submittable_{safe}.md"
-        json_path.write_text(
-            json.dumps({"campaign_id": campaign_id, "submittable": entries}, indent=2),
-            encoding="utf-8",
-        )
-        lines = [
-            f"# WQ SUBMITTABLE candidates - {campaign_id}",
-            "",
-            "Manual submission only (UD-04): submit these in BRAIN yourself.",
-            "",
-        ]
-        for i, e in enumerate(entries, 1):
-            lines += [
-                f"## {i}. {e['alpha_id']}",
-                f"- account_alias: `{e['account_alias']}`",
-                f"- checked_at_utc: `{e['checked_at_utc']}`",
-                f"- expression: `{e['expression']}`",
-                f"- settings: `{json.dumps(e['settings'], sort_keys=True)}`",
-                f"- snapshot: `{json.dumps(e['snapshot'], sort_keys=True)}`",
-                "",
-            ]
-        md_path.write_text("\n".join(lines), encoding="utf-8")
-        return md_path
 
     # ------------------------------------------------------------------ round
 
@@ -286,41 +271,64 @@ class W05BaselineEngine:
         extra_seeds: list[WQCandidateSpec] | None = None,
     ) -> dict[str, Any]:
         candidates = self.generate_candidates(round_num=round_num, extra_seeds=extra_seeds)
-        outcomes = self._runner.run_batch(candidates, campaign_id=campaign_id)
         counts: dict[str, int] = {}
-        reports: list[str] = []
+        submittable: list[dict[str, Any]] = []
         learned = 0
         slots = 0
-        for outcome in outcomes:
-            spec = outcome.candidate
-            state = self._final_state(outcome)
-            counts[state.value] = counts.get(state.value, 0) + 1
-            slots += outcome.sim_slots_consumed
-            if outcome.cache_hit:
-                continue
-            if "error" in outcome.tier1_metrics or (
-                state in _UNLEARNABLE and state is not WQLifecycleState.GENERATED
-            ):
-                continue  # ERROR / undetermined checks: neither learning nor streak input
-            failed = self._failed_checks(outcome)
-            self._track_failures(spec, failed)
-            if any("TURNOVER" in name for name in failed):
-                self._queue_turnover_mutation(spec)
-            if self._learnable(outcome):
-                self._update_bandit(spec, state)
-                learned += 1
-                if state in (WQLifecycleState.METRIC_CHECKED, WQLifecycleState.SUBMITTABLE):
-                    self.elites.append(spec)
-            if state is WQLifecycleState.SUBMITTABLE:
-                reports.append(str(self._write_report(campaign_id, outcome)))
+        lost: list[dict[str, Any]] = []  # accepted by BRAIN, but without a complete result
+        run_error: str | None = None
+        try:
+            for outcome in self._runner.iter_batch(candidates, campaign_id=campaign_id):
+                spec = outcome.candidate
+                state = self._final_state(outcome)
+                counts[state.value] = counts.get(state.value, 0) + 1
+                slots += outcome.sim_slots_consumed
+                if "locations" in outcome.tier1_metrics:
+                    lost.append(
+                        {
+                            "expression": spec.expression,
+                            "metrics": outcome.tier1_metrics.get("metrics", {}),
+                            "locations": outcome.tier1_metrics["locations"],
+                            "error": outcome.tier1_metrics["error"],
+                        }
+                    )
+                if outcome.cache_hit:
+                    continue
+                if "error" in outcome.tier1_metrics or (
+                    state in _UNLEARNABLE and state is not WQLifecycleState.GENERATED
+                ):
+                    continue  # ERROR / undetermined checks: neither learning nor streak input
+                if state is WQLifecycleState.SUBMITTABLE:
+                    submittable.append(self._report_entry(outcome))
+                failed = self._failed_checks(outcome)
+                self._track_failures(spec, failed)
+                if any("TURNOVER" in name for name in failed):
+                    self._queue_turnover_mutation(spec)
+                if self._learnable(outcome):
+                    self._update_bandit(spec, state)
+                    learned += 1
+                    if state in (WQLifecycleState.METRIC_CHECKED, WQLifecycleState.SUBMITTABLE):
+                        self.elites.append(spec)
+        except (Exception, KeyboardInterrupt) as exc:
+            if not slots:
+                raise
+            run_error = f"{type(exc).__name__}: {exc}"
+        saved: dict[str, str | None] = {"report_path": None, "report_error": None}
+        if submittable:
+            path = report_path(self._reports_dir, "wq_submittable", campaign_id)
+            saved = append_report(path, campaign_id, self._mode, submittable, report_lines)
         return {
             "campaign_id": campaign_id,
             "round_num": round_num,
             "candidates": len(candidates),
             "state_counts": counts,
             "sim_slots_consumed": slots,
+            "lost": lost,
             "bandit_updates": learned,
             "dormant_families": dict(self.dormant_families),
             "directed_queue": len(self.directed_queue),
-            "submittable_reports": reports,
+            "submittable": submittable,
+            "submittable_reports": [saved["report_path"]] if saved["report_path"] else [],
+            "report_error": saved["report_error"],
+            "run_error": run_error,
         }

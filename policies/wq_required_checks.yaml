@@ -1,0 +1,63 @@
+# Official checks that decide a WorldQuant verdict (read by silos.worldquant.judge).
+#
+# Only grids whose real /alphas/{id}/check response has been seen are listed. Any other
+# region/delay has no required set, so the judge never reports SUBMITTABLE for it.
+# A required_checks list in a response is added to `required`, it never replaces it.
+#
+# FAIL blocks whatever the name. The groups decide the other results:
+#   required       must be present and PASS. PENDING waits, WARNING or absence is unverified.
+#   when_present   same as required, but the entry is not in every response.
+#   informational  WARNING does not block.
+# A name in no group is unverified unless it is PASS. POOL_ORTHOGONAL,
+# POWER_POOL_DESCRIPTION_LENGTH and POWER_POOL_DESCRIPTION_FORMAT are left out on purpose: no
+# source says that their WARNING does not block. Add them once BRAIN has confirmed it.
+schema_version: 1
+version: "2026-12-25"
+grids:
+  - region: "USA"
+    delay: 1
+    evidence_date: "2026-12-25"
+    evidence_source: >-
+      Two real /check responses on USA/TOP3000/delay 1 (rank(-returns) and
+      rank(-ts_mean(returns, 5)) * rank(volume)), kept in tests/fixtures/wq/real_checks_usa_d1.json.
+      Meanings come from GenomicWQB 2f57dd2 server/criteria.py (BLOCKING_CHECKS,
+      CLASSIFICATION_CHECKS) and server/constraint_spec.py.
+    # Used when the response gives no limit of its own. The stricter of the two applies.
+    correlation_limit: 0.70
+    required:
+      LOW_SHARPE: "Whole in-sample Sharpe, 1.58 at delay 1."
+      LOW_FITNESS: "Fitness, 1.0 at delay 1."
+      LOW_TURNOVER: "Daily turnover above 1%."
+      HIGH_TURNOVER: "Daily turnover below 70%."
+      CONCENTRATED_WEIGHT: "No stock holds 10% or more of the book."
+      LOW_SUB_UNIVERSE_SHARPE: "Sharpe survives in the next smaller universe."
+      LOW_2Y_SHARPE: >-
+        Sharpe of the last two years. criteria.py says that alphas using several datasets get
+        IS_LADDER_SHARPE instead. That response has not been seen at delay 1, so such an alpha
+        stays CHECK_UNVERIFIED until it has been.
+      SELF_CORRELATION: "PnL correlation with the user's own alphas, below 0.7."
+      PROD_CORRELATION: "PnL correlation with every alpha in production, below 0.7."
+      DATA_DIVERSITY: "Listed as blocking in criteria.py. PASS in both responses."
+      REGULAR_SUBMISSION: "Daily allowance of regular alphas (0 of 4 used in both responses)."
+    when_present:
+      POWER_POOL_CORRELATION: >-
+        Listed as blocking in criteria.py, but only one of the two responses has it.
+    informational:
+      CLUSTER_TEST: "Classification only. BRAIN documents that failing it does not block."
+      HT_TURNOVER: "High-turnover classification."
+      HT_HIGH_TURNOVER_RETURNS_RATIO: "High-turnover classification."
+      HT_LIQUID_TOP500_TOP200_SHARPE_RATIO: "High-turnover liquid subclass."
+      HT_LIQUID_TOP200_SHARPE: "High-turnover liquid subclass."
+      HT_AFTER_COST_SHARPE: "High-turnover after-cost subclass."
+      HT_INVESTABLE_MAX_TRADE_SHARPE: "High-turnover investable subclass."
+      HT_INVESTABLE_MAX_TRADE_TURNOVER: "High-turnover investable subclass."
+      HT_INVESTABLE_MAX_POSITION_SHARPE: "High-turnover investable subclass."
+      HT_INVESTABLE_MAX_POSITION_TURNOVER: "High-turnover investable subclass."
+      HT_ORTHOGONAL_RAM_NEUTRALIZATION: "High-turnover orthogonal subclass."
+      MATCHES_CLASSIFICATION: "Names the classifications that the alpha earned."
+      MATCHES_PYRAMID: "Names the pyramids, which only change the payout multiplier."
+      MATCHES_THEMES: "Theme match, which only changes the payout multiplier."
+      MATCHES_COMPETITION: >-
+        Competition match. criteria.py counts its FAIL as blocking, and FAIL blocks here too.
+        Both responses give WARNING, which only means that no competition matches.
+      OSMOSIS_ALLOCATION: "Allocation bookkeeping (CLASSIFICATION_CHECKS)."
