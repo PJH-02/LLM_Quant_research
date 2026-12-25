@@ -16,12 +16,33 @@ digits, `-` or `_`, starts with a letter or digit and is used once.
 | status | none | 0 |
 | login | [account] | 0, at most 6 per hour |
 | catalog | [datasets, region, universe, delay] | 0 |
-| check | expression, [region, universe, delay] | 1 |
+| catalog | add_settings_to (nothing else): copy that catalogue with the allowed settings | 0 |
+| check | expression, [region, universe, delay, catalog, settings] | 1 |
 | correlation | alpha_id, [region, universe, delay] | 0 |
-| evolve | catalog (file name in Zone C catalogs), campaign_id, sims, [seed, seeds] | sims |
+| recover | none: read accepted simulations whose result is missing | 0 |
+| evolve | catalog, campaign_id, sims, [seed, seeds, parallel, settings] | at most sims |
 
-The only account is wq_rc_main. A seed has expression, settings (exactly region, universe, delay)
-and genome (source_atom_ids, economic_idea). There is no submission command.
+`catalog` and `add_settings_to` are file names in Zone C's catalogs folder. `parallel` is 1 to 3.
+`settings` is an object with some of these six. The grid has its own arguments, or is the one of
+the catalogue.
+
+| setting | JSON value |
+| --- | --- |
+| decay | whole number, 0 to 512 |
+| truncation | number, 0 to 1 |
+| neutralization, unitHandling | upper-case name, for example "SECTOR" |
+| pasteurization, nanHandling | "ON" or "OFF" |
+
+BRAIN's own list decides after that. It is in the catalogue, so check needs `catalog` for any
+setting other than the defaults.
+
+The only account is wq_rc_main. A seed has expression, settings (region, universe, delay, and any
+of the six) and genome (source_atom_ids, economic_idea, and settings_reason if one of the six is
+set). There is no submission command.
+
+`tools/wq_request.py` writes a request in the right way, waits and prints the answer. Exit code 0
+is success, 1 an error in the answer, 2 not sent, 3 no answer in time (default 600 s; ask again
+with `--wait <id>`, never send it twice).
 
 ## Reply format
 
@@ -35,6 +56,10 @@ output.status `authenticated`, or a code such as LOGIN_REQUIRED (stopped with `q
 RATE_LIMITED or INTERRUPTED (STOP, Ctrl+C, the end time or a closed window; after a closed window
 it is written at the next start). No other request gets a final file.
 
+`unread_simulations` is there when a command ended before it read the result of simulations that
+BRAIN had accepted, after STOP, Ctrl+C or a lost session. It lists their locations. Send `recover`
+(after a login if needed). They are paid for, so do not send the same expressions again.
+
 | code | meaning |
 | --- | --- |
 | LOGIN_REQUIRED | send a login request |
@@ -43,7 +68,7 @@ it is written at the next start). No other request gets a final file.
 | LOGIN_FAILED | BRAIN refused the login itself, for example wrong credentials; do not repeat it |
 | LOGIN_LIMIT | too many logins in the last hour |
 | RATE_LIMITED | HTTP 429, try later |
-| QUOTA_USED | the CLI's own daily or campaign budget is used up |
+| QUOTA_USED | the CLI's own daily quota is used up, or has less left than the request asks for; error_text says how many are left |
 | LIMIT_EXCEEDED | more than the user allowed at the start |
 | ACCESS_DENIED | HTTP 403, a permission or the session |
 | BRAIN_UNREACHABLE | timeout or no connection |
@@ -59,11 +84,9 @@ broker does not know are left out and named in `omitted`. The full text is in th
 
 ## Adding commands or settings
 
-In tools/wq_broker.py: ARGUMENTS, the check in command(), and FIELDS or DATA for new output.
-For PJH-02/wq-parallel (44cd9c1) that is `parallel` on evolve, `recover` with cost 0, and the
-output names proposal, results_known_at_proposal, completion, unfinished, open_simulations,
-simulations and status_counts. Its stop_reason BRAIN_BUSY already gives the notice RATE_LIMITED. Then update
-brokerSha256 in the setup script, which a unit test compares, and run setup again.
+In tools/wq_broker.py: ARGUMENTS or SETTINGS, the check in command(), and FIELDS or DATA for new
+output. A unit test compares the table with the CLI's options. Then update brokerSha256 in the
+setup script, which a unit test compares too, and run setup again.
 
 ## Decisions
 
@@ -79,8 +102,16 @@ brokerSha256 in the setup script, which a unit test compares, and run setup agai
 - Start check: every file name, link and hard link, the content of our code, the client and
   Python's binaries, but only size and time of the libraries. Hashing all 0.5 GB took 298 s the
   first time and 22 s the second time on this PC, the present check 5 to 7 s under load.
-- Limits: a request counts for its UTC day of admission. If it ends on another day, the
+- Limits: a request counts for its UTC day of admission with the most that it can start. For
+  evolve that is `sims`, which includes the robustness runs. If it ends on another day, the
   simulations it reports (or its full amount if it reports none) count for that day as well.
+- The CLI's quota: its budget stops at 95 % of 400 a day over all accounts, so the start question
+  offers 380. The broker reads what is left from `status` (`simulations_today`) before each
+  request that simulates, and refuses one that the CLI could not finish. That count includes
+  simulations started without the broker.
+- What a finished request did not use comes back. Used is the larger of the CLI's report and the
+  growth of the ledger's count, in which a POST without an answer counts. After INTERRUPTED,
+  CLI_FAILED or INVALID_OUTPUT the full amount stays used, because something may be missing there.
 - The end time stops admission. STOP and Ctrl+C close the input of the CLI, which raises
   KeyboardInterrupt there. After 120 s it is ended. A login ends with the session.
 
@@ -103,21 +134,21 @@ brokerSha256 in the setup script, which a unit test compares, and run setup agai
   Zone C are trusted. At start the owner and write permissions of C:\QuantResearchOS, zones and
   zone_c are checked, not each file below.
 - Closing the window or a crash ends the CLI at once. The request is answered INTERRUPTED at
-  the next start, without its results. The ledger has the accepted simulations. The share of
+  the next start, without its results. The ledger has the accepted simulations and `recover`
+  reads them. The share of
   such a request that ran after midnight is not counted for the new day.
 - An interrupt that arrives while the CLI writes its report or its last line can still lose
   that output, as in the CLI itself.
 
-## Face check: what is missing in src
+## Face check
 
 The user presses Enter in the window, and the CLI completes the link that it showed, without
-asking for a new one. If the login ends before that (q, 30 minutes, STOP, closed window), the next login asks
-BRAIN for a new link, and a face check that was finished meanwhile is lost. To complete it first,
-`authenticate()` in src/adapters/genomic_wqb/live_session.py would need, for `login=True` and
-before `client.authenticate()`: read `client.pending_persona(resolve=False)`; if it has an
-`inquiry`, call `client.complete_persona(inquiry=...)`; on success save the session and return;
-otherwise go on as now. Whether that result carries the inquiry must be checked in the pinned
-client.
+asking for a new one. If the login ends before that (q, 30 minutes, STOP, closed window), the next
+login first completes the challenge that is still stored, so a face check that was finished
+meanwhile counts and no new link is needed. In the pinned client (2f57dd2, server/wqb_api.py)
+`pending_persona(resolve=False)` returns the inquiry from the stored file without a request. If
+BRAIN says that it is not finished or has expired, the login goes on with a link as before. Only
+a live login shows how long BRAIN keeps a finished check.
 
 ## Checks by hand (not run yet)
 
@@ -130,13 +161,17 @@ client.
 4. With limits 0: status, an unknown command, a reused id, a symbolic link in inbox.
 5. STOP and Ctrl+C during a request, and closing the window. No python.exe is left.
 6. Live, after approval: a login with a face check. Only this shows whether BRAIN accepts the
-   Enter, how long a link stays valid, and that no link reaches the outbox.
+   Enter, how long a link stays valid, and that no link reaches the outbox. Once, finish the face
+   check after closing the window, and see that the next login needs no link.
+7. Live: `catalog`, then `check` with `settings`, then `evolve` with `parallel` 3 and STOP while
+   three run. `unread_simulations` names them, and `recover` reads them after the next start.
 
 ## Commands
 
 ```powershell
 $env:PYTHONUTF8=1; $env:OMP_NUM_THREADS=2; $env:POLARS_MAX_THREADS=4
-uv run --frozen pytest -q tests/unit/test_wq_broker.py
+uv run --frozen pytest -q tests/unit/test_wq_broker.py tests/unit/test_wq_request.py
+uv run --frozen pytest -q tests/unit/test_wq_broker_end_to_end.py  # the committed code, about 2 minutes
 uv run --frozen ruff check
 uv run --frozen ruff format --check
 uv run --frozen mypy src tools
