@@ -93,9 +93,10 @@ def test_recover_shows_older_rows_without_a_pass(passing: World, code: Any, sett
     left_open(passing, code, settings)
     left_open(passing, CODE, dict(DEFAULT_SETTINGS))
     old, new = passing.runner.recover(RC)
-    assert (old["status"], old["lifecycle_state"]) == ("JUDGED", "CHECK_UNVERIFIED")
+    assert (old["status"], old["lifecycle_state"]) == ("INCOMPLETE", "CHECK_UNVERIFIED")
     assert "never" in old["reason"] and old["metrics"]["Sharpe"] == 2.0
-    assert new["lifecycle_state"] == "SUBMITTABLE" and places(passing) == []
+    # Nothing shows that it is the alpha that was sent, so its row stays open.
+    assert new["lifecycle_state"] == "SUBMITTABLE" and places(passing) == [f"{SIM}/1"]
 
 
 def pending(world: World, still: Any) -> None:

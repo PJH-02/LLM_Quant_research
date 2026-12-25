@@ -1116,9 +1116,11 @@ class HeadlessGenomicRunner:
             return {"status": "RUNNING" if status is None else "NOT_READABLE"}
         found: dict[str, Any] = {"status": "ALREADY_RECORDED", "alpha_id": alpha_id}
         state = "RECORDED"
-        if not self._mirror.has_final_check(alpha_id, alias):
-            settings = _with_types(sim.settings)
-            proven = sim.expression is not None and settings.keys() == DEFAULT_SETTINGS.keys()
+        settings = _with_types(sim.settings)
+        proven = sim.expression is not None and settings.keys() == DEFAULT_SETTINGS.keys()
+        if not proven or not self._mirror.has_final_check(
+            alpha_id, alias, expression=str(sim.expression), settings=settings
+        ):
             result, report = self.check_existing(
                 alpha_id,
                 account=alias,
@@ -1136,6 +1138,7 @@ class HeadlessGenomicRunner:
                 "metrics": report.get("metrics", {}),
             }
             if not _is_final(result):  # stays open for another try
-                return found | {"status": "INCOMPLETE" if "not_read" in summary else "PENDING"}
+                waits = state == WQLifecycleState.CHECKS_PENDING.value and "not_read" not in summary
+                return found | {"status": "PENDING" if waits else "INCOMPLETE"}
         close(alpha_id, state)
         return found

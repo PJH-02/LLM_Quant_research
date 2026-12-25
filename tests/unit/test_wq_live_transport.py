@@ -628,7 +628,7 @@ def test_recover_judges_nothing_twice_and_closes_failures(
             reservation_id=name,
             campaign_id="c",
             expression="rank(-returns)",
-            settings=SETTINGS,
+            settings=dict(DEFAULT_SETTINGS),
         )
     wire.add("OPTIONS", SIM)
     wire.add("GET", SIM + "/a", body={"status": "COMPLETE", "alpha": "A1"})

@@ -20,7 +20,7 @@ from tests.unit.test_wq_live_transport import (
     SIM,
 )
 from tests.unit.test_wq_parallel import RC, STD, World, drain
-from tests.unit.test_wq_parallel_review import GRID, charged, places
+from tests.unit.test_wq_parallel_review import CODE, GRID, charged, left_open, places
 
 __all__ = ["baseline_args", "wqb_root", "zone_c", "zone_root"]  # fixtures
 world = test_wq_parallel.world
@@ -154,3 +154,50 @@ def test_both_accounts_must_report_the_alpha_that_was_sent(passing: World) -> No
     assert outcome.sim_slots_consumed == 1 and outcome.tier2_result is None
     assert "expression" in outcome.tier1_metrics["error"]
     assert places(passing, STD) == [f"{SIM}/1"]
+
+
+# ------------------------------------------------------------------ 3: correlation and recovery
+
+
+def correlate(world: World, alpha_id: str) -> Any:
+    return world.runner.check_existing(
+        alpha_id, account=RC, settings=dict(GRID), campaign_id="wq_smoke"
+    )[0]
+
+
+@pytest.mark.parametrize("sharpe", [2.0, 0.8])
+@pytest.mark.parametrize("change", [{"regular": ...}, {"settings": GRID}])
+def test_correlation_gives_values_but_no_verdict_without_identity(
+    world: World, change: dict[str, Any], sharpe: float
+) -> None:
+    world.brain.sharpe = lambda _: sharpe
+    left_open(world, CODE, dict(DEFAULT_SETTINGS))
+    world.brain.sims[1]["seen"] = 0.0
+    reported(world, **change)
+    result = correlate(world, "A1")
+    assert result.lifecycle_state is S.CHECK_UNVERIFIED
+    assert result.report_summary["identity_problems"]
+    assert result.report_summary["self_corr"] == 0.2 and result.report_summary["check_details"]
+    assert result.check_snapshot.sharpe == sharpe
+
+
+def test_correlation_of_a_complete_alpha_is_final_with_every_setting(passing: World) -> None:
+    left_open(passing, CODE, dict(DEFAULT_SETTINGS), decay=7)
+    passing.brain.sims[1]["seen"] = 0.0
+    result = correlate(passing, "A1")
+    assert result.lifecycle_state is S.SUBMITTABLE
+    assert result.check_snapshot.settings == DEFAULT_SETTINGS | {"decay": 7}
+
+
+@pytest.mark.parametrize("change", [{"code": "rank(close)"}, {"decay": 9}, {}])
+def test_an_earlier_verdict_closes_only_the_same_request(
+    passing: World, change: dict[str, Any]
+) -> None:
+    left_open(passing, CODE, dict(DEFAULT_SETTINGS), **change)
+    passing.brain.sims[1]["seen"] = 0.0
+    assert correlate(passing, "A1").lifecycle_state is S.SUBMITTABLE
+    (row,) = passing.runner.recover(RC)
+    if change:
+        assert row["status"] == "NOT_READABLE" and places(passing) == [f"{SIM}/1"]
+    else:
+        assert row["status"] == "ALREADY_RECORDED" and places(passing) == []
