@@ -63,21 +63,30 @@ def send(home: Path, rid: str, command: str, args: dict[str, Any]) -> None:
     draft.rename(target)
 
 
+def read(path: Path) -> dict[str, Any] | None:
+    """The reply, or None while there is none that can be read."""
+    try:
+        return dict(json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return None
+    except PermissionError as exc:  # for a moment while Windows renames or scans a new file
+        print(f"Trying again: {exc}", file=sys.stderr, flush=True)
+        return None
+
+
 def wait(home: Path, rid: str, seconds: float) -> dict[str, Any] | None:
     """The answer, or None after the time limit. A login with a face check has a second one."""
     until = time.monotonic() + seconds
     first, final = (home / "outbox" / f"{rid}{ending}" for ending in (".json", ".final.json"))
     told = False
     while True:
-        if final.exists():
-            return dict(json.loads(final.read_text(encoding="utf-8")))
-        if first.exists():
-            reply = json.loads(first.read_text(encoding="utf-8"))
+        if (reply := read(final)) is not None:
+            return reply
+        if not told and (reply := read(first)) is not None:
             if reply["error"] != WAITING:
-                return dict(reply)
-            if not told:
-                told = True
-                print(reply["error_text"], file=sys.stderr, flush=True)
+                return reply
+            told = True
+            print(reply["error_text"], file=sys.stderr, flush=True)
         if time.monotonic() >= until:
             return None
         time.sleep(POLL_SEC)

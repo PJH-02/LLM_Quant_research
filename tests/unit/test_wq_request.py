@@ -67,6 +67,21 @@ def test_a_face_check_is_waited_for(home, capsys):
     assert json.loads(shown.out) == done and shown.err.count("Face check needed") == 1
 
 
+def test_a_reply_that_is_locked_for_a_moment_is_read_again(home, capsys, monkeypatch):
+    b.send_reply(b.result(0, None, {"status": "OK"}), "a.json", home, home / "outbox")
+    original, denied = Path.read_text, []
+
+    def locked(path, *args, **kwargs):
+        if path.name == "a.json" and len(denied) < 2:
+            denied.append(path)
+            raise PermissionError(13, "Permission denied")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", locked)
+    assert r.main(["--wait", "a"]) == 0
+    assert len(denied) == 2 and capsys.readouterr().err.count("Trying again") == 2
+
+
 def test_errors_and_the_time_limit(home, capsys, tmp_path):
     answer(home, (".json", b.result(1, "LOGIN_REQUIRED"))).join(0)
     file = tmp_path / "args.json"
