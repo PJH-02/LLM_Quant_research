@@ -31,8 +31,14 @@ from evaluation.freeze import (
     bundle_plain,
     ledger_payload,
     outcome_key,
+    read_frozen,
 )
-from evaluation.freeze_trust import sign_freeze_authorization, utc_time
+from evaluation.freeze_trust import (
+    TrustAnchors,
+    load_trust_anchors,
+    sign_freeze_authorization,
+    utc_time,
+)
 from tests.unit.test_freeze_and_report import (
     APPROVED,
     APPROVER,
@@ -128,7 +134,7 @@ def test_untouched_publication_resumes(published: tuple[Case, FrozenBundle13]) -
     ],
 )
 def test_resume_refuses_a_forged_reported_event(
-    published: tuple[Case, FrozenBundle13], column: str, value: str
+    published: tuple[Case, FrozenBundle13], column: str, value: Any
 ) -> None:
     case, bundle = published
     with _altered(case, "REPORTED", column, value):
@@ -306,10 +312,14 @@ def test_resume_keeps_the_published_annotations_and_attempt_counts(case: Case) -
 # --------------------------------------------------------------------------- NEXT_RESEARCH
 @pytest.mark.parametrize(
     ("column", "value"),
-    [*COLUMNS.items(), ("event_id", "another-event"), ("event_timestamp_utc", FINALIZED)],
+    [
+        *COLUMNS.items(),
+        ("event_id", "another-event"),
+        ("event_timestamp_utc", FINALIZED),
+    ],
 )
 def test_resume_refuses_a_forged_next_research_event(
-    published: tuple[Case, FrozenBundle13], column: str, value: str
+    published: tuple[Case, FrozenBundle13], column: str, value: Any
 ) -> None:
     case, bundle = published
     with _altered(case, "NEXT_RESEARCH", column, value):
@@ -439,6 +449,24 @@ def test_report_refuses_a_freeze_without_pinned_trust_anchors(
         with pytest.raises(FreezeApprovalError) as exc:
             case.report(bundle)
         assert exc.value.code == "F_ANCHOR_UNPINNED"
+
+
+@pytest.mark.parametrize("pinned", ["None", "", "trust_anchors.yaml"])
+def test_anchors_without_a_file_never_match_a_pinned_path(
+    published: tuple[Case, FrozenBundle13], pinned: str
+) -> None:
+    case, bundle = published
+    loaded = load_trust_anchors(case.anchors)
+    unsourced = TrustAnchors(loaded.zone_b_handoff_keys, loaded.human_approvers)
+    with pytest.raises(FreezeApprovalError) as exc:
+        read_frozen(case.a, bundle, unsourced)
+    assert exc.value.code == "F_ANCHOR_PATH"
+    payload = {**_payload(case, "FROZEN"), "trust_anchors_path": pinned}
+    with _altered(case, "FROZEN", "payload_json", json.dumps(payload)):
+        for anchors in (unsourced, replace(unsourced, source=Path(pinned))):
+            with pytest.raises(FreezeApprovalError) as exc:
+                read_frozen(case.a, bundle, anchors)
+            assert exc.value.code == "F_ANCHOR_UNPINNED"
 
 
 # --------------------------------------------------------------------------- FROZEN

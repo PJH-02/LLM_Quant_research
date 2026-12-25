@@ -803,9 +803,9 @@ def read_frozen(
         utc_time(row["event_timestamp_utc"]),
     )
     pinned = stored.get("trust_anchors_path")
-    if not isinstance(pinned, str):
+    if not isinstance(pinned, str) or not Path(pinned).is_absolute():
         raise FreezeApprovalError(code="F_ANCHOR_UNPINNED")
-    if os.path.normcase(pinned) != os.path.normcase(str(anchors.source)):
+    if anchors.source is None or os.path.normcase(pinned) != os.path.normcase(anchors.source):
         raise FreezeApprovalError(code="F_ANCHOR_PATH")
     return RecordedFreeze(row, card, cohort, auth, evidence)
 
