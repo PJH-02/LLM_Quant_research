@@ -43,6 +43,11 @@ def _row(m: W2ArmMetrics) -> str:
     )
 
 
+def _excluded_line(m: W2ArmMetrics) -> str:
+    parts = [f"{reason}={count}" for reason, count in sorted(m.excluded_snapshots.items()) if count]
+    return f"- {m.arm_name}: {', '.join(parts) if parts else 'none'}"
+
+
 def render_w2_comparison_report(
     arms: list[W2ArmMetrics], *, confounding_notes: list[str], out_path: Path
 ) -> str:
@@ -82,6 +87,10 @@ def render_w2_comparison_report(
             for arm, (block, phase) in sorted(records.items())
         ),
         *(f"- {n}" for n in notes),
+        "",
+        "## 제외 스냅샷 사유별 집계",
+        "",
+        *(_excluded_line(a) for a in arms),
     ]
     if diag:
         lines += [
