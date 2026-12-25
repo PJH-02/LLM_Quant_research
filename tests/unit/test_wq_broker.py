@@ -1313,6 +1313,36 @@ def test_continues_across_midnight(tmp_path, monkeypatch):
         assert b.reserve(db, "more", "2025-01-01", 1, 1, 2) == "LIMIT_EXCEEDED"
 
 
+@pytest.mark.parametrize(
+    ("reply", "days", "carried"),
+    [
+        (b.result(0, None, {"sim_slots_consumed": 1}), 1, 1),
+        (b.result(1, "INTERRUPTED", {"sim_slots_consumed": 1}), 1, 4),
+        (b.result(1, "LOGIN_REQUIRED", {"sim_slots_consumed": 1}), 1, 4),
+        (b.result(1, "INTERRUPTED", {"sim_slots_consumed": 1}), 2, 4),
+    ],
+)
+def test_an_uncertain_end_keeps_the_reservation_on_every_day(
+    tmp_path, monkeypatch, reply, days, carried
+):
+    now = datetime(2024, 12, 30, 23, 59, 59, tzinfo=UTC)
+    monkeypatch.setattr(b, "datetime", type("Clock", (), {"now": staticmethod(lambda zone: now)}))
+    (tmp_path / "grid.json").write_text("{}", encoding="utf-8")
+    asked = request("evolve", campaign_id="c", catalog="grid.json", sims=4)
+
+    def launch(argv):
+        nonlocal now
+        now += timedelta(days=days - 1, seconds=2)
+        return reply
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE requests(id TEXT PRIMARY KEY, day TEXT, cost INTEGER)")
+        b.process(asked, "job-1", db, tmp_path, tmp_path / "s", 4, 4, launch, lambda: today(0))
+        found = db.execute("SELECT day, cost FROM requests ORDER BY day").fetchall()
+    later = [("2024-12-31", carried), ("2025-01-01", carried)][:days]
+    assert found == [("2024-12-30", 4), *later]
+
+
 def test_end_time():
     now = datetime(2024, 2, 28, 18, tzinfo=UTC)
     assert b.deadline("", now) == now + timedelta(hours=12)
@@ -1329,6 +1359,7 @@ def test_the_start_question_offers_what_the_cli_allows():
     asked = []
     b.limits(Path(b.__file__).parents[1], lambda text: asked.append(text) or "")
     assert "(0..380)" in asked[0] and "(0..380)" in asked[1]
+    assert "running request goes on" in asked[2]
 
 
 @pytest.mark.parametrize("quota", [0, 7])

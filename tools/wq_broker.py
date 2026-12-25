@@ -901,7 +901,8 @@ def process(
     launch: Callable[[list[str]], Json],
     usage: Callable[[], Json],
 ) -> Json:
-    day = datetime.now(UTC).date().isoformat()
+    first = datetime.now(UTC).date()
+    day = first.isoformat()
     refusal, argv, cost = "", [""], 0
     try:
         if isinstance(request, Exception):
@@ -931,13 +932,17 @@ def process(
         return result(None, "QUOTA_USED", None, f"{text}, with those of other programs counted")
     print("Running", rid, json.dumps(request, ensure_ascii=True), flush=True)
     reply = launch(argv)
-    today = datetime.now(UTC).date().isoformat()
-    if cost and today != day:
-        # Which part ran after midnight is unknown here, so all of it counts for today as well.
+    last = datetime.now(UTC).date()
+    if cost and last != first:
+        # Which part ran after midnight is unknown here, so all of it counts for each later day as
+        # well. Only a request that ended without an error proves that it used less than asked.
         used = (reply["output"] or {}).get("sim_slots_consumed")
-        carried = min(cost, used) if type(used) is int and used >= 0 else cost
+        proven = reply["error"] is None and type(used) is int and used >= 0
+        carried = min(cost, used) if proven else cost
         with db:  # no request id contains @
-            db.execute("INSERT INTO requests VALUES(?,?,?)", (f"{rid}@{today}", today, carried))
+            for number in range(1, (last - first).days + 1):
+                later = (first + timedelta(days=number)).isoformat()
+                db.execute("INSERT INTO requests VALUES(?,?,?)", (f"{rid}@{later}", later, carried))
     elif before and reply["error"] in UNDERSTOOD and (after := today_of(usage())):
         # The CLI writes every simulation down before it waits for it, a lost answer included.
         used = (reply["output"] or {}).get("sim_slots_consumed")
@@ -1067,7 +1072,8 @@ def serve(
             text = "The broker ended during this login. Send a new one"
             publish_reply(rid, result(None, "INTERRUPTED", None, text), FINAL)
 
-    print(f"Ready until {end.isoformat()}. Inbox {inbox} Outbox {outbox}", flush=True)
+    print(f"New requests until {end.isoformat()}. Inbox {inbox} Outbox {outbox}", flush=True)
+    print("A request that runs then goes on and may still simulate. Ctrl+C stops it.", flush=True)
     while not closed():
         for path in inbox.iterdir():
             if closed():
@@ -1196,7 +1202,10 @@ def limits(project: Path, prompt: Callable[[str], str]) -> tuple[int, int, datet
 
     limit, daily = choose("request"), choose("UTC day")
     while True:
-        value = prompt("End time UTC (YYYY-MM-DD HH:MM) or hours 1..168 [12]: ").strip()
+        value = prompt(
+            "End time for new requests, a running request goes on and may still simulate. "
+            "UTC (YYYY-MM-DD HH:MM) or hours 1..168 [12]: "
+        ).strip()
         try:
             return limit, daily, deadline(value, datetime.now(UTC))
         except (ValueError, OverflowError):

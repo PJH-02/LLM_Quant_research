@@ -108,7 +108,8 @@ setup script, which a unit test compares too, and run setup again.
   first time and 22 s the second time on this PC, the present check 5 to 7 s under load.
 - Limits: a request counts for its UTC day of admission with the most that it can start. For
   evolve that is `sims`, which includes the robustness runs. If it ends on another day, the
-  simulations it reports (or its full amount if it reports none) count for that day as well.
+  simulations it reports count for every later day as well. After any error, or without such a
+  number, its full amount does.
 - The CLI's quota: its budget stops at 95 % of 400 a day over all accounts, so the start question
   offers 380. The broker reads what is left from `status` (`simulations_today`) before each
   request that simulates, and refuses one that the CLI could not finish. That count includes
