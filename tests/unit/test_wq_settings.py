@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from dataclasses import replace as dc_replace
 from pathlib import Path
@@ -413,6 +413,65 @@ def test_a_pass_is_tested_at_neighbouring_settings() -> None:
     assert result["sims_for_robustness"] == 4
     lines = "\n".join(report_lines(1, report))
     assert "robustness (settings)" in lines and "one step around decay" in lines
+
+
+def at_once(e: EvolveEngine, jobs: int) -> None:
+    """Let the runner ask for so many simulations before it returns the first result."""
+
+    def iter_batch(candidates: Iterator[Any], **_: Any) -> Iterator[WQSimOutcome]:
+        running: list[WQCandidateSpec] = []
+        while (spec := next(candidates, False)) is not False or running:
+            if spec:
+                running.append(spec)
+            if len(running) == jobs or not spec:
+                yield e._runner._one(running.pop(0))  # type: ignore[attr-defined]
+
+    e._runner.iter_batch = iter_batch  # type: ignore[method-assign, assignment]
+
+
+EDGE = seed_spec(  # MARKET and decay 0 are the first of their lists, so there is no step down
+    "rank(ts_mean(returns, 21))",
+    settings={**GRID, "decay": 0, "neutralization": "MARKET"},
+    genome={**(seed_spec("x").genome or {}), "settings_reason": "edge"},
+)
+
+
+@pytest.mark.parametrize("sims", [4, 5, 8])
+def test_parallel_runs_keep_the_test_that_a_pass_really_needs(sims: int) -> None:
+    for jobs in (1, 2, 3):
+        e = search(lambda s: {"sharpe": 1.8 if "returns" in s.expression else 0.5}, w1_seeds=[EDGE])
+        at_once(e, jobs)
+        result = e.run(sims)
+        assert result["attempts"] <= sims
+        first = next(t for t in result["trials"] if t["id"] == "c1")
+        assert first["robustness"]["verdict"] == "PASSED", jobs
+        assert len(first["robustness"]["neighbours"]) == 3
+        assert e.reports[0]["expression"] == "rank(ts_mean(returns, 21))"
+
+
+def test_the_reserve_counts_what_is_not_measured_yet() -> None:
+    e = search(w1_seeds=[EDGE])
+    e._limit = 5
+    e._set_caps()
+    job = e._search_job()
+    assert job is not None and len(e._unmeasured(job.candidate)) == 3
+    e._running[1] = job
+    assert e._left() == 4 and not e._reserved()  # one more leaves the three
+    e._limit = 4
+    assert e._reserved()
+    tree, settings = job.candidate.tree, e._settings_neighbours(job.candidate.settings)[0]
+    e._known[e._key(tree, settings)] = None  # type: ignore[assignment]
+    assert not e._reserved()
+    e._limit = 2  # too little for the test in any case, so waiting protects nothing
+    assert not e._reserved()
+
+
+def test_settings_that_cannot_be_tested_say_why() -> None:
+    base = {**POLICY.settings, "neutralization": "NONE"}
+    e = search(policy=policy(settings=base), fixed_settings={"decay": 4})
+    text = e._settings_test({**DEFAULT_SETTINGS, "neutralization": "NONE"})
+    assert text.startswith("NOT TESTED: neutralization NONE has no neighbour in MARKET, SECTOR")
+    assert "searched" not in text
 
 
 def test_a_pass_at_one_setting_only_is_a_lone_spike() -> None:

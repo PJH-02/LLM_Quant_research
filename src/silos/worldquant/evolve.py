@@ -272,7 +272,7 @@ class EvolveEngine:
         if (problem := refusal(self._base, catalog.allowed_settings, grid=self._grid)) is not None:
             raise SettingsError(problem)
         self._ladders = self._allowed_ladders()
-        self._per_pass = 2 * _NEIGHBOURS if self._ladders else _NEIGHBOURS
+        self._per_pass = 2 * _NEIGHBOURS if self._ladders else _NEIGHBOURS  # at most
         self._variants = Counter(prior_variants or {})  # settings tried, by hypothesis
         self._sent: set[str] = set()
         self._known: dict[str, tuple[WQSimOutcome, Measurement]] = {}
@@ -1093,10 +1093,11 @@ class EvolveEngine:
         A pass without its test is not reported. When too little is left for a test in any case,
         waiting protects nothing, so the last simulations run together.
         """
-        after, needed = self._left() - 1, self._per_pass
-        searching = any(job.kind != "robustness" for job in self._running.values())
-        # Without one that runs, only the proposal itself could need the test.
-        return after < needed <= self._reachable() - (not searching)
+        after, reachable = self._left() - 1, self._reachable()
+        searching = [job.candidate for job in self._running.values() if job.kind != "robustness"]
+        if not searching:  # only the proposal itself could need it, and it is not known yet
+            return after < self._per_pass <= reachable - 1
+        return any(after < len(self._unmeasured(c)) <= reachable for c in searching)
 
     def _search_job(self) -> _Job | None:
         """The next proposal, or None when there is no budget or no idea for one."""
@@ -1263,21 +1264,30 @@ class EvolveEngine:
             found.append(moved)
         return found
 
+    def _cases(self, candidate: Candidate) -> list[tuple[str, Node, Mapping[str, Any]]] | None:
+        """What the test of a pass simulates, or None when it cannot be tested."""
+        own = candidate.settings
+        neighbours = self._neighbours(candidate.tree)
+        if any(tree == candidate.tree or self._invalid(tree) for tree in neighbours):
+            return None
+        cases = [("look-back", tree, own) for tree in neighbours]
+        return cases + [("settings", candidate.tree, s) for s in self._settings_neighbours(own)]
+
+    def _unmeasured(self, candidate: Candidate) -> set[str]:
+        """The cases that still need a simulation. A settings variant may have measured some."""
+        cases = self._cases(candidate) or []
+        return {self._key(tree, settings) for _, tree, settings in cases} - set(self._known)
+
     def _robustness(
         self, candidate: Candidate, center: Measurement, rows: list[dict[str, Any]]
     ) -> Generator[_Request | None, _Reply | None, str]:
         """The verdict. ``rows`` gets every finished neighbour, also if a later one raises."""
-        own = candidate.settings
-        neighbours = self._neighbours(candidate.tree)
-        if any(tree == candidate.tree or self._invalid(tree) for tree in neighbours):
+        if (cases := self._cases(candidate)) is None:
             return "UNVERIFIED"
-        cases = [("look-back", tree, own) for tree in neighbours]
-        cases += [("settings", candidate.tree, s) for s in self._settings_neighbours(own)]
         floor = self._policy.min_neighbour_sharpe_ratio * center.metrics["Sharpe"]
         try:
             while True:
-                # A settings variant may already have measured some of them.
-                new = {self._key(tree, settings) for _, tree, settings in cases} - set(self._known)
+                new = self._unmeasured(candidate)
                 if self._stop_error is not None:
                     return "NOT_FINISHED"
                 if len(new) <= self._left():
@@ -1416,7 +1426,13 @@ class EvolveEngine:
     def _settings_test(self, settings: Mapping[str, Any]) -> str:
         if self._settings_neighbours(settings):
             return f"one step around {', '.join(self._ladders)}"
-        return f"NOT TESTED: {self._settings_status()}"
+        if not self._ladders:
+            return f"NOT TESTED: {self._settings_status()}"
+        stuck = [
+            f"{name} {settings[name]} has no neighbour in {', '.join(map(str, ladder))}"
+            for name, ladder in self._ladders.items()
+        ]
+        return f"NOT TESTED: {'; '.join(stuck)}"
 
     def _settings_status(self) -> str:
         if self._ladders:
