@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable
 from contextlib import closing
@@ -35,6 +36,9 @@ MAX_REQUEST = 64 * 1024
 GRACE_SEC = 120.0
 LOGIN_GRACE_SEC = 10.0
 WAITING = "WAITING_FOR_USER"
+SETTLE_SEC = 2.0  # an unreadable request that no longer changes for so long is refused
+PUBLISH_SEC = 10.0  # how long another program may keep a new reply file open
+LOGINS_PER_HOUR = 6
 ID = r"[a-z0-9][a-z0-9_-]{0,47}"
 NAME = r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}"
 CATALOG = NAME + r"\.json"
@@ -740,7 +744,8 @@ def reserve(
     with db:
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT 1 FROM requests WHERE id=?", (rid,)).fetchone():
-            return "REUSED_ID"
+            # Requests with a reply are skipped, so this one lost its broker.
+            return "INTERRUPTED"
         used = db.execute(
             "SELECT coalesce(sum(cost),0) FROM requests WHERE day=?", (day,)
         ).fetchone()[0]
@@ -754,7 +759,8 @@ Launch = Callable[[list[str], Callable[[], bool], Callable[[], None]], Json]
 
 
 def process(
-    path: Path,
+    request: Json | Exception,
+    rid: str,
     db: sqlite3.Connection,
     catalogs: Path,
     seeds: Path,
@@ -762,21 +768,52 @@ def process(
     daily: int,
     launch: Callable[[list[str]], Json],
 ) -> Json:
-    rid = path.stem
+    day = datetime.now(UTC).date().isoformat()
+    refusal, argv, cost = "", [""], 0
     try:
-        request = parse(request_bytes(path))
+        if isinstance(request, Exception):
+            raise request
         argv, cost = command(request, rid, catalogs, seeds)
     except (OSError, TypeError, ValueError, RecursionError) as exc:
-        reason = reserve(db, rid, datetime.now(UTC).date().isoformat(), 0, limit, daily)
-        text = f"{type(exc).__name__}: {exc}. Send it again under a new id"
-        return result(None, reason or "INVALID_REQUEST", None, "" if reason else text)
-    # The admission date owns the whole reservation, including any work still
-    # running at midnight. Never mutate or reset a prior day's ledger entries.
-    reason = reserve(db, rid, datetime.now(UTC).date().isoformat(), cost, limit, daily)
+        refusal = f"{type(exc).__name__}: {exc}. Send it again under a new id"
+    reason = reserve(db, rid, day, cost, limit, daily)
+    if reason == "INTERRUPTED":
+        text = "The broker ended during this request. Simulations may have run: check the ledger"
+        return result(None, reason, None, text)
+    if refusal:
+        return result(None, "INVALID_REQUEST", None, refusal)
     if reason:
-        return result(None, reason)
+        text = f"{cost} simulations asked. At most {limit} per request and {daily} per UTC day"
+        return result(None, reason, None, text)
     print("Running", rid, json.dumps(request, ensure_ascii=True), flush=True)
-    return launch(argv)
+    reply = launch(argv)
+    today = datetime.now(UTC).date().isoformat()
+    if cost and today != day:
+        # Which part ran after midnight is unknown here, so all of it counts for today as well.
+        used = (reply["output"] or {}).get("sim_slots_consumed")
+        carried = min(cost, used) if type(used) is int and used >= 0 else cost
+        with db:  # no request id contains @
+            db.execute("INSERT INTO requests VALUES(?,?,?)", (f"{rid}@{today}", today, carried))
+    return reply
+
+
+def send_reply(reply: Json, name: str, run: Path, outbox: Path) -> None:
+    """Keep a private copy first: any program can hold a new file in the outbox open."""
+    data = json.dumps(reply, allow_nan=False)
+    private = run / f"reply-{name}"
+    private.write_text(data, encoding="utf-8")
+    until = time.monotonic() + PUBLISH_SEC
+    while True:
+        temp = outbox / f"{uuid.uuid4().hex}.tmp"
+        temp.write_text(data, encoding="utf-8")
+        try:
+            temp.replace(outbox / name)
+            return
+        except PermissionError:
+            if time.monotonic() >= until:
+                print(f"The reply could not be published. It is in {private}", flush=True)
+                raise
+        time.sleep(0.25)
 
 
 def serve(
@@ -808,27 +845,54 @@ def serve(
     def closed() -> bool:
         return stopped() or datetime.now(UTC) >= end or time.monotonic() >= until
 
-    def handle(path: Path) -> None:
+    unreadable: dict[str, tuple[tuple[int, int], float]] = {}
+    logins: deque[float] = deque()
+
+    def load(path: Path) -> Json | Exception | None:
+        """The request, why it is refused, or None while its writer may still be at work."""
+        try:
+            return parse(request_bytes(path))
+        except FileNotFoundError:
+            return None
+        except (OSError, TypeError, ValueError, RecursionError) as exc:
+            if getattr(exc, "winerror", None) == 32:  # still open in another program
+                return None
+            info = path.lstat()
+            state, now = (info.st_size, info.st_mtime_ns), time.monotonic()
+            before, since = unreadable.get(path.name, (None, now))
+            if state != before:
+                unreadable[path.name] = (state, now)
+                return None
+            return exc if now - since >= SETTLE_SEC else None
+
+    def handle(path: Path, request: Json | Exception) -> None:
         answered = False
 
-        def publish(reply: Json) -> None:
+        def answer_with(reply: Json) -> None:
             nonlocal answered
             answered = True
-            temp = outbox / "reply.tmp"
-            temp.write_text(json.dumps(reply, allow_nan=False), encoding="utf-8")
-            temp.replace(outbox / path.name)
+            stamp = datetime.now(UTC).isoformat(timespec="seconds")
+            send_reply({"id": path.stem, "finished_utc": stamp} | reply, path.name, run, outbox)
 
         def waiting() -> None:
             text = "Face check needed in the broker window. Later requests wait for it"
-            publish(result(None, WAITING, None, text))
+            answer_with(result(None, WAITING, None, text))
 
         def guarded(argv: list[str]) -> Json:
+            if argv[0] == "login":
+                now = time.monotonic()
+                while logins and now - logins[0] >= 3600:
+                    logins.popleft()
+                if len(logins) >= LOGINS_PER_HOUR:
+                    return result(None, "LOGIN_LIMIT", None, f"{LOGINS_PER_HOUR} logins per hour")
+                logins.append(now)
             # Only a login, which needs the user, may not outlast the end time.
             return launch(argv, closed if argv[0] == "login" else stopped, waiting)
 
-        reply = process(path, db, catalogs, run / f"seed-{path.stem}.json", limit, daily, guarded)
+        seeds = run / f"seed-{path.stem}.json"
+        reply = process(request, path.stem, db, catalogs, seeds, limit, daily, guarded)
         if not answered:
-            publish(reply)
+            answer_with(reply)
         print("Finished", path.stem, reply["error"] or "OK", flush=True)
 
     print(f"Ready until {end.isoformat()}. Inbox {inbox} Outbox {outbox}", flush=True)
@@ -838,8 +902,8 @@ def serve(
                 break
             if not matches(ID + r"\.json", path.name) or path.is_reserved():
                 continue
-            if not (outbox / path.name).exists():
-                handle(path)
+            if not (outbox / path.name).exists() and (request := load(path)) is not None:
+                handle(path, request)
         time.sleep(0.25)
     print("Broker stopped. Requests without a reply stay for the next start.", flush=True)
 

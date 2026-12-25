@@ -406,6 +406,120 @@ def test_end_time_stops_admission_only(tmp_path, name):
     assert [p.name for p in (tmp_path / "outbox").iterdir()] == ["a.json"]
 
 
+def session(home, launch, replies, prepare=lambda: None, db=None, seconds=20):
+    """Serve until so many replies are there, or until the time is over."""
+    for folder in ("inbox", "outbox"):
+        (home / folder).mkdir(exist_ok=True)
+    prepare()
+    end = datetime.now(UTC) + timedelta(seconds=seconds)
+    halt = threading.Event()
+
+    def watch():
+        while len(list((home / "outbox").glob("*.json"))) < replies:
+            time.sleep(0.05)
+        halt.set()
+
+    threading.Thread(target=watch, daemon=True).start()
+    with closing(sqlite3.connect(db or ":memory:")) as connection:
+        serve(home, connection, 9, 9, end, launch, halt)
+    return {
+        path.stem: json.loads(path.read_text(encoding="utf-8"))
+        for path in (home / "outbox").glob("*.json")
+    }
+
+
+def answer_ok(argv, stop, waiting):
+    return b.result(0, None, {"status": "OK"})
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing rules")
+def test_reply_survives_a_program_that_holds_it_open(tmp_path, monkeypatch):
+    held = []
+
+    def hold():
+        (tmp_path / "inbox/a.json").write_text(json.dumps(request() | {"id": "a"}), "utf-8")
+
+        def grab():  # the first temporary reply, for about a second
+            while not held:
+                for path in (tmp_path / "outbox").glob("*.tmp"):
+                    with path.open("rb"):
+                        held.append(path)
+                        time.sleep(1)
+                    return
+
+        threading.Thread(target=grab, daemon=True).start()
+
+    original = Path.replace
+
+    def slow(path, target):  # gives the other program its chance
+        if path.suffix == ".tmp" and not held:
+            time.sleep(0.5)
+        return original(path, target)
+
+    monkeypatch.setattr(Path, "replace", slow)
+    replies = session(tmp_path, answer_ok, 1, hold)
+    assert held and replies["a"]["output"] == {"status": "OK"}
+    monkeypatch.setattr(b, "PUBLISH_SEC", 0)
+    monkeypatch.setattr(Path, "replace", lambda *_: (_ for _ in ()).throw(PermissionError()))
+    with pytest.raises(PermissionError):
+        b.send_reply({"id": "z"}, "z.json", tmp_path, tmp_path / "outbox")
+    assert json.loads((tmp_path / "reply-z.json").read_text(encoding="utf-8")) == {"id": "z"}
+
+
+def test_half_written_requests_get_time(tmp_path, monkeypatch):
+    monkeypatch.setattr(b, "SETTLE_SEC", 1.0)
+    whole = json.dumps(request() | {"id": "slow"})
+
+    def write():
+        (tmp_path / "inbox/slow.json").write_text(whole[:20], encoding="utf-8")
+        (tmp_path / "inbox/broken.json").write_text(whole[:20], encoding="utf-8")
+        (tmp_path / "inbox/empty.json").touch()
+        late = threading.Timer(0.5, (tmp_path / "inbox/slow.json").write_text, (whole, "utf-8"))
+        late.start()
+
+    replies = session(tmp_path, answer_ok, 3, write)
+    assert replies["slow"]["error"] is None
+    assert replies["broken"]["error"] == replies["empty"]["error"] == "INVALID_REQUEST"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing rules")
+def test_a_request_that_is_still_open_waits(tmp_path):
+    (tmp_path / "inbox").mkdir()
+    with (tmp_path / "inbox/a.json").open("w", encoding="utf-8") as stream:
+        stream.write(json.dumps(request() | {"id": "a"}))
+        stream.flush()
+        assert session(tmp_path, answer_ok, 1, seconds=1) == {}
+    assert session(tmp_path, answer_ok, 1)["a"]["error"] is None
+
+
+def test_login_limit(tmp_path):
+    def write():
+        for number in range(b.LOGINS_PER_HOUR + 1):
+            payload = request("login") | {"id": f"l{number}"}
+            path = tmp_path / f"inbox/l{number}.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+    errors = [reply["error"] for reply in session(tmp_path, answer_ok, 7, write).values()]
+    assert sorted(errors, key=str) == ["LOGIN_LIMIT", *[None] * b.LOGINS_PER_HOUR]
+
+
+def test_a_closed_window_is_reported_at_the_next_start(tmp_path):
+    class ClosedError(Exception):
+        pass
+
+    def launch(argv, stop, waiting):
+        raise ClosedError
+
+    def write():
+        payload = request("check", expression="rank(close)") | {"id": "a"}
+        (tmp_path / "inbox/a.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ClosedError):
+        session(tmp_path, launch, 1, write, tmp_path / "db")
+    replies = session(tmp_path, launch, 1, db=tmp_path / "db")
+    assert replies["a"]["error"] == "INTERRUPTED"
+
+
 def test_halt_and_old_stop_file(tmp_path):
     for folder in ("inbox", "outbox"):
         (tmp_path / folder).mkdir()
@@ -447,10 +561,13 @@ def test_queue_and_persistent_limits(tmp_path):
     now = datetime.now(UTC)
     with closing(sqlite3.connect(db_path)) as db:
         serve(tmp_path, db, 1, 1, now + timedelta(seconds=10), launch)
-    assert json.loads((outbox / path.name).read_text(encoding="utf-8")) == b.result(1, "CLI_FAILED")
+    reply = json.loads((outbox / path.name).read_text(encoding="utf-8"))
+    finished = datetime.fromisoformat(reply.pop("finished_utc"))
+    assert reply.pop("id") == "job-1" and finished >= now.replace(microsecond=0)
+    assert reply == b.result(1, "CLI_FAILED")
     with closing(sqlite3.connect(db_path)) as db:
         day = now.date().isoformat()
-        assert b.reserve(db, "job-1", day, 0, 1, 1) == "REUSED_ID"
+        assert b.reserve(db, "job-1", day, 0, 1, 1) == "INTERRUPTED"
         assert b.reserve(db, "job-2", day, 1, 1, 1) == "LIMIT_EXCEEDED"
         assert b.reserve(db, "job-3", day, 2, 1, 10) == "LIMIT_EXCEEDED"
         assert b.reserve(db, "job-4", "next", 1, 1, 1) is None
@@ -480,6 +597,34 @@ def test_confirm_and_verify_snapshot(tmp_path):
         b.restore(io.BytesIO(pack), tmp_path / "untrusted", False, revision)
     with pytest.raises(ValueError):
         b.restore(io.BytesIO(pack), tmp_path / "wrong", True, "0" * 40)
+
+
+def test_publish_builds_and_activates_a_release(tmp_path, monkeypatch):
+    staging = tmp_path / ("release-" + "b" * 32)
+    project, genomic = staging / "project", staging / "GenomicWQB"
+
+    def snapshots(home, run, ids):
+        for path, data in {
+            project / "scripts/wq_broker.ps1": b"launcher",
+            project / "tools/wq_broker.py": b"module",
+            genomic / "server/wqb_api.py": b"client",
+            staging / "python/tools/python.exe": b"python",
+            staging / "project.objects": b"p",
+            staging / "genomic.objects": b"g",
+            staging / "wq_broker.py": b"module",
+        }.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        return project, genomic
+
+    monkeypatch.setattr(b, "snapshots", snapshots)
+    monkeypatch.setattr(b, "extract_uv", lambda folder: (folder / "uv.exe").write_bytes(b"uv"))
+    monkeypatch.setattr(
+        b, "build_environment", lambda *_: (project / ".venv").mkdir(parents=True, exist_ok=True)
+    )
+    b.publish(staging, tmp_path, "1" * 40, b.GENOMIC_ID)
+    monkeypatch.setattr(sys, "executable", str(staging / "python/tools/python.exe"))
+    assert b.prepare(tmp_path) == project
 
 
 def test_setup_pin_and_wheel(tmp_path):
@@ -627,11 +772,15 @@ def test_continues_across_midnight(tmp_path, monkeypatch):
         return b.result(0, None, {"status": "OK"})
 
     with closing(sqlite3.connect(":memory:")) as db:
-        serve(tmp_path, db, 1, 1, end, launch)
+        serve(tmp_path, db, 1, 2, end, launch)
         assert days == ["2024-12-31", "2025-01-01"]
-        assert db.execute("SELECT day,cost FROM requests ORDER BY day").fetchall() == [
-            (day, 1) for day in days
+        assert db.execute("SELECT id,day,cost FROM requests ORDER BY rowid").fetchall() == [
+            ("before", "2024-12-31", 1),
+            ("before@2025-01-01", "2025-01-01", 1),
+            ("after", "2025-01-01", 1),
         ]
+        # Two of two are used today, so nothing is left.
+        assert b.reserve(db, "more", "2025-01-01", 1, 1, 2) == "LIMIT_EXCEEDED"
 
 
 def test_end_time():

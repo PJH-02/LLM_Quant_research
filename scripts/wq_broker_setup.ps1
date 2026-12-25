@@ -12,7 +12,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $base = 'C:\Program Files\WQBroker'
 $pythonSha256 = '0eb85c2dfccccf1b17352de4c397f69194035b7d37149eacc16f1147d93de3b8'
-$brokerSha256 = '7b12ef3be4a1076befc278a3cfefaf1ab11ba29b3380dce4f5fe1eeff395665e'
+$brokerSha256 = 'e85b904eb36488cc0c6ca893fbe5aabf07ce104435cc345b033553b57d6fa4fe'
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProcess -or
     [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
     throw 'Use a private elevated 64-bit Windows PowerShell 5.1 window with -NoProfile.'
