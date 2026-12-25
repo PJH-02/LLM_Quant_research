@@ -14,6 +14,7 @@ from core.contracts import WQLifecycleState, ZoneId
 from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
 from core.zones import load_zone_config
 from registry.ledger import AppendOnlyLedger
+from silos.worldquant.judge import evaluate_tier2_submission_checks as evaluate_real_tier2
 from silos.worldquant.w2_benchmark import (
     ManualSubmitPhase,
     W2ArmConfig,
@@ -993,15 +994,9 @@ def test_report_and_ledger_reject_each_malformed_metric(
     "kind, update",
     [
         ("pending", {"checks": {}}),
-        ("fail", {"checks": {}}),
-        ("corr", {"checks": {}}),
-        ("corr", {"required_checks": []}),
-        ("corr", {"required_checks": ["IS_SHARPE", "SELF_CORRELATION", "MISSING"]}),
-        ("corr", {"checks": {"IS_SHARPE": "PASS", "SELF_CORRELATION": "PENDING"}}),
-        ("corr", {"checks": {"IS_SHARPE": "PASS", "SELF_CORRELATION": "ERROR"}}),
-        ("corr", {"checks": {"IS_SHARPE": "PASS", "SELF_CORRELATION": "UNVERIFIED"}}),
         ("pending", {}),
         ("fail", {}),
+        ("fail", {"checks": {"IS_SHARPE": "FAIL", "SELF_CORRELATION": "PENDING"}}),
     ],
 )
 def test_uncountable_official_evidence_keeps_slots_only(
@@ -1372,12 +1367,27 @@ def test_excluded_snapshots_are_reported_per_reason_in_metrics_ledger_and_report
     ledger = _ledger(tmp_path)
     runner = W2BenchmarkRunner(ledger)
     cfg = _cfg(sim_quota_budget=15)
+    submit_only = _judge_outcome(
+        12,
+        [
+            {
+                "name": "REGULAR_SUBMISSION",
+                "result": "UNVERIFIABLE_WITHOUT_SUBMIT",
+                "submit_only": True,
+            }
+        ],
+        family="fam_k",
+    )
+    assert submit_only.tier2_result is not None
+    assert submit_only.tier2_result.lifecycle_state is WQLifecycleState.UNVERIFIABLE_WITHOUT_SUBMIT
+    no_tier2 = dataclasses.replace(_outcome(13, "submittable", "fam_l"), tier2_result=None)
     outcomes = [
         *_mixed(),
         _outcome(9, "submittable", "fam_h", cache_hit=True, slots=0),
         _outcome(10, "submittable", "fam_i", tier1_metrics={"error": "boom"}),
         _outcome(11, "error", "fam_j"),
-        _tamper_snapshot(_outcome(12, "corr", "fam_k"), checks={}),
+        submit_only,
+        no_tier2,
     ]
     m = runner.compute_arm_metrics(cfg, outcomes, cli_calls_used=12)
     assert m.excluded_snapshots == {
@@ -1385,9 +1395,10 @@ def test_excluded_snapshots_are_reported_per_reason_in_metrics_ledger_and_report
         "CHECKS_FAIL": 1,
         "CHECKS_PENDING": 1,
         "FALLBACK_SOURCE": 1,
-        "INCOMPLETE_CHECKS": 1,
+        "NO_TIER2_RESULT": 1,
         "TIER1_ERROR": 1,
         "TIER1_NOT_METRIC_CHECKED": 1,
+        "UNVERIFIABLE_WITHOUT_SUBMIT": 1,
         "UNVERIFIED_SOURCE": 1,
     }
     assert m.submittable_count + 1 + sum(m.excluded_snapshots.values()) == len(outcomes)
@@ -1420,3 +1431,265 @@ def test_malformed_excluded_snapshots_rejected_by_report_and_ledger(
     assert not out.exists()
     with pytest.raises(PolicyViolationError, match="excluded_snapshots"):
         runner.record_arm_metrics(_cfg(), bad, family_attempts={})
+
+
+def _real_judge_outcome(
+    n: int,
+    checks: list[dict[str, Any]],
+    *,
+    family: str = "fam_corr",
+    self_corr: float = 0.1,
+    prod_corr: float = 0.1,
+) -> WQSimOutcome:
+    tier2 = evaluate_real_tier2(
+        f"a{n}",
+        _RC,
+        "research_consultant",
+        {"checks": checks},
+        requested={"region": "USA", "delay": 1, "universe": "TOP3000"},
+        self_corr=self_corr,
+        prod_corr=prod_corr,
+    )
+    spec = WQCandidateSpec(
+        expression=f"rank(ts_delta(close, {n}))",
+        settings={"region": "USA", "delay": 1, "universe": "TOP3000"},
+        genome=None,
+        family=family,
+        source_tag="w05_ga",
+    )
+    return WQSimOutcome(
+        candidate=spec,
+        tier1_account=_RC,
+        tier1_alpha_id=f"a{n}",
+        tier1_state=WQLifecycleState.METRIC_CHECKED,
+        tier1_metrics=dict(_GOOD),
+        tier2_result=tier2,
+        cache_hit=False,
+        sim_slots_consumed=1,
+    )
+
+
+@pytest.mark.parametrize(
+    ("checks", "corr_kwargs"),
+    [
+        (
+            [{"name": "SELF_CORRELATION", "result": "FAIL"}],
+            {},
+        ),
+        (
+            [
+                {"name": "LOW_2Y_SHARPE", "result": "WARNING"},
+                {"name": "SELF_CORRELATION", "result": "FAIL"},
+            ],
+            {},
+        ),
+        (
+            [
+                {
+                    "name": "REGULAR_SUBMISSION",
+                    "result": "UNVERIFIABLE_WITHOUT_SUBMIT",
+                    "submit_only": True,
+                },
+                {"name": "SELF_CORRELATION", "result": "FAIL"},
+            ],
+            {},
+        ),
+        (
+            [{"name": "PROD_CORRELATION", "result": "PENDING"}],
+            {"prod_corr": 0.85},
+        ),
+        (
+            [
+                {"name": "LOW_2Y_SHARPE", "result": "WARNING"},
+                {"name": "PROD_CORRELATION", "result": "PENDING"},
+            ],
+            {"prod_corr": 0.85},
+        ),
+        (
+            [{"name": "SECTOR_CORRELATION", "result": "CORR_TOO_HIGH"}],
+            {},
+        ),
+    ],
+    ids=[
+        "missing_required_with_self_fail",
+        "warning_sibling_with_self_fail",
+        "submit_only_sibling_with_self_fail",
+        "missing_required_with_pending_high_prod",
+        "warning_sibling_with_pending_high_prod",
+        "custom_corr_name_with_corr_too_high",
+    ],
+)
+def test_genuine_judge_corr_blocked_cases_count_in_ratio(
+    tmp_path: Path, checks: list[dict[str, Any]], corr_kwargs: dict[str, float]
+) -> None:
+    runner = _runner(tmp_path)
+    blocked = _real_judge_outcome(2, checks, **corr_kwargs)
+    assert blocked.tier2_result is not None
+    assert blocked.tier2_result.lifecycle_state is WQLifecycleState.CORR_BLOCKED
+    outcomes = [_outcome(1, "submittable", "fam_a"), blocked]
+    m = runner.compute_arm_metrics(_cfg(), outcomes)
+    assert m.submittable_count == 1
+    assert m.corr_blocked_ratio == pytest.approx(0.5)
+    assert m.excluded_snapshots == {}
+    fam = runner.family_attempts(_cfg(), outcomes)
+    assert fam["fam_corr"]["corr_blocked"] == 1
+
+
+def test_checks_fail_with_pending_sibling_reports_checks_fail_not_incomplete(
+    tmp_path: Path,
+) -> None:
+    runner = _runner(tmp_path)
+    failed = _real_judge_outcome(
+        2,
+        [
+            {"name": "LOW_SHARPE", "result": "FAIL"},
+            {"name": "SELF_CORRELATION", "result": "PENDING"},
+        ],
+    )
+    assert failed.tier2_result is not None
+    assert failed.tier2_result.lifecycle_state is WQLifecycleState.CHECKS_FAIL
+    m = runner.compute_arm_metrics(_cfg(), [_outcome(1, "submittable", "fam_a"), failed])
+    assert m.submittable_count == 1
+    assert m.corr_blocked_ratio == 0.0
+    assert m.excluded_snapshots == {"CHECKS_FAIL": 1}
+
+
+@pytest.mark.parametrize(
+    ("kind", "update"),
+    [
+        ("corr", {"checks": {}}),
+        ("corr", {"checks": {"IS_SHARPE": "PASS", "SELF_CORRELATION": "PENDING"}}),
+        ("corr", {"checks": {"IS_SHARPE": "PASS", "SELF_CORRELATION": "ERROR"}}),
+        ("corr", {"checks": {"IS_SHARPE": "PASS", "SELF_CORRELATION": "UNVERIFIED"}}),
+        ("corr", {"checks": {"IS_SHARPE": "FAIL", "SELF_CORRELATION": "ERROR"}}),
+        ("fail", {"checks": {}}),
+        ("fail", {"checks": {"IS_SHARPE": "FAIL", "SELF_CORRELATION": "ERROR"}}),
+    ],
+    ids=[
+        "corr_empty_checks",
+        "corr_pending_low_endpoint",
+        "corr_error_status",
+        "corr_unverified_status",
+        "corr_fail_with_error",
+        "fail_empty_checks",
+        "fail_with_error",
+    ],
+)
+def test_self_contradictory_snapshots_raise_policy_violation(
+    tmp_path: Path, kind: str, update: dict[str, Any]
+) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    before = _events(ledger)
+    bad = _tamper_snapshot(_outcome(2, kind, "suspect"), **update)
+    for tally in (runner.compute_arm_metrics, runner.family_attempts):
+        with pytest.raises(PolicyViolationError):
+            tally(_cfg(), [_outcome(1, "submittable"), bad])
+    assert _events(ledger) == before
+
+
+def test_checks_fail_with_custom_corr_too_high_is_rejected(tmp_path: Path) -> None:
+    runner = _runner(tmp_path)
+    corr_high = _real_judge_outcome(2, [{"name": "SECTOR_CORRELATION", "result": "CORR_TOO_HIGH"}])
+    assert corr_high.tier2_result is not None
+    tampered_snap = corr_high.tier2_result.check_snapshot.model_copy(
+        update={"status": WQLifecycleState.CHECKS_FAIL}
+    )
+    tampered = dataclasses.replace(
+        corr_high,
+        tier2_result=dataclasses.replace(
+            corr_high.tier2_result,
+            lifecycle_state=WQLifecycleState.CHECKS_FAIL,
+            check_snapshot=tampered_snap,
+        ),
+    )
+    with pytest.raises(PolicyViolationError, match="failing official correlation check"):
+        runner.compute_arm_metrics(_cfg(), [_outcome(1, "submittable"), tampered])
+
+
+def test_corr_blocked_with_noncorr_fail_and_pending_high_corr_is_rejected(
+    tmp_path: Path,
+) -> None:
+    runner = _runner(tmp_path)
+    # Judge returns CHECKS_FAIL when a non-correlation check is FAIL, even if corr endpoint is high.
+    failed = _real_judge_outcome(
+        2,
+        [
+            {"name": "LOW_SHARPE", "result": "FAIL"},
+            {"name": "SELF_CORRELATION", "result": "PENDING"},
+        ],
+        self_corr=0.85,
+    )
+    assert failed.tier2_result is not None
+    assert failed.tier2_result.lifecycle_state is WQLifecycleState.CHECKS_FAIL
+    tampered_snap = failed.tier2_result.check_snapshot.model_copy(
+        update={"status": WQLifecycleState.CORR_BLOCKED}
+    )
+    tampered = dataclasses.replace(
+        failed,
+        tier2_result=dataclasses.replace(
+            failed.tier2_result,
+            lifecycle_state=WQLifecycleState.CORR_BLOCKED,
+            check_snapshot=tampered_snap,
+        ),
+    )
+    with pytest.raises(PolicyViolationError):
+        runner.compute_arm_metrics(_cfg(), [_outcome(1, "submittable"), tampered])
+
+
+def test_record_arm_metrics_bumps_policy_version_to_v2(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    cfg = _cfg()
+    outcomes = _mixed()
+    m = runner.compute_arm_metrics(cfg, outcomes, cli_calls_used=12)
+    runner.record_arm_metrics(cfg, m, family_attempts=runner.family_attempts(cfg, outcomes))
+    (row,) = ledger.query_events(table="events", filters={"event_type": "W2_ARM_METRICS"})
+    assert row["policy_version"] == "wq-w2-v2"
+
+
+def test_judge_full_matrix_matches_w2_classification(tmp_path: Path) -> None:
+    from itertools import product
+
+    from silos.worldquant.judge import load_required_checks
+
+    policy = load_required_checks("USA", 1)
+    assert policy is not None
+    base_checks = [
+        {"name": name, "result": "PASS"}
+        for name in policy.required
+        if name not in {"LOW_SHARPE", "SELF_CORRELATION", "PROD_CORRELATION"}
+    ]
+    results = ("PASS", "FAIL", "PENDING", "WARNING", "UNVERIFIED", "ERROR", None)
+    endpoints = ((0.1, 0.1), (0.85, 0.1), (0.1, 0.85), (0.85, 0.85))
+    runner = _runner(tmp_path)
+    cfg = _cfg(sim_quota_budget=2000)
+
+    outcomes: list[WQSimOutcome] = []
+    judge_counts: dict[WQLifecycleState, int] = {}
+    for idx, (ls, sc, pc, (sv, pv)) in enumerate(
+        product(results, results, results, endpoints), start=1
+    ):
+        checks = list(base_checks)
+        for name, res in (
+            ("LOW_SHARPE", ls),
+            ("SELF_CORRELATION", sc),
+            ("PROD_CORRELATION", pc),
+        ):
+            if res is not None:
+                checks.append({"name": name, "result": res})
+        outcome = _real_judge_outcome(idx, checks, self_corr=sv, prod_corr=pv)
+        assert outcome.tier2_result is not None
+        st = outcome.tier2_result.lifecycle_state
+        judge_counts[st] = judge_counts.get(st, 0) + 1
+        outcomes.append(outcome)
+
+    assert len(outcomes) == 1372
+    m = runner.compute_arm_metrics(cfg, outcomes)
+    assert m.submittable_count == judge_counts[WQLifecycleState.SUBMITTABLE] == 1
+    expected_corr = judge_counts[WQLifecycleState.CORR_BLOCKED]
+    assert expected_corr > 0
+    assert m.corr_blocked_ratio == pytest.approx(expected_corr / (1 + expected_corr))
+    assert m.excluded_snapshots.get("CHECKS_FAIL") == judge_counts[WQLifecycleState.CHECKS_FAIL]
+    assert "INCOMPLETE_CHECKS" not in m.excluded_snapshots
+    assert 1 + expected_corr + sum(m.excluded_snapshots.values()) == len(outcomes)

@@ -264,6 +264,23 @@ def _validate_family_key(family: object) -> None:
         raise PolicyViolationError(f"family_attempts key must be non-blank, got {family!r}")
 
 
+def _has_failing_correlation(result: WQEvaluationResult) -> bool:
+    """True when official checks contain a failing correlation check (by name or CORR_TOO_HIGH)."""
+    checks = result.check_snapshot.checks
+    if any(value == "FAIL" and is_correlation_check(name) for name, value in checks.items()):
+        return True
+    details = result.report_summary.get("check_details")
+    if not isinstance(details, list):
+        return False
+    return any(
+        isinstance(item, Mapping)
+        and isinstance(item.get("name"), str)
+        and item.get("result") == "CORR_TOO_HIGH"
+        and checks.get(item["name"]) == "FAIL"
+        for item in details
+    )
+
+
 def _has_pending_high_correlation(result: WQEvaluationResult) -> bool:
     """True when judge.py blocked via a correlation endpoint number while /check is PENDING."""
     snap = result.check_snapshot
@@ -341,47 +358,42 @@ def _classify_outcome(
         return WQLifecycleState.CHECK_UNVERIFIED, "UNVERIFIED_SOURCE"
 
     state = result.lifecycle_state
-    has_failing_corr = any(
-        value == "FAIL" and is_correlation_check(name) for name, value in snap.checks.items()
-    )
-    if state is WQLifecycleState.CHECKS_FAIL and has_failing_corr:
-        raise PolicyViolationError(
-            f"CHECKS_FAIL result {result.alpha_id!r} has a failing official correlation check"
-        )
-    required = set(snap.required_checks)
-    required_present = bool(required) and required.issubset(snap.checks)
-    complete = required_present and all(value in ("PASS", "FAIL") for value in snap.checks.values())
+    values = snap.checks.values()
+    has_error = "ERROR" in values
+    has_fail = "FAIL" in values
+    has_failing_corr = _has_failing_correlation(result)
     if state is WQLifecycleState.CORR_BLOCKED:
-        no_faults = all(value in ("PASS", "FAIL", "PENDING") for value in snap.checks.values())
-        if (
-            required_present
-            and no_faults
-            and (has_failing_corr or _has_pending_high_correlation(result))
-        ):
-            return WQLifecycleState.CORR_BLOCKED, None
-        if complete:
+        if has_error:
+            raise PolicyViolationError(
+                f"CORR_BLOCKED result {result.alpha_id!r} has an ERROR check in its snapshot"
+            )
+        if not (has_failing_corr or (not has_fail and _has_pending_high_correlation(result))):
             raise PolicyViolationError(
                 f"CORR_BLOCKED result {result.alpha_id!r} has no failing official correlation check"
             )
-        return WQLifecycleState.CHECK_UNVERIFIED, "INCOMPLETE_CHECKS"
+        return WQLifecycleState.CORR_BLOCKED, None
     if state is WQLifecycleState.SUBMITTABLE:
-        if not complete or any(value != "PASS" for value in snap.checks.values()):
+        required = set(snap.required_checks)
+        required_present = bool(required) and required.issubset(snap.checks)
+        if not required_present or any(value != "PASS" for value in values):
             raise PolicyViolationError(
                 f"SUBMITTABLE result {result.alpha_id!r} lacks complete passing official checks"
             )
         return WQLifecycleState.SUBMITTABLE, None
-    if state is WQLifecycleState.CHECKS_PENDING:
-        return WQLifecycleState.CHECK_UNVERIFIED, "CHECKS_PENDING"
-    if state is WQLifecycleState.UNVERIFIABLE_WITHOUT_SUBMIT:
-        return WQLifecycleState.CHECK_UNVERIFIED, "UNVERIFIABLE_WITHOUT_SUBMIT"
-    if not complete:
-        return WQLifecycleState.CHECK_UNVERIFIED, "INCOMPLETE_CHECKS"
     if state is WQLifecycleState.CHECKS_FAIL:
-        if not any(value == "FAIL" for value in snap.checks.values()):
+        if has_failing_corr:
+            raise PolicyViolationError(
+                f"CHECKS_FAIL result {result.alpha_id!r} has a failing official correlation check"
+            )
+        if has_error or not has_fail:
             raise PolicyViolationError(
                 f"CHECKS_FAIL result {result.alpha_id!r} has no failing official check"
             )
         return WQLifecycleState.CHECKS_FAIL, "CHECKS_FAIL"
+    if state is WQLifecycleState.CHECKS_PENDING:
+        return WQLifecycleState.CHECK_UNVERIFIED, "CHECKS_PENDING"
+    if state is WQLifecycleState.UNVERIFIABLE_WITHOUT_SUBMIT:
+        return WQLifecycleState.CHECK_UNVERIFIED, "UNVERIFIABLE_WITHOUT_SUBMIT"
     return state, state.value
 
 
@@ -624,7 +636,7 @@ class W2BenchmarkRunner:
             campaign_id="wq_commercial",
             silo=SiloId.WQ,
             spec_hash=digest,
-            policy_version="wq-w2-v1",
+            policy_version="wq-w2-v2",
             visibility="ZONE_C",
             correlation_id=arm.time_block_id,
             idempotency_key=f"w2_arm:{arm.arm_name}:{arm.time_block_id}:{digest}",
