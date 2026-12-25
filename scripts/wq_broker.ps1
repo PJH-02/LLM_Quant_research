@@ -5,7 +5,6 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $base = 'C:\Program Files\WQBroker'
-$python = 'C:\Program Files\Python312\python.exe'
 $system = 'C:\Windows\System32'
 if ($PSScriptRoot -ne $base -or -not [Environment]::Is64BitProcess -or
     $PSVersionTable.PSEdition -ne 'Desktop' -or [Console]::IsInputRedirected -or
@@ -58,8 +57,15 @@ function Assert-BrokerProtection([string]$Path, [string]$ZoneWriter = '') {
     }
 }
 foreach ($path in @('C:\Program Files', $base, "$base\wq_broker.ps1", "$base\wq_broker.py",
-                     "$base\uv.exe", "$base\project.objects", "$base\genomic.objects", "$base\approved.json",
-                     'C:\Program Files\Python312', $python)) {
+                     "$base\uv.exe", "$base\project.objects", "$base\genomic.objects", "$base\approved.json")) {
+    Assert-BrokerProtection $path
+}
+$version = (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText("$base\approved.json"))).release
+if ($version -cnotmatch '\Arelease-[0-9a-f]{32}\z') { throw 'Invalid release name' }
+$release = "$base\$version"
+$python = "$release\python\tools\python.exe"
+foreach ($path in @($release, "$release\python", "$release\python\tools", $python,
+                    "$release\python\tools\Lib", "$release\python\tools\python312.dll")) {
     Assert-BrokerProtection $path
 }
 

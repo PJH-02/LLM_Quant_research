@@ -292,6 +292,56 @@ def test_setup_pin_and_wheel(tmp_path):
     assert not (tmp_path / "uv.exe").exists()
 
 
+def test_start_reuses_the_verified_release(tmp_path, monkeypatch):
+    release = tmp_path / ("release-" + "a" * 32)
+    python = release / "python/tools/python.exe"
+    contents = {
+        python: b"python",
+        release / "python/tools/Lib/os.py": b"library",
+        release / "project/tools/wq_broker.py": b"module",
+        release / "project/scripts/wq_broker.ps1": b"launcher",
+        release / "project/.venv/Lib/site-packages/numpy.py": b"package",
+        release / "GenomicWQB/server/wqb_api.py": b"client",
+        tmp_path / "wq_broker.py": b"module",
+        tmp_path / "wq_broker.ps1": b"launcher",
+        tmp_path / "uv.exe": b"uv",
+    }
+    for path, data in contents.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    ids = {
+        "project": "1" * 40,
+        "genomic": b.GENOMIC_ID,
+        "release": release.name,
+        "inventory": b.inventory(release),
+        "uv": b.digest(tmp_path / "uv.exe"),
+    }
+    receipt = tmp_path / "approved.json"
+    receipt.write_text(json.dumps(ids), encoding="utf-8")
+    monkeypatch.setattr(sys, "executable", str(python))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("built again at start"))
+    assert b.prepare(tmp_path) == release / "project"
+
+    for path in contents:  # any changed file, also inside Lib and the packages (m6)
+        path.write_bytes(b"changed")
+        with pytest.raises(ValueError):
+            b.prepare(tmp_path)
+        path.write_bytes(contents[path])
+    added = release / "project/.venv/Lib/site-packages/extra.py"
+    added.touch()
+    with pytest.raises(ValueError):
+        b.prepare(tmp_path)
+    added.unlink()
+    for change in ({"release": "../other"}, {"genomic": "2f57dd2" + "0" * 33}):
+        receipt.write_text(json.dumps(ids | change), encoding="utf-8")
+        with pytest.raises(ValueError):
+            b.prepare(tmp_path)
+    receipt.write_text(json.dumps(ids), encoding="utf-8")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python.exe"))
+    with pytest.raises(ValueError):
+        b.prepare(tmp_path)
+
+
 def test_launch_boundaries():
     scripts = Path(b.__file__).parents[1] / "scripts"
     launcher = (scripts / "wq_broker.ps1").read_text(encoding="utf-8-sig")
@@ -304,6 +354,8 @@ def test_launch_boundaries():
         )
     assert b.GENOMIC_ID == "2f57dd234a665e372237439860b7d8b650cf51c5"
     assert f"ValidateSet('{b.GENOMIC_ID}')" in setup
+    assert f"$pythonSha256 = '{b.PYTHON_SHA256}'" in setup
+    assert "Program Files\\Python312" not in launcher + setup
     assert "New-BrokerShortcut" in setup and "0x15] -bor 0x20" in setup
     assert "-NoProfile -ExecutionPolicy RemoteSigned -File" in setup
     assert r'Assert-BrokerProtection "$base\inbox"' in launcher

@@ -11,18 +11,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $base = 'C:\Program Files\WQBroker'
-$python = 'C:\Program Files\Python312\python.exe'
-$brokerSha256 = 'c54be4ed4527a7dd77cb8ca28f25059ab1a392a80169209a3c7596bcfb35f5eb'
+$pythonSha256 = '0eb85c2dfccccf1b17352de4c397f69194035b7d37149eacc16f1147d93de3b8'
+$brokerSha256 = '77114184eb2a8d1ff1aec7073a28afe0189d0db95efb2b657ddce9a46fe42990'
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProcess -or
     [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
     throw 'Use a private elevated 64-bit Windows PowerShell 5.1 window with -NoProfile.'
-}
-if (-not [IO.File]::Exists($python)) {
-    Write-Host 'System Python 3.12 x64 is missing. Download the official installer and verify its signature:'
-    Write-Host 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe'
-    Write-Host 'From its directory, run the following yourself, then repeat setup:'
-    Write-Host "& '.\python-3.12.10-amd64.exe' /passive InstallAllUsers=1 'TargetDir=C:\Program Files\Python312' PrependPath=0"
-    throw 'Python was not installed by setup.'
 }
 if ($Source -notmatch '^[Cc]:\\' -or $Source.Substring(2).Contains(':')) {
     throw 'Expected an absolute local staging directory on C:.'
@@ -127,9 +120,17 @@ function Show-SetupCommit([string]$Name, [string]$Expected) {
     } finally { $file.Dispose() }
 }
 
-foreach ($path in @('C:\Program Files','C:\Program Files\Python312',$python)) {
-    Assert-SetupPath $path
+function Expand-BrokerPython([string]$Folder) {
+    $package = "$Folder\python.nupkg"
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $actual = [BitConverter]::ToString($hash.ComputeHash([IO.File]::ReadAllBytes($package))).Replace('-','') }
+    finally { $hash.Dispose() }
+    if ($actual -ne $pythonSha256) { throw 'Python package hash mismatch.' }
+    [void][Reflection.Assembly]::Load('System.IO.Compression.FileSystem, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089')
+    [IO.Compression.ZipFile]::ExtractToDirectory($package, "$Folder\python")
+    [IO.File]::Delete($package)
 }
+Assert-SetupPath 'C:\Program Files'
 if ([IO.Directory]::Exists($base)) {
     Assert-SetupPath $base
     if ([IO.Directory]::GetAccessControl($base).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544') {
@@ -139,7 +140,8 @@ if ([IO.Directory]::Exists($base)) {
 for ($dir = [IO.DirectoryInfo]$Source; $null -ne $dir; $dir = $dir.Parent) {
     if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected source' }
 }
-foreach ($name in @('project.objects','genomic.objects','uv.whl','wq_broker.py')) {
+$inputs = @('project.objects','genomic.objects','uv.whl','wq_broker.py','python.nupkg')
+foreach ($name in $inputs) {
     if ([IO.File]::GetAttributes("$Source\$name") -band [IO.FileAttributes]::ReparsePoint) {
         throw 'Redirected input'
     }
@@ -148,20 +150,24 @@ Write-Host 'Trust boundary: you started this setup script from your writable che
 Show-SetupCommit 'project' $Project
 Show-SetupCommit 'genomic' $Genomic
 Write-Host 'uv 0.11.2 win_amd64 wheel from PyPI, SHA-256 pinned in the verified module.'
+Write-Host 'Private Python 3.12.10 x64 from NuGet. Existing Python installations are unchanged.'
 if ((Read-Host 'Confirm both reviewed IDs and replace the broker, keeping state and old runs? [y/N]') -cne 'y') {
     Write-Host 'Cancelled without writing.'
     return
 }
 
-if (-not [IO.Directory]::Exists($base)) { New-SetupDirectory $base }
+$owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+# Explorer must list this one folder to reach the shortcut. Nothing inside inherits it.
+if (-not [IO.Directory]::Exists($base)) { New-SetupDirectory $base "(A;;FRFX;;;$owner)" }
+Assert-SetupPath $base
 $state = "$base\state"
 if (-not [IO.Directory]::Exists($state)) { New-SetupDirectory $state }
 Assert-SetupPath $state
 $lock = [IO.File]::Open("$state\broker.lock", 'OpenOrCreate', 'ReadWrite', 'None')
 try {
-    $stage = "$base\setup-$([Guid]::NewGuid().ToString('N'))"
+    $stage = "$base\release-$([Guid]::NewGuid().ToString('N'))"
     New-SetupDirectory $stage
-    foreach ($name in @('project.objects','genomic.objects','uv.whl','wq_broker.py')) {
+    foreach ($name in $inputs) {
         $src = [IO.File]::OpenRead("$Source\$name")
         try {
             if ($src.Length -gt 256MB) { throw 'Input too large' }
@@ -179,12 +185,18 @@ try {
     $env:TMP = $stage
     $env:USERPROFILE = $stage
     $env:HOME = $stage
+    $env:LOCALAPPDATA = $stage
+    $env:APPDATA = $stage
+    $env:UV_PYTHON_PREFERENCE = 'only-system'
+    $env:UV_PYTHON_DOWNLOADS = 'never'
+    $env:UV_CACHE_DIR = "$stage\cache"
     [Environment]::CurrentDirectory = $base
     Set-Location -LiteralPath $base
+    Expand-BrokerPython $stage
+    $python = "$stage\python\tools\python.exe"
+    Assert-SetupPath $python
     & $python -I -S -B -X utf8 "$stage\wq_broker.py" publish $Project $Genomic
     if ($LASTEXITCODE -ne 0) { throw 'Verification or update failed. Repeat setup before starting.' }
-    [IO.Directory]::Delete($stage, $false)
-    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     foreach ($name in @('Start','outbox')) {
         if (-not [IO.Directory]::Exists("$base\$name")) {
             New-SetupDirectory "$base\$name" "(A;OICI;FRFX;;;$owner)"
@@ -195,6 +207,15 @@ try {
         New-SetupDirectory "$base\inbox" "(A;;0x1200ab;;;$owner)(A;OIIO;0x1301bf;;;$owner)"
     }
     New-BrokerShortcut "$base\Start" "$base\wq_broker.ps1"
+    # Each release holds its own Python and packages, about 0.4 GB.
+    $old = @([IO.Directory]::GetDirectories($base, 'release-*') | Where-Object {
+        $_ -cmatch '\\release-[0-9a-f]{32}\z' -and $_ -ne $stage })
+    if ($old.Count) {
+        $old | ForEach-Object { Write-Host $_ }
+        if ((Read-Host 'Delete these replaced releases? Usage, IDs and results stay. [y/N]') -ceq 'y') {
+            foreach ($folder in $old) { [IO.Directory]::Delete($folder, $true) }
+        }
+    }
     Write-Host "Ready. Open $base\Start and double-click WQ Broker."
     [void](Read-Host 'Press Enter to close')
 } finally { $lock.Dispose() }

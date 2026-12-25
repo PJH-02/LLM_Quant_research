@@ -162,6 +162,8 @@ UV_URL = (
     "uv-0.11.2-py3-none-win_amd64.whl"
 )
 UV_SHA256 = "d4dbcecf6daca8605f46fba232f49e9b49d06ebe3b9cba5e59e608c5be03890e"
+PYTHON_URL = "https://api.nuget.org/v3-flatcontainer/python/3.12.10/python.3.12.10.nupkg"
+PYTHON_SHA256 = "0eb85c2dfccccf1b17352de4c397f69194035b7d37149eacc16f1147d93de3b8"
 
 
 def stage() -> None:
@@ -185,9 +187,13 @@ def stage() -> None:
     export(genomic, genomic_id, scratch / "genomic.objects", False)
     broker = git(root, "cat-file", "blob", project_id + ":tools/wq_broker.py")
     (scratch / "wq_broker.py").write_bytes(broker)
-    with urlopen(UV_URL, timeout=60) as response, (scratch / "uv.whl").open("xb") as out:
-        shutil.copyfileobj(response, out)
-    require(digest(scratch / "uv.whl") == UV_SHA256)
+    for url, name, expected in (
+        (UV_URL, "uv.whl", UV_SHA256),
+        (PYTHON_URL, "python.nupkg", PYTHON_SHA256),
+    ):
+        with urlopen(url, timeout=60) as response, (scratch / name).open("xb") as out:
+            shutil.copyfileobj(response, out)
+        require(digest(scratch / name) == expected)
     print("Check the setup script and IDs independently. In this ordinary PowerShell run:")
     setup = str(root / "scripts/wq_broker_setup.ps1").replace("'", "''")
     directory = str(scratch).replace("'", "''")
@@ -229,13 +235,36 @@ def extract_uv(staging: Path) -> None:
     wheel.unlink()
 
 
+def inventory(folder: Path) -> str:
+    """Cover names and content, including unexpected files. Never traverse redirections."""
+    manifest = hashlib.sha256()
+
+    def visit(path: Path) -> None:
+        info = path.lstat()
+        require(not reparse(info))
+        manifest.update(path.relative_to(folder).as_posix().encode() + b"\0")
+        if stat.S_ISDIR(info.st_mode):
+            manifest.update(b"D")
+            for child_path in sorted(path.iterdir(), key=lambda item: item.name):
+                visit(child_path)
+        else:
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+            manifest.update(b"F" + digest(path).encode())
+
+    for name in ("python", "project", "GenomicWQB"):
+        visit(folder / name)
+    return manifest.hexdigest()
+
+
 def publish(staging: Path, home: Path, project_id: str, genomic_id: str) -> None:
     """Verify the protected copies before replacing any active files."""
-    ids = {"project": project_id, "genomic": genomic_id}
-    with tempfile.TemporaryDirectory(dir=staging) as temp:
-        project, _ = snapshots(staging, Path(temp), ids)
-        shutil.copyfile(project / "scripts/wq_broker.ps1", staging / "wq_broker.ps1")
+    ids = {"project": project_id, "genomic": genomic_id, "release": staging.name}
+    require(matches("release-[0-9a-f]{32}", staging.name))
+    project, genomic = snapshots(staging, staging, ids)
+    shutil.copyfile(project / "scripts/wq_broker.ps1", staging / "wq_broker.ps1")
     extract_uv(staging)
+    build_environment(staging, project, genomic)
+    ids["inventory"] = inventory(staging)
     ids["uv"] = digest(staging / "uv.exe")
     (staging / "approved.json").write_text(json.dumps(ids), encoding="utf-8")
     activate(staging, home)
@@ -255,14 +284,24 @@ def activate(staging: Path, home: Path) -> None:
         (staging / name).replace(home / name)
 
 
-def prepare(home: Path, run: Path) -> Path:
+def prepare(home: Path) -> Path:
     ids = parse((home / "approved.json").read_bytes())
-    project, genomic = snapshots(home, run, ids)
+    require(matches("release-[0-9a-f]{32}", ids["release"]) and ids["genomic"] == GENOMIC_ID)
+    release = home / ids["release"]
+    require(not reparse(release.lstat()))
+    require(Path(sys.executable) == release / "python/tools/python.exe")
+    require(inventory(release) == ids["inventory"])
+    project = release / "project"
+    require((home / "wq_broker.py").read_bytes() == (project / "tools/wq_broker.py").read_bytes())
     require(
         (home / "wq_broker.ps1").read_bytes() == (project / "scripts/wq_broker.ps1").read_bytes()
     )
     require(digest(home / "uv.exe") == ids["uv"])
     print("Approved commits", ids["project"], ids["genomic"], flush=True)
+    return project
+
+
+def build_environment(home: Path, project: Path, genomic: Path) -> None:
     # w1_seeder may call load_pure_module without the explicit CLI root.
     policy = project / "policies/wq_accounts.yaml"
     text, count = re.subn(
@@ -292,7 +331,6 @@ def prepare(home: Path, run: Path) -> Path:
         check=True,
         stdin=subprocess.DEVNULL,
     )
-    return project
 
 
 def unique(pairs: list[tuple[str, Any]]) -> Json:
@@ -801,7 +839,7 @@ def start(run: Path) -> None:
     with (state / "broker.lock").open("a+b") as lock:
         lock.seek(0)
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        project = prepare(home, run)
+        project = prepare(home)
         use_snapshot(project)
         limit, daily, end = limits(project, input)
         pending = False
