@@ -223,7 +223,8 @@ STATISTIC_NOT_IMPLEMENTED = "STATISTIC_NOT_IMPLEMENTED"  # nothing computes it y
 _MISSING_STATISTICS = {"A2": "half_life_and_cusum", "A3": "date_cluster_ic"}
 _PROPOSED_NEW = "PROPOSED_NEW"
 # The bar columns a strategy may rely on.
-_BAR_COLUMNS = ("ts", "symbol", "open", "high", "low", "close", "volume")
+_BAR_VALUES = ("open", "high", "low", "close", "volume")
+_BAR_COLUMNS = ("ts", "symbol", *_BAR_VALUES)
 # Every archived settlement of 2020-2024 (1,023,177 rows, 423 symbols) is stamped 0-47 ms after
 # its minute, and no two of a symbol share a minute.
 _MAX_SETTLEMENT_DELAY = timedelta(milliseconds=100)
@@ -550,38 +551,52 @@ class _Statistics:
 
 
 class _BarsRead:
-    """What a loader has read: rows for the exposure, and bars that arrived too late.
+    """What a loader has read: rows for the exposure, and bars that no strategy may get.
 
-    A signal at bar t fills at the close of bar t+1, so bar t must be available before that.
+    Judged on the frames as the archive holds them, before a cast could hide anything.
     """
 
     def __init__(self) -> None:
         self.rows = 0
         self._assumed = False
-        self._late: dict[str, tuple[int, datetime]] = {}
+        self._unusable: dict[tuple[str, str], tuple[int, datetime]] = {}
 
     def add(self, bars: pl.DataFrame) -> None:
         self.rows += bars.height
-        if "available_ms" not in bars.columns:
+        schema = bars.select(_BAR_COLUMNS).schema
+        ts = pl.col("ts")
+        needs = {
+            "a timestamp on a minute": ts == ts.dt.truncate("1m"),
+            f"finite numbers for {', '.join(_BAR_VALUES)}": pl.all_horizontal(
+                pl.col(name).is_finite()
+                if schema[name].is_float() or schema[name].is_integer()
+                else pl.lit(False)
+                for name in _BAR_VALUES
+            ),
+            "a positive close": pl.col("close").cast(pl.Float64, strict=False) > 0,
+        }
+        if "available_ms" in bars.columns:
+            # A signal at bar t fills at the close of bar t+1, so bar t must be known before.
+            execution_ms = ts.dt.epoch("ms") + 2 * _MINUTE_MS - 1
+            needs["an availability before their execution"] = pl.col("available_ms") < execution_ms
+        else:
             # The rule of the orders path: a bar without the column was known at its close.
             self._assumed = self._assumed or bars.height > 0
-            return
-        execution_ms = pl.col("ts").dt.epoch("ms") + 2 * _MINUTE_MS - 1
-        late = bars.filter((pl.col("available_ms") >= execution_ms).fill_null(True))
-        for symbol, count, first in (
-            late.group_by("symbol").agg(pl.len(), pl.col("ts").min()).iter_rows()
-        ):
-            known, earliest = self._late.get(symbol, (0, first))
-            self._late[symbol] = (known + count, min(earliest, first))
+        for need, met in needs.items():
+            unusable = bars.filter(met.fill_null(False).not_())
+            for symbol, count, first in (
+                unusable.group_by("symbol").agg(pl.len(), ts.min()).iter_rows()
+            ):
+                known, earliest = self._unusable.get((need, symbol), (0, first))
+                self._unusable[need, symbol] = (known + count, min(earliest, first))
 
     def availability(self) -> str:
-        """Where the availability of the bars comes from, once none of them is late."""
-        if self._late:
+        """Where the availability of the bars comes from, once every one of them is usable."""
+        if self._unusable:
             raise _DataGapError(
                 "; ".join(
-                    f"{symbol} has {count} bars without an availability before their execution, "
-                    f"first {first.isoformat()}"
-                    for symbol, (count, first) in sorted(self._late.items())
+                    f"{symbol} has {count} bars without {need}, first {first.isoformat()}"
+                    for (need, symbol), (count, first) in sorted(self._unusable.items())
                 )
             )
         return "assumed at bar close" if self._assumed else "recorded"
@@ -1339,7 +1354,10 @@ class CycleController:
         self._require_funding(funding, symbols)
         validate_funding(funding, symbols)
         self._require_settlement_bars(funding, bars)
-        ticks = self._bridge.load_tick_bp_table()
+        try:
+            ticks = self._bridge.load_tick_bp_table()
+        except FileNotFoundError as exc:
+            raise _DataGapError(f"{', '.join(symbols)}: the archive has no tick sizes") from exc
         if unpriced := [symbol for symbol in symbols if symbol not in ticks]:
             raise _DataGapError(f"No tick size for {unpriced}: slippage cannot be costed")
         _, data_version = self._bridge._data_root()
@@ -1403,9 +1421,8 @@ class CycleController:
         whole piece of it, or lacks a bar that another symbol has, raises ``_DataGapError``. A
         shorter gap that all symbols share is only counted.
         Both memory modes judge the pieces of split mode, so they give the same answer.
-        A repeated bar, or a close that no fill can use, raises too.
+        A repeated bar raises too.
         """
-        close = pl.col("close")
         stamp = pl.col("ts").dt.epoch("ms")
         bounds = self._pieces()
         pieces = stored
@@ -1419,7 +1436,6 @@ class CycleController:
                 pl.col("ts").max().alias("last"),
                 pl.col("ts").n_unique().alias("bars"),
                 pl.len().alias("rows"),
-                (close.is_finite() & (close > 0)).fill_null(False).not_().sum().alias("unusable"),
             )
             .collect()
             for piece in pieces
@@ -1428,11 +1444,6 @@ class CycleController:
             if repeated := row["rows"] - row["bars"]:
                 raise _DataGapError(
                     f"{row['symbol']} has {repeated} repeated bars from {row['first'].isoformat()}"
-                )
-            if row["unusable"]:
-                raise _DataGapError(
-                    f"{row['symbol']} has {row['unusable']} bars without a positive close "
-                    f"from {row['first'].isoformat()}"
                 )
         spans = {
             row["symbol"]: row

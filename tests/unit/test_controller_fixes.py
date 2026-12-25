@@ -545,6 +545,69 @@ def test_a_bar_missing_at_a_settlement_is_a_data_gap(
 
 
 @BOTH
+@pytest.mark.parametrize("value", [None, float("nan"), float("inf")], ids=["null", "nan", "inf"])
+@pytest.mark.parametrize("column", ["open", "high", "low", "close", "volume"])
+def test_an_unusable_bar_value_is_a_data_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, column: str, value: float | None
+) -> None:
+    stamps = [LOST, LOST + timedelta(days=200)]  # in different pieces
+    bad = (pl.col("symbol") == "B") & pl.col("ts").is_in(stamps)
+    broken = pl.when(bad).then(pl.lit(value, pl.Float64)).otherwise(column).alias(column)
+    reason = _refused_bars(tmp_path, monkeypatch, mode, lambda f: f.with_columns(broken))
+    assert f"B has 2 bars without {FINITE}, first 2023-05-16T00:00:00+00:00" in reason
+    assert "A has" not in reason and "C has" not in reason
+
+
+@BOTH
+@pytest.mark.parametrize("column", ["close", "volume"])
+def test_a_bar_column_that_is_no_number_is_a_data_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, column: str
+) -> None:
+    text = pl.col(column).cast(pl.String)
+    reason = _refused_bars(tmp_path, monkeypatch, mode, lambda f: f.with_columns(text))
+    assert reason == "; ".join(
+        f"{symbol} has {1096 * 24} bars without {FINITE}, first 2022-01-01T00:00:00+00:00"
+        for symbol in SYMBOLS
+    )
+
+
+@BOTH
+def test_a_bar_a_microsecond_off_its_minute_is_a_data_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    at = LOST + timedelta(hours=1)  # no settlement
+    ts = pl.col("ts").cast(pl.Datetime("us", "UTC"))
+    moved = pl.when(ts == at).then(ts + timedelta(microseconds=1)).otherwise(ts).alias("ts")
+    reason = _refused_bars(tmp_path, monkeypatch, mode, lambda f: f.with_columns(moved))
+    assert reason == "; ".join(
+        f"{symbol} has 1 bars without a timestamp on a minute, "
+        "first 2023-05-16T01:00:00.000001+00:00"
+        for symbol in SYMBOLS
+    )
+
+
+FINITE = "finite numbers for open, high, low, close, volume"
+
+
+def _refused_bars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, change: Any) -> str:
+    controller, heights = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    _change(controller, monkeypatch, "bars_1m", change)
+    reason = _gap_reason(controller, _one_card_cycle(controller, monkeypatch))
+    assert not heights and _attempts(controller) == []
+    return reason
+
+
+@BOTH
+def test_a_bar_without_trades_is_no_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    untraded = pl.when(pl.col("ts") == LOST).then(0.0).otherwise("volume").alias("volume")
+    _change(controller, monkeypatch, "bars_1m", lambda frame: frame.with_columns(untraded))
+    assert "not_run" not in _implement(controller, tmp_path).metadata
+
+
+@BOTH
 def test_a_settlement_outside_the_window_is_a_data_gap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -615,6 +678,10 @@ def _no_partition(frame: pl.DataFrame) -> pl.DataFrame:
     raise MissingPartitionError("no partition")
 
 
+def _no_file() -> dict[str, float]:
+    raise FileNotFoundError("tick_bp.parquet")
+
+
 def _no_high_in_the_second_load(frame: pl.DataFrame) -> pl.DataFrame:
     """The first load is the first piece of A, B and C (split) or all of A (parallel)."""
     begins = frame["symbol"][0] == "A" and frame["ts"][0] == START
@@ -645,7 +712,8 @@ _AT = (pl.col("symbol") == "B") & (pl.col("ts") == LOST)
             "B has 1 bars without a positive close",
         ),
         ("bars_1m", lambda f: pl.concat([f, f.filter(_AT)]), "B has 1 repeated bars"),
-        ("ticks", None, "No tick size for ['B']"),
+        ("ticks", lambda: {"A": 1.0, "C": 0.5}, "No tick size for ['B']"),
+        ("ticks", _no_file, "A, B, C: the archive has no tick sizes"),
     ],
     ids=[
         "sound data",
@@ -658,6 +726,7 @@ _AT = (pl.col("symbol") == "B") & (pl.col("ts") == LOST)
         "null close",
         "repeated bar",
         "tick size",
+        "tick table",
     ],
 )
 def test_bad_data_is_found_before_a_strategy_that_would_fail(
@@ -678,7 +747,7 @@ def test_bad_data_is_found_before_a_strategy_that_would_fail(
     for name in ("bars_1m", "funding"):
         _change(controller, monkeypatch, name, partial(seen, name))
     if dataset == "ticks":
-        monkeypatch.setattr(controller._bridge, "load_tick_bp_table", lambda: {"A": 1.0, "C": 0.5})
+        monkeypatch.setattr(controller._bridge, "load_tick_bp_table", change)
     result = _one_card_cycle(controller, monkeypatch)
     assert set(reads) == {0}
     assert len(controller.ledger.query_events(table="exposures")) == 1
