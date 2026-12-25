@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import sys
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from urllib3.exceptions import NewConnectionError
@@ -35,6 +35,14 @@ def _never_connected(exc: requests.RequestException) -> bool:
     return isinstance(reason, NewConnectionError)
 
 
+def simulation_url(location: str | None) -> str | None:
+    """The full address of a simulation, or None if the Location is not one on BRAIN."""
+    url = urljoin("https://api.worldquantbrain.com/", location or "")
+    target = urlsplit(url)
+    known = (target.scheme, target.netloc) == ("https", "api.worldquantbrain.com")
+    return url if known and target.path.startswith("/simulations/") else None
+
+
 class BrainSession(requests.Session):
     """Preserve useful diagnostics when the pinned client returns None on HTTP errors."""
 
@@ -47,6 +55,9 @@ class BrainSession(requests.Session):
         self.alpha_settings: object = None  # of the alpha that the last request read
         # A simulation was sent, and nothing proves that BRAIN refused it.
         self.unanswered_post = False
+        # Of the last simulation, if BRAIN accepted it. Kept until the next one is sent, so that
+        # an interrupt on the way to the ledger cannot lose it.
+        self.accepted_location: str | None = None
 
     def explain(self, value: object) -> str:
         auth = self.auth
@@ -62,6 +73,8 @@ class BrainSession(requests.Session):
             raise PolicyViolationError("Session expired. Run login first.")
         self.error = self.status = self.retry_after = self.alpha_settings = None
         simulation = request.method == "POST" and target.path == "/simulations"
+        if simulation:
+            self.accepted_location = None
         self.unanswered_post = simulation
         try:
             response = super().send(request, **kwargs)
@@ -73,7 +86,9 @@ class BrainSession(requests.Session):
             raise
         self.status = response.status_code
         # An error of the server or of a gateway says nothing about the job behind it.
-        taken = response.ok and response.headers.get("Location")
+        taken = simulation and response.ok and simulation_url(response.headers.get("Location"))
+        if taken:
+            self.accepted_location = taken  # before the next line, so that one of them always holds
         self.unanswered_post = simulation and not taken and not 300 <= self.status < 500
         self.retry_after = response.headers.get("Retry-After")
         if response.status_code == 429:

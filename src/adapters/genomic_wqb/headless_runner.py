@@ -13,9 +13,12 @@ from __future__ import annotations
 import json
 import math
 import re
+import signal
+import threading
 import time
 import uuid
 from collections.abc import Callable, Generator, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -202,6 +205,22 @@ def _assert_guarded(client: object) -> SafeWqbSessionFacade:
             f"WQ client {type(client).__name__} is not a no-submit guarded facade (UD-04)"
         )
     return client
+
+
+@contextmanager
+def _interrupt_later() -> Iterator[None]:
+    """Raise Ctrl+C only at the end of the block. It lasts one POST and its two database rows."""
+    if threading.current_thread() is not threading.main_thread():  # signals do not arrive here
+        yield
+        return
+    held: list[int] = []
+    before = signal.signal(signal.SIGINT, lambda number, _: held.append(number))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before)
+        if held:  # also when the block failed: a stop must not turn into an ordinary error
+            raise KeyboardInterrupt
 
 
 def _failure_text(task: _Task, exc: _SimFailure) -> str:
@@ -391,59 +410,54 @@ class HeadlessGenomicRunner:
             for name in (alias, task.also_needs or alias):
                 if self._router.remaining_sim_quota(name) <= 0:
                     raise BudgetExceededError(f"Account {name} has used its daily simulations")
-            reservation = self._budget.reserve(
-                BudgetRequest(request_id=f"wqsim-{uuid.uuid4().hex}", wq_sim_slots=1),
-                campaign_id=task.campaign_id,
-            )
-            accepted = False
-            try:
-                progress_url = client.submit_simulation(task.spec.expression, settings)
-                if progress_url != "RATE_LIMITED":
-                    if not isinstance(progress_url, str) or not progress_url.strip():
-                        text = client.request_error or "BRAIN returned no simulation Location"
-                        if client.answer_lost:
-                            raise _SimFailure(f"{text}. {_UNKNOWN}")
-                        if client.http_status == 401:
-                            raise _SessionLost(f"Session expired. Run login again. {text}")
-                        raise _SimFailure(text)
-                    accepted = True
-                    slots.accepted()
-            finally:
-                if not accepted and client.answer_lost:
-                    self._note_lost(task, alias, settings, reservation.reservation_id)
-                elif not accepted:
-                    self._budget.settle(reservation.reservation_id, BudgetDelta(), "CANCELLED")
-            if accepted:
-                break
+            with _interrupt_later():
+                progress_url = self._post(task, client, settings)
+            if progress_url is not None:
+                slots.accepted()
+                return progress_url
             slots.refused(time.monotonic(), retry_after_seconds(client.retry_after))
-        location = urlsplit(progress_url).path
-        task.accepted.append((alias, location))
-        try:
-            try:
-                self._mirror.record_simulation(
-                    alias,
-                    location,
-                    accepted_at_utc=utc_now_iso(),
-                    reservation_id=reservation.reservation_id,
-                    campaign_id=task.campaign_id,
-                    expression=task.spec.expression,
-                    settings=settings,
-                )
-            finally:
-                self._budget.settle(reservation.reservation_id, BudgetDelta(wq_sim_slots=1))
-        except BaseException:
-            slots.released()
-            raise
-        return str(progress_url)
 
-    def _note_lost(
-        self, task: _Task, alias: str, settings: dict[str, Any], reservation_id: str
+    def _post(
+        self, task: _Task, client: SafeWqbSessionFacade, settings: dict[str, Any]
+    ) -> str | None:
+        """Send once and write down what became of it. None after a 429.
+
+        The reservation is only given back when BRAIN certainly refused.
+        """
+        alias = client.account_alias
+        reservation = self._budget.reserve(
+            BudgetRequest(request_id=f"wqsim-{uuid.uuid4().hex}", wq_sim_slots=1),
+            campaign_id=task.campaign_id,
+        ).reservation_id
+        url: Any = None
+        try:
+            url = client.submit_simulation(task.spec.expression, settings)
+        finally:
+            url = client.accepted_location or url
+            if isinstance(url, str) and url.strip() and url != "RATE_LIMITED":
+                self._note_sent(task, alias, urlsplit(url).path, settings, reservation)
+            elif client.answer_lost:
+                task.metrics["answer_lost"] = True
+                self._lost_keys.add(self.lint_and_canonicalize(task.spec)[2])
+                self._note_sent(task, alias, f"unknown:{reservation}", settings, reservation)
+            else:
+                self._budget.settle(reservation, BudgetDelta(), "CANCELLED")
+        if url == "RATE_LIMITED":
+            return None
+        if not isinstance(url, str) or not url.strip():
+            text = client.request_error or "BRAIN returned no simulation Location"
+            if client.answer_lost:
+                raise _SimFailure(f"{text}. {_UNKNOWN}")
+            if client.http_status == 401:
+                raise _SessionLost(f"Session expired. Run login again. {text}")
+            raise _SimFailure(text)
+        return url
+
+    def _note_sent(
+        self, task: _Task, alias: str, place: str, settings: dict[str, Any], reservation_id: str
     ) -> None:
-        """BRAIN may have taken this simulation, so it counts as one and is not sent again."""
-        place = f"unknown:{reservation_id}"
+        """BRAIN has this simulation, or may have it: it counts as one and is not sent again."""
         task.accepted.append((alias, place))
-        task.metrics["answer_lost"] = True
-        self._lost_keys.add(self.lint_and_canonicalize(task.spec)[2])
         try:
             self._mirror.record_simulation(
                 alias,
@@ -453,7 +467,7 @@ class HeadlessGenomicRunner:
                 campaign_id=task.campaign_id,
                 expression=task.spec.expression,
                 settings=settings,
-                answer_lost=True,
+                answer_lost="answer_lost" in task.metrics,
             )
         finally:
             self._budget.settle(reservation_id, BudgetDelta(wq_sim_slots=1))
