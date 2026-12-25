@@ -1004,11 +1004,20 @@ def test_symbol_split_matches_one_sorted_table_across_mixed_months() -> None:
     ("windows", "exc_type"),
     [
         ([60, "60"], ValueError),
+        ([60, "060"], ValueError),
+        ([60, "+60"], ValueError),
         ([" 60 ", 60], ValueError),
         ([True], TypeError),
         ([""], ValueError),
     ],
-    ids=["int_and_str_alias", "padded_str_and_int", "bool_window", "blank_window"],
+    ids=[
+        "int_and_str_alias",
+        "int_and_zero_padded_str_alias",
+        "int_and_signed_str_alias",
+        "padded_str_and_int",
+        "bool_window",
+        "blank_window",
+    ],
 )
 def test_fixed_panel_policy_rejects_aliased_or_invalid_windows(
     tmp_path: Path, windows: list[Any], exc_type: type[Exception]
@@ -1035,3 +1044,82 @@ def test_fixed_panel_policy_rejects_aliased_or_invalid_windows(
     )
     with pytest.raises(exc_type):
         _policy(path)
+
+
+def test_fixed_panels_preserve_canonical_integer_window_ids_on_replay(
+    bridge: CryptoLegacyDataBridge,
+    ledger: AppendOnlyLedger,
+) -> None:
+    # Literal query_ids and exposure_ids produced by the pre-normalization code (be62aae)
+    # for the shipped policies/observation_panels.yaml on the bridge fixture.
+    expected_query_ids = {
+        "P1_session_clock": "e5aae496152e0edce8a6df2f0a6aa40d1d3f8bedda25ca2bf0067deb31c04a31",
+        "P2_cross_sectional_dispersion": (
+            "a2e1a1ed9fc01e29717334ae1e47304267ba918fa4a175aa8e5ef2e1a84c13db"
+        ),
+        "P3_corr_beta_break": "174b298a6ae04ce782ff8630a78f3a958ea7e4e3f9827bf69d20c22f8f1bc9d2",
+        "P4_missing_response": "5d8f139001174c894f41feb50a90f8b30e86a93cf64069fc6a67a90737ec371c",
+        "P5_funding_oi_extreme": (
+            "926f0bc8e763aace8fc23b9cc4c3aa5ef1f4be8c30351601a1ed0e76431a1db5"
+        ),
+        "P6_liquidation_proxy": (
+            "9855b899dc7a14d432f72d0f856e6a22231be1d5b29a0e43f18a8b587b44b07c"
+        ),
+        "P7_vol_regime_transition": (
+            "dad5489ef15748cde3611d24e35e5d1fc82b3703567a6404b966456d4aec2b13"
+        ),
+        "P8_unconditional_cost_to_move": (
+            "41634fa803f9f6eae5f6b40559f658983de0f4819c5b1f704a3849c81e7527af"
+        ),
+        "P9_lead_lag": "400a61703253b2b9e6f1083b49551be9b5b215a1a50dc5ffbd89b269d8d62cd9",
+        "P10_listing_delisting": (
+            "80fb8cd3baab9b89a6c6d8a30835e5be8ab9b5dfc0f9b2e5dc3f6519b09852a5"
+        ),
+    }
+    expected_exposure_ids = {
+        "P1_session_clock": "0841a11b54b6bb9c8f5dc15a0fc729e62bbac9df95b5a5074a2913662b4ddbb3",
+        "P2_cross_sectional_dispersion": (
+            "35fcb1e31cddb22396e9b5098d747c65a8b0cfcb3dc25dca4579a41c4264e97f"
+        ),
+        "P3_corr_beta_break": "4d6b394393b89555a33a14158f89846013c5c721cf6cf186ffc19ca279bf53fc",
+        "P4_missing_response": "4636b2c80ed08c9ba0683254585365cad15bb7bac7e713ff1428b2cbeb998b6e",
+        "P5_funding_oi_extreme": (
+            "f8c5e96ef13391e5c7544c8db86801683a705943875e106cdb37573910f6e17a"
+        ),
+        "P6_liquidation_proxy": (
+            "e8ee8c419c9dd9bc96629d5d3114bcbfb654f6b9a57bfa999985299e773c0baa"
+        ),
+        "P7_vol_regime_transition": (
+            "3c4cc726b4e734139c825e58d0903fb483cb27d42d4b3cb3fda7caea10a97312"
+        ),
+        "P8_unconditional_cost_to_move": (
+            "cd727c564b11aecbc6b9e06c18b609c420f8c7096fcb4321da345bc01b367b98"
+        ),
+        "P9_lead_lag": "d323a4d9e0d22485af5352552f5398c02712caeb19db4a4108a038bd5883b423",
+        "P10_listing_delisting": (
+            "947b621051eb1eb2bbc98f48b2a6ca7bb124e745568b6e672b93e7087259bd85"
+        ),
+    }
+    policy = ROOT / "policies" / "observation_panels.yaml"
+    records = run_fixed_monitoring(bridge, policy, start_utc=START, end_utc=END, ledger=ledger)
+    assert {r.panel_id: r.query_id for r in records} == expected_query_ids
+    queries = ledger.query_events(table="eda_queries")
+    exposures = ledger.query_events(table="exposures")
+    assert len(queries) == 10
+    assert len(exposures) == 10
+    assert {
+        json.loads(row["payload_json"])["panel_id"]: row["exposure_id"] for row in exposures
+    } == expected_exposure_ids
+    for record in records:
+        if record.panel_id.startswith(("P2_", "P3_", "P4_", "P5_", "P6_", "P7_")):
+            windows = record.payload["requested_dimensions"]["windows"]
+            assert windows == [60, 240]
+            assert all(type(w) is int for w in windows)
+            for cell in (*record.payload["notable_cells"], *record.payload["secondary_cells"]):
+                assert type(cell["window"]) is int
+    # Replaying on the same ledger produces zero additional queries or exposures.
+    assert run_fixed_monitoring(bridge, policy, start_utc=START, end_utc=END, ledger=ledger) == (
+        records
+    )
+    assert len(ledger.query_events(table="eda_queries")) == 10
+    assert len(ledger.query_events(table="exposures")) == 10

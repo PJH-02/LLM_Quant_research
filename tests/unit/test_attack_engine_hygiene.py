@@ -335,31 +335,32 @@ def test_mixed_int_and_string_window_aliases_normalize_to_one_group() -> None:
         _Cell("AAA", 60, 10.0, {}),
         _Cell("AAA", "60", -10.0, {}),
         _Cell("BBB", "60", 10.0, {}),
-        _Cell("CCC", 60, -7.0, {}),
+        _Cell("CCC", "060", -7.0, {}),
         _Cell("DDD", " 60 ", 4.0, dict(_PERSISTENT)),
         _Cell("EEE", 60, 1.0, {}),
-        _Cell("FFF", "60", 1.0, {}),
+        _Cell("FFF", "+60", 1.0, {}),
         _Cell("GGG", 60, 1.0, {}),
     ]
     rows = _rank_cells(cells, residuals=False)
     assert rows == _rank_cells(list(reversed(cells)), residuals=False)
     assert [row["symbol"] for row in rows] == ["AAA", "BBB", "CCC"]
-    assert {row["window"] for row in rows} == {"60"}
-    assert all(isinstance(row["window"], str) for row in rows)
+    assert {row["window"] for row in rows} == {60}
+    assert all(type(row["window"]) is int for row in rows)
     secondary = _secondary_cells(cells, rows, residuals=False)
     assert [(row["symbol"], row["window"], row["observation_kind"]) for row in secondary] == [
-        ("DDD", "60", "PERSISTENT_WEAK")
+        ("DDD", 60, "PERSISTENT_WEAK")
     ]
     assert secondary == _secondary_cells(list(reversed(cells)), rows, residuals=False)
-    # A singleton string alias must join the same z-score pool as integer siblings.
+    # A singleton string alias (including zero-padded) joins the same z-score pool as int siblings.
     three = [
         _Cell("AAA", 60, 10.0, {}),
-        _Cell("BBB", "60", -10.0, {}),
+        _Cell("BBB", "060", -10.0, {}),
         _Cell("CCC", 60, 0.0, {}),
     ]
     ranked = _rank_cells(three, residuals=False)
     assert [row["symbol"] for row in ranked] == ["AAA", "BBB", "CCC"]
-    assert {row["window"] for row in ranked} == {"60"}
+    assert {row["window"] for row in ranked} == {60}
+    assert all(type(row["window"]) is int for row in ranked)
     assert ranked == _rank_cells(list(reversed(three)), residuals=False)
 
 

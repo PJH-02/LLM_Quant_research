@@ -23,6 +23,7 @@ _IS_START = datetime(2022, 1, 1, tzinfo=UTC)
 _CUTOFF = datetime(2025, 1, 1, tzinfo=UTC)
 _MILLISECOND = timedelta(milliseconds=1)
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+_INT_WINDOW = re.compile(r"[+-]?[0-9]+", re.ASCII)
 _UTC_TIMESTAMP = re.compile(
     r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:[.,](?P<frac>\d+))?)?"
     r"(?P<tz>[Zz]|[+-]00:?00(?::?00(?:[.,](?P<tzfrac>\d+))?)?)",
@@ -219,7 +220,7 @@ class _Panel:
     name: str
     instruments: str | list[str]
     transform: str
-    window: list[str]
+    window: list[str | int]
     statistic: str
     soft_diagnostic_only: bool = False
 
@@ -232,12 +233,16 @@ class _Cell:
     metrics: dict[str, Any]
 
 
-def _window_key(window: str | int) -> str:
+def _window_key(window: str | int) -> str | int:
     if isinstance(window, bool) or not isinstance(window, (str, int)):
         raise TypeError(f"Panel window must be a string or integer: {window!r}")
-    normalized = str(window).strip()
+    if isinstance(window, int):
+        return window
+    normalized = window.strip()
     if not normalized:
         raise ValueError("Panel window must be non-empty")
+    if _INT_WINDOW.fullmatch(normalized):
+        return int(normalized)
     return normalized
 
 
@@ -573,7 +578,7 @@ def _finite(value: Any) -> float | None:
 
 
 def _row_key(row: dict[str, Any]) -> tuple[str, str]:
-    return row["symbol"], _window_key(row["window"])
+    return row["symbol"], str(_window_key(row["window"]))
 
 
 def _sign_consistency(values: pl.Series) -> float | None:
