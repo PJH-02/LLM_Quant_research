@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from dataclasses import replace as dc_replace
@@ -384,9 +383,8 @@ def test_a_settings_variant_changes_one_setting_and_is_no_new_idea() -> None:
         assert parent in trial["settings_reasons"][name]
     others = [t["expression"] for t in result["trials"] if t["kind"] != "settings"]
     assert len(set(others)) == len(others)
-    limit = POLICY.max_settings_variants
-    used = Counter(h for t in variants for h in set(t["hypotheses"]))
-    assert max(used.values()) <= limit
+    used = used_settings(result, SEARCHED)
+    assert max(map(len, used.values())) <= 1 + POLICY.max_settings_variants
     ledger = [t for t in recorded if t["kind"] == "settings"]
     assert [t["settings"] for t in ledger] == [t["settings"] for t in variants]
     assert all(t["hypotheses"] and t["changes"] for t in ledger)
@@ -394,10 +392,81 @@ def test_a_settings_variant_changes_one_setting_and_is_no_new_idea() -> None:
     assert len(set(pairs)) == len(pairs)
 
 
+def used_settings(result: dict[str, Any], kinds: set[str]) -> dict[str, set[str]]:
+    """By hypothesis, whatever family or source stands before the key."""
+    found: dict[str, set[str]] = {}
+    for t in result["trials"]:
+        if t["kind"] in kinds:
+            for h in t["hypotheses"]:
+                found.setdefault(h.split("#")[1], set()).add(json.dumps(t["settings"]))
+    return found
+
+
+def drafts(ideas: list[str], decays: list[int], **change: Any) -> list[WQCandidateSpec]:
+    """One idea in several expressions, each with its own decay."""
+    names = ["ts_mean", "ts_delta", "ts_rank", "ts_zscore", "ts_std_dev"]
+    return [
+        seed_spec(
+            f"rank({name}(returns, 21))",
+            settings={**GRID, "decay": decay},
+            genome={"source_atom_ids": ["A"], "economic_idea": idea, "settings_reason": "why"},
+            **{key: value[n] for key, value in change.items()},
+        )
+        for n, (name, decay, idea) in enumerate(zip(names, decays, ideas, strict=False))
+    ]
+
+
+SEARCHED = {"seed", "mutation", "crossover", "settings"}
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_the_settings_of_an_idea_are_limited_however_they_are_tried(seed: int) -> None:
+    ideas = ["Same idea", "same  idea.", " SAME idea ", "Same idea!", "same idea"]
+    seeds = drafts(ideas, [0, 2, 4, 8, 16], family=["a", "b", "A", "c", "a"])
+    e = search(policy=eager(crossover_share=0.6), w1_seeds=seeds, seed=seed)
+    assert len({p.hypothesis.keys[0] for p, _ in e._w1}) == 1 and len(e._w1) == 5
+    result = e.run(60)
+    used = used_settings(result, SEARCHED)
+    assert max(map(len, used.values())) == 1 + POLICY.max_settings_variants
+    assert result["skipped_before_simulation"]["settings_limit"] >= 2
+    assert {t["kind"] for t in result["trials"]} == {"seed", "mutation", "crossover", "settings"}
+
+
+def test_a_crossover_counts_for_both_ideas() -> None:
+    seeds = [
+        *drafts(["one"], [0]),
+        dc_replace(drafts(["two"], [4])[0], expression="rank(ts_delta(cap, 63))"),
+    ]
+    e = search(w1_seeds=seeds, policy=policy(max_settings_variants=0))
+    e._limit = 20
+    e._set_caps()
+    left, right = (e._admit(e._new([part], ())) for part, _ in e._w1)
+    assert left is not None and right is not None
+    joined = e._crossover(left, right)
+    assert joined is not None and joined.settings["decay"] == 0
+    assert e._refusal(joined) == "settings_limit"  # the right idea was tried with decay 4
+
+
+def test_the_test_of_a_pass_is_not_counted() -> None:
+    e = search(lambda _: {"sharpe": 1.8})
+    result = e.run(5)
+    assert result["sims_for_robustness"] == 4
+    (report,) = e.reports
+    assert report["selection"]["settings_variants_of_its_hypotheses"] == 0
+    assert [len(used) for used in e._used_settings.values()] == [1]
+
+
+def test_only_case_spaces_and_closing_punctuation_are_ignored() -> None:
+    ideas = ["Slow news.", "slow   NEWS", "Slow news, fast price", "news slow", "slow (news)"]
+    e = search(w1_seeds=drafts(ideas, [0] * 5))
+    keys = [part.hypothesis.keys[0] for part, _ in e._w1]
+    assert keys[0] == keys[1] and len(set(keys)) == 4
+
+
 def test_variants_of_earlier_runs_count() -> None:
     first = search(policy=eager())
     first.run(60)
-    used = {h: POLICY.max_settings_variants for h in first._hypotheses}
+    used = {h: 1 + POLICY.max_settings_variants for h in first._hypotheses}
     result = search(policy=eager(), prior_variants=used).run(60)
     late = [t for t in result["trials"] if t["kind"] == "settings"]
     assert not {h for t in late for h in t["hypotheses"]} & used.keys()

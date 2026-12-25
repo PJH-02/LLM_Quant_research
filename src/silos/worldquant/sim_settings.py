@@ -11,6 +11,7 @@ simulated.
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping
 from typing import Any, Final
@@ -28,6 +29,7 @@ __all__ = [
     "parse_options",
     "parse_setting",
     "refusal",
+    "settings_key",
 ]
 
 GRID_NAMES: Final = ("region", "universe", "delay")
@@ -74,6 +76,11 @@ def complete_settings(raw: Mapping[str, Any]) -> dict[str, Any]:
     except ValidationError as exc:
         first = exc.errors()[0]
         raise SettingsError(f"setting {first['loc'][0]}: {first['msg']}") from exc
+
+
+def settings_key(raw: Mapping[str, Any]) -> str:
+    """The same text for the same complete settings."""
+    return json.dumps(complete_settings(raw), sort_keys=True)
 
 
 def parse_setting(text: str) -> tuple[str, Any]:

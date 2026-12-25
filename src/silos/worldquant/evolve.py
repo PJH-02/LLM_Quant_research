@@ -37,6 +37,7 @@ from silos.worldquant.sim_settings import (
     brain_names,
     complete_settings,
     refusal,
+    settings_key,
 )
 
 __all__ = ["EvolveEngine", "report_lines"]
@@ -71,6 +72,11 @@ _KINDS: Final = ("seed", "mutation", "crossover", "settings", "robustness")  # h
 _SWAPPABLE: Final = _NORMALISERS | {*_MEASURES, "vector_reduce", "ratio"}
 
 
+def _plain(text: str) -> str:
+    """The text without case, extra white space and closing punctuation. Only that is ignored."""
+    return " ".join(text.split()).casefold().rstrip(" .!?,;:…。")
+
+
 @dataclass(frozen=True)
 class Hypothesis:
     """Fixed before the first simulation. ``pools`` are the fields that may replace each other."""
@@ -85,6 +91,7 @@ class Hypothesis:
     pools: tuple[frozenset[str], ...]
     settings: Mapping[str, Any]  # where it starts
     reasons: Mapping[str, str]  # by setting, for each one that the idea chose
+    keys: tuple[str, str]  # of the claim alone: now, and as versions before 2026-12-26 wrote it
 
     @classmethod
     def create(
@@ -101,10 +108,15 @@ class Hypothesis:
         reasons: Mapping[str, str],
     ) -> Hypothesis:
         """The id covers what is claimed, so one source can state several hypotheses."""
-        claim = json.dumps([idea, direction, niche.categories, niche.horizon])
-        name = f"{label}#{hashlib.sha256(claim.encode()).hexdigest()[:8]}"
+
+        def key(text: str) -> str:
+            claim = json.dumps([text, direction, niche.categories, niche.horizon])
+            return hashlib.sha256(claim.encode()).hexdigest()[:8]
+
+        keys = key(_plain(idea)), key(idea)
         return cls(
-            id=name,
+            id=f"{label}#{keys[0]}",
+            keys=keys,
             idea=idea,
             direction=direction,
             horizon=niche.horizon,
@@ -273,7 +285,11 @@ class EvolveEngine:
             raise SettingsError(problem)
         self._ladders = self._allowed_ladders()
         self._per_pass = 2 * _NEIGHBOURS if self._ladders else _NEIGHBOURS  # at most
-        self._variants = Counter(prior_variants or {})  # settings tried, by hypothesis
+        self._prior_settings: dict[str, set[str]] = {}  # by the key at the end of an id
+        for name, count in (prior_variants or {}).items():
+            found = self._prior_settings.setdefault(name.rpartition("#")[2], set())
+            found.update(f"earlier {number}" for number in range(count))
+        self._used_settings: dict[str, set[str]] = {}  # by hypothesis, earlier runs included
         self._sent: set[str] = set()
         self._known: dict[str, tuple[WQSimOutcome, Measurement]] = {}
 
@@ -376,11 +392,25 @@ class EvolveEngine:
     def _key(self, tree: Node, settings: Mapping[str, Any]) -> str:
         return json.dumps([self.grammar.render(tree), dict(settings)], sort_keys=True)
 
+    def _settings_of(self, hypothesis: Hypothesis) -> set[str]:
+        """All settings that this idea was searched with, however the candidate was made.
+
+        The key leaves out who proposed the idea, so another family name starts no new count. The
+        test of a pass is not counted: it can only reject.
+        """
+        if (key := hypothesis.keys[0]) not in self._used_settings:
+            prior = [self._prior_settings.get(k, set()) for k in hypothesis.keys]
+            self._used_settings[key] = set().union(*prior)
+        return self._used_settings[key]
+
+    def _too_many_settings(self, parts: Sequence[Part], settings: Mapping[str, Any]) -> bool:
+        """Whether these settings would be one more than an idea may start from and vary to."""
+        new, limit = settings_key(settings), 1 + self._policy.max_settings_variants
+        used = [self._settings_of(part.hypothesis) for part in parts]
+        return any(new not in found and len(found) >= limit for found in used)
+
     def _settings_child(self, parent: Candidate) -> Candidate | None:
         """The same expression with one setting one step away. A trial, but not a new idea."""
-        ids = [part.hypothesis.id for part in parent.parts]
-        if any(self._variants[i] >= self._policy.max_settings_variants for i in ids):
-            return None
         options = [
             (name, value)
             for name in self._ladders
@@ -391,6 +421,7 @@ class EvolveEngine:
             (name, value)
             for name, value in options
             if self._key(parent.tree, {**parent.settings, name: value}) not in self._sent
+            and not self._too_many_settings(parent.parts, {**parent.settings, name: value})
         ]
         if not options:
             return None
@@ -909,7 +940,7 @@ class EvolveEngine:
             if self.grammar.role_of.get(root.value) not in _NORMALISERS:
                 return None  # adding values of unlike scale would silently drop one idea
         ids = [part.hypothesis.id for part in parts]
-        if ids[0] == ids[1]:
+        if parts[0].hypothesis.keys[0] == parts[1].hypothesis.keys[0]:
             return None
         change = f"joined hypotheses {ids[0]} and {ids[1]}"
         if left.settings != right.settings:
@@ -974,6 +1005,8 @@ class EvolveEngine:
             return "invalid"
         if self._broken(candidate):
             return "broken_hypothesis"
+        if self._too_many_settings(candidate.parts, candidate.settings):
+            return "settings_limit"
         niche = self.niche(candidate.tree)
         if any(self._category_trials[c] >= self._category_cap for c in niche.categories):
             return "category_cap"
@@ -996,9 +1029,9 @@ class EvolveEngine:
         self._category_trials.update(niche.categories)
         self._structure_trials[niche.structure] += 1
         self._sent.add(self._key(candidate.tree, candidate.settings))
-        if candidate.variant:
-            self._variants.update({part.hypothesis.id for part in candidate.parts})
-        else:
+        for part in candidate.parts:
+            self._settings_of(part.hypothesis).add(settings_key(candidate.settings))
+        if not candidate.variant:
             self._remember(candidate.tree)
         return candidate
 
@@ -1466,8 +1499,9 @@ class EvolveEngine:
                     "simulations_before_in_run": before,
                     "simulations_in_run_after_robustness": self._slots,
                     "distinct_hypotheses_tried_in_run": len(self._hypotheses),
+                    # Beside the first one of each idea.
                     "settings_variants_of_its_hypotheses": sum(
-                        self._variants[i] for i in {p.hypothesis.id for p in candidate.parts}
+                        len(self._settings_of(part.hypothesis)) - 1 for part in candidate.parts
                     ),
                     "checks_in_ledger_before_run": self.prior_checks,
                 },
