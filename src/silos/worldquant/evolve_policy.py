@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Annotated, Final, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from core.paths import REPO_ROOT
 from silos.worldquant.grammar import ROLE_SHAPES
 from silos.worldquant.sim_settings import DEFAULT_SETTINGS, GRID_NAMES, complete_settings
 
-__all__ = ["EvolvePolicy", "HypothesisTemplate", "load_policy", "load_templates"]
+__all__ = ["EventFields", "EvolvePolicy", "HypothesisTemplate", "load_policy", "load_templates"]
 
 _POLICY: Final = REPO_ROOT / "policies" / "wq_evolve.yaml"
 _TEMPLATES: Final = REPO_ROOT / "policies" / "wq_hypotheses.yaml"
@@ -53,6 +54,31 @@ class _SettingsRule(_Strict):
         return self
 
 
+def _is_pattern(text: str) -> str:
+    try:
+        re.compile(text)
+    except re.error as exc:
+        raise ValueError(f"not a regular expression: {exc}") from exc
+    return text
+
+
+Pattern = Annotated[str, AfterValidator(_is_pattern)]
+
+
+class _Units(_Strict):
+    per_share: Pattern
+    relative: Pattern
+
+
+class EventFields(_Strict):
+    """How fields without a value on every day are made continuous."""
+
+    category: Pattern
+    types: tuple[Literal["MATRIX", "VECTOR"], ...] = Field(min_length=1)
+    fill: Positive
+    mean: dict[Horizon, Positive] = Field(default_factory=dict)  # empty: not averaged
+
+
 class EvolvePolicy(_Strict):
     schema_version: Literal[1]
     settings: SettingValues
@@ -64,6 +90,9 @@ class EvolvePolicy(_Strict):
     horizons: dict[Horizon, tuple[Positive, ...]]
     outer_windows: tuple[Positive, Positive]
     min_coverage: Share
+    not_per_stock: tuple[Pattern, ...]
+    units: _Units
+    event_fields: tuple[EventFields, ...]
     related_field_min: Share
     max_similarity: Share
     correlation_limit: Share
@@ -106,9 +135,9 @@ class EvolvePolicy(_Strict):
 
 
 class _FieldQuery(_Strict):
-    category: str = Field(min_length=1)
-    field: str = Field(min_length=1)
-    exclude: str | None = None
+    category: Pattern = Field(min_length=1)
+    field: Pattern = Field(min_length=1)
+    exclude: Pattern | None = None
 
 
 class HypothesisTemplate(_Strict):
@@ -116,9 +145,9 @@ class HypothesisTemplate(_Strict):
     idea: str = Field(min_length=1)
     direction: Literal[-1, 1]
     horizon: Horizon
-    category: str = Field(min_length=1)
-    field: str = Field(min_length=1)
-    exclude: str | None = None
+    category: Pattern = Field(min_length=1)
+    field: Pattern = Field(min_length=1)
+    exclude: Pattern | None = None
     against: _FieldQuery | None = None
     measures: tuple[Measure, ...] = Field(min_length=1)
     settings: _SettingsRule | None = None  # where this idea starts instead of the general rule

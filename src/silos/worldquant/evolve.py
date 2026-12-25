@@ -8,12 +8,13 @@ one run and are never reported (UD-01). Nothing here can reach BRAIN except the 
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import random
 import re
 from collections import Counter, deque
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from statistics import median
 from typing import Any, Final
@@ -28,7 +29,7 @@ from adapters.genomic_wqb.sim_slots import BrainBusyError
 from core.contracts import WQLifecycleState
 from core.exceptions import BudgetExceededError
 from silos.worldquant.catalog import CatalogField, WQCatalog
-from silos.worldquant.evolve_policy import EvolvePolicy, HypothesisTemplate
+from silos.worldquant.evolve_policy import EventFields, EvolvePolicy, HypothesisTemplate
 from silos.worldquant.grammar import ROLE_SHAPES, Grammar, GrammarError, Node, replace, walk
 from silos.worldquant.sim_settings import GRID_NAMES, SettingsError, complete_settings, refusal
 
@@ -52,6 +53,14 @@ _TRIAL_KEYS: Final = (
 _MEASURES: Final = ("level", "change", "own_history", "dispersion", "comovement")
 _NORMALISERS: Final = frozenset({"cross_section", "group_norm"})
 _NEIGHBOURS: Final = 2  # of a pass: every look-back shorter, and longer. The same for settings.
+# Words that say how often or how a value is reported, before the quantity itself.
+_PREFIX: Final = re.compile(
+    r"(?:(?:\[?(?:annual|quarterly|daily)\]?|the|raw|company)[\s:]+"
+    r"|value of (?:annual|quarterly) field:\s*)*",
+    re.IGNORECASE,
+)
+_FILL: Final = "ts_backfill"
+_SMOOTH: Final = "ts_mean"
 _KINDS: Final = ("seed", "mutation", "crossover", "settings", "robustness")  # how it was made
 _SWAPPABLE: Final = _NORMALISERS | {*_MEASURES, "vector_reduce", "ratio"}
 
@@ -227,6 +236,12 @@ class EvolveEngine:
         self._record = record  # called once for every simulation
         self._rng = random.Random(seed)
         self.grammar = Grammar(catalog, policy.roles, policy.commutative, policy.min_coverage)
+        self._events = self._event_rules()
+        for role, name in (("windowed", _FILL), ("level", _SMOOTH)):
+            if name not in self.grammar.by_role[role]:
+                for f in self._events:
+                    self.grammar.fields.pop(f, None)
+                    self.grammar.excluded_fields[f] = f"has days without a value, needs {name}"
         self._words = {
             f.id: frozenset(
                 re.findall(r"[a-z]{3,}", f"{f.id} {f.description}".lower().replace("_", " "))
@@ -384,7 +399,7 @@ class EvolveEngine:
     # ------------------------------------------------------------------ descriptions of a tree
 
     def niche(self, tree: Node) -> Niche:
-        core = self.grammar.signed(tree)[1]
+        core = self._idea(self.grammar.signed(tree)[1])
         categories = {self.grammar.fields[f].category for f in self._data_fields(tree)}
         roles = [self.grammar.role_of[n.value] for _, n in walk(core) if n.kind == "op"]
         measures = [role for role in roles if role in _MEASURES]
@@ -403,12 +418,110 @@ class EvolveEngine:
         names = {n.value for _, n in walk(tree) if n.kind == "field"}
         return {name for name in names if self.grammar.fields[name].type != "GROUP"}
 
+    # A prepared operand is a field with what its kind of data needs (policy ``event_fields``). That
+    # is no part of the idea, so everything that describes, counts or varies one sees a bare field.
+
+    def _event_rules(self) -> dict[str, EventFields]:
+        """The first rule for every field that needs one."""
+        found = {}
+        for f in self.grammar.fields.values():
+            for rule in self._policy.event_fields:
+                if f.type in rule.types and re.search(rule.category, f.category, re.IGNORECASE):
+                    found[f.id] = rule
+                    break
+        return found
+
+    def _operand(self, name: str, horizon: str, reducer: str | None = None) -> Node:
+        """The field as a hypothesis may use it: one value a day, without gaps."""
+        node = Node("field", name)
+        if reducer:
+            node = Node("op", reducer, (node,))
+        if (rule := self._events.get(name)) is None:
+            return node
+        node = Node("op", _FILL, (node, Node("window", str(rule.fill))))
+        if horizon in rule.mean:
+            node = Node("op", _SMOOTH, (node, Node("window", str(rule.mean[horizon]))))
+        return node
+
+    def _source(self, node: Node) -> str | None:
+        """The event field when ``node`` is only that field, reduced to one value a day."""
+        if node.kind == "op" and self.grammar.role_of.get(node.value) == "vector_reduce":
+            node = node.args[0]
+        return node.value if node.kind == "field" and node.value in self._events else None
+
+    def _operand_of(self, node: Node, smoothed: bool = True) -> str | None:
+        """The field when ``node`` is exactly a prepared operand, else None."""
+        days = None
+        if smoothed and node.kind == "op" and node.value == _SMOOTH:
+            days, node = node.args[1].value, node.args[0]
+        if node.kind != "op" or node.value != _FILL:
+            return None
+        if (name := self._source(node.args[0])) is None:
+            return None
+        rule = self._events[name]
+        known = days is None or days in {str(n) for n in rule.mean.values()}
+        return name if known and node.args[1].value == str(rule.fill) else None
+
+    def _operands(self, tree: Node) -> dict[tuple[int, ...], str]:
+        """The place and field of every prepared operand."""
+
+        def scan(node: Node, path: tuple[int, ...], smoothed: bool) -> None:
+            if (name := self._operand_of(node, smoothed)) is not None:
+                found[path] = name
+                return
+            for index, child in enumerate(node.args):
+                scan(child, (*path, index), smoothed)
+
+        found: dict[tuple[int, ...], str] = {}
+        scan(tree, (), True)
+        if found and not any(n.kind == "window" for _, n in _outside(tree, found)):
+            found = {}  # the average is the only look-back, so it is the idea itself
+            scan(tree, (), False)
+        return found
+
+    def _idea(self, tree: Node) -> Node:
+        """The tree with every prepared operand written as its bare field."""
+        for path, name in self._operands(tree).items():
+            tree = replace(tree, path, Node("field", name))
+        return tree
+
+    def _filled(self, tree: Node) -> tuple[Node, list[str]]:
+        """The same expression with the fixed look-back wherever a seed fills an event field."""
+        changes = []
+        for path, node in list(walk(tree)):
+            if node.kind != "op" or node.value != _FILL:
+                continue
+            name, given = self._source(node.args[0]), node.args[1].value
+            if name is not None and given != (fixed := str(self._events[name].fill)):
+                tree = replace(tree, (*path, 1), Node("window", fixed))
+                changes.append(f"{_FILL} of {name} {given} -> {fixed} (fixed)")
+        return tree, changes
+
+    def _prepared(self, tree: Node, horizon: str) -> tuple[Node, list[str]]:
+        """The same idea with every event field made continuous, and what was changed."""
+        ready, changes = self._operands(tree), []
+        places = dict(ready)
+        for path, node in _outside(tree, ready):
+            inside = path[:-1] in places  # the field below a vector operator that is listed already
+            if not inside and (name := self._source(node)) is not None:
+                places[path] = name
+        for path, name in places.items():
+            old = next(node for p, node in walk(tree) if p == path)
+            reducers = [n.value for _, n in walk(old) if n.kind == "op"]
+            reducers = [n for n in reducers if self.grammar.role_of[n] == "vector_reduce"]
+            new = self._operand(name, horizon, reducers[0] if reducers else None)
+            if new != old:
+                tree = replace(tree, path, new)
+                changes.append(f"{self.grammar.render(old)} -> {self.grammar.render(new)}")
+        return tree, changes
+
     def _horizon(self, tree: Node) -> str:
-        longest = max((int(n.value) for _, n in walk(tree) if n.kind == "window"), default=0)
+        steps = walk(self._idea(tree))
+        longest = max((int(n.value) for _, n in steps if n.kind == "window"), default=0)
         return next((h for h, w in self._policy.horizons.items() if longest in w), "none")
 
     def profile(self, tree: Node) -> _Profile:
-        core = self.grammar.signed(tree)[1]
+        core = self._idea(self.grammar.signed(tree)[1])
         used = {n.value for _, n in walk(core) if n.kind == "op"}
         # The role counts beside the name, so rank and zscore are half the same operator.
         operators = used | {f"role:{self.grammar.role_of[name]}" for name in used}
@@ -460,18 +573,33 @@ class EvolveEngine:
     # ------------------------------------------------------------------ hypotheses and seeds
 
     def _matching(self, category: str, field: str, exclude: str | None) -> dict[str, list[str]]:
-        """Matching field ids by exact catalogue category."""
+        """Ids of the fields whose description starts with the quantity, by exact category."""
         found: dict[str, list[str]] = {}
         for f in sorted(self.grammar.fields.values(), key=lambda f: (f.category, f.id)):
-            text = f"{f.id} {f.description}"
+            if not re.search(category, f.category, re.IGNORECASE):
+                continue
+            text, quantity = f"{f.id} {f.description}", f.description.strip()
+            quantity = quantity[_PREFIX.match(quantity).end() :]  # type: ignore[union-attr]
             if (
-                f.type != "GROUP"
-                and re.search(category, f.category, re.IGNORECASE)
-                and re.search(field, text, re.IGNORECASE)
+                re.match(field, quantity, re.IGNORECASE)
                 and not (exclude and re.search(exclude, text, re.IGNORECASE))
+                and self._per_stock(f)
             ):
                 found.setdefault(f.category, []).append(f.id)
         return found
+
+    def _per_stock(self, f: CatalogField) -> bool:
+        text = f"{f.id} {f.description}"
+        return f.type != "GROUP" and not any(
+            re.search(pattern, text, re.IGNORECASE) for pattern in self._policy.not_per_stock
+        )
+
+    def _unit(self, name: str) -> str:
+        """What a field counts in, as far as its description tells."""
+        f, units = self.grammar.fields[name], self._policy.units
+        if re.search(units.relative, f.description, re.IGNORECASE):
+            return "relative"
+        return "per_share" if re.search(units.per_share, f.description, re.IGNORECASE) else "amount"
 
     def _seed_options(self, template: HypothesisTemplate) -> list[_SeedOption]:
         needed = set(template.measures) | {"cross_section"}
@@ -497,17 +625,22 @@ class EvolveEngine:
         if not fields or (template.against and not partners):
             self.unusable_templates[template.id] = "no matching field in the catalogue"
             return []
-        return [
+        options = [
             _SeedOption(template, category, tuple(ids), tuple(against))
             for category, ids in fields.items()
             for against in (partners.values() if template.against else [()])
         ]
-
-    def _operand(self, field: str) -> Node:
-        leaf = Node("field", field)
-        if self.grammar.fields[field].type == "VECTOR":
-            return Node("op", self._rng.choice(self.grammar.by_role["vector_reduce"]), (leaf,))
-        return leaf
+        if "ratio" not in needed:
+            return options
+        same = []
+        for option, unit in itertools.product(options, ("amount", "per_share")):
+            mine = tuple(f for f in option.fields if self._unit(f) == unit)
+            other = tuple(f for f in option.against if self._unit(f) == unit)
+            if mine and other:
+                same.append(_SeedOption(template, option.category, mine, other))
+        if not same:
+            self.unusable_templates[template.id] = "no two fields with the same unit for the ratio"
+        return same
 
     def _template_seed(self) -> Part | None:
         if not self._options:
@@ -524,11 +657,11 @@ class EvolveEngine:
         self._template_draws[option.template.id] += 1
         template = option.template
         measure = self._rng.choice(template.measures)
-        operand = self._operand(self._rng.choice(option.fields))
+        operand = self._seed_operand(self._rng.choice(option.fields), template.horizon)
         window = Node("window", str(self._rng.choice(self._policy.horizons[template.horizon])))
         args: tuple[Node, ...] = (operand, window)
         if option.against:
-            partner = self._operand(self._rng.choice(option.against))
+            partner = self._seed_operand(self._rng.choice(option.against), template.horizon)
             if measure == "comovement":
                 args = (operand, partner, window)
             else:
@@ -558,6 +691,12 @@ class EvolveEngine:
         )
         return Part(hypothesis, tree)
 
+    def _seed_operand(self, name: str, horizon: str) -> Node:
+        reducer = None
+        if self.grammar.fields[name].type == "VECTOR":
+            reducer = self._rng.choice(self.grammar.by_role["vector_reduce"])
+        return self._operand(name, horizon, reducer)
+
     def _import_seed(self, spec: WQCandidateSpec) -> None:
         try:
             self._w1.append(self._w1_seed(spec))
@@ -576,8 +715,9 @@ class EvolveEngine:
             or not all(isinstance(atom, str) and atom.strip() for atom in atoms)
         ):
             raise GrammarError("a seed needs the ids of its source atoms, none of them blank")
-        tree, changes = self.grammar.parse(spec.expression), []
-        for path, node in list(walk(tree)):
+        tree = self.grammar.parse(spec.expression)
+        tree, changes = self._filled(tree)
+        for path, node in list(_outside(tree, self._operands(tree))):
             if node.kind == "window":
                 nearest = min(self._policy.windows, key=lambda w: (abs(w - int(node.value)), w))
                 if str(nearest) != node.value:
@@ -586,6 +726,8 @@ class EvolveEngine:
         niche = self.niche(tree)
         if niche.horizon == "none":
             raise GrammarError("no look-back: the horizon is not stated and cannot be varied")
+        tree, prepared = self._prepared(tree, niche.horizon)
+        changes += prepared
         if (problem := self._invalid(tree)) is not None:  # moved look-backs can make inputs equal
             raise GrammarError(problem)
         direction = self.grammar.signed(tree)[0]
@@ -593,7 +735,8 @@ class EvolveEngine:
             raise GrammarError("the direction cannot be told from the expression")
         names = sorted({n.value for _, n in walk(tree) if n.kind == "field"})
         fields = [self.grammar.fields[name] for name in names]
-        roles = {self.grammar.role_of.get(n.value) for _, n in walk(tree) if n.kind == "op"}
+        used = {n.value for _, n in walk(self._idea(tree)) if n.kind == "op"}
+        roles = {self.grammar.role_of[name] for name in used}
         source = "+".join(sorted({atom.strip() for atom in atoms}))
         settings, reasons = self._start(niche.horizon, own, why)
         hypothesis = Hypothesis.create(
@@ -638,6 +781,7 @@ class EvolveEngine:
             if f.category == field.category
             and f.type == field.type
             and self._field_similarity(f.id, field.id) >= self._policy.related_field_min
+            and self._per_stock(f)
         }
         return frozenset(related | {field.id})
 
@@ -646,15 +790,15 @@ class EvolveEngine:
     def _edit(self, part: Part) -> tuple[Part, str] | None:
         """One change that keeps the hypothesis: its sign, look-backs and field pools stay."""
         hypothesis, options = part.hypothesis, []
-        for path, node in walk(part.tree):
+        ready = self._operands(part.tree)
+        for path, name in ready.items():
+            same = self._replacements(hypothesis, name)
+            if same:
+                old = next(n for p, n in walk(part.tree) if p == path)
+                options.append((path, [self._with_field(old, f) for f in same]))
+        for path, node in _outside(part.tree, ready):
             if node.kind == "field":
-                pool = {f for p in hypothesis.pools if node.value in p for f in p} - {node.value}
-                same = sorted(
-                    f
-                    for f in pool
-                    if self.grammar.fields[f].type == self.grammar.fields[node.value].type
-                )
-                if same:
+                if same := self._replacements(hypothesis, node.value):
                     options.append((path, [Node("field", f) for f in same]))
             elif node.kind == "op":
                 role = self.grammar.role_of[node.value]
@@ -682,10 +826,26 @@ class EvolveEngine:
             if self.grammar.role_of.get(new.value) == "group_norm"
             else ""
         )
+        before, after = (self._operand_of(n) or n.value for n in (old, new))
         return (
             Part(hypothesis, replace(part.tree, path, new)),
-            f"{old.value} -> {new.value}{group}",
+            f"{before} -> {after}{group}",
         )
+
+    def _replacements(self, hypothesis: Hypothesis, name: str) -> list[str]:
+        """Fields of the same pool that need the same preparation."""
+        fields = self.grammar.fields
+        pool = {f for p in hypothesis.pools if name in p for f in p} - {name}
+        return sorted(
+            f
+            for f in pool
+            if fields[f].type == fields[name].type and self._events.get(f) == self._events.get(name)
+        )
+
+    def _with_field(self, operand: Node, name: str) -> Node:
+        if operand.kind == "field":
+            return Node("field", name)
+        return replace(operand, (0,), self._with_field(operand.args[0], name))
 
     def _other_normaliser(self, node: Node, role: str) -> list[Node]:
         if role == "group_norm":
@@ -764,7 +924,7 @@ class EvolveEngine:
     # ------------------------------------------------------------------ admission
 
     def _too_complex(self, tree: Node) -> str | None:
-        nodes = [(len(path), node) for path, node in walk(tree)]
+        nodes = [(len(path), node) for path, node in walk(self._idea(tree))]
         limits = self._policy.complexity
         counts = {
             "max_depth": 1 + max(depth for depth, node in nodes if node.kind == "op"),
@@ -1081,7 +1241,7 @@ class EvolveEngine:
         ladder, found = [low, *self._policy.windows, high], []
         for step in (-1, 1):
             moved = tree
-            for path, node in walk(tree):
+            for path, node in _outside(tree, self._operands(tree)):
                 if node.kind == "window":
                     window = ladder[ladder.index(int(node.value)) + step]
                     moved = replace(moved, path, Node("window", str(window)))
@@ -1394,6 +1554,15 @@ class EvolveEngine:
 def _moved(neighbour: dict[str, Any], entry: dict[str, Any]) -> str:
     changed = {k: v for k, v in neighbour["settings"].items() if v != entry["settings"].get(k)}
     return "".join(f"{name} {value}, " for name, value in changed.items())
+
+
+def _outside(
+    tree: Node, places: Collection[tuple[int, ...]]
+) -> Iterator[tuple[tuple[int, ...], Node]]:
+    """Every node that is not part of one of these places."""
+    for path, node in walk(tree):
+        if not any(path[: len(place)] == place for place in places):
+            yield path, node
 
 
 def report_lines(number: int, e: dict[str, Any]) -> list[str]:

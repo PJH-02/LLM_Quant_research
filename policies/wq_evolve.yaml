@@ -36,6 +36,29 @@ horizons:                       # Week, month, quarter, half-year, year: no othe
 
 outer_windows: [3, 504]         # Used only to test the robustness of 5 and 252; never searched or reported.
 min_coverage: 0.5               # Below half the universe the result describes the coverage, not the idea.
+# Fields that hold no value of one stock: labels, members of a list, funds, groups, records about
+# an author or a story, and outputs of another model. Matched anywhere in "<id> <description>".
+not_per_stock:
+  - '\bindicator\b|membership|cluster|constituent index|classification|grouping|specifies whether|\bflag\b'
+  - '\bfunds?\b|\betfs?\b|\bindex\b|\basia|\beurope'
+  - '(sector|industry|group)[- ]level|for (the )?(sub-?)?(industry|sector)|aggregated (within|at)'
+  - 'timestamp|time of day|across all assets|by an account|predicted'
+# The unit of a field, read from its description. A ratio needs two amounts or two values per share.
+units:
+  per_share: '\bper\b.*\bshare\b|\beps\b'
+  relative: '\bratio\b|margin|growth|percent|%|divided by|\bchange\b'
+# Fields without a value on a day without an event. BRAIN holds no position in a stock without a
+# value, so the positions would come and go. And a new value every day turns a rank over: pure noise
+# gives a turnover of 134%, with gaps up to 194%. So such a field is filled with its last value and
+# then averaged, before the hypothesis measures it. Chosen by the kind of field, the first match.
+event_fields:
+  - category: news|sentiment|social
+    types: [MATRIX, VECTOR]
+    fill: 21                    # After a month without any news there is no sentiment to trade on.
+    mean: {short: 5, medium: 21, long: 21}  # A week for an idea of days, a month for a slower one.
+  - category: ""
+    types: [VECTOR]             # One entry per report. It stays valid until the next one.
+    fill: 252                   # A year, because some are yearly. No averaging: it changes rarely.
 related_field_min: 0.3          # Shared description words that make a W1 seed's field replaceable by another.
 max_similarity: 0.8             # Swapping rank for zscore scores exactly 0.8 and is not a new idea.
 correlation_limit: 0.7          # BRAIN's own limit, also the runner's review limit.
@@ -71,7 +94,7 @@ roles:
   ratio: [divide]
   combine: [add]                           # Not multiply: the product of two reversed ideas flips the sign.
   reverse: [reverse]
-  # The last three are only read in W1 seeds and earlier checks, never generated.
+  # The last three are read in W1 seeds and earlier checks. ts_backfill also prepares event_fields.
   arithmetic: [subtract, multiply]
   pointwise: [winsorize, normalize, scale]
   windowed: [ts_backfill, ts_sum]

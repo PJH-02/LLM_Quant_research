@@ -110,7 +110,7 @@ flowchart LR
   - 1차 시뮬레이션 및 핵심 지표(`METRIC_CHECKED`): 다계정 풀(`standard` + `research_consultant`).
   - 2차 공식 검사·상관 검증(`SUBMISSION_CHECKED` ~ `SUBMITTABLE`): `research_consultant` 계정 전용.
   - `PENDING`/`ERROR`/미확인/summary fallback 응답은 절대 `SUBMITTABLE`로 승격하지 않습니다.
-  - 필수 검사 이름은 `policies/wq_required_checks.yaml`에 있습니다. 실제 응답을 확인한 USA/TOP3000/delay 1만 등록되어 있고, 다른 지역, universe, delay는 `SUBMITTABLE`이 될 수 없습니다. 어떤 증거가 더 필요한지도 이 파일에 적혀 있습니다.
+  - 필수 검사 이름은 `policies/wq_required_checks.yaml`에 있습니다. 실제 응답을 확인한 USA/TOP3000/delay 1만 등록되어 있고, 다른 지역, universe, delay는 `SUBMITTABLE`이 될 수 없습니다. `LOW_2Y_SHARPE`와 `IS_LADDER_SHARPE`는 정확히 하나만 있고 `PASS`여야 합니다. 정보용 검사는 두 번 나올 수 있으며, 모든 항목을 남기고 가장 나쁜 결과로 판정합니다. 다른 검사가 두 번 나오면 확인되지 않은 응답입니다. 어떤 증거가 더 필요한지도 이 파일에 적혀 있습니다.
 - **모듈 구성 (`src/silos/worldquant/` 및 `src/adapters/genomic_wqb/`)**:
   - `cli.py`: Zone C 통합 실행 CLI (`status`, `login`, `check`, `correlation`, `recover`, `catalog`, `w05`, `evolve`, `w1`, `w2` — 무제출·Zone C 경계 강제).
   - `check_response.py`: `/check` 응답을 한 번에 검증하고, 애매하면 이유와 함께 거부합니다. `judge.py`는 검증된 결과만 보고 판정합니다.
