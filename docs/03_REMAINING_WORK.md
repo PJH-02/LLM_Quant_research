@@ -1,8 +1,81 @@
 # 03. 잔여 작업 및 실운영 Blocker (Remaining Work)
 
-> 기준일: 2026-12-24  
-> 본 저장소는 **32/32 태스크, Astra 적대적 리뷰(`7ca0c90`) 수용 P0/P1 하드닝, `P0 #2`(WorldQuant Zone C CLI & 볼트 CLI), `P1-4-CLI-FIX`(`codex`/`agy` 실호출 어댑터 수정)가 모두 구현·교차 계열 검증 완료**된 상태입니다.  
+> 기준일: 2026-12-25
+>
+> 본 저장소는 **32/32 태스크, Astra 적대적 리뷰(`7ca0c90`) 수용 P0/P1 하드닝, `P0 #2`(WorldQuant Zone C CLI & 볼트 CLI), `P1-4-CLI-FIX`(`codex`/`agy` 실호출 어댑터 수정)가 구현·교차 계열 검증**된 상태입니다. 다만 아래 "결정이 필요한 열린 항목"의 기능은 아직 없거나 연결되지 않았습니다.
+>
 > 실제 라이브 운영 전 남은 핵심 항목은 **사용자 1회 인프라·로그인 부트스트랩(P1)**, **사용자 제외(보류) 항목인 WQ 계정 등록·Persona 인증 및 실연동 스모크**, 그리고 **실데이터 `G:\ALPHA_DATA` 1회성 인벤토리·노출 이관**입니다.
+
+---
+
+## Own 연구 실행 절차
+
+**어느 셸에서 실행하나**: 8·9번(`zone-b-eval`)만 **관리자 PowerShell**, 나머지는 모두 **일반 PowerShell**입니다. 원장과 산출물은 저장소의 `local/`에 둡니다(커밋 금지).
+
+> **이 구성은 프로그램을 나눌 뿐 사람을 나누지 않습니다.** 일반 셸에서 도는 LLM CLI는 봉인 데이터를 읽을 권한이 없습니다. 그러나 같은 사용자는 언제든 관리자 셸로 볼트를 열 수 있으므로, OOS를 미리 보지 않는 것은 사용자의 책임입니다. 실제 ACL이 이렇게 동작하는지는 아직 관리자 셸에서 확인하지 않았습니다.
+
+**준비**: 아래 P1의 1~4번(Docker, Zone, 신뢰 앵커, CLI 로그인). 두 셸 모두 저장소 루트에서 먼저 실행합니다. `<...>`는 실제 값으로 바꿉니다.
+
+```powershell
+$env:PYTHONUTF8 = "1"
+```
+
+1. **연구 실행** (일반). 구현과 리뷰는 서로 다른 계열이어야 하므로 두 계열 이상의 CLI가 필요합니다. 카드별 상태는 출력된 JSON의 `card_outcomes`에 있습니다.
+   ```powershell
+   uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-root G:/ALPHA_DATA --ledger-path local/own.sqlite --json
+   ```
+   `agy`가 없으면 대신 다음을 실행합니다(Claude가 구현, GPT가 리뷰).
+   ```powershell
+   uv run python -m research.cycle.cli run --routing-config policies/model_routing_gpt_claude.yaml --memory-mode split --cycles 1 --data-root G:/ALPHA_DATA --ledger-path local/own.sqlite --json
+   ```
+2. **후보 확인**: 결과의 `freeze_pending`에 카드가 있을 때만 계속합니다. 없으면 여기서 끝이며 다음 연구로 넘어갑니다.
+3. **평가 계약 작성**: `local/cohort.json`을 만듭니다. 항목 예시는 `tests/pipeline/test_controller_to_zone_b_e2e.py`의 `oos_cohort`입니다. 평가 구간은 `2025-01-01` 이후여야 하며, 시각은 다음 순서를 지킵니다.
+   `4번 실행 ≤ signed-at ≤ frozen_at ≤ 6번 실행 < 8번 실행 < evaluation_at ≤ release_at`, 그리고 `평가 구간 끝 ≤ evaluation_at`
+4. **동결 요청** (일반). `--signed-at`에는 몇 분 뒤의 UTC 시각을 넣습니다.
+   ```powershell
+   uv run python -m research.cycle.cli freeze-request --ledger-path local/own.sqlite --card-id <CARD_ID> --cohort-json local/cohort.json --strategy-out local/strategy.py --request-out local/request.json --approver-id human:<id> --signed-at <UTC>
+   ```
+5. **서명** (일반, 개인키 비밀번호 입력). 요청 내용을 읽고 서명합니다. 이 단계가 사람의 승인입니다.
+   ```powershell
+   uv run python -m evaluation.freeze sign --request local/request.json --key "$env:USERPROFILE\QuantKeys\human_approver_ed25519.pem" --out local/authorization.json
+   ```
+6. **동결 기록** (일반, `frozen_at` 이후). 되돌릴 수 없습니다.
+   ```powershell
+   uv run python -m research.cycle.cli freeze-approve --ledger-path local/own.sqlite --card-id <CARD_ID> --cohort-json local/cohort.json --strategy local/strategy.py --authorization local/authorization.json --bundle-out local/bundle.json
+   ```
+7. **OOS 데이터 준비**: 봉과 펀딩 parquet은 Zone B 폴더 안에 있어야 합니다. 정산이 하나라도 빠졌다고 확인되면 평가를 시작하지 않습니다.
+8. **평가 등록** (**관리자**, `evaluation_at` 이전).
+   ```powershell
+   uv run python -m research.cycle.cli zone-b-eval --register-only --zone-root C:/QuantResearchOS/zones --ledger-path local/own.sqlite --card-id <CARD_ID> --cohort-json local/cohort.json --strategy local/strategy.py --approved-by human:<id>
+   ```
+9. **평가** (**관리자**, `evaluation_at` 이후). 전략은 한 번만 실행됩니다. `RELEASE_PENDING`이 나오면 `release_at` 이후 같은 명령을 다시 실행합니다. 이미 끝난 평가는 반복하지 않습니다. 봉 간격 `--bar-interval-ms`의 기본값은 1분봉(`60000`)이고 Campaign 1은 1분봉만 쓰므로 적지 않아도 됩니다. 실제 봉 간격은 보호된 봉 파일을 열어야 알 수 있고 그 파일은 평가 기회를 쓴 뒤에만 열리므로, 간격이 틀려도 미리 막지 못하고 한 번뿐인 평가를 잃습니다. 1분봉이 아닌 파일은 쓰지 마십시오.
+   ```powershell
+   uv run python -m research.cycle.cli zone-b-eval --zone-root C:/QuantResearchOS/zones --ledger-path local/own.sqlite --card-id <CARD_ID> --cohort-json local/cohort.json --strategy local/strategy.py --approved-by human:<id> --bars-parquet C:/QuantResearchOS/zones/zone_b/sealed_vault/<봉>.parquet --funding-parquet C:/QuantResearchOS/zones/zone_b/sealed_vault/<펀딩>.parquet --handoff-out local/handoff.json
+   ```
+10. **보고서** (일반). `LIVE_PILOT_READY`일 때만 보고서가 나오며, 자동화는 여기서 끝납니다(`UD-03`).
+    ```powershell
+    uv run python -m research.cycle.cli finalize-report --ledger-path local/own.sqlite --bundle-json local/bundle.json --handoff-json local/handoff.json --report-out local/candidate_report.md
+    ```
+
+---
+
+## 알려진 한계
+
+- **펀딩**: 정산 간격 열이 없으면 1시간 정산 종목은 연속 7회까지, 4시간 정산 종목은 1회까지 빠져도 알아채지 못합니다.
+- **생존 종목**: 구간 전체에 봉이 있는 종목만 시험하므로 상장폐지·신규 종목이 빠지고 결과가 좋게 보일 수 있습니다. Candidate Report에도 적힙니다.
+
+## 결정이 필요한 열린 항목
+
+| 항목 | 현재 상태 | 결정할 사람 |
+|---|---|---|
+| `A3` 판정 규칙(IC 검정) | 통계 미구현. `A3` 카드는 실행 전에 멈춤 | 사용자 |
+| `A2` 판정 규칙(반감기·CUSUM) | 통계 미구현. `A2` 카드는 실행 전에 멈춤 | 사용자 |
+| 포지션 계약: "목표가 바뀔 때까지 수량 유지" | 지금은 목표 비중을 비용 없이 유지하는 것으로 계산. 거의 변하지 않는 포지션에서 오차가 큼. 채택하면 새 정책 버전 필요 | 사용자(첫 실제 캠페인 전) |
+| 시점별(PIT) 종목 구성과 상장폐지 처리 | 보류. 상장폐지 계약이 없음 | 사용자, 외부 데이터 준비 후 |
+| 증거 등급 `P` | 믿을 수 있는 데이터 수집 시각이 있어야 함. 그 전에는 `H` | 사용자와 외부 데이터 수집 담당 |
+| 중단된 사이클 이어서 실행 | 보류. 처음부터 다시 실행하며, 중단된 백테스트는 `IS_ATTEMPT`로 남음 | 사용자(우선순위) |
+| BRAIN 로그인 후 진행 중이던 시뮬레이션 다시 조회 | 보류. 실제 세션의 동작을 먼저 확인해야 함 | 사용자, 첫 라이브 실행 후 |
+| 적응형 슬롯·Research Map·재개방 연결 | 부품만 있음. 캠페인 종료 단계와 사전 등록된 반증 계산이 필요 | 사용자(새 기능 승인) |
 
 ---
 
@@ -11,7 +84,7 @@
 ### 1. [RESOLVED] 구독 CLI 게이트웨이 모델 ID·바이너리 및 실호출 프로토콜 수정 (`832f81a`, `766b857`)
 - `policies/model_routing.yaml`을 실제 CLI 모델 ID(`claude-opus-5-5`, `claude-sonnet-5-5`, `gemini-4-neon-high`, `gpt-6.2-sol` 등)로 갱신하고 `src/core/cli_adapters.py`에 `CLAUDE` 인자 및 Windows 사용자 설치 경로 폴백 탐색(Orca 런타임 최신 버전 포함)을 추가했습니다.
 - `P1-4-CLI-FIX`(`766b857`, `35626bf`, 교차 리뷰 `codex / gpt-6.2-sol high` **PASS `0B/0M/0m/0n`**): `codex --skip-git-repo-check --ephemeral`, `agy` `stream-json` 입출력(엄격한 LF 분리, 라인별 디코더 격리, lone surrogate 정규화, `gemini` CLI 폴백 호환, 경계 안전 500자 진단 절단 + 전체 진단 기반 쿼터 감지)을 적용했습니다.
-- **실호출 스모크 검증**: `codex`(`gpt-6-luna`, exit `0`, JSON 정상) 및 `agy`(`gemini-4-hydrogen-low`, exit `0`, JSON 정상, 유료 API 키 4종 제거 확인) 통과. standalone `claude` 런타임(`orca\agent-runtimes\claude\2.1.357\claude.exe`)만 1회 `/login`이 필요합니다(P1 #4).
+- **실호출 스모크 검증**: `codex`(`gpt-6-luna`, exit `0`, JSON 정상) 및 `agy`(`gemini-4-hydrogen-low`, exit `0`, JSON 정상, 유료 API 키 4종 제거 확인) 통과. `claude`도 실제 연구 사이클에서 호출되었습니다.
 
 ### 2. WorldQuant BRAIN (Zone C) 첫 실행 순서
 
@@ -91,7 +164,7 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --catalog
 
 ### 3. [PARTIALLY RESOLVED] Own Crypto Full EVRL + Zone B 통합 실행 CLI & 지식 자동 시딩 (`12f88da`, `aa2853b`)
 - [x] `FTSKnowledgeStore.seed_default_atoms()`(manifest 게이트·`BEGIN IMMEDIATE` 멱등) 및 실운영 `build_controller()` 자동 시딩 완료.
-- [x] `src/research/cycle/cli.py`: `--mode {lite,full}`, `retrospective`, `reopen-audit`, `freeze-request`, `freeze-approve`, `zone-b-eval`(P0-1B 노출 원장 고정·`funding`/`--bar-interval-ms`), `finalize-report`(`Evidence grade: H|P`) 통합 완료.
+- [x] `src/research/cycle/cli.py`: `--mode {lite,full}`, `retrospective`, `reopen-audit`, `freeze-request`, `freeze-approve`, `zone-b-eval`(P0-1B 노출 원장 고정, 평가 시 `--funding-parquet` 필수), `finalize-report`(`Evidence grade: H|P`) 통합 완료.
 - [ ] 실데이터 `G:\ALPHA_DATA`에 대한 1회성 `o0_inventory` 및 기존 `crypto_research_ag` 노출 이력(`src/adapters/crypto_legacy/exposure_importer.py`) 이관은 외부 데이터 준비 이후 수행(사용자 명시 보류).
 
 ### 4. [RESOLVED] Zone B `ADVANCE` 판정 신뢰 전 필수 보안 하드닝 (`f73a930`, `4607098`)
@@ -104,7 +177,7 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --catalog
 
 - **수용 및 병합 완료**:
   - **P0-01** (`5848201`, `aa2853b`): `FREEZE_PENDING`(`node_id=card_id`, `spec_hash`, `card_version`), UTF-8 SHA-256 `code_hash`, `runs`(`data_manifest_id`, `seed`, `strategy_source`), 실행된 카드 한정 `trials` 연결, Freeze 지표 키 호환(`net_sharpe`/`net_calmar` ↔ `sharpe`/`calmar`) 및 실제 `Controller → Freeze → Zone B → Candidate Report` E2E 테스트 추가.
-  - **P0-02 / P0-03 / P1-01** (`4607098`, `aa2853b`): IS/OOS 통합 시뮬레이터(`src/evaluation/simulator.py`) 및 `compute_forecast` 실운영 `CycleController` 연동, `A1`+`A3` 다중 종목·실현 `funding`·엄격한 `math.fsum` 레버리지 검증·무손실 epoch-ms 변환 및 `1e-12` parity 테스트 추가.
+  - **P0-02 / P0-03 / P1-01** (`4607098`, `aa2853b`): IS/OOS 통합 시뮬레이터(`src/evaluation/simulator.py`) 및 `compute_forecast` 실운영 `CycleController` 연동, `A1`+`A3` 다중 종목·실현 `funding`·엄격한 `math.fsum` 레버리지 검증(`A3` 시뮬레이션은 되지만 판정 통계가 없어 카드는 실행 전에 멈춤)·무손실 epoch-ms 변환 및 `1e-12` parity 테스트 추가.
   - **P0-04 / P1-03** (`684a64e`, `5848201`, `aa2853b`): `CheckStatus` + Stage 3 `required_checks` 차단, Purged Walk-Forward(일별 복리 NAV 수익률), 동시거래 클러스터링 표본 충분성, Block Bootstrap(파산 경로 `-1.0` 보수 반영), Newey-West HAC(`min_t_stat=1.96`, 다일 보유 우회 차단), `cost_margin` + 1.5x/2.0x 리베이트 안전 스트레스 연동.
   - **§10.1 / §13 / §14 (P1-07) / §20** (`12f88da`, `684a64e`, `5848201`, `aa2853b`): `fixed_panels.py` `observation_kind`/`secondary_cells` 다양화(반복 관측 근거·비영 변화·오버플로 방어), `triage.py` 우선순위 재배치(`score`/`sum` 금지 유지), `behavioral_overlap.py`, 동적 `_knowledge_queries`, `evidence_grade`(`H`/`P`) 명시.
 - **거부(미구현)**: 개별 전략 `Calmar >= 5` 하드 게이트(리워드 해킹·비상관 포트폴리오 기회 손실), 고정 DSL 강제(자유 Python 유지), 전 전략 일괄 고전 검정(ADF/KPSS/Ljung-Box/QQ/DSR) 강제, V4.3.1 불변 가드 약화.
@@ -119,7 +192,7 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --catalog
 | 1 | **Docker Desktop 기동 및 Tier A 이미지 빌드** | **[완료]** Docker Desktop `29.7.2` 기동 확인, `quant-os-tier-a:latest` 빌드 및 라벨(`196f2c3e...`) 검증 완료. Docker 포함 `dev_gate.py --repo-check` 검증(표준 `%LOCALAPPDATA%\Temp` 사용). |
 | 2 | **Zone A/B/C 디렉토리 및 NTFS ACL 구축** | 관리자 PowerShell에서 `scripts/bootstrap_zones_windows.ps1 -ApplyDeny -GeneratePassword` 실행. 기존 Zone이 있어도 다시 실행하면 `zone_b/sealed_vault` 등 누락된 디렉토리를 만들고 ACL을 재설정한 뒤 하위 파일까지 검증한다. 실행 전 Zone 계정의 프로세스를 종료한다. |
 | 3 | **Ed25519 신뢰 앵커(Trust Anchors) 등록** | #2 이후 관리자 대화형 셸에서 `uv run python -m evaluation.trust_setup --approver-id human:<id> --display-name <이름>` 1회 실행. ACL 확인 후 승인자 키 비밀번호를 두 번 입력한다. 핸드오프 키 생성 후 ACL을 다시 검증하고 공개키를 등록한다. 실패 시 새 키를 삭제하며 기존 등록은 덮어쓰지 않는다. |
-| 4 | **구독 CLI 1회 로그인 (standalone `claude`)** | `codex`·`agy` 실호출 스모크 통과(`exit 0`, JSON 정상). standalone `claude` 런타임(`%APPDATA%\orca\agent-runtimes\claude\2.1.357\claude.exe`) 1회 `/login` 필요. |
+| 4 | **구독 CLI 1회 로그인** | 이 PC에서는 `codex`·`agy`·`claude` 모두 호출 확인. 새 PC에서는 사용할 CLI마다 1회 로그인. |
 | 5 | **WQ 계정 등록 및 Persona 인증** | 위 P0 2번 순서로 본인이 로그인하고 단일 시뮬레이션과 W1 검사 결과를 Zone C 원장에서 확인한다. 2026-12-25 첫 실행에서 로그인과 `check`는 성공했다. 다음은 4단계 `catalog`다. 실제 알파 제출은 `UD-04`에 따라 BRAIN UI에서만 수동으로 진행한다. |
 
 ---
@@ -144,7 +217,7 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --catalog
 - [ ] `T3_06`: decode-round/depth 상한 테스트, legacy-row 분기 테스트, `test_quarantine_file_names_are_bounded[155]` 긴 `basetemp` MAX_PATH 회피
 - [ ] `T3_07`: same-path different-SHA-256 manifest dedup 단위 테스트(`A4-n1`) 추가
 - [ ] `fixed_panels.py`: 정수/문자열 혼합 `window` 별칭 정규화(W1-ATTACK Attempt 3 비차단 minor)
-- [ ] **Astra Phase-2 보류 과제**: 실데이터 `G:\ALPHA_DATA` PIT 상장폐지/Funding/OI/Basis/Aggressor/Spread 피드 연결(`P1-02`, `P2-01`), 라이브 LLM 5환경 Null/Positive 및 6-arm `A..F` 비교 벤치마크(`P1-05`, `P1-06`), 최소 판별 실험 스크리너(`P1-04`), Feature 캐시/스트리밍/원장 델타 최적화(`P1-08`, §22), `A2` 멀티레그 마진/헤지 회계.
+- [ ] **Astra Phase-2 보류 과제**: 실데이터 `G:\ALPHA_DATA` PIT 상장폐지/OI/Basis/Aggressor/Spread 피드 연결(`P1-02`, `P2-01`), 라이브 LLM 5환경 Null/Positive 및 6-arm `A..F` 비교 벤치마크(`P1-05`, `P1-06`), 최소 판별 실험 스크리너(`P1-04`), Feature 캐시/스트리밍/원장 델타 최적화(`P1-08`, §22), `A2` 멀티레그 마진/헤지 회계.
 - [ ] `W1-STATS` 비차단 NIT(`n-2`~`n-7`): `effective_primary_rate_bp` 명명 정비, `symbols` 요소 검증, 공용 `_validation` 모듈 추출, Walk-Forward 파산 폴드 `calmar` 일관성(`None` vs `-1.0`).
 - [ ] `tools/review_attest.py`: `core.autocrlf=true` 환경에서 병합 후 줄바꿈 차이로 `--verify`가 실패하는 문제 정리 (`.gitattributes` `eol=lf` 등)
 - [ ] `tests/unit/test_model_gateway.py`: 부하 시 타임아웃 단언(`1.875s` vs `1.8s`) 간헐 플레이크 확인

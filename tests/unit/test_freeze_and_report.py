@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import evaluation.candidate_report as reporting
 from core.budget import BudgetManager
 from core.contracts import OwnLifecycleState, ZoneId, canonical_json_hash
-from core.exceptions import ZoneAccessDeniedError
+from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
 from core.schemas import CohortContract, HypothesisCard, LedgerEvent
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from evaluation import freeze
@@ -43,6 +43,7 @@ from evaluation.freeze import (
     bundle_plain,
     ledger_payload,
     outcome_key,
+    require_oos_cohort,
     validate_cost_policy,
 )
 from evaluation.freeze_trust import (
@@ -827,6 +828,50 @@ def test_freeze_rejects_stage2_run_with_stage3_verdict(tmp_path: Path) -> None:
         case.request()
     assert exc.value.code == "F_IS_STAGE"
     assert case.state() == before
+
+
+@pytest.mark.parametrize("scope_version", ["missing", None, 2])
+def test_freeze_rejects_cohort_of_another_card_version(
+    tmp_path: Path, scope_version: int | None | Literal["missing"]
+) -> None:
+    case = make_case(tmp_path, scope_version=scope_version)
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.request()
+    assert exc.value.code == "F_COHORT_CARD"
+    assert case.state() == before
+
+
+@pytest.mark.parametrize("campaign", ["crypto_c1", "CR_EVRL_LITE_C1"])
+@pytest.mark.parametrize("bounds", ["evaluation_window", "evidence_scope"])
+def test_freeze_rejects_window_before_the_oos_start(case: Case, bounds: str, campaign: str) -> None:
+    card = case.card.model_copy(update={"campaign_id": campaign})
+    changed = {**getattr(case.cohort, bounds), "start_utc": "2024-12-31T23:59:59Z"}
+    with pytest.raises(FreezeApprovalError) as exc:
+        require_oos_cohort(card, case.cohort.model_copy(update={bounds: changed}))
+    assert exc.value.code == "F_WINDOW_NOT_OOS"
+    opening = {**changed, "start_utc": "2025-01-01T00:00:00Z"}
+    require_oos_cohort(card, case.cohort.model_copy(update={bounds: opening}))
+
+
+@pytest.mark.parametrize(
+    "value", ["2025-03-01T00:00:00", "2025-03-01", "2025-03-01T09:00:00+09:00"]
+)
+@pytest.mark.parametrize(
+    "field", ["start_utc", "end_utc", "evaluation_at", "frozen_at", "release_at"]
+)
+def test_freeze_rejects_a_time_that_registration_would_refuse(
+    case: Case, field: str, value: str
+) -> None:
+    from evaluation.zone_b.trusted_runner import parse_utc
+
+    with pytest.raises(PolicyViolationError):
+        parse_utc(value, field)
+    window = case.cohort.evaluation_window
+    changed = {"evaluation_window": {**window, field: value}} if field in window else {field: value}
+    with pytest.raises(FreezeApprovalError) as exc:
+        require_oos_cohort(case.card, case.cohort.model_copy(update=changed))
+    assert exc.value.code == "F_NOT_UTC"
 
 
 def test_freeze_rejects_missing_trials(tmp_path: Path) -> None:

@@ -36,10 +36,11 @@ from core.clock import utc_now_iso
 from core.context_compiler import ContextCompiler
 from core.contracts import CliProvider, OwnLifecycleState, ZoneId, canonical_json_hash
 from core.exceptions import QuantOSException, ZoneAccessDeniedError
+from core.host_memory import MemoryMode, MemoryPlan, detect_memory_gb, plan_memory
 from core.model_gateway import ModelGateway
 from core.paths import REPO_ROOT as _ROOT
 from core.prompt_compiler import EvrlMode, PromptCompiler
-from core.schemas import CohortContract, HypothesisCard, LedgerEvent
+from core.schemas import BudgetDelta, CohortContract, HypothesisCard, LedgerEvent
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from evaluation.candidate_report import (
     GRADE_PREFIX,
@@ -48,6 +49,7 @@ from evaluation.candidate_report import (
 )
 from evaluation.cohort import LocalCohortManager
 from evaluation.freeze import (
+    FreezeApprovalError,
     FreezeWorkflow,
     FrozenBundle13,
     HumanFreezeAuthorization,
@@ -55,20 +57,26 @@ from evaluation.freeze import (
     bundle_digest,
     bundle_plain,
     read_frozen,
+    require_oos_cohort,
     require_zone_a,
 )
-from evaluation.freeze_trust import HANDOFF_PURPOSE, HANDOFF_RECIPIENT, load_trust_anchors
+from evaluation.freeze_trust import load_trust_anchors
 from evaluation.own_judge import OwnStage0To3Judge
 from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
-from evaluation.zone_b.freeze_handoff import issue_freeze_handoff
-from evaluation.zone_b.release_filter import ReleaseFilter
-from evaluation.zone_b.trusted_judge import ZoneBTrustedJudge
+from evaluation.zone_b.freeze_handoff import issue_freeze_handoff, require_approved_terms
+from evaluation.zone_b.trusted_judge import (
+    ZoneBTrustedJudge,
+    completion_event,
+    recorded_verdict,
+)
 from evaluation.zone_b.trusted_runner import (
     RestrictedSubprocessRunner,
     ZoneBTrustedRunner,
     load_registration,
+    recorded_result,
     register_frozen_cohort,
     require_registration,
+    system_clock,
 )
 from registry.ledger import AppendOnlyLedger
 from research.diagnosis.retrospective import ProceduralRetrospectiveEngine
@@ -76,10 +84,11 @@ from research.hypothesis.registration import MandatePolicy, load_mandate_policy
 from research.hypothesis.triage import DeterministicTriageEngine
 from research.knowledge.fts_store import FTSKnowledgeStore
 
-from .controller import _OFFLINE_SOURCE, CycleController
+from .controller import _OFFLINE_SOURCE, CycleController, _on_settlement_minutes
 from .reopen_audit import ReopenAuditor
 
 _DEFAULT_MANDATE = _ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
+_DEFAULT_ROUTING = _ROOT / "policies/model_routing.yaml"
 _DEFAULT_LEGACY = Path.home() / "Desktop" / "crypto_research"
 _SYMBOLS = ["SYNTH-A", "SYNTH-B", "SYNTH-C"]
 _TICK_BP = 1.0
@@ -117,10 +126,20 @@ class _FixtureData(CryptoLegacyDataBridge):
             raise ValueError("Unknown synthetic dataset")
         count = 260 if logical_window == "discovery" else 3 * 1440
         step = 480 if dataset == "funding" else 1
+        if dataset == "funding" and logical_window == "is":
+            count = (end - start) // timedelta(minutes=1) + 1  # no settlement may be missing
         timestamps = [start + timedelta(minutes=i) for i in range(0, count - 1, step)]
         # Keep the final minute available for an order placed during the preceding hour.
         if dataset == "bars_1m":
             timestamps.append(start + timedelta(minutes=count - 1))
+            if logical_window == "is":
+                # Then one bar per funding settlement, and the last minute: a real run stops
+                # when either is missing.
+                closing = end.replace(second=0, microsecond=0)
+                settled = range(count + -count % 480, (end - start) // timedelta(minutes=1), 480)
+                timestamps.extend(start + timedelta(minutes=i) for i in settled)
+                if closing > timestamps[-1]:
+                    timestamps.append(closing)
         rows = []
         for index, symbol in enumerate(_SYMBOLS):
             if symbols is not None and symbol not in symbols:
@@ -416,6 +435,7 @@ def _parts(
     offline_fixture: bool,
     seed_knowledge: bool,
     evrl_mode: EvrlMode,
+    routing_config: Path = _DEFAULT_ROUTING,
 ) -> _Parts:
     policy = load_mandate_policy(mandate_path)
     policies = _ROOT / "policies"
@@ -454,7 +474,7 @@ def _parts(
         store.seed_default_atoms()
     runner: CliRunner = _FixtureRunner() if offline_fixture else SubprocessCliRunner()
     gateway = ModelGateway(
-        policies / "model_routing.yaml",
+        routing_config,
         runner,
         budget,
         ledger,
@@ -471,11 +491,13 @@ def build_controller(
     mandate_path: Path,
     ledger_path: Path,
     *,
+    memory: MemoryPlan,
     offline_fixture: bool = False,
     legacy_repo: Path = _DEFAULT_LEGACY,
     data_root: Path | None = None,
     seed_knowledge: bool | None = None,
     evrl_mode: EvrlMode = "LITE",
+    routing_config: Path = _DEFAULT_ROUTING,
 ) -> CycleController:
     """Construct the production controller or its explicitly synthetic fixture.
 
@@ -491,6 +513,7 @@ def build_controller(
         offline_fixture=offline_fixture,
         seed_knowledge=not offline_fixture if seed_knowledge is None else seed_knowledge,
         evrl_mode=evrl_mode,
+        routing_config=routing_config,
     )
     policy = parts.policy
     factsheet = yaml.safe_load((_ROOT / policy.cost.factsheet).read_text(encoding="utf-8"))
@@ -510,6 +533,7 @@ def build_controller(
         triage_engine=DeterministicTriageEngine(factsheet, parts.ledger),
         own_judge=OwnStage0To3Judge(),
         sandbox_runner=DockerTierARunner(),
+        memory=memory,
         backtest=_fixture_backtest if offline_fixture else None,
         observation_bounds=_FIXTURE_DISCOVERY_BOUNDS if offline_fixture else None,
         evrl_mode=evrl_mode,
@@ -650,13 +674,46 @@ def _card(ledger: AppendOnlyLedger, card_id: str, version: int) -> HypothesisCar
     return HypothesisCard.model_validate(json.loads(rows[0]["payload_json"])["card"])
 
 
-def _cohort_manager(ledger: AppendOnlyLedger) -> LocalCohortManager:
-    budget = BudgetManager(
+def _budget(ledger: AppendOnlyLedger) -> BudgetManager:
+    return BudgetManager(
         ledger.db_path.with_suffix(".budget.sqlite"),
         _ROOT / "policies" / "budget_defaults.yaml",
         ledger,
     )
-    return LocalCohortManager(ledger, budget)
+
+
+def _cohort_manager(ledger: AppendOnlyLedger) -> LocalCohortManager:
+    return LocalCohortManager(ledger, _budget(ledger))
+
+
+def _admit_once(ledger: AppendOnlyLedger, cohort: CohortContract, card_id: str) -> None:
+    """Admit the candidate and charge one cohort query, or finish an interrupted admission.
+
+    Only the runner calls this, right before it claims the attempt. An admission that is
+    already there therefore belongs to a call that stopped before its claim.
+    """
+    admitted = [
+        payload
+        for row in ledger.query_events(
+            table="exposures",
+            filters={"cohort_id": cohort.cohort_id, "source": "COHORT_CANDIDATE_ACCESS"},
+        )
+        if (payload := json.loads(row["payload_json"])).get("card_id") == card_id
+    ]
+    if not admitted:
+        _cohort_manager(ledger).assert_candidate_in_locked_cohort(
+            cohort.cohort_id, card_id, canonical_json_hash(cohort)
+        )
+        return
+    budget, reservation = _budget(ledger), admitted[0]["budget_reservation_id"]
+    status = budget.reservation_status(reservation)
+    if status is None:
+        raise _CommandError(
+            f"the cohort admission names budget reservation {reservation!r}, which "
+            f"{ledger.db_path.with_suffix('.budget.sqlite')} does not hold"
+        )
+    if status == "RESERVED":
+        budget.settle(reservation, BudgetDelta(cohort_queries=1))
 
 
 def _lock_cohort(ledger: AppendOnlyLedger, cohort: CohortContract) -> str:
@@ -749,6 +806,18 @@ def _cmd_retrospective(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _no_target_reason(rows: list[dict[str, Any]]) -> str:
+    """Why ``reopen-audit`` found nothing to audit again."""
+    if not rows:
+        return "the ledger holds no scope verdict yet"
+    if any(row["outcome"] == "REFUTED" for row in rows):
+        return "every REFUTED scope verdict is suspect or contradicted by a later one"
+    return (
+        "no scope verdict is REFUTED: that needs a pre-registered refutation bound, "
+        "which no part of the program computes yet"
+    )
+
+
 def _cmd_reopen_audit(args: argparse.Namespace) -> dict[str, Any]:
     ledger = _existing_ledger(args.ledger_path)
     rows = ledger.query_events(table="scope_verdicts", limit=100_000)
@@ -758,6 +827,7 @@ def _cmd_reopen_audit(args: argparse.Namespace) -> dict[str, Any]:
         "scope_verdicts": len(rows),
         "seed": args.seed,
         "target": target,
+        "reason": _no_target_reason(rows) if target is None else None,
     }
 
 
@@ -768,6 +838,7 @@ def _cmd_freeze_request(args: argparse.Namespace) -> dict[str, Any]:
     cohort = _cohort(args.cohort_json)
     if card.card_id not in cohort.candidate_ids:
         raise _CommandError(f"card {card.card_id!r} is not a candidate of the cohort")
+    require_oos_cohort(card, cohort)
     # Everything that can fail is checked before the first write or cohort lock.
     require_zone_a(ledger, args.strategy_out, args.request_out)
     _require_inputs(args.release_policy)
@@ -816,26 +887,52 @@ def _cmd_freeze_approve(args: argparse.Namespace) -> dict[str, Any]:
     workflow = FreezeWorkflow(
         ledger, _cohort_manager(ledger), trust_anchors_path=args.trust_anchors
     )
-    bundle = workflow.approve_freeze(
-        card=card,
-        strategy_file=args.strategy,
-        cohort_contract=cohort,
-        authorization=authorization,
-        release_policy_path=args.release_policy,
-    )
+    approval: dict[str, Any] = {
+        "card": card,
+        "strategy_file": args.strategy,
+        "cohort_contract": cohort,
+        "authorization": authorization,
+        "release_policy_path": args.release_policy,
+    }
+    recorded = False
+    try:
+        bundle = workflow.approve_freeze(**approval)
+    except FreezeApprovalError as exc:
+        if exc.code != "F_ALREADY_FROZEN":
+            raise
+        # An earlier call may have stopped between FROZEN and its bundle file.
+        bundle, recorded = workflow.recorded_bundle(**approval), True
     _write_new(args.bundle_out, _json_bytes(bundle_plain(bundle)))
     return {
         "command": "freeze-approve",
         "card_id": card.card_id,
         "card_version": card.version,
         "state": OwnLifecycleState.FROZEN.value,
+        "already_frozen": recorded,
         "bundle_digest": bundle_digest(bundle),
         "code_hash": bundle.code_hash,
         "bundle_out": str(args.bundle_out),
     }
 
 
+def _funding_on_minutes(path: Path) -> pl.DataFrame:
+    """The funding file with its stamping delay dropped by Zone A's own rule."""
+    funding = pl.read_parquet(path)
+    if funding["ts"].dtype.is_integer():
+        funding = funding.with_columns(pl.col("ts").cast(pl.Datetime("ms", "UTC")))
+    try:
+        return _on_settlement_minutes(funding)
+    except ValueError as exc:
+        raise _CommandError(f"invalid funding rows: {exc}") from exc
+
+
 def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
+    """Register, evaluate once, then release and hand off; each call continues where one stopped.
+
+    The strategy runs at most once. Whatever is already recorded (the run, the verdict, the
+    release, the handoff) is taken from the Zone B ledger, not made again. An attempt whose run
+    never finished stays used: it may have read protected bars.
+    """
     zones = _zones(args.zone_root)
     paths = zones[ZoneId.ZONE_B]
     if paths.sealed_vault is None:
@@ -843,22 +940,26 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
     zone_a = _existing_ledger(args.ledger_path)
     cohort = _cohort(args.cohort_json)
     frozen = _frozen_record(zone_a, args.card_id, args.card_version)
+    require_oos_cohort(HypothesisCard.model_validate(frozen.get("card")), cohort)
     # The single evaluation attempt is claimed only after every input and output is checked.
-    _require_inputs(
-        args.strategy,
-        args.release_policy,
-        args.trust_anchors,
-        args.bars_parquet,
-        args.funding_parquet,
-    )
+    _require_inputs(args.strategy, args.release_policy, args.trust_anchors)
     code_sha = _sha256_file(args.strategy)
     bundle = frozen.get("bundle")
     if not isinstance(bundle, dict) or bundle.get("code_hash") != code_sha:
         raise _CommandError("the strategy file is not the frozen code")
+    # A registration is never rewritten and the attempt is single, so terms the handoff would
+    # refuse are refused here.
+    require_approved_terms(
+        frozen_record=frozen,
+        trust_anchors_path=args.trust_anchors,
+        cohort=cohort,
+        candidate_id=args.card_id,
+        contract_sha256=canonical_json_hash(cohort),
+        code_sha256=code_sha,
+        approved_by=args.approved_by,
+        release_policy_sha256=_sha256_file(args.release_policy),
+    )
     if not args.register_only:
-        for path in (args.bars_parquet, args.funding_parquet):
-            if path is not None:
-                assert_zone_boundary(ZoneId.ZONE_B, path, zones)
         handoff_out: Path = args.handoff_out
         target = handoff_out.resolve()
         if any(
@@ -870,6 +971,14 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
     paths.root.mkdir(parents=True, exist_ok=True)
     zone_b = AppendOnlyLedger(paths.ledger_db, ZoneId.ZONE_B)
     zone_b.initialize()
+    completed = completion_event(zone_b, cohort.cohort_id)
+    result = recorded_result(zone_b, cohort.cohort_id, args.card_id)
+    if completed is None and result is None and not args.register_only:
+        _require_inputs(args.bars_parquet, args.funding_parquet)
+        if args.funding_parquet is None:
+            raise _CommandError("--funding-parquet is required: absent funding is not zero funding")
+        for path in (args.bars_parquet, args.funding_parquet):
+            assert_zone_boundary(ZoneId.ZONE_B, path, zones)
     registration = load_registration(zone_b, cohort.cohort_id)
     if registration is None:
         registration = register_frozen_cohort(
@@ -882,6 +991,17 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
         )
     else:
         registration = require_registration(zone_b, cohort)
+    # What was stored may differ from this call's arguments: an older call wrote it.
+    require_approved_terms(
+        frozen_record=frozen,
+        trust_anchors_path=args.trust_anchors,
+        cohort=cohort,
+        candidate_id=args.card_id,
+        contract_sha256=registration.terms.contract_sha256,
+        code_sha256=registration.code_sha256.get(args.card_id),
+        approved_by=registration.approved_by,
+        release_policy_sha256=registration.release_policy_sha256,
+    )
     summary: dict[str, Any] = {
         "command": "zone-b-eval",
         "cohort_id": cohort.cohort_id,
@@ -891,36 +1011,43 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
     }
     if args.register_only:
         return {**summary, "status": "REGISTERED"}
-    sandbox: DockerTierARunner | RestrictedSubprocessRunner = (
-        RestrictedSubprocessRunner()
-        if args.isolation == "restricted-subprocess"
-        else DockerTierARunner(zone_map=zones)
-    )
-    runner = ZoneBTrustedRunner(paths, paths.sealed_vault, sandbox, zone_b, zone_map=zones)
-    bars_path: Path = args.bars_parquet
-    result = runner.run_isolated_strategy(
-        strategy_file=args.strategy,
-        expected_sha256=code_sha,
-        cohort_contract=cohort,
-        oos_bars_loader=lambda: pl.read_parquet(bars_path),
-        candidate_id=args.card_id,
-        funding=None if args.funding_parquet is None else pl.read_parquet(args.funding_parquet),
-        bar_interval_ms=args.bar_interval_ms,
-    )
-    verdicts = ZoneBTrustedJudge().evaluate_cohort(
-        cohort=cohort,
-        sim_results={args.card_id: result},
-        zone_b_ledger=zone_b,
-        exposure_ledger=zone_a,
-    )
-    verdict = verdicts[args.card_id]
-    released = ReleaseFilter(
-        args.release_policy, zone_b, zone_b_paths=paths, zone_map=zones
-    ).filter_and_record_release(
-        verdict_id=verdict.verdict_id or "",
-        recipient=HANDOFF_RECIPIENT,
-        purpose=HANDOFF_PURPOSE,
-    )
+    if completed is None:
+        if result is None:
+            sandbox: DockerTierARunner | RestrictedSubprocessRunner = (
+                RestrictedSubprocessRunner()
+                if args.isolation == "restricted-subprocess"
+                else DockerTierARunner(zone_map=zones)
+            )
+            runner = ZoneBTrustedRunner(paths, paths.sealed_vault, sandbox, zone_b, zone_map=zones)
+            bars_path: Path = args.bars_parquet
+            funding_path: Path = args.funding_parquet
+            result = runner.run_isolated_strategy(
+                strategy_file=args.strategy,
+                expected_sha256=code_sha,
+                cohort_contract=cohort,
+                oos_bars_loader=lambda: pl.read_parquet(bars_path),
+                candidate_id=args.card_id,
+                funding=lambda: _funding_on_minutes(funding_path),
+                bar_interval_ms=args.bar_interval_ms,
+                admit=lambda: _admit_once(zone_a, cohort, args.card_id),
+            )
+        ZoneBTrustedJudge().evaluate_cohort(
+            cohort=cohort,
+            sim_results={args.card_id: result},
+            zone_b_ledger=zone_b,
+            exposure_ledger=zone_a,
+        )
+        completed = completion_event(zone_b, cohort.cohort_id)
+    release_at = registration.terms.release_at
+    if release_at is not None and system_clock() < release_at:
+        # Nothing about the outcome may leave Zone B yet, so only the waiting is reported.
+        return {
+            **summary,
+            "status": "RELEASE_PENDING",
+            "release_at_utc": release_at.isoformat(),
+            "next_step": "run the same command again after release_at",
+        }
+    # Releases and signs in one step, and returns the recorded handoff if there is one.
     handoff = issue_freeze_handoff(
         zone_b_ledger=zone_b,
         zone_b_paths=paths,
@@ -932,14 +1059,16 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
         candidate_id=args.card_id,
     )
     _write_new(args.handoff_out, _json_bytes(handoff))
+    released = handoff["payload"]
+    verdict = recorded_verdict(zone_b, (completed or {})["verdict_ids"][args.card_id])
     return {
         **summary,
         "status": "EVALUATED",
-        "isolation": result["isolation"],
-        "execution_status": verdict.execution_status.value,
-        "decision": None if verdict.decision is None else verdict.decision.value,
-        "evidence_class": verdict.evidence_class.value,
-        "released_fields": sorted(released),
+        "isolation": None if verdict is None else verdict.uncertainty.get("isolation"),
+        "execution_status": released["execution_status"],
+        "decision": released["decision"],
+        "evidence_class": released["evidence_class"],
+        "released_fields": sorted(released["released_projection"]),
         "handoff_out": str(args.handoff_out),
     }
 
@@ -1011,6 +1140,12 @@ def _add_run(commands: Any) -> None:
     run.add_argument("--ledger-path", type=Path)
     run.add_argument("--legacy-repo", type=Path, default=_DEFAULT_LEGACY)
     run.add_argument("--data-root", type=Path)
+    run.add_argument(
+        "--routing-config",
+        type=Path,
+        default=_DEFAULT_ROUTING,
+        help="Which CLI and model serves each role.",
+    )
     run.add_argument("--mode", choices=("lite", "full"), default="lite", help="EVRL mode.")
     run.add_argument(
         "--seed-knowledge",
@@ -1022,6 +1157,14 @@ def _add_run(commands: Any) -> None:
     )
     run.add_argument(
         "--offline-fixture", action="store_true", help="Use synthetic data and fixture responses."
+    )
+    run.add_argument(
+        "--memory-mode",
+        choices=("split", "parallel"),
+        help=(
+            "split: backtest the window in time pieces; parallel: hold it whole in memory. "
+            "Asked on a terminal when left out; required without one."
+        ),
     )
     run.add_argument("--json", action="store_true", help="Emit the campaign summaries as JSON.")
 
@@ -1081,7 +1224,15 @@ def _add_subcommands(commands: Any) -> None:
     zone_b.add_argument("--register-only", action="store_true")
     zone_b.add_argument("--bars-parquet", type=Path)
     zone_b.add_argument("--funding-parquet", type=Path)
-    zone_b.add_argument("--bar-interval-ms", type=int)
+    zone_b.add_argument(
+        "--bar-interval-ms",
+        type=int,
+        default=60_000,
+        help=(
+            "Interval of the bars (default: one minute, as in Campaign 1). A wrong value uses up "
+            "the single attempt: the bars that would show it are opened only afterwards."
+        ),
+    )
     zone_b.add_argument(
         "--isolation", choices=("docker", "restricted-subprocess"), default="docker"
     )
@@ -1112,19 +1263,59 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], dict[str, Any]]] = {
 }
 
 
+def _choose_memory(mode: MemoryMode | None, *, offline: bool) -> MemoryPlan:
+    """The memory mode of this run: the flag, or the user's answer on a terminal."""
+    ram_gb, free_gb = detect_memory_gb()
+    if offline:
+        # Three days of synthetic bars: there is nothing to split.
+        if mode != "parallel":
+            raise ValueError("the synthetic fixture needs --memory-mode parallel")
+        return plan_memory(mode, ram_gb)
+    if mode is not None:
+        return plan_memory(mode, ram_gb)
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise ValueError("choose --memory-mode split or --memory-mode parallel for this run")
+    split, parallel = plan_memory("split", ram_gb), plan_memory("parallel", ram_gb)
+    print(
+        f"RAM {ram_gb:.1f} GB, free now {free_gb:.1f} GB\n"
+        f"  split     time pieces, slower; up to {split.max_symbols} symbols a Card "
+        f"({split.limit_basis})\n"
+        f"  parallel  whole window in memory; up to {parallel.max_symbols} symbols a Card "
+        f"({parallel.limit_basis})",
+        file=sys.stderr,
+    )
+    while True:
+        print("Memory mode [split/parallel]: ", end="", file=sys.stderr, flush=True)
+        answer = sys.stdin.readline()
+        if not answer:
+            raise ValueError("no memory mode was chosen")
+        if answer.strip() == "split":
+            return split
+        if answer.strip() == "parallel":
+            return parallel
+
+
 def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.cycles < 0 or args.seed < 0:
         parser.error("--cycles and --seed must be non-negative")
+    if not args.routing_config.is_file():
+        parser.error(f"routing config not found: {args.routing_config}")
     offline = args.offline_fixture or args.no_sandbox
+    try:
+        memory = _choose_memory(args.memory_mode, offline=offline)
+    except ValueError as exc:
+        parser.error(str(exc))
     default_file = "zone_a_evrl_fixture.sqlite" if offline else "zone_a_evrl_lite.sqlite"
     controller = build_controller(
         args.mandate,
         args.ledger_path or Path("local") / default_file,
+        memory=memory,
         offline_fixture=offline,
         legacy_repo=args.legacy_repo,
         data_root=args.data_root,
         seed_knowledge=True if args.seed_knowledge else None,
         evrl_mode="FULL" if args.mode == "full" else "LITE",
+        routing_config=args.routing_config,
     )
     if not offline and args.cycles:
         controller._sandbox.build_image_if_needed(SANDBOX_DIR)

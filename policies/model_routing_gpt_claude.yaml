@@ -1,0 +1,33 @@
+# For users without agy: Claude researches and implements, GPT (codex) reviews.
+# Use: research.cycle.cli run --routing-config policies/model_routing_gpt_claude.yaml
+schema_version: "1.0"
+allowed_clis: [claude, codex]
+static_routing:
+  DIRECTOR:
+    candidates:
+      - { cli: claude, model: "claude-opus-5-5", effort: medium }
+  RESEARCHER:
+    candidates:
+      - { cli: claude, model: "claude-sonnet-5-5", effort: medium }
+  ENGINEER:
+    candidates:
+      - { cli: claude, model: "claude-opus-5-5", effort: high }
+  REVIEWER:
+    cross_family_required: true
+    candidates:
+      - { cli: codex, model: "gpt-6.3-astra", effort: high, family: openai }
+  TRIAGE_COMMENT:
+    candidates:
+      - { cli: codex, model: "gpt-6-luna", effort: low }
+retry_policy:
+  max_schema_repairs: 1
+  max_impl_failures_before_escalate: 2
+circuit_breaker:
+  quota_cooldown_minutes: 60
+  default_timeout_sec: 900
+quota_error_patterns:
+  - "rate limit"
+  - "quota exceeded"
+  - "usage limit"
+  - "too many requests"
+  - "429"

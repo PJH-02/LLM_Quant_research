@@ -30,6 +30,7 @@ from core.budget import BudgetManager
 from core.cli_adapters import CliInvocationResult, sha256_hex
 from core.context_compiler import CompiledContextPack, ContextCompiler, ContextItem, ContextMode
 from core.contracts import CliProvider, ZoneId
+from core.host_memory import plan_memory
 from core.model_gateway import ModelGateway
 from core.prompt_compiler import (
     UNTRUSTED_CLOSE,
@@ -182,7 +183,9 @@ def _build_synthetic_data_root(root: Path) -> Path:
             for idx, symbol in enumerate(_SYMBOLS):
                 stamps: list[datetime] = []
                 prices: list[float] = []
-                for day in range(1, days + 1):
+                # The window has bars on its last day too, as a run requires.
+                closing = [31] if (year, month) == (2024, 12) else []
+                for day in [*range(1, days + 1), *closing]:
                     base = datetime(year, month, day, 0, 0, tzinfo=UTC)
                     exit_px = (99.7 if day % 5 == 0 else 101.5) if symbol == "BTCUSDT" else 100.0
                     # 00:00/00:01 entry, 01:00/01:01 exit (one hour later).
@@ -1062,6 +1065,7 @@ def _build_harness(tmp_path: Path) -> _Harness:
         triage_engine=DeterministicTriageEngine(factsheet, ledger),
         own_judge=OwnStage0To3Judge(),
         sandbox_runner=sandbox,
+        memory=plan_memory("parallel", 16.0),
         observation_bounds=("2021-01-01T00:00:00Z", "2021-01-01T23:59:59Z"),
     )
 

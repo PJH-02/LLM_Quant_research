@@ -26,6 +26,7 @@ from core.paths import REPO_ROOT, SRC_ROOT
 from core.schemas import CohortContract, HypothesisCard, LedgerEvent
 from core.zones import load_zone_config
 from evaluation.cohort import LocalCohortManager
+from evaluation.exposure import scope_time
 from evaluation.freeze_trust import (
     APPROVER_ID,
     AUTHORIZATION_SCHEMA,
@@ -50,7 +51,11 @@ from evaluation.freeze_trust import (
     verify_freeze_handoff,
 )
 from registry.ledger import AppendOnlyLedger
-from research.hypothesis.registration import compute_spec_hash
+from research.hypothesis.registration import (
+    DEFAULT_MANDATE_DIR,
+    compute_spec_hash,
+    load_mandate_policy,
+)
 
 __all__ = [
     "FREEZE_ACTOR",
@@ -67,6 +72,7 @@ __all__ = [
     "build_freeze_authorization_request",
     "bundle_digest",
     "bundle_plain",
+    "require_oos_cohort",
     "sign_freeze_authorization",
     "validate_cost_policy",
 ]
@@ -109,6 +115,9 @@ GUARD_CODES: Final[frozenset[str]] = frozenset(
         "F_COST_TERM_UNRECOGNIZED",
         "F_COST_ZERO_PRIMARY",
         "F_COST_CAPABILITY",
+        "F_COHORT_CARD",
+        "F_NOT_UTC",
+        "F_WINDOW_NOT_OOS",
         "F_ZONE",
         "F_CLI_TTY",
         "F_CLI_KEY_PATH",
@@ -574,6 +583,38 @@ def _bundle(
     )
 
 
+def _oos_start(campaign_id: str | None) -> datetime:
+    """OOS start of the campaign's policy; the latest of all policies if it has none on file."""
+    policies = [load_mandate_policy(path) for path in sorted(DEFAULT_MANDATE_DIR.glob("*.yaml"))]
+    own = [policy for policy in policies if policy.mandate.campaign_id == campaign_id]
+    return max(utc_time(policy.oos.start_utc) for policy in own or policies)
+
+
+def require_oos_cohort(card: HypothesisCard, cohort: CohortContract) -> None:
+    """Refuse a cohort whose single evaluation could not end in a handoff for this Card."""
+    version = cohort.evidence_scope.get("card_version")
+    if (
+        cohort.candidate_ids != [card.card_id]
+        or type(version) is not int
+        or version != card.version
+    ):
+        raise FreezeApprovalError(code="F_COHORT_CARD")
+    window = cohort.evaluation_window
+    moments = [window.get("start_utc"), window.get("end_utc")]
+    moments += [cohort.evaluation_at, cohort.frozen_at]
+    moments += [] if cohort.release_at is None else [cohort.release_at]
+    try:
+        for moment in moments:
+            utc_time(moment)  # what registration requires of the same five fields
+    except (TypeError, ValueError):
+        raise FreezeApprovalError(code="F_NOT_UTC") from None
+    oos_start = _oos_start(card.campaign_id)
+    for bounds in (cohort.evaluation_window, cohort.evidence_scope):
+        start = scope_time(bounds.get("start_utc"))
+        if start is None or start < oos_start:
+            raise FreezeApprovalError(code="F_WINDOW_NOT_OOS")
+
+
 def _request(
     ledger: AppendOnlyLedger,
     card: HypothesisCard,
@@ -598,6 +639,7 @@ def _request(
         release_digest = hashlib.sha256(release_policy.read_bytes()).hexdigest()
     except (OSError, TypeError, ValueError):
         raise FreezeApprovalError(code="F_AUTH_BINDING") from None
+    require_oos_cohort(card, locked)
     evidence = _stage3(ledger, card, code_hash)
     bundle = _bundle(card, locked, evidence, approver)
     data = {
@@ -912,6 +954,48 @@ class FreezeWorkflow:
                     "authorization": authorization.envelope(),
                 },
             )
+        return bundle
+
+    def recorded_bundle(
+        self,
+        *,
+        card: HypothesisCard,
+        strategy_file: Path,
+        cohort_contract: CohortContract,
+        authorization: HumanFreezeAuthorization,
+        release_policy_path: Path,
+    ) -> FrozenBundle13:
+        """The bundle FROZEN already recorded for exactly this approval; writes nothing."""
+        require_zone_a(self._ledger, strategy_file, release_policy_path)
+        anchors = load_trust_anchors(self._anchors_path)
+        _verify_human(authorization, anchors)
+        approved = authorization.payload
+        if not authorization_is_bound(authorization):
+            raise FreezeApprovalError(code="F_AUTH_BINDING")
+        rows = versioned_events(self._ledger, "FROZEN", card.card_id, card.version)
+        if len(rows) != 1:
+            raise FreezeApprovalError(code="F_FROZEN_NOT_UNIQUE")
+        try:
+            bundle = FrozenBundle13(**ledger_payload(rows[0])["bundle"])
+        except (KeyError, TypeError, ValueError):
+            raise FreezeApprovalError(code="F_AUTH_BINDING") from None
+        frozen = read_frozen(self._ledger, bundle, anchors)
+        expected, _, _, _ = _request(
+            self._ledger,
+            card,
+            strategy_file,
+            cohort_contract,
+            release_policy_path,
+            authorization.approver_id,
+            approved["signed_at_utc"],
+            approved["nonce"],
+        )
+        if canonical_json_hash(plain(approved)) != canonical_json_hash(
+            expected
+        ) or canonical_json_hash(authorization.envelope()) != canonical_json_hash(
+            frozen.authorization.envelope()
+        ):
+            raise FreezeApprovalError(code="F_AUTH_BINDING")
         return bundle
 
     def finalize_oos_and_mark_ready(

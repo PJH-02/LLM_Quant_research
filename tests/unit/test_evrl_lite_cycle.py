@@ -19,6 +19,7 @@ import pytest
 
 from core.contracts import EvidenceStatus, ExecutionStatus, LessonType, VerdictDecision, ZoneId
 from core.exceptions import CliQuotaExhaustedError
+from core.host_memory import plan_memory
 from core.model_gateway import ModelGateway
 from core.schemas import HypothesisCard, JobResult, PromptJob, VerdictRecord
 from evaluation.own_judge import OwnStage0To3Judge
@@ -37,7 +38,9 @@ MANDATE = ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
 
 def fixture_controller(path: Path) -> CycleController:
     path.mkdir()
-    return build_controller(MANDATE, path / "zone_a.sqlite", offline_fixture=True)
+    return build_controller(
+        MANDATE, path / "zone_a.sqlite", offline_fixture=True, memory=plan_memory("parallel", 16.0)
+    )
 
 
 def test_k12_slot_distribution_includes_open_discovery_and_r06_1() -> None:
@@ -427,12 +430,13 @@ def test_cli_quota_exhaustion_settles_budget_and_pauses_cleanly(
     original = ModelGateway.execute_job
 
     def exhaust(self: ModelGateway, job: PromptJob, *args: object, **kwargs: object) -> JobResult:
-        if job.task_id == "symmetric_autopsy":
+        if job.task_id == "falsification_audit":
             raise CliQuotaExhaustedError("all")
         return original(self, job, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(ModelGateway, "execute_job", exhaust)
-    assert controller.run_cycle(1, use_sandbox=False)["status"] == "PAUSED_QUOTA"
+    paused = controller.run_cycle(1, use_sandbox=False)
+    assert paused["status"] == "PAUSED_QUOTA" and paused["memory"]["mode"] == "parallel"
     for table in ("cycle_plans", "cards", "runs", "verdicts", "lessons", "scope_verdicts"):
         assert controller.ledger.query_events(table=table) == []
     assert len(controller.ledger.query_events(filters={"event_type": "CYCLE_PAUSED_QUOTA"})) == 1
@@ -455,6 +459,8 @@ def test_cli_offline(tmp_path: Path) -> None:
             "--cycles",
             "1",
             "--offline-fixture",
+            "--memory-mode",
+            "parallel",
             "--ledger-path",
             str(tmp_path / "zone_a.sqlite"),
             "--json",

@@ -70,6 +70,7 @@ __all__ = [
     "HandoffRefusedError",
     "issue_freeze_handoff",
     "provision_handoff_key",
+    "require_approved_terms",
 ]
 
 GUARD_CODES: Final[frozenset[str]] = frozenset(
@@ -164,6 +165,52 @@ def _approved(
     except (KeyError, TypeError, ValueError, AttributeError):
         raise HandoffRefusedError(code="H_AUTH") from None
     return auth, bundle
+
+
+def _require_terms(
+    auth: HumanFreezeAuthorization,
+    bundle: Mapping[str, Any],
+    cohort: CohortContract,
+    *,
+    contract_sha256: str,
+    code_sha256: str | None,
+    approved_by: str,
+    release_policy_sha256: str,
+) -> None:
+    approved = auth.payload
+    if (
+        approved["cohort_id"] != cohort.cohort_id
+        or contract_sha256 != canonical_json_hash(cohort)
+        or contract_sha256 != approved["cohort_policy_sha256"]
+        or code_sha256 != bundle["code_hash"]
+        or approved_by != auth.approver_id
+        or release_policy_sha256 != approved["release_policy_sha256"]
+    ):
+        raise HandoffRefusedError(code="H_REG")
+
+
+def require_approved_terms(
+    *,
+    frozen_record: Mapping[str, Any],
+    trust_anchors_path: Path,
+    cohort: CohortContract,
+    candidate_id: str,
+    contract_sha256: str,
+    code_sha256: str | None,
+    approved_by: str,
+    release_policy_sha256: str,
+) -> None:
+    """Refuse registration terms for which ``issue_freeze_handoff`` could never sign."""
+    auth, bundle = _approved(frozen_record, load_trust_anchors(trust_anchors_path), candidate_id)
+    _require_terms(
+        auth,
+        bundle,
+        cohort,
+        contract_sha256=contract_sha256,
+        code_sha256=code_sha256,
+        approved_by=approved_by,
+        release_policy_sha256=release_policy_sha256,
+    )
 
 
 def _prior_release(
@@ -356,16 +403,17 @@ def _issue(
     approved = auth.payload
     try:
         registration = load_registration(ledger, cohort.cohort_id)
-        if (
-            registration is None
-            or approved["cohort_id"] != cohort.cohort_id
-            or registration.terms.contract_sha256 != canonical_json_hash(cohort)
-            or registration.terms.contract_sha256 != approved["cohort_policy_sha256"]
-            or registration.code_sha256.get(candidate_id) != bundle["code_hash"]
-            or registration.approved_by != auth.approver_id
-            or registration.release_policy_sha256 != approved["release_policy_sha256"]
-        ):
-            raise ValueError("Inconsistent registration")
+        if registration is None:
+            raise ValueError("Missing registration")
+        _require_terms(
+            auth,
+            bundle,
+            cohort,
+            contract_sha256=registration.terms.contract_sha256,
+            code_sha256=registration.code_sha256.get(candidate_id),
+            approved_by=registration.approved_by,
+            release_policy_sha256=registration.release_policy_sha256,
+        )
     except (PolicyViolationError, KeyError, TypeError, ValueError):
         raise HandoffRefusedError(code="H_REG") from None
     terms = registration.terms

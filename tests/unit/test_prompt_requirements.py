@@ -10,13 +10,13 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 import pytest
-import yaml
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 
 from core.cli_adapters import CliInvocationResult, sha256_hex
@@ -30,6 +30,7 @@ from core.contracts import (
     TriageClass,
     VerdictDecision,
 )
+from core.host_memory import plan_memory
 from core.schemas import EDARequest, HypothesisCard, VerdictRecord
 from evaluation.sandbox.leakage_checks import LEAKAGE_ATOL
 from evaluation.simulator import SUPPORTED_ORDER_TYPES
@@ -60,7 +61,12 @@ Reply = dict[str, Any] | Callable[[str], dict[str, Any]]
 
 
 def _controller(tmp_path: Path) -> CycleController:
-    controller = cli.build_controller(MANDATE, tmp_path / "zone_a.sqlite", offline_fixture=True)
+    controller = cli.build_controller(
+        MANDATE,
+        tmp_path / "zone_a.sqlite",
+        offline_fixture=True,
+        memory=plan_memory("parallel", 16.0),
+    )
     controller._unified_contract = True  # the production contract, on synthetic bars
     return controller
 
@@ -244,7 +250,9 @@ def test_eda_prompt_states_every_rule_and_a_request_following_them_runs(
 
 def test_eda_example_clock_passes_the_clock_check(tmp_path: Path) -> None:
     controller = _controller(tmp_path)
-    rules = "\n".join(controller._eda.requirements(controller.mandate))
+    rules = "\n".join(
+        controller._eda.requirements(controller.mandate, observed_until="2021-01-01T23:59:59Z")
+    )
     stated = rules.split("For the first bar of the window: ", 1)[1].split(".", 1)[0]
     clock = {key: int(value) for key, value in (pair.split() for pair in stated.split(", "))}
     request = EDARequest.model_validate({**_eda(""), "time_alignment": clock})
@@ -573,9 +581,9 @@ def test_cycle_summary_and_ledger_give_every_rejection_reason(
 def test_card_above_the_host_capacity_is_not_run_and_leaves_no_verdict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    policy = yaml.safe_load((ROOT / "policies/budget_defaults.yaml").read_text(encoding="utf-8"))
-    limit = policy["compute"]["max_full_is_backtest_symbols"]
     controller = _controller(tmp_path)
+    limit = controller._memory.max_symbols
+    monkeypatch.setattr(cli, "_SYMBOLS", (*cli._SYMBOLS, *(f"BIG{i}" for i in range(limit + 1))))
     loaded: list[Any] = []
     load = controller._bridge.load_bars_window
 
@@ -603,6 +611,8 @@ def test_card_above_the_host_capacity_is_not_run_and_leaves_no_verdict(
             "open_discovery": {"question": "q"},
             "hypothesis_card": card,
             "implement_and_debug": {"python_source": _OFFLINE_FORECAST_SOURCE},
+            "falsification_audit": {"confirmed_defect": False, "finding": "none"},
+            "symmetric_autopsy": {"type": "GUESS"},  # rejected: the host keeps its own lesson
         },
     )
     # Only the ready slots are executed; put every Card among them.
@@ -660,7 +670,7 @@ def test_host_capacity_describes_only_an_otherwise_runnable_card(
 
     monkeypatch.setattr(controller._bridge, "load_bars_window", unread)
     _script(monkeypatch, {"implement_and_debug": {"python_source": _OFFLINE_FORECAST_SOURCE}})
-    impl = controller._implement(card, "spec", "lock", seed=1, use_sandbox=False)
+    impl = controller._implement(card, "spec", "lock", seed=1, use_sandbox=False, store=tmp_path)
     assert failure in impl.metadata["failure"]
     draft["primary_estimand"]["symbols"] = ["A", "B", "C", "D", "E"]
     draft["cost_feasibility"]["basis"]["order_type"] = "TAKER"
@@ -714,7 +724,9 @@ def _implementation(
     [card], _ = _generate(controller, _slot())
     prompts = _script(monkeypatch, {"implement_and_debug": reply}, status)
     # ``use_sandbox=False`` runs only the trusted fixture source, on synthetic bars.
-    impl = controller._implement(card, "spec", "lock", seed=1, use_sandbox=False)
+    impl = controller._implement(
+        card, "spec", "lock", seed=1, use_sandbox=False, store=controller.ledger.db_path.parent
+    )
     return impl, prompts[0]
 
 
@@ -826,7 +838,7 @@ def test_orders_are_checked_against_the_availability_of_the_bars_themselves(
     )
     for unified in (True, False):
         controller._unified_contract = unified
-        loaded = controller._bars(card, ORDERS_ENTRY)
+        loaded = controller._bars(card, ORDERS_ENTRY, {})
         impl = _Implementation(card, "s", "l", "", "", {}, loaded, orders, True)
         if late:
             with pytest.raises(ValueError, match="next-bar execution contract"):
@@ -835,7 +847,7 @@ def test_orders_are_checked_against_the_availability_of_the_bars_themselves(
             assert controller._orders(impl).height == 1
         # A forecast claims no clock: the host itself executes it at the close of bar t+1,
         # after that availability. It gets exactly the columns of its contract.
-        assert controller._bars(card, FORECAST_ENTRY).columns == list(_BAR_COLUMNS)
+        assert controller._bars(card, FORECAST_ENTRY, {}).columns == list(_BAR_COLUMNS)
 
 
 def _measured_with_funding(
@@ -852,7 +864,8 @@ def _measured_with_funding(
 
     with monkeypatch.context() as patch:
         patch.setattr(controller._bridge, "load_bars_window", changed)
-        return controller._measure_unified(impl, 1)
+        costs = controller._cost_data(impl.card, FORECAST_ENTRY, impl.bars.lazy())
+    return controller._measure_unified(replace(impl, costs=costs), 1)
 
 
 def _shifted(milliseconds: int) -> Callable[[pl.DataFrame], pl.DataFrame]:

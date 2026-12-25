@@ -153,7 +153,8 @@ class _Assessment:
     notes: list[str] = field(default_factory=list)
 
 
-def _seconds(value: object) -> float | None:
+def duration_seconds(value: object) -> float | None:
+    """Seconds of ``4h`` or of a bare number of seconds, else ``None``."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -487,7 +488,9 @@ class DeterministicTriageEngine:
 
         # 2. objective hard blocks
         estimand = card.primary_estimand
-        horizon = _seconds(estimand.get("horizon")) if isinstance(estimand, Mapping) else None
+        horizon = (
+            duration_seconds(estimand.get("horizon")) if isinstance(estimand, Mapping) else None
+        )
         blocks = self._hard_blocks(card, policy, horizon)
         if blocks:
             states = {state for state, _ in blocks}
