@@ -36,6 +36,7 @@ MAX_REQUEST = 64 * 1024
 GRACE_SEC = 120.0
 LOGIN_GRACE_SEC = 10.0
 WAITING = "WAITING_FOR_USER"
+FINAL = ".final.json"  # how a login ended that was answered WAITING. No request id has a dot.
 SETTLE_SEC = 2.0  # an unreadable request that no longer changes for so long is refused
 PUBLISH_SEC = 10.0  # how long another program may keep a new reply file open
 LOGINS_PER_HOUR = 6
@@ -852,6 +853,11 @@ def serve(
           BEGIN SELECT RAISE(ABORT,'immutable'); END;
         CREATE TRIGGER IF NOT EXISTS permanent BEFORE DELETE ON requests
           BEGIN SELECT RAISE(ABORT,'immutable'); END;
+        CREATE TABLE IF NOT EXISTS waiting(id TEXT PRIMARY KEY);
+        CREATE TRIGGER IF NOT EXISTS waiting_immutable BEFORE UPDATE ON waiting
+          BEGIN SELECT RAISE(ABORT,'immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS waiting_permanent BEFORE DELETE ON waiting
+          BEGIN SELECT RAISE(ABORT,'immutable'); END;
     """)
     (inbox / "STOP").unlink(missing_ok=True)  # the folder is the same for every start
 
@@ -881,18 +887,23 @@ def serve(
                 return None
             return exc if now - since >= SETTLE_SEC else None
 
-    def handle(path: Path, request: Json | Exception) -> None:
-        answered = False
+    def publish_reply(rid: str, reply: Json, ending: str = ".json") -> None:
+        stamp = datetime.now(UTC).isoformat(timespec="seconds")
+        send_reply({"id": rid, "finished_utc": stamp} | reply, rid + ending, run, outbox)
 
-        def answer_with(reply: Json) -> None:
-            nonlocal answered
-            answered = True
-            stamp = datetime.now(UTC).isoformat(timespec="seconds")
-            send_reply({"id": path.stem, "finished_utc": stamp} | reply, path.name, run, outbox)
+    def handle(path: Path, request: Json | Exception) -> None:
+        ending = ".json"
 
         def waiting() -> None:
-            text = "Face check needed in the broker window. Later requests wait for it"
-            answer_with(result(None, WAITING, None, text))
+            nonlocal ending
+            with db:
+                db.execute("INSERT INTO waiting VALUES(?)", (path.stem,))
+            text = (
+                "Face check needed in the broker window. Later requests wait for it. "
+                f"How this login ends will be in {path.stem}{FINAL}"
+            )
+            publish_reply(path.stem, result(None, WAITING, None, text))
+            ending = FINAL
 
         def guarded(argv: list[str]) -> Json:
             if argv[0] == "login":
@@ -907,9 +918,13 @@ def serve(
 
         seeds = run / f"seed-{path.stem}.json"
         reply = process(request, path.stem, db, catalogs, seeds, limit, daily, guarded)
-        if not answered:
-            answer_with(reply)
+        publish_reply(path.stem, reply, ending)
         print("Finished", path.stem, reply["error"] or "OK", flush=True)
+
+    for (rid,) in db.execute("SELECT id FROM waiting").fetchall():
+        if (outbox / f"{rid}.json").exists() and not (outbox / (rid + FINAL)).exists():
+            text = "The broker ended during this login. Send a new one"
+            publish_reply(rid, result(None, "INTERRUPTED", None, text), FINAL)
 
     print(f"Ready until {end.isoformat()}. Inbox {inbox} Outbox {outbox}", flush=True)
     while not closed():

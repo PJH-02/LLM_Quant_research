@@ -188,7 +188,7 @@ uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-ro
 
 **얼굴 확인**
 
-브로커 창에 링크가 나오면 브라우저에서 열어 확인을 마치고, **그 창에서 Enter**를 누른다. 끝낼 때까지 다음 요청은 기다린다. 그만두려면 `q`를 입력한다.
+브로커 창에 링크가 나오면 브라우저에서 열어 확인을 마치고, **그 창에서 Enter**를 누른다. 끝낼 때까지 다음 요청은 기다린다. 그만두려면 `q`를 입력한다. 에이전트는 먼저 `<ID>.json`에서 `WAITING_FOR_USER`를 받고, 로그인이 끝나면 `<ID>.final.json`에서 최종 결과를 받는다.
 
 **중지**
 

@@ -635,9 +635,55 @@ def test_halt_and_old_stop_file(tmp_path):
     with closing(sqlite3.connect(":memory:")) as db:
         serve(tmp_path, db, 1, 1, end, launch, halt)
     assert datetime.now(UTC) < end
-    # One reply per id: the one that asked for the user stays.
-    reply = json.loads((tmp_path / "outbox/a.json").read_text(encoding="utf-8"))
-    assert reply["error"] == b.WAITING
+    # The first reply stays. How the login ended is in the second file.
+    first, final = (
+        json.loads((tmp_path / "outbox" / name).read_text(encoding="utf-8"))
+        for name in ("a.json", "a.final.json")
+    )
+    assert first["error"] == b.WAITING and final["error"] == "INTERRUPTED"
+    assert first["id"] == final["id"] == "a"
+
+
+def test_login_that_waited_reports_its_end(tmp_path):
+    def write():
+        (tmp_path / "inbox/a.json").write_text(json.dumps(request("login") | {"id": "a"}), "utf-8")
+        (tmp_path / "inbox/b.json").write_text(json.dumps(request("login") | {"id": "b"}), "utf-8")
+        # Not a request: an id has no dot, so no request can take the name of a final reply.
+        (tmp_path / "inbox/c.final.json").write_text(json.dumps(request()), "utf-8")
+
+    ends = iter([b.result(0, None, {"status": "authenticated"}), b.result(1, "LOGIN_FAILED")])
+
+    def launch(argv, stop, waiting):
+        waiting()
+        return next(ends)
+
+    replies = session(tmp_path, launch, 4, write)
+    assert sorted(replies) == ["a", "a.final", "b", "b.final"]
+    assert replies["a"]["error"] == replies["b"]["error"] == b.WAITING
+    assert replies["a.final"]["output"] == {"status": "authenticated"}
+    assert replies["a.final"]["error"] is None and replies["b.final"]["error"] == "LOGIN_FAILED"
+
+
+def test_a_window_closed_during_the_face_check_is_reported_at_the_next_start(tmp_path):
+    class ClosedError(Exception):
+        pass
+
+    def launch(argv, stop, waiting):
+        waiting()
+        raise ClosedError
+
+    def write():
+        (tmp_path / "inbox/a.json").write_text(json.dumps(request("login") | {"id": "a"}), "utf-8")
+
+    with pytest.raises(ClosedError):
+        session(tmp_path, launch, 9, write, tmp_path / "db")
+    assert [p.name for p in (tmp_path / "outbox").iterdir()] == ["a.json"]
+    replies = session(tmp_path, launch, 2, db=tmp_path / "db")
+    assert replies["a"]["error"] == b.WAITING
+    assert replies["a.final"]["error"] == "INTERRUPTED"
+    final = (tmp_path / "outbox/a.final.json").read_bytes()
+    session(tmp_path, launch, 2, db=tmp_path / "db")
+    assert (tmp_path / "outbox/a.final.json").read_bytes() == final
 
 
 def test_queue_and_persistent_limits(tmp_path):

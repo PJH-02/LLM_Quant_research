@@ -29,10 +29,16 @@ and genome (source_atom_ids, economic_idea). There is no submission command.
 notices and output. `error` is null or one of these codes. `notices` lists codes of the same kind
 found inside the output, for example a 429 in one trial of a run that went on.
 
+A login that needs a face check gets two files. `<id>.json` says WAITING_FOR_USER at once and is
+never changed. When that login ends, `<id>.final.json` appears with the same fields: error null and
+output.status `authenticated`, or a code such as LOGIN_REQUIRED (stopped with `q`), LOGIN_FAILED,
+RATE_LIMITED or INTERRUPTED (STOP, Ctrl+C, the end time or a closed window; after a closed window
+it is written at the next start). No other request gets a final file.
+
 | code | meaning |
 | --- | --- |
 | LOGIN_REQUIRED | send a login request |
-| WAITING_FOR_USER | the user must finish the face check in the window; later requests wait |
+| WAITING_FOR_USER | the user must finish the face check in the window; later requests wait; read `<id>.final.json` next |
 | LOGIN_FAILED | BRAIN refused the login itself, for example wrong credentials; do not repeat it |
 | LOGIN_LIMIT | too many logins in the last hour |
 | RATE_LIMITED | HTTP 429, try later |
