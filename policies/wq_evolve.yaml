@@ -81,22 +81,65 @@ min_neighbour_sharpe_ratio: 0.7 # A real effect loses little when its look-back 
 
 # Which operators may be used, and as what. The catalogue does not say what an operator returns or
 # what it does to a minus sign, so an operator without a role here is excluded and listed. Every
-# listed operator returns a MATRIX and passes the sign of x on; only dispersion ignores the sign.
+# listed operator returns a MATRIX and passes the sign of x on. The exceptions: dispersion ignores
+# the sign, orthogonal passes on that of x only, and recency has no direction for a reversed x.
 roles:
-  cross_section: [rank, zscore]            # Bounded scale, so two ideas can be added.
+  cross_section: [rank, zscore, quantile]  # Bounded scale, so two ideas can be added. quantile ranks first.
   group_norm: [group_rank, group_zscore]   # The same inside a group.
-  level: [ts_mean, ts_decay_linear]        # Smoothed level.
+  level: [ts_mean, ts_decay_linear, ts_median]  # Smoothed level. One extreme day does not move a median.
   change: [ts_delta, ts_av_diff]           # In field units: only for fields without a company-size scale.
-  own_history: [ts_zscore, ts_rank]        # Free of scale.
+  own_history: [ts_zscore, ts_rank, ts_scale]  # Free of scale. ts_scale: place between the low and the high.
   dispersion: [ts_std_dev]
   comovement: [ts_corr]
   vector_reduce: [vec_avg, vec_sum]
   ratio: [divide]
   combine: [add]                           # Not multiply: the product of two reversed ideas flips the sign.
   reverse: [reverse]
-  # The last three are read in W1 seeds and earlier checks. ts_backfill also prepares event_fields.
+  # The others are read in W1 seeds and earlier checks. ts_backfill also prepares event_fields.
   arithmetic: [subtract, multiply]
-  pointwise: [winsorize, normalize, scale]
-  windowed: [ts_backfill, ts_sum]
+  pointwise: [winsorize, normalize, scale, hump]  # hump: positions change only when x moves enough.
+  windowed: [ts_backfill, ts_sum, ts_delay]       # ts_delay: leave out the latest days, as in momentum.
+  group_center: [group_neutralize]         # Minus the group mean, in the units of x.
+  orthogonal: [vector_neut]                # What is left of x without y, such as a signal without size.
+  recency: [ts_arg_max, ts_arg_min]        # Days since the high or the low. No sign tells which is good.
+# Why the other operators are not used. Judged by BRAIN's definition text of 2026-12-25 alone.
+excluded_operators:
+  - reason: gives only true or false, so it needs trading conditions, and evolve does not search for those
+    operators: [and, or, not, is_nan, less, less_equal, greater, greater_equal, equal, not_equal]
+  - reason: >-
+      needs a true-or-false condition as input. A threshold in a condition is one more number that
+      can be fitted to the past
+    operators: [if_else, trade_when]
+  - reason: >-
+      BRAIN's text does not say what it returns ("various parameters", or only "conducts the
+      regression"). vector_neut and ts_corr cover the clear part of the idea
+    operators: [ts_regression, regression_neut]
+  - reason: makes or changes groups. evolve compares stocks inside sector, industry and subindustry only
+    operators: [bucket, densify, group_cartesian_product]
+  - reason: every stock of a group gets the same value, so it cannot tell the stocks of a group apart
+    operators: [group_mean, group_median]
+  - reason: drops the sign or the size of its input, so the direction of the hypothesis is lost
+    operators: [abs, sign, power, sqrt, inverse]
+  - reason: only reshapes the values without changing their order, and the ranking after it undoes that
+    operators: [log, s_log_1p, signed_power]
+  - reason: gives nearly the same result as an operator that is used (ts_rank, group_rank, ts_corr, winsorize)
+    operators: [ts_quantile, group_scale, group_normalize, ts_covariance, truncate]
+  - reason: takes the higher or the lower of two inputs, so one of two ideas silently disappears
+    operators: [max, min]
+  - reason: removes stocks above or below a fixed number, which would have to be fitted to the past
+    operators: [left_tail, right_tail]
+  - reason: says something about gaps and updates of the data, not about the company
+    operators: [ts_count_nans, days_from_last_change, last_diff_value, vec_count]
+  - reason: fills a gap with another value than the stock's own last one, or with a value chosen by position
+    operators: [group_backfill, kth_element]
+  - reason: >-
+      uses only the extremes or the spread of one day's entries. No hypothesis here is about them
+    operators: [vec_min, vec_max, vec_range, vec_stddev]
+  - reason: needs a number without a natural value, which would have to be fitted. The decay setting does this job
+    operators: [ts_decay_exp_window, ts_target_tvr_decay, ts_delta_limit]
+  - reason: a product of past values flips its sign with every negative value
+    operators: [ts_product]
+  - reason: not a signal of a stock (a day counter, or the turnover of a position)
+    operators: [ts_step, inst_tvr]
 commutative: [add, multiply, ts_corr]
 group_fields: [sector, industry, subindustry]

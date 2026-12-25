@@ -235,7 +235,13 @@ class EvolveEngine:
         self._policy = policy
         self._record = record  # called once for every simulation
         self._rng = random.Random(seed)
-        self.grammar = Grammar(catalog, policy.roles, policy.commutative, policy.min_coverage)
+        self.grammar = Grammar(
+            catalog,
+            policy.roles,
+            policy.commutative,
+            policy.min_coverage,
+            policy.exclusion_reasons,
+        )
         self._events = self._event_rules()
         for role, name in (("windowed", _FILL), ("level", _SMOOTH)):
             if name not in self.grammar.by_role[role]:
@@ -402,7 +408,7 @@ class EvolveEngine:
         core = self._idea(self.grammar.signed(tree)[1])
         categories = {self.grammar.fields[f].category for f in self._data_fields(tree)}
         roles = [self.grammar.role_of[n.value] for _, n in walk(core) if n.kind == "op"]
-        measures = [role for role in roles if role in _MEASURES]
+        measures = [role for role in roles if role in _MEASURES or role == "recency"]
         if roles and roles[0] == "combine":
             structure = "combination"
         else:

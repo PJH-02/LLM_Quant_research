@@ -164,6 +164,7 @@ def signature(
         ("max", "max(x, y, ..)", ["x", "y"]),
         ("ts_backfill", 'ts_backfill(x,lookback = d, k=1, ignore="NAN")', ["x", "lookback"]),
         ("ts_quantile", "ts_quantile(x,d, driver=“gaussian” )", ["x", "d"]),
+        ("quantile", "quantile(x, driver = gaussian, sigma = 1.0)", ["x"]),
         ("reverse", " - x", ["x"]),
     ],
 )
@@ -193,7 +194,7 @@ def test_argument_kinds() -> None:
     [
         ("less", "input1 < input2"),
         ("if_else", "if_else(input1, input2, input 3)"),
-        ("quantile", "quantile(x, driver = gaussian, sigma = 1.0)"),
+        ("quantile", "quantile(x, driver = something, sigma = 1.0)"),
         ("bucket", 'bucket(rank(x), range="0, 1, 0.1" or buckets = "2,5")'),
         ("group_mean", "group_mean(x, weight, group)"),
         ("kth_element", "kth_element(x, d, k)"),
@@ -219,11 +220,11 @@ def test_unclear_definitions_are_refused(name: str, definition: str) -> None:
 
 
 def test_excluded_operators_are_listed_with_a_reason() -> None:
-    grammar = Grammar(CATALOG, POLICY.roles, POLICY.commutative)
-    unclear = {"less", "if_else", "kth_element", "quantile", "bucket", "group_mean", "combo_a"}
-    no_role = {"abs", "max", "signed_power"}
-    assert set(grammar.excluded) == unclear | no_role
-    assert all("no role" in grammar.excluded[name] for name in no_role)
+    grammar = Grammar(CATALOG, POLICY.roles, POLICY.commutative, 0.0, POLICY.exclusion_reasons)
+    explained = {"less", "if_else", "kth_element", "bucket", "group_mean"}
+    explained |= {"abs", "max", "signed_power"}
+    assert set(grammar.excluded) == explained | {"combo_a"}
+    assert all(grammar.excluded[n] == POLICY.exclusion_reasons[n] for n in explained)
     assert "regular" in grammar.excluded["combo_a"]
     assert all(grammar.excluded.values())
     assert "SYMBOL" in grammar.excluded_fields["ticker"]
@@ -235,15 +236,15 @@ def with_fields(*extra: dict[str, Any]) -> WQCatalog:
     return WQCatalog.model_validate(raw | {"fields": [*raw["fields"], *(base | e for e in extra)]})
 
 
-def test_unknown_result_types_and_unusable_names_are_listed() -> None:
+def test_unusable_names_are_listed() -> None:
     raw = with_fields(
         *({"id": name} for name in ("a-b", "true", "NaN", "class", "rank"))
     ).model_dump()
-    bucket = next(o for o in raw["operators"] if o["name"] == "bucket")
-    bucket["definition"] = "bucket(x)"  # readable, but the result is a GROUP
+    new = next(o for o in raw["operators"] if o["name"] == "bucket")
+    new |= {"name": "brand_new", "definition": "brand_new(x)"}  # readable, but nobody judged it
     e = engine(catalog=WQCatalog.model_validate(raw))
     result = e.run(1)
-    assert "result type" in result["excluded_operators"]["bucket"]
+    assert "result type" in result["excluded_operators"]["brand_new"]
     names = {"a-b", "true", "NaN", "class", "rank", "ticker", "rare_income"}
     listed = result["excluded_fields"]
     assert {name for row in listed.values() for name in row["fields"]} == names
@@ -394,7 +395,7 @@ def test_parse_and_render(text: str, written: str) -> None:
     [
         "rank(unknown_field)",
         "made_up(close)",
-        "quantile(close)",  # excluded operator
+        "abs(close)",  # excluded operator
         "rank(nws_sentiment)",  # VECTOR without a reduction
         "vec_avg(close)",
         "group_rank(close, volume)",
@@ -442,6 +443,8 @@ def test_role_shape_mismatch_excludes_the_operator() -> None:
         {"horizons": {"short": [21, 5], "medium": [63], "long": [252]}},
         {"roles": {"cross_section": ["rank"]}},
         {"outer_windows": [5, 504]},
+        {"excluded_operators": [{"reason": "r", "operators": ["rank"]}]},
+        {"excluded_operators": [{"reason": "", "operators": ["abs"]}]},
     ],
 )
 def test_policy_is_validated(change: dict[str, Any]) -> None:

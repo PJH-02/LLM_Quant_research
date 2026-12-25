@@ -79,6 +79,11 @@ class EventFields(_Strict):
     mean: dict[Horizon, Positive] = Field(default_factory=dict)  # empty: not averaged
 
 
+class _Excluded(_Strict):
+    reason: str = Field(min_length=1)
+    operators: tuple[str, ...] = Field(min_length=1)
+
+
 class EvolvePolicy(_Strict):
     schema_version: Literal[1]
     settings: SettingValues
@@ -107,6 +112,7 @@ class EvolvePolicy(_Strict):
     max_draws: Positive
     min_neighbour_sharpe_ratio: Share
     roles: dict[str, tuple[str, ...]]
+    excluded_operators: tuple[_Excluded, ...]
     commutative: tuple[str, ...]
     group_fields: tuple[str, ...]
 
@@ -115,6 +121,9 @@ class EvolvePolicy(_Strict):
         names = [name for operators in self.roles.values() for name in operators]
         if self.roles.keys() != ROLE_SHAPES.keys() or len(set(names)) != len(names):
             raise ValueError("roles must cover every known role, each operator once")
+        names += [name for group in self.excluded_operators for name in group.operators]
+        if len(set(names)) != len(names):
+            raise ValueError("an operator has either one role or one reason for its exclusion")
         if self.windows != sorted(set(self.windows)):
             raise ValueError("horizons must hold distinct, increasing look-backs")
         if not self.outer_windows[0] < self.windows[0] <= self.windows[-1] < self.outer_windows[1]:
@@ -128,6 +137,10 @@ class EvolvePolicy(_Strict):
         if "Sharpe" not in self.objectives:
             raise ValueError("objectives must include Sharpe")
         return self
+
+    @property
+    def exclusion_reasons(self) -> dict[str, str]:
+        return {name: group.reason for group in self.excluded_operators for name in group.operators}
 
     @property
     def windows(self) -> list[int]:

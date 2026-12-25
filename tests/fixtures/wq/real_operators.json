@@ -1,0 +1,685 @@
+{
+ "note": "The 85 operators of the real USA/TOP3000/delay 1 catalogue of 2026-12-25, without their descriptions.",
+ "operators": [
+  {
+   "name": "add",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "add(x, y, filter = false), x + y"
+  },
+  {
+   "name": "multiply",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "multiply(x ,y, ... , filter=false), x * y"
+  },
+  {
+   "name": "sign",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "sign(x)"
+  },
+  {
+   "name": "subtract",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "subtract(x, y, filter=false), x - y"
+  },
+  {
+   "name": "log",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "log(x)"
+  },
+  {
+   "name": "max",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "max(x, y, ..)"
+  },
+  {
+   "name": "abs",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "abs(x)"
+  },
+  {
+   "name": "divide",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "divide(x, y), x / y"
+  },
+  {
+   "name": "min",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "min(x, y ..)"
+  },
+  {
+   "name": "signed_power",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "signed_power(x, y)"
+  },
+  {
+   "name": "inverse",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "inverse(x)"
+  },
+  {
+   "name": "sqrt",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "sqrt(x)"
+  },
+  {
+   "name": "s_log_1p",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "s_log_1p(x)"
+  },
+  {
+   "name": "reverse",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "reverse(x)"
+  },
+  {
+   "name": "power",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "power(x, y)"
+  },
+  {
+   "name": "densify",
+   "category": "Arithmetic",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "densify(x)"
+  },
+  {
+   "name": "or",
+   "category": "Logical",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "or(input1, input2)"
+  },
+  {
+   "name": "and",
+   "category": "Logical",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "and(input1, input2)"
+  },
+  {
+   "name": "not",
+   "category": "Logical",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "not(x)"
+  },
+  {
+   "name": "is_nan",
+   "category": "Logical",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "is_nan(input)"
+  },
+  {
+   "name": "less",
+   "category": "Logical",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "input1 < input2"
+  },
+  {
+   "name": "equal",
+   "category": "Logical",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "input1 == input2"
+  },
+  {
+   "name": "greater",
+   "category": "Logical",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "input1 > input2"
+  },
+  {
+   "name": "if_else",
+   "category": "Logical",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "if_else(input1, input2, input 3)"
+  },
+  {
+   "name": "not_equal",
+   "category": "Logical",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "input1!= input2"
+  },
+  {
+   "name": "less_equal",
+   "category": "Logical",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "input1 <= input2"
+  },
+  {
+   "name": "greater_equal",
+   "category": "Logical",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "input1 >= input2"
+  },
+  {
+   "name": "ts_corr",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_corr(x, y, d)"
+  },
+  {
+   "name": "ts_zscore",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_zscore(x, d)"
+  },
+  {
+   "name": "ts_product",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_product(x, d)"
+  },
+  {
+   "name": "ts_std_dev",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_std_dev(x, d)"
+  },
+  {
+   "name": "ts_backfill",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_backfill(x,lookback = d, k=1)"
+  },
+  {
+   "name": "days_from_last_change",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "days_from_last_change(x)"
+  },
+  {
+   "name": "last_diff_value",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "last_diff_value(x, d)"
+  },
+  {
+   "name": "ts_scale",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_scale(x, d, constant = 0)"
+  },
+  {
+   "name": "ts_step",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_step(1)"
+  },
+  {
+   "name": "ts_sum",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_sum(x, d)"
+  },
+  {
+   "name": "inst_tvr",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "inst_tvr(x, d)"
+  },
+  {
+   "name": "ts_decay_exp_window",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_decay_exp_window(x, d, factor = f)"
+  },
+  {
+   "name": "ts_av_diff",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_av_diff(x, d)"
+  },
+  {
+   "name": "ts_mean",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_mean(x, d)"
+  },
+  {
+   "name": "ts_arg_max",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_arg_max(x, d)"
+  },
+  {
+   "name": "ts_rank",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_rank(x, d, constant = 0)"
+  },
+  {
+   "name": "ts_delay",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_delay(x, d)"
+  },
+  {
+   "name": "ts_quantile",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_quantile(x,d, driver=\"gaussian\" )"
+  },
+  {
+   "name": "ts_count_nans",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_count_nans(x ,d)"
+  },
+  {
+   "name": "ts_covariance",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_covariance(y, x, d)"
+  },
+  {
+   "name": "ts_decay_linear",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_decay_linear(x, d, dense = false)"
+  },
+  {
+   "name": "ts_arg_min",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_arg_min(x, d)"
+  },
+  {
+   "name": "ts_regression",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_regression(y, x, d, lag = 0, rettype = 0)"
+  },
+  {
+   "name": "kth_element",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "kth_element(x, d, k, ignore=“NaN”)"
+  },
+  {
+   "name": "hump",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "hump(x, hump = 0.01)"
+  },
+  {
+   "name": "ts_median",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_median(x, d)"
+  },
+  {
+   "name": "ts_delta",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_delta(x, d)"
+  },
+  {
+   "name": "ts_target_tvr_decay",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_target_tvr_decay(x, lambda_min=0, lambda_max=1, target_tvr=0.1)"
+  },
+  {
+   "name": "ts_delta_limit",
+   "category": "Time Series",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "ts_delta_limit(x, y, limit_volume=0.1)"
+  },
+  {
+   "name": "winsorize",
+   "category": "Cross Sectional",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "winsorize(x, std=4)"
+  },
+  {
+   "name": "rank",
+   "category": "Cross Sectional",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "rank(x, rate=2)"
+  },
+  {
+   "name": "vector_neut",
+   "category": "Cross Sectional",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "vector_neut(x, y)"
+  },
+  {
+   "name": "regression_neut",
+   "category": "Cross Sectional",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "regression_neut(y, x)"
+  },
+  {
+   "name": "zscore",
+   "category": "Cross Sectional",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "zscore(x)"
+  },
+  {
+   "name": "truncate",
+   "category": "Cross Sectional",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "truncate(x,maxPercent=0.01)"
+  },
+  {
+   "name": "scale",
+   "category": "Cross Sectional",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "scale(x, scale=1, longscale=1, shortscale=1)"
+  },
+  {
+   "name": "normalize",
+   "category": "Cross Sectional",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "normalize(x, useStd = false, limit = 0.0)"
+  },
+  {
+   "name": "quantile",
+   "category": "Cross Sectional",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "quantile(x, driver = gaussian, sigma = 1.0)"
+  },
+  {
+   "name": "vec_min",
+   "category": "Vector",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "vec_min(x)"
+  },
+  {
+   "name": "vec_count",
+   "category": "Vector",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "vec_count(x)"
+  },
+  {
+   "name": "vec_sum",
+   "category": "Vector",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "vec_sum(x)"
+  },
+  {
+   "name": "vec_max",
+   "category": "Vector",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "vec_max(x)"
+  },
+  {
+   "name": "vec_avg",
+   "category": "Vector",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "vec_avg(x)"
+  },
+  {
+   "name": "vec_stddev",
+   "category": "Vector",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "vec_stddev(x)"
+  },
+  {
+   "name": "vec_range",
+   "category": "Vector",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "vec_range(x)"
+  },
+  {
+   "name": "right_tail",
+   "category": "Transformational",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "right_tail(x, minimum = 0)"
+  },
+  {
+   "name": "bucket",
+   "category": "Transformational",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "bucket(rank(x), range=“0, 1, 0.1”, skipBoth=False, NaNGroup=False)\r\nor\r\nbucket(rank(x), buckets = “2,5,6,7,10”, skipBoth=False, NaNGroup=False)"
+  },
+  {
+   "name": "left_tail",
+   "category": "Transformational",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "left_tail(x, maximum = 0)"
+  },
+  {
+   "name": "trade_when",
+   "category": "Transformational",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "trade_when(x, y, z)"
+  },
+  {
+   "name": "group_mean",
+   "category": "Group",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "group_mean(x, weight, group)"
+  },
+  {
+   "name": "group_median",
+   "category": "Group",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "group_median(x, group)"
+  },
+  {
+   "name": "group_rank",
+   "category": "Group",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "group_rank(x, group)"
+  },
+  {
+   "name": "group_normalize",
+   "category": "Group",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "group_normalize(x, group, constantCheck=False, tolerance=0.01, scale=1)"
+  },
+  {
+   "name": "group_backfill",
+   "category": "Group",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "group_backfill(x, group, d, std = 4.0)"
+  },
+  {
+   "name": "group_scale",
+   "category": "Group",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "group_scale(x, group)"
+  },
+  {
+   "name": "group_zscore",
+   "category": "Group",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "group_zscore(x, group)"
+  },
+  {
+   "name": "group_neutralize",
+   "category": "Group",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "group_neutralize(x, group)"
+  },
+  {
+   "name": "group_cartesian_product",
+   "category": "Group",
+   "scope": [
+    "REGULAR"
+   ],
+   "definition": "group_cartesian_product(g1, g2)"
+  }
+ ]
+}
