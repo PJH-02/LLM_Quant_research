@@ -11,6 +11,7 @@ simulated.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any, Final
 
@@ -156,11 +157,13 @@ _RANGES: Final = ("decay", "truncation")
 
 
 def _values(node: object, name: str) -> tuple[str | int, ...]:
+    """The choices, all of the kind that is sent: "1" would never match a delay of 1."""
     if not isinstance(node, list) or not node:
         raise SettingsError(f"{name}: no list of choices")
     found = [item.get("value") if isinstance(item, dict) else None for item in node]
-    if any(type(value) not in (str, int) or value == "" for value in found):
-        raise SettingsError(f"{name}: a choice has no usable value")
+    kind = type(DEFAULT_SETTINGS[name])
+    if any(type(value) is not kind or value == "" for value in found):
+        raise SettingsError(f"{name}: a choice has no usable value, expected {kind.__name__}")
     return tuple(found)  # type: ignore[arg-type]
 
 
@@ -191,6 +194,8 @@ def parse_options(body: object, region: str) -> AllowedSettings:
             ends: list[Any] = [entry.get("minValue"), entry.get("maxValue")]
             if not all(type(end) in (int, float) for end in ends):
                 raise SettingsError(f"{name}: no minValue and maxValue")
+            if not all(map(math.isfinite, ends)) or ends[0] > ends[1]:
+                raise SettingsError(f"{name}: {ends[0]} to {ends[1]} is not a range")
             ranges[name] = (float(ends[0]), float(ends[1]))
             continue
         values = _values(_branch(entry.get("choices"), region, name), name)

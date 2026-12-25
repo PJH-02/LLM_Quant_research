@@ -114,6 +114,23 @@ def test_options_of_another_shape_give_no_list(name: str) -> None:
             parse_options(body, "USA")
 
 
+@pytest.mark.parametrize(
+    ("name", "entry"),
+    [
+        ("delay", {"choices": _by_region("0", "1")}),
+        ("neutralization", {"choices": _by_region("NONE", 1)}),
+        ("decay", {"minValue": 10, "maxValue": 0}),
+        ("truncation", {"minValue": 0, "maxValue": float("nan")}),
+        ("truncation", {"minValue": 0, "maxValue": float("inf")}),
+    ],
+)
+def test_options_that_no_setting_could_meet_give_no_list(name: str, entry: dict[str, Any]) -> None:
+    body = copy.deepcopy(OPTIONS)
+    body["actions"]["POST"]["settings"]["children"][name] = entry
+    with pytest.raises(SettingsError, match=name):
+        parse_options(body, "USA")
+
+
 @pytest.mark.parametrize("body", [None, [], {}, {"actions": {"POST": {}}}])
 def test_options_without_settings_give_no_list(body: Any) -> None:
     with pytest.raises(SettingsError):
