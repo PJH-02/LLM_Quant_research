@@ -17,6 +17,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import evaluation.candidate_report as reporting
+import registry.ledger as ledger_module
 from core.budget import BudgetManager
 from core.contracts import OwnLifecycleState, ZoneId, canonical_json_hash
 from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
@@ -674,6 +675,30 @@ def test_freeze_rejects_signature_after_cohort_frozen_at(case: Case) -> None:
     assert case.state() == before
 
 
+@pytest.mark.parametrize("proof", ["later", "absent"])
+def test_freeze_takes_cohort_registration_time_from_the_ledger_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proof: str
+) -> None:
+    insert = AppendOnlyLedger.insert_record
+
+    def claim_early(ledger: AppendOnlyLedger, table: str, row: Any, **kwargs: Any) -> int:
+        if table == "cohorts":
+            row = {**row, "created_at_utc": "2034-12-01T00:00:00Z"}  # before SIGNED
+            if proof == "absent":
+                kwargs = {}
+        return insert(ledger, table, row, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AppendOnlyLedger, "insert_record", claim_early)
+        patch.setattr(ledger_module, "_utc_now", lambda: "2034-12-26T00:00:00Z")  # after SIGNED
+        case = make_case(tmp_path)
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.approve()
+    assert exc.value.code == "F_CHRONO"
+    assert case.state() == before
+
+
 def test_prospective_cohort_freeze_at_window_start_rejected(tmp_path: Path) -> None:
     case = make_case(tmp_path, exposed=False, frozen_at=START)
     case.at = START
@@ -1012,7 +1037,7 @@ def test_report_rejects_actual_rejected_outcome(case: Case) -> None:
     before = case.state()
     with pytest.raises(SchemaValidationError) as exc:
         case.report(bundle)
-    assert exc.value.code == "R_OUTCOME"
+    assert exc.value.code == "R_OUTCOME_NOT_READY"
     assert case.state() == before
 
 
@@ -1246,10 +1271,10 @@ def test_resume_after_next_research_failure(case: Case, monkeypatch: pytest.Monk
     bundle = case.ready()
     original = AppendOnlyLedger.append_event
 
-    def fail_next(ledger: AppendOnlyLedger, event: LedgerEvent) -> str:
+    def fail_next(ledger: AppendOnlyLedger, event: LedgerEvent, **kwargs: Any) -> str:
         if event.event_type == "NEXT_RESEARCH":
             raise OSError("interrupted")
-        return original(ledger, event)
+        return original(ledger, event, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(AppendOnlyLedger, "append_event", fail_next)
@@ -1441,20 +1466,18 @@ def test_sign_cli_refuses_malformed_request(case: Case, monkeypatch: pytest.Monk
 def test_report_refuses_file_created_after_initial_check(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import os
-
     bundle = case.ready()
     target = case.root / "report.json"
-    original = os.open
+    original = reporting._place
 
-    def concurrent_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+    def concurrent_place(staged: Path, path: Path) -> None:
         if path == target:
             target.write_text("concurrent file", encoding="utf-8")
-        return original(path, flags, *args, **kwargs)
+        original(staged, path)
 
     before = case.a.query_events(), case.b.query_events()
     with monkeypatch.context() as patch:
-        patch.setattr(os, "open", concurrent_open)
+        patch.setattr(reporting, "_place", concurrent_place)
         with pytest.raises(SchemaValidationError) as exc:
             case.report(bundle)
     assert exc.value.code == "R_PATH_EXISTS"
@@ -1623,7 +1646,7 @@ def test_report_refuses_two_outcomes_even_if_first_is_authentic(case: Case) -> N
     before = case.state()
     with pytest.raises(SchemaValidationError) as exc:
         case.report(bundle)
-    assert exc.value.code == "R_OUTCOME"
+    assert exc.value.code == "R_OUTCOME_COUNT"
     assert case.state() == before
 
 
@@ -1649,7 +1672,9 @@ def test_report_refuses_unauthorized_ready_event_metadata(
 ) -> None:
     bundle = case.ready()
     target = make_case(case.root / "other", shared_keys=(case.key, case.human))
-    _copy_sole_freeze(target, case.record())
+    _copy_sole_freeze(
+        target, {**case.record(), "trust_anchors_path": str(target.anchors.resolve())}
+    )
     row = case.a.query_events(filters={"event_type": OUTCOME_EVENT_TYPE})[0]
     append_card_event(
         target.a,

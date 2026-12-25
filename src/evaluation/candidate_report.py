@@ -7,7 +7,9 @@ import json
 import math
 import os
 import re
-from collections.abc import Mapping
+import sqlite3
+import sys
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -31,6 +33,7 @@ from core.file_lock import exclusive_file_lock
 from core.paths import SRC_ROOT
 from core.schemas import HypothesisCard
 from evaluation.freeze import (
+    FREEZE_POLICY_VERSION,
     OUTCOME_EVENT_TYPE,
     FreezeApprovalError,
     FrozenBundle13,
@@ -38,6 +41,7 @@ from evaluation.freeze import (
     append_card_event,
     card_identity,
     card_lock,
+    fixed_columns_match,
     ledger_payload,
     outcome_matches,
     outcome_payload,
@@ -61,6 +65,7 @@ from evaluation.freeze_trust import (
     verify_freeze_handoff,
 )
 from registry.ledger import AppendOnlyLedger
+from research.hypothesis.registration import compute_spec_hash
 
 REQUIRED_REPORT_FIELDS: Final = (
     "card_and_lineage",
@@ -93,18 +98,26 @@ SURVIVOR_LIMITATION: Final = (
     "throughout. Delisted or later listed instruments are left out, which can flatter the results."
 )
 IS_ATTEMPT_EVENT: Final = "IS_ATTEMPT"
-_ATTEMPT_LIMIT: Final = 100_000
+RUNS_SEEN: Final = "runs_seen_seq_id"  # in REPORTED: the last run that the report counted
 REPORT_ACTOR: Final = "own.candidate_report"
 
 GUARD_CODES: Final[frozenset[str]] = frozenset(
     {
-        "R_OUTCOME",
+        "R_OUTCOME",  # the recorded outcome is not what its signed handoff supports
+        "R_OUTCOME_COUNT",
+        "R_OUTCOME_NOT_READY",
+        "R_CLOCK",
         "R_CARD_IDENTITY",
         "R_SCHEMA",
         "R_TEMPLATE",
         "R_RENDER",
         "R_PATH_EXISTS",
-        "R_PUBLISHED_TAMPERED",
+        "R_PATH_SUFFIX",
+        "R_ATTEMPTS_MOVED",  # another process recorded an attempt or a run meanwhile: retry
+        "R_REPORTED_EVENT",  # the REPORTED event is not one this module wrote
+        "R_PUBLISHED_TAMPERED",  # the files differ from the digests in the event
+        "R_PUBLISHED_CONTENT",  # the files match the event but not the ledger's evidence
+        "R_NEXT_RESEARCH",
     }
 )
 
@@ -266,7 +279,9 @@ class _Tables(_Strict):
     stress_episodes: dict[str, Metric]
 
 
+# Sections name the entries that repeat what the operator said. Nothing in the ledger confirms them.
 class _Exposure(_Strict):
+    unverified_operator_input: list[str] = ["factor_betas", "notes"]
     gross: NonnegativeMetric
     net: Metric
     factor_betas: dict[str, FiniteFloat] | Literal["UNKNOWN"]
@@ -274,6 +289,7 @@ class _Exposure(_Strict):
 
 
 class _Constraints(_Strict):
+    unverified_operator_input: list[str] = ["items"]
     items: list[ConstraintItem]
 
 
@@ -290,6 +306,7 @@ class _Manifest(_Hashes):
 
 
 class _Reproduction(_Strict):
+    unverified_operator_input: list[str] = ["parity"]
     manifest: _Manifest
     reproduction_command: str
     reproduction_method: str
@@ -297,6 +314,7 @@ class _Reproduction(_Strict):
 
 
 class _Limitations(_Strict):
+    unverified_operator_input: list[str] = ["items, except the last"]
     items: Annotated[list[Text], Field(min_length=1, max_length=51)]  # the annotations and one
 
 
@@ -366,24 +384,52 @@ def _performance_metric(
     return first
 
 
-def _attempts_without_run(ledger: AppendOnlyLedger, card: HypothesisCard) -> dict[str, Any]:
-    campaign = {"campaign_id": card.campaign_id}
-    events = ledger.query_events(
-        filters={**campaign, "event_type": IS_ATTEMPT_EVENT}, limit=_ATTEMPT_LIMIT
-    )
-    runs = ledger.query_events(table="runs", filters=campaign, limit=_ATTEMPT_LIMIT)
-    if _ATTEMPT_LIMIT in (len(events), len(runs)):
-        raise SchemaValidationError(code="R_SCHEMA", field="attempts_without_run")
-    named = [(row, json.loads(row["payload_json"] or "{}").get("is_attempt_id")) for row in runs]
+def _count_attempts(
+    conn: sqlite3.Connection, card: HypothesisCard, reported: Mapping[str, Any] | None = None
+) -> tuple[dict[str, Any], int]:
+    """Attempts without a run, and the last run of the campaign that was taken into account.
+
+    With ``reported``, a recorded REPORTED event, the counts are those of that moment. Events have
+    one order. Runs have their own, so the event names the last run it saw, and the times that the
+    ledger gave to both rows leave a forger no other choice (``ValueError``).
+    """
+    campaign = str(card.campaign_id)
+    runs = conn.execute(
+        "SELECT seq_id, execution_status, payload_json, created_at_utc FROM runs "
+        "WHERE campaign_id = ? ORDER BY seq_id",
+        (campaign,),
+    ).fetchall()
+    seen = runs[-1]["seq_id"] if runs else 0
+    before = None
+    if reported is not None:
+        before, seen = reported["seq_id"], ledger_payload(reported)[RUNS_SEEN]
+        if type(seen) is not int or seen not in {0, *(row["seq_id"] for row in runs)}:
+            raise ValueError(RUNS_SEEN)
+        at = utc_time(reported["created_at_utc"])
+        for row in runs:
+            created = utc_time(row["created_at_utc"])
+            if created > at if row["seq_id"] <= seen else created < at:
+                raise ValueError(RUNS_SEEN)
+        runs = [row for row in runs if row["seq_id"] <= seen]
+    named = [(row, json.loads(row["payload_json"]).get("is_attempt_id")) for row in runs]
     kept = {attempt for _, attempt in named}
-    lost = [attempt for attempt in map(ledger_payload, events) if attempt["attempt_id"] not in kept]
+    events = conn.execute(
+        "SELECT payload_json FROM events WHERE campaign_id = ? AND event_type = ? "
+        "AND (? IS NULL OR seq_id < ?)",
+        (campaign, IS_ATTEMPT_EVENT, before, before),
+    )
+    lost = [
+        attempt
+        for attempt in (json.loads(row["payload_json"]) for row in events)
+        if attempt["attempt_id"] not in kept
+    ]
     return {
         "family": sum(attempt["root_id"] == card.root_id for attempt in lost),
         "campaign": len(lost),
         "complete": all(
             attempt is not None for row, attempt in named if row["execution_status"] == "VALID"
         ),
-    }
+    }, seen
 
 
 def _document(
@@ -604,29 +650,152 @@ def _render(document: _Report) -> tuple[str, str]:
 
 def _ready_outcome(
     ledger: AppendOnlyLedger, frozen: RecordedFreeze, anchors: TrustAnchors, at: datetime
-) -> tuple[dict[str, Any], str]:
+) -> tuple[dict[str, Any], str, datetime]:
+    rows = versioned_events(ledger, OUTCOME_EVENT_TYPE, frozen.card.card_id, frozen.card.version)
+    if len(rows) != 1:
+        raise SchemaValidationError(code="R_OUTCOME_COUNT")
+    row = rows[0]
     try:
-        rows = versioned_events(
-            ledger, OUTCOME_EVENT_TYPE, frozen.card.card_id, frozen.card.version
-        )
-        if len(rows) != 1:
-            raise ValueError("Expected one finalized outcome")
-        row = rows[0]
         recorded_at = utc_time(row["event_timestamp_utc"])
         handoff = verify_freeze_handoff(
             ledger_payload(row)["handoff"],
             anchors=anchors,
         )
         expected = outcome_payload(frozen, handoff, recorded_at)
-        if (
-            at < recorded_at
-            or expected["to_state"] != "LIVE_PILOT_READY"
-            or not outcome_matches(row, frozen.card, expected)
-        ):
-            raise ValueError("Outcome is not an authorized ready transition")
+        if not outcome_matches(row, frozen.card, expected):
+            raise ValueError("Outcome is not the one its handoff supports")
     except (FreezeApprovalError, HandoffInvalidError, KeyError, ValueError, TypeError):
         raise SchemaValidationError(code="R_OUTCOME") from None
-    return expected, row["event_id"]
+    if expected["to_state"] != "LIVE_PILOT_READY":
+        raise SchemaValidationError(code="R_OUTCOME_NOT_READY")
+    if at < recorded_at:
+        raise SchemaValidationError(code="R_CLOCK")
+    return expected, row["event_id"], recorded_at
+
+
+Renderer = Callable[[CandidateReportInputs, ParityReport | None, dict[str, Any]], tuple[str, str]]
+
+
+def _event_key(event_type: str, card: HypothesisCard) -> str:
+    return f"own_{event_type.lower()}:{card.card_id}:{card.version}"
+
+
+def _require_own_event(
+    row: Mapping[str, Any],
+    card: HypothesisCard,
+    event_type: str,
+    payload: Mapping[str, Any],
+    *,
+    since: datetime,
+    until: datetime,
+) -> datetime:
+    """Return the event's time, or raise ``ValueError`` unless ``_publication`` writes it so."""
+    key = _event_key(event_type, card)
+    recorded_at = utc_time(row["event_timestamp_utc"])
+    if (
+        any(
+            row[column] != value
+            for column, value in {
+                "event_id": key,
+                "idempotency_key": key,
+                "actor": REPORT_ACTOR,
+                "policy_version": FREEZE_POLICY_VERSION,
+                "campaign_id": str(card.campaign_id),
+                "silo": card.silo.value,
+                "spec_hash": compute_spec_hash(card),
+            }.items()
+        )
+        or not fixed_columns_match(row)
+        or ledger_payload(row) != payload
+        or not since <= recorded_at <= until
+    ):
+        raise ValueError(f"Unexpected {event_type} event")
+    return recorded_at
+
+
+def _published(
+    ledger: AppendOnlyLedger,
+    card: HypothesisCard,
+    prior: list[dict[str, Any]],
+    common: Mapping[str, Any],
+    render: Renderer,
+    *,
+    since: datetime,
+    until: datetime,
+) -> tuple[Path, datetime]:
+    """Accept an earlier publication only if this ledger's evidence yields the same files.
+
+    An event and two files with matching digests prove nothing about who wrote them, so the
+    report is rendered again, with the attempts counted as of the event. Only what the ledger
+    cannot supply is read from the published sidecar: the operator's annotations and the parity
+    note, which the report labels as unverified.
+    """
+    try:
+        if len(prior) != 1:
+            raise ValueError("Expected one REPORTED event")
+        stored = ledger_payload(prior[0])
+        files = {
+            name: stored[name]
+            for name in ("md_path", "json_path", "md_sha256", "json_sha256", RUNS_SEEN)
+        }
+        reported_at = _require_own_event(
+            prior[0], card, "REPORTED", {**common, **files}, since=since, until=until
+        )
+        with ledger.snapshot() as conn:
+            attempts, _ = _count_attempts(conn, card, prior[0])
+        result, sidecar = Path(files["md_path"]), Path(files["json_path"])
+        if (
+            not result.is_absolute()
+            or result.suffix.lower() != ".md"
+            or sidecar != result.with_suffix(".json")
+        ):
+            raise ValueError("Unexpected report paths")
+        require_zone_a(ledger, result, sidecar)
+    except (KeyError, OSError, TypeError, ValueError):
+        raise SchemaValidationError(code="R_REPORTED_EVENT") from None
+    try:
+        raw = (result.read_bytes(), sidecar.read_bytes())
+        if [hashlib.sha256(content).hexdigest() for content in raw] != [
+            files["md_sha256"],
+            files["json_sha256"],
+        ]:
+            raise ValueError("Published report changed")
+    except (OSError, ValueError):
+        raise SchemaValidationError(code="R_PUBLISHED_TAMPERED") from None
+    try:
+        sections = _Report.model_validate_json(raw[1]).sections
+        exposure = sections.exposures_and_factor_betas
+        parity = sections.reproduction_and_parity.parity
+        rebuilt = render(
+            CandidateReportInputs(
+                hedge_leg_margin_constraints=sections.hedge_leg_margin_constraints.items,
+                known_limitations=sections.known_limitations.items[:-1],  # SURVIVOR_LIMITATION
+                exposure_notes=exposure.notes,
+                factor_betas=exposure.factor_betas,
+            ),
+            parity if isinstance(parity, ParityReport) else None,
+            attempts,
+        )
+        if tuple(text.encode("utf-8") for text in rebuilt) != raw:
+            raise ValueError("Published report is not what the ledger supports")
+    except (SchemaValidationError, ValueError):
+        raise SchemaValidationError(code="R_PUBLISHED_CONTENT") from None
+    return result, reported_at
+
+
+def _is_file_with(path: Path, content: bytes) -> bool:
+    return path.is_file() and not path.is_symlink() and path.read_bytes() == content
+
+
+def _place(staged: Path, path: Path) -> None:
+    """Give a complete file its final name in one step, or fail if that name is taken."""
+    try:
+        if sys.platform == "win32":
+            os.rename(staged, path)  # never replaces on Windows
+        else:
+            os.link(staged, path)
+    except FileExistsError:
+        raise SchemaValidationError(code="R_PATH_EXISTS") from None
 
 
 def _publication(
@@ -634,28 +803,31 @@ def _publication(
     card: HypothesisCard,
     md_path: Path,
     rendered: tuple[str, str],
+    counted: tuple[dict[str, Any], int],
+    render: Renderer,
     outcome_id: str,
-    at: str,
+    outcome_at: datetime,
+    now: datetime,
 ) -> Path:
+    at = stamp(now)
     prior = versioned_events(ledger, "REPORTED", card.card_id, card.version)
     common = {"card_id": card.card_id, "card_version": card.version, "outcome_event_id": outcome_id}
+    following = versioned_events(ledger, "NEXT_RESEARCH", card.card_id, card.version)
     if prior:
-        try:
-            stored = ledger_payload(prior[0])
-            result = Path(stored["md_path"])
-            sidecar = Path(stored["json_path"])
-            require_zone_a(ledger, result, sidecar)
-            if (
-                len(prior) != 1
-                or prior[0]["actor"] != REPORT_ACTOR
-                or any(stored[key] != value for key, value in common.items())
-                or result == sidecar
-                or hashlib.sha256(result.read_bytes()).hexdigest() != stored["md_sha256"]
-                or hashlib.sha256(sidecar.read_bytes()).hexdigest() != stored["json_sha256"]
-            ):
-                raise ValueError("Published report changed")
-        except (KeyError, OSError, TypeError, ValueError):
-            raise SchemaValidationError(code="R_PUBLISHED_TAMPERED") from None
+        result, reported_at = _published(
+            ledger, card, prior, common, render, since=outcome_at, until=now
+        )
+        if following:
+            try:
+                if len(following) != 1:
+                    raise ValueError("Expected one NEXT_RESEARCH event")
+                _require_own_event(
+                    following[0], card, "NEXT_RESEARCH", common, since=reported_at, until=now
+                )
+            except (TypeError, ValueError):
+                raise SchemaValidationError(code="R_NEXT_RESEARCH") from None
+    elif following:  # NEXT_RESEARCH is only ever written after REPORTED
+        raise SchemaValidationError(code="R_NEXT_RESEARCH")
     else:
         result = md_path.absolute()
         sidecar = result.with_suffix(".json")
@@ -663,42 +835,48 @@ def _publication(
         temporary: list[Path] = []
         owned: list[Path] = []
         try:
-            if result.suffix.lower() != ".md" or any(os.path.lexists(path) for path in files):
-                raise SchemaValidationError(code="R_PATH_EXISTS")
-            digests = []
-            for path, content in zip(files, rendered, strict=True):
+            if result.suffix.lower() != ".md":
+                raise SchemaValidationError(code="R_PATH_SUFFIX")
+            contents = [text.encode("utf-8") for text in rendered]
+            # A process that died before REPORTED leaves its files. Exactly those are kept.
+            absent = []
+            for path, content in zip(files, contents, strict=True):
+                if not os.path.lexists(path):
+                    absent.append((path, content))
+                elif not _is_file_with(path, content):
+                    raise SchemaValidationError(code="R_PATH_EXISTS")
+            for path, content in absent:
                 with NamedTemporaryFile(
                     dir=path.parent, prefix=".own-report-", delete=False
                 ) as stream:
                     temporary.append(Path(stream.name))
-                    raw = content.encode("utf-8")
-                    stream.write(raw)
+                    stream.write(content)
                     stream.flush()
                     os.fsync(stream.fileno())
-                    digests.append(hashlib.sha256(raw).hexdigest())
-            for path in files:
-                try:
-                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                except FileExistsError:
-                    raise SchemaValidationError(code="R_PATH_EXISTS") from None
+            for staged, (path, _) in zip(temporary, absent, strict=True):
+                _place(staged, path)
                 owned.append(path)
-                os.close(fd)
-            for staged, path in zip(temporary, files, strict=True):
-                os.replace(staged, path)
+
+            def unmoved(conn: sqlite3.Connection) -> None:
+                if _count_attempts(conn, card) != counted:
+                    raise SchemaValidationError(code="R_ATTEMPTS_MOVED")
+
             append_card_event(
                 ledger,
                 card,
                 event_type="REPORTED",
                 actor=REPORT_ACTOR,
                 at=at,
-                key=f"own_reported:{card.card_id}:{card.version}",
+                key=_event_key("REPORTED", card),
                 payload={
                     **common,
                     "md_path": str(result),
                     "json_path": str(sidecar),
-                    "md_sha256": digests[0],
-                    "json_sha256": digests[1],
+                    "md_sha256": hashlib.sha256(contents[0]).hexdigest(),
+                    "json_sha256": hashlib.sha256(contents[1]).hexdigest(),
+                    RUNS_SEEN: counted[1],
                 },
+                guard=unmoved,
             )
         except BaseException:
             for path in owned:
@@ -708,14 +886,14 @@ def _publication(
             for path in temporary:
                 path.unlink(missing_ok=True)
 
-    if not versioned_events(ledger, "NEXT_RESEARCH", card.card_id, card.version):
+    if not following:
         append_card_event(
             ledger,
             card,
             event_type="NEXT_RESEARCH",
             actor=REPORT_ACTOR,
             at=at,
-            key=f"own_next_research:{card.card_id}:{card.version}",
+            key=_event_key("NEXT_RESEARCH", card),
             payload=common,
         )
     return result
@@ -742,16 +920,27 @@ def build_candidate_report(
         if field is not None or canonical_json_hash(card) != canonical_json_hash(frozen.card):
             raise SchemaValidationError(code="R_CARD_IDENTITY", field=field or "card")
         at = clock()
-        outcome, outcome_id = _ready_outcome(zone_a_ledger, frozen, anchors, at)
-        document = _document(
-            frozen,
-            frozen_bundle,
-            outcome,
-            report_inputs,
-            parity_report,
-            zone_a_ledger.db_path,
-            _attempts_without_run(zone_a_ledger, frozen.card),
-        )
+        outcome, outcome_id, outcome_at = _ready_outcome(zone_a_ledger, frozen, anchors, at)
+
+        def render(
+            inputs: CandidateReportInputs, parity: ParityReport | None, attempts: dict[str, Any]
+        ) -> tuple[str, str]:
+            return _render(
+                _document(
+                    frozen, frozen_bundle, outcome, inputs, parity, zone_a_ledger.db_path, attempts
+                )
+            )
+
+        with zone_a_ledger.snapshot() as conn:
+            counted = _count_attempts(conn, frozen.card)
         return _publication(
-            zone_a_ledger, frozen.card, out_md_path, _render(document), outcome_id, stamp(at)
+            zone_a_ledger,
+            frozen.card,
+            out_md_path,
+            render(report_inputs, parity_report, counted[0]),
+            counted,
+            render,
+            outcome_id,
+            outcome_at,
+            at,
         )

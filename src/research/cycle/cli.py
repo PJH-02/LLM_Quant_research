@@ -49,6 +49,7 @@ from evaluation.candidate_report import (
 )
 from evaluation.cohort import LocalCohortManager
 from evaluation.freeze import (
+    OUTCOME_EVENT_TYPE,
     FreezeApprovalError,
     FreezeWorkflow,
     FrozenBundle13,
@@ -59,6 +60,7 @@ from evaluation.freeze import (
     read_frozen,
     require_oos_cohort,
     require_zone_a,
+    versioned_events,
 )
 from evaluation.freeze_trust import load_trust_anchors
 from evaluation.own_judge import OwnStage0To3Judge
@@ -1094,8 +1096,11 @@ def _cmd_finalize_report(args: argparse.Namespace) -> dict[str, Any]:
     report_out: Path = args.report_out
     require_zone_a(ledger, report_out, report_out.with_suffix(".json"))
     _require_inputs(args.trust_anchors)
-    _require_new_outputs(report_out, report_out.with_suffix(".json"))
     frozen = read_frozen(ledger, bundle, load_trust_anchors(args.trust_anchors))
+    card = frozen.card
+    if not versioned_events(ledger, OUTCOME_EVENT_TYPE, card.card_id, card.version):
+        _require_new_outputs(report_out, report_out.with_suffix(".json"))
+    # Afterwards the files may be those of a stopped run, which only the report step can tell.
     betas = report_inputs.factor_betas
     if isinstance(betas, dict) and not betas.keys() <= _declared_factors(frozen.card):
         raise _CommandError(

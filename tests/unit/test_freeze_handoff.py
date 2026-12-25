@@ -566,7 +566,7 @@ def test_restricted_runner_judge_filter_handoff_can_never_report(producer_case: 
     assert case.finalize(bundle, handoff) is OwnLifecycleState.INVALID
     with pytest.raises(SchemaValidationError) as exc:
         case.report(bundle)
-    assert exc.value.code == "R_OUTCOME"
+    assert exc.value.code == "R_OUTCOME_NOT_READY"
     assert not (case.root / "report.md").exists()
     assert not case.a.query_events(filters={"event_type": "REPORTED"})
     assert "zbverdict_" not in str(handoff)
@@ -606,6 +606,8 @@ GUARD_TESTS: dict[str, str] = {
     "A_HANDOFF_SCHEMA": "test_handoff_extra_payload_key_rejected",
     "A_HANDOFF_SIGNATURE": "test_handoff_unsigned_empty_projection_rejected",
     "F_ALREADY_FROZEN": "test_freeze_second_approval_rejected",
+    "F_ANCHOR_PATH": "test_later_steps_refuse_another_trust_anchors_file",
+    "F_ANCHOR_UNPINNED": "test_report_refuses_a_freeze_without_pinned_trust_anchors",
     "F_AUTH_APPROVER": "test_freeze_rejects_unregistered_approver_id",
     "F_AUTH_BINDING": "test_freeze_rejects_authorization_for_other_snapshot",
     "F_AUTH_SIGNATURE": "test_freeze_rejects_unregistered_key_signature",
@@ -643,8 +645,16 @@ GUARD_TESTS: dict[str, str] = {
     "H_RELEASE": "test_producer_propagates_release_refusal_without_handoff_event",
     "H_VERDICT": "test_producer_rejects_missing_stage4_verdict",
     "R_CARD_IDENTITY": "test_report_rejects_card_version_change",
+    "R_CLOCK": "test_report_refuses_a_clock_before_the_outcome",
+    "R_NEXT_RESEARCH": "test_resume_refuses_a_forged_next_research_event",
+    "R_ATTEMPTS_MOVED": "test_report_is_not_recorded_with_counts_that_moved_meanwhile",
     "R_OUTCOME": "test_report_rejects_forged_ready_event_with_authentic_release",
+    "R_OUTCOME_COUNT": "test_report_refuses_two_outcomes_even_if_first_is_authentic",
+    "R_OUTCOME_NOT_READY": "test_report_rejects_actual_rejected_outcome",
     "R_PATH_EXISTS": "test_report_refuses_to_clobber_existing_path",
+    "R_PATH_SUFFIX": "test_report_refuses_a_path_that_is_not_markdown",
+    "R_PUBLISHED_CONTENT": "test_resume_refuses_a_fabricated_report_behind_a_perfect_event",
+    "R_REPORTED_EVENT": "test_resume_refuses_a_forged_reported_event",
     "R_PUBLISHED_TAMPERED": "test_report_resume_detects_tampered_published_file",
     "R_RENDER": "test_report_rejects_duplicate_heading_render",
     "R_SCHEMA": "test_report_rejects_extra_input_field",
@@ -667,7 +677,7 @@ REVIEW_GUARD_TESTS: dict[str, tuple[str, str]] = {
     "candidate_report.py:342": ("R_SCHEMA", "test_report_refuses_invalid_recorded_metrics"),
     "candidate_report.py:347": ("R_SCHEMA", "test_report_refuses_invalid_recorded_metrics"),
     "candidate_report.py:513": (
-        "R_OUTCOME",
+        "R_OUTCOME_COUNT",
         "test_report_refuses_two_outcomes_even_if_first_is_authentic",
     ),
     "freeze_handoff.py:230": (
@@ -715,13 +725,15 @@ def test_every_guard_code_has_isolated_test() -> None:
     from evaluation.candidate_report import GUARD_CODES as REPORT_CODES
     from evaluation.freeze import GUARD_CODES as FREEZE_CODES
     from evaluation.zone_b.freeze_handoff import GUARD_CODES as PRODUCER_CODES
-    from tests.unit import test_freeze_and_report
+    from tests.unit import test_freeze_and_report, test_report_resume
 
     declared = TRUST_CODES | FREEZE_CODES | REPORT_CODES | PRODUCER_CODES
     assert GUARD_TESTS.keys() == declared
     for code, name in (*GUARD_TESTS.items(), *REVIEW_GUARD_TESTS.values()):
         assert code in declared
-        test = globals().get(name, getattr(test_freeze_and_report, name, None))
+        test = globals().get(name) or getattr(
+            test_freeze_and_report, name, getattr(test_report_resume, name, None)
+        )
         assert callable(test)
         assert re.search(
             r'assert exc\.value\.code == "' + re.escape(code) + '"', inspect.getsource(test)

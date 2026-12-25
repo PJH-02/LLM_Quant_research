@@ -6,9 +6,11 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import secrets
+import sqlite3
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from datetime import datetime
 from getpass import getpass
@@ -25,7 +27,7 @@ from core.file_lock import exclusive_file_lock
 from core.paths import REPO_ROOT, SRC_ROOT
 from core.schemas import CohortContract, HypothesisCard, LedgerEvent
 from core.zones import load_zone_config
-from evaluation.cohort import LocalCohortManager
+from evaluation.cohort import LocalCohortManager, cohort_registered_at
 from evaluation.exposure import scope_time
 from evaluation.freeze_trust import (
     APPROVER_ID,
@@ -96,6 +98,8 @@ GUARD_CODES: Final[frozenset[str]] = frozenset(
         "F_AUTH_APPROVER",
         "F_AUTH_BINDING",
         "F_ALREADY_FROZEN",
+        "F_ANCHOR_PATH",
+        "F_ANCHOR_UNPINNED",
         "F_FROZEN_NOT_UNIQUE",
         "F_PENDING",
         "F_IS_VERDICT",
@@ -314,6 +318,21 @@ def card_lock(ledger: AppendOnlyLedger, card_id: str, version: int | None = None
     return directory / f"own_{kind}_{identifier}{suffix}.lock"
 
 
+def fixed_columns_match(row: Mapping[str, Any]) -> bool:
+    """Whether the columns that are the same in every ``append_card_event`` row have that value."""
+    return all(
+        row[column] == value
+        for column, value in {
+            "visibility": "LOCAL",
+            "attempt": 1,
+            "schema_version": "1.0",
+            "causation_id": None,
+            "correlation_id": None,
+            "supersedes_event_id": None,
+        }.items()
+    )
+
+
 def append_card_event(
     ledger: AppendOnlyLedger,
     card: HypothesisCard,
@@ -323,6 +342,7 @@ def append_card_event(
     at: str,
     payload: dict[str, Any],
     actor: str = FREEZE_ACTOR,
+    guard: Callable[[sqlite3.Connection], None] | None = None,
 ) -> str:
     return ledger.append_event(
         LedgerEvent(
@@ -338,13 +358,13 @@ def append_card_event(
             policy_version=FREEZE_POLICY_VERSION,
             idempotency_key=key,
             payload=payload,
-        )
+        ),
+        guard=guard,
     )
 
 
-def _locked_cohort(
-    ledger: AppendOnlyLedger, cohort_id: str
-) -> tuple[CohortContract, dict[str, Any]]:
+def _locked_cohort(ledger: AppendOnlyLedger, cohort_id: str) -> tuple[CohortContract, str | None]:
+    """The locked contract and when the ledger recorded it."""
     rows = ledger.query_events(table="cohorts", filters={"cohort_id": cohort_id}, limit=2)
     if len(rows) != 1:
         raise ValueError("Expected one locked cohort")
@@ -358,7 +378,7 @@ def _locked_cohort(
     )
     if canonical_json_hash(contract) != data.get("policy_hash"):
         raise ValueError("Locked cohort payload does not match its policy")
-    return contract, row
+    return contract, cohort_registered_at(ledger, row)
 
 
 @dataclass(frozen=True)
@@ -624,9 +644,9 @@ def _request(
     approver: str,
     signed_at: str,
     nonce: str,
-) -> tuple[dict[str, Any], FrozenBundle13, ISEvidence, dict[str, Any]]:
+) -> tuple[dict[str, Any], FrozenBundle13, ISEvidence, str | None]:
     try:
-        locked, row = _locked_cohort(ledger, cohort.cohort_id)
+        locked, registered_at = _locked_cohort(ledger, cohort.cohort_id)
         if (
             canonical_json_hash(locked) != canonical_json_hash(cohort)
             or card.card_id not in locked.candidate_ids
@@ -659,7 +679,7 @@ def _request(
         "is_evidence": evidence.identity,
         "pending_event_id": evidence.identity["pending_event_id"],
     }
-    return data, bundle, evidence, row
+    return data, bundle, evidence, registered_at
 
 
 def build_freeze_authorization_request(
@@ -698,7 +718,7 @@ def _verify_human(auth: HumanFreezeAuthorization, anchors: TrustAnchors) -> None
 
 def _approval_chronology(
     cohort: CohortContract,
-    row: Mapping[str, Any],
+    registered_at: str | None,
     evidence: ISEvidence,
     signed_at: object,
     at: datetime,
@@ -706,7 +726,7 @@ def _approval_chronology(
     try:
         frozen = utc_time(cohort.frozen_at)
         if not (
-            utc_time(row["created_at_utc"])
+            utc_time(registered_at)
             <= utc_time(signed_at)
             <= frozen
             <= at
@@ -749,7 +769,7 @@ def read_frozen(
         stored = ledger_payload(row)
         card = HypothesisCard.model_validate(stored["card"])
         auth = HumanFreezeAuthorization(**stored["authorization"])
-        cohort, cohort_row = _locked_cohort(ledger, auth.payload["cohort_id"])
+        cohort, registered_at = _locked_cohort(ledger, auth.payload["cohort_id"])
     except (KeyError, TypeError, ValueError):
         raise FreezeApprovalError(code="F_AUTH_BINDING") from None
     if (
@@ -781,6 +801,7 @@ def read_frozen(
         and row["node_id"] == card.card_id
         and row["campaign_id"] == card.campaign_id
         and row["silo"] == card.silo.value
+        and fixed_columns_match(row)
     ):
         raise FreezeApprovalError(code="F_AUTH_BINDING")
     try:
@@ -795,11 +816,16 @@ def read_frozen(
         raise FreezeApprovalError(code="F_IS_DRIFT")
     _approval_chronology(
         cohort,
-        cohort_row,
+        registered_at,
         evidence,
         approved["signed_at_utc"],
         utc_time(row["event_timestamp_utc"]),
     )
+    pinned = stored.get("trust_anchors_path")
+    if not isinstance(pinned, str) or not Path(pinned).is_absolute():
+        raise FreezeApprovalError(code="F_ANCHOR_UNPINNED")
+    if anchors.source is None or os.path.normcase(pinned) != os.path.normcase(anchors.source):
+        raise FreezeApprovalError(code="F_ANCHOR_PATH")
     return RecordedFreeze(row, card, cohort, auth, evidence)
 
 
@@ -886,6 +912,7 @@ def outcome_matches(
         and row["campaign_id"] == card.campaign_id
         and row["silo"] == card.silo.value
         and row["spec_hash"] == compute_spec_hash(card)
+        and fixed_columns_match(row)
         and canonical_json_hash(ledger_payload(row)) == canonical_json_hash(dict(expected))
     )
 
@@ -922,7 +949,7 @@ class FreezeWorkflow:
         with exclusive_file_lock(card_lock(self._ledger, card.card_id)):
             if versioned_events(self._ledger, "FROZEN", card.card_id, card.version):
                 raise FreezeApprovalError(code="F_ALREADY_FROZEN")
-            expected, bundle, evidence, cohort_row = _request(
+            expected, bundle, evidence, registered_at = _request(
                 self._ledger,
                 card,
                 strategy_file,
@@ -936,7 +963,7 @@ class FreezeWorkflow:
                 raise FreezeApprovalError(code="F_AUTH_BINDING")
             at = self._clock()
             _approval_chronology(
-                cohort_contract, cohort_row, evidence, approved["signed_at_utc"], at
+                cohort_contract, registered_at, evidence, approved["signed_at_utc"], at
             )
             append_card_event(
                 self._ledger,
@@ -952,6 +979,8 @@ class FreezeWorkflow:
                     "bundle": bundle_plain(bundle),
                     "bundle_digest": bundle_digest(bundle),
                     "authorization": authorization.envelope(),
+                    # Every later step must verify against this same file (``read_frozen``).
+                    "trust_anchors_path": str(anchors.source),
                 },
             )
         return bundle

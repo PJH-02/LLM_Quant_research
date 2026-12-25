@@ -42,8 +42,10 @@ MIGRATIONS: Final[tuple[tuple[int, str, Path], ...]] = (
         "002_skill_proposals_append_only",
         MIGRATION_PATH.with_name("002_skill_proposals_append_only.sql"),
     ),
+    (3, "003_eda_append_only", MIGRATION_PATH.with_name("003_eda_append_only.sql")),
+    (4, "004_cohorts_append_only", MIGRATION_PATH.with_name("004_cohorts_append_only.sql")),
 )
-SCHEMA_VERSION: Final = 2
+SCHEMA_VERSION: Final = 4
 APPEND_ONLY_MESSAGE: Final = "append_only_table_mutation_forbidden"
 ZONE_MISMATCH_MESSAGE: Final = "zone_mismatch"
 
@@ -79,10 +81,13 @@ ALLOWED_TABLES: Final[frozenset[str]] = frozenset(
 APPEND_ONLY_TABLES: Final[frozenset[str]] = frozenset(
     {
         "events",
+        "eda_requests",
+        "eda_queries",
         "runs",
         "trials",
         "verdicts",
         "scope_verdicts",
+        "cohorts",
         "exposures",
         "lessons",
         "map_cells_history",
@@ -541,8 +546,14 @@ class AppendOnlyLedger:
         return column
 
     # ------------------------------------------------------------------ writes
-    def append_event(self, event: LedgerEvent) -> str:
-        """Append ``event``; a repeated ``idempotency_key`` returns the stored event_id."""
+    def append_event(
+        self, event: LedgerEvent, *, guard: Callable[[sqlite3.Connection], None] | None = None
+    ) -> str:
+        """Append ``event``; a repeated ``idempotency_key`` returns the stored event_id.
+
+        ``guard`` runs in the same write transaction just before a new event is inserted, and
+        prevents it by raising. It must only read.
+        """
         if not isinstance(event, LedgerEvent):
             raise TypeError(f"event must be a LedgerEvent, got {type(event).__name__}")
         # Re-validate: model_construct() can build an instance that skipped validation.
@@ -579,6 +590,8 @@ class AppendOnlyLedger:
                 is None
             ):
                 raise ValueError(f"supersedes_event_id {supersedes!r} does not exist")
+            if guard is not None:
+                guard(conn)
             conn.execute(
                 "INSERT INTO events (event_id, seq_id, idempotency_key, zone, event_type, "
                 "event_timestamp_utc, actor, node_id, campaign_id, silo, spec_hash, "
@@ -645,13 +658,6 @@ class AppendOnlyLedger:
                     f"{self.zone.value} ledger"
                 )
         record_hash = canonical_json_hash(row)
-        if "created_at_utc" in table_columns and row.get("created_at_utc") is None:
-            row["created_at_utc"] = _utc_now()
-        columns = list(row)
-        sql = (
-            f"INSERT INTO {_quote(table)} ({', '.join(_quote(c) for c in columns)}) "
-            f"VALUES ({', '.join('?' for _ in columns)})"
-        )
         with self._writer() as conn:
             if idempotency_key is not None:
                 existing = conn.execute(
@@ -666,6 +672,15 @@ class AppendOnlyLedger:
                             f"{table} row (seq_id={existing['row_seq_id']})"
                         )
                     return int(existing["row_seq_id"])
+            # One reading, taken while holding the write lock: times follow the commit order.
+            now = _utc_now()
+            if "created_at_utc" in table_columns and row.get("created_at_utc") is None:
+                row["created_at_utc"] = now
+            columns = list(row)
+            sql = (
+                f"INSERT INTO {_quote(table)} ({', '.join(_quote(c) for c in columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})"
+            )
             cursor = conn.execute(sql, [row[c] for c in columns])
             seq_id = cursor.lastrowid
             if seq_id is None:
@@ -675,7 +690,7 @@ class AppendOnlyLedger:
                     "INSERT INTO record_idempotency "
                     "(table_name, idempotency_key, row_seq_id, record_hash, created_at_utc) "
                     "VALUES (?, ?, ?, ?, ?)",
-                    (table, idempotency_key, seq_id, record_hash, _utc_now()),
+                    (table, idempotency_key, seq_id, record_hash, now),
                 )
             return int(seq_id)
 
@@ -719,6 +734,12 @@ class AppendOnlyLedger:
         return submission_id
 
     # ------------------------------------------------------------------ reads
+    @contextmanager
+    def snapshot(self) -> Iterator[sqlite3.Connection]:
+        """One read snapshot, for SQL that ``query_events`` cannot express."""
+        with self._reader() as conn:
+            yield conn
+
     def query_events(
         self,
         *,

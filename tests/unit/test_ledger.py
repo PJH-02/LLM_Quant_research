@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +56,8 @@ BUDGET_RESERVATIONS_CONTRACT = [
 
 # Minimal valid rows for the append-only tables written through insert_record.
 MINIMAL_RECORDS: dict[str, dict[str, Any]] = {
+    "eda_requests": {"eda_request_id": "eda-1", "question_id": "q-1", "status": "COMPLETED"},
+    "eda_queries": {"eda_query_id": "eda-1", "eda_request_id": "eda-1", "evaluated_cells": 1},
     "runs": {"run_id": "run-1", "attempt": 1, "spec_hash": "spec-1"},
     "trials": {"trial_id": "trial-1", "N_raw": 3, "N_unique": 2, "N_hypothesis": 1},
     "verdicts": {"verdict_id": "verdict-1", "execution_status": "VALID"},
@@ -65,6 +67,7 @@ MINIMAL_RECORDS: dict[str, dict[str, Any]] = {
         "outcome": "SUPPORTED",
         "verdict_id": "verdict-1",
     },
+    "cohorts": {"cohort_id": "cohort-1", "evidence_scope_json": {"window": "OOS"}},
     "exposures": {"exposure_id": "exposure-1", "evidence_scope_json": {"window": "IS"}},
     "lessons": {
         "lesson_id": "lesson-1",
@@ -186,6 +189,8 @@ def test_schema_initializes_all_tables_and_views(ledger: AppendOnlyLedger) -> No
         assert conn.execute("SELECT version, name FROM schema_migrations").fetchall() == [
             (1, "001_init"),
             (2, "002_skill_proposals_append_only"),
+            (3, "003_eda_append_only"),
+            (4, "004_cohorts_append_only"),
         ]
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert conn.execute("SELECT zone FROM ledger_identity").fetchall() == [("ZONE_A",)]
@@ -203,7 +208,7 @@ def test_schema_initializes_all_tables_and_views(ledger: AppendOnlyLedger) -> No
         "skill_version",
         "context_mode",
     ]
-    assert len(APPEND_ONLY_TABLES) == 13
+    assert len(APPEND_ONLY_TABLES) == 16
 
 
 def test_v1_ledger_upgrades_to_skill_proposal_triggers(
@@ -219,10 +224,7 @@ def test_v1_ledger_upgrades_to_skill_proposal_triggers(
     with closing(_raw(ledger.db_path)) as conn:
         assert conn.execute(
             "SELECT version FROM schema_migrations ORDER BY version"
-        ).fetchall() == [
-            (1,),
-            (2,),
-        ]
+        ).fetchall() == [(version,) for version in range(1, ledger_module.SCHEMA_VERSION + 1)]
         triggers = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'skill_proposals'"
         )
@@ -239,10 +241,75 @@ def test_v1_ledger_upgrades_to_skill_proposal_triggers(
     assert _count(ledger.db_path, "skill_proposals") == 1
 
 
-def test_newer_schema_version_refused(ledger: AppendOnlyLedger) -> None:
+def _dump(db_path: Path) -> list[str]:
+    """Every schema object and every row of a ledger file."""
+    with closing(_raw(db_path)) as conn:
+        return list(conn.iterdump())
+
+
+# What LocalCohortManager ran on every ledger it opened before migration 004.
+_FORMER_COHORT_GUARDS = tuple(
+    f"CREATE TRIGGER IF NOT EXISTS {head} BEGIN SELECT RAISE(ABORT, '{APPEND_ONLY_MESSAGE}'); END"
+    for head in (
+        "trg_cohorts_no_update BEFORE UPDATE ON cohorts",
+        "trg_cohorts_no_delete BEFORE DELETE ON cohorts",
+        (
+            "trg_cohorts_no_replace BEFORE INSERT ON cohorts WHEN EXISTS (SELECT 1 FROM cohorts "
+            "WHERE seq_id = NEW.seq_id OR cohort_id = NEW.cohort_id)"
+        ),
+    )
+)
+
+
+@pytest.mark.parametrize("former_guards", [(), _FORMER_COHORT_GUARDS], ids=["bare", "guarded"])
+@pytest.mark.parametrize("zone", [ZoneId.ZONE_A, ZoneId.ZONE_C])
+def test_v2_ledger_with_rows_upgrades_without_loss_and_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zone: ZoneId, former_guards: tuple[str, ...]
+) -> None:
+    ledger = AppendOnlyLedger(tmp_path / "ledger.sqlite", zone)
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger_module, "MIGRATIONS", ledger_module.MIGRATIONS[:2])
+        patch.setattr(ledger_module, "SCHEMA_VERSION", 2)
+        ledger.initialize()
+        ledger.append_event(_event(1))
+        ledger.append_wq_manual_submit(_manual_submit())
+        for table, record in MINIMAL_RECORDS.items():
+            row = {**record, "zone": zone.value} if "zone" in record else record
+            ledger.insert_record(table, row, idempotency_key=f"key-{table}")
     with closing(_raw(ledger.db_path)) as conn:
-        conn.execute("INSERT INTO schema_migrations VALUES (?, ?, ?)", (3, "003_future", TS))
-    with pytest.raises(RuntimeError, match="ledger schema version 3 is newer than this build"):
+        for statement in former_guards:
+            conn.execute(statement)
+    before = _dump(ledger.db_path)
+
+    ledger.initialize()
+    upgraded = _dump(ledger.db_path)
+    assert set(before) <= set(upgraded)
+    added = [line for line in upgraded if line not in before]
+    assert added and all(
+        line.startswith(("CREATE TRIGGER", 'INSERT INTO "schema_migrations"')) for line in added
+    )
+    ledger.initialize()
+    AppendOnlyLedger(ledger.db_path, zone).initialize()
+    assert _dump(ledger.db_path) == upgraded
+
+    # The old rows are protected, new ones are still accepted, and a retry is recognised.
+    with closing(_raw(ledger.db_path)) as conn:
+        for table in APPEND_ONLY_TABLES:
+            with pytest.raises(sqlite3.DatabaseError, match=APPEND_ONLY_MESSAGE):
+                conn.execute(f'DELETE FROM "{table}"')
+    for table in ("eda_requests", "eda_queries"):
+        record = MINIMAL_RECORDS[table]
+        assert ledger.insert_record(table, record, idempotency_key=f"key-{table}") == 1
+        assert ledger.insert_record(table, record) == 2
+
+
+def test_newer_schema_version_refused(ledger: AppendOnlyLedger) -> None:
+    newer = ledger_module.SCHEMA_VERSION + 1
+    with closing(_raw(ledger.db_path)) as conn:
+        conn.execute("INSERT INTO schema_migrations VALUES (?, ?, ?)", (newer, "future", TS))
+    with pytest.raises(
+        RuntimeError, match=f"ledger schema version {newer} is newer than this build"
+    ):
         ledger.initialize()
     with pytest.raises(RuntimeError, match="not initialized"):
         ledger.query_events()
@@ -1275,3 +1342,32 @@ def test_lexical_rejection_happens_before_path_resolution(
     monkeypatch.setattr(Path, "resolve", no_resolve)
     with pytest.raises((PolicyViolationError, ZoneAccessDeniedError)):
         AppendOnlyLedger(Path(raw_path), ZoneId.ZONE_A)
+
+
+def test_insert_record_reads_the_clock_once_and_inside_the_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = AppendOnlyLedger(tmp_path / "clock.sqlite", ZoneId.ZONE_A)
+    ledger.initialize()
+    times = iter(f"2026-01-01T00:00:0{n}Z" for n in range(9))
+    writer = ledger._writer
+    inside: list[bool] = []
+
+    @contextmanager
+    def tracked() -> Iterator[sqlite3.Connection]:
+        with writer() as conn:
+            inside.append(True)
+            yield conn
+            inside.pop()
+
+    def clock() -> str:
+        assert inside  # so that the times follow the order of the commits
+        return next(times)
+
+    monkeypatch.setattr(ledger, "_writer", tracked)
+    monkeypatch.setattr(ledger_module, "_utc_now", clock)
+    seq_id = ledger.insert_record("cohorts", MINIMAL_RECORDS["cohorts"], idempotency_key="c")
+    with closing(_raw(ledger.db_path)) as conn:
+        [row] = conn.execute("SELECT created_at_utc FROM cohorts WHERE seq_id = ?", (seq_id,))
+        [key] = conn.execute("SELECT created_at_utc FROM record_idempotency")
+    assert row[0] == key[0] == "2026-01-01T00:00:00Z"

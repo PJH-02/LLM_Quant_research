@@ -2020,7 +2020,7 @@ def test_backdated_local_cohort_registration_stays_historical(
     manager.assert_candidate_in_locked_cohort(
         cohort.cohort_id, "cand-1", canonical_json_hash(cohort)
     )
-    assert _classify_local(env, manager, cohort) is EvidenceClass.INDEPENDENT_OOS
+    _forge_classification(env, cohort)  # the local classifier reads the ledger clock too
     with env.ledger_a._reader() as connection:
         (idem,) = connection.execute(
             "SELECT created_at_utc FROM record_idempotency "
@@ -2045,8 +2045,9 @@ def test_unpinned_binding_requires_the_cohort_idempotency_record(
         return insert(table, row, **kwargs)
 
     monkeypatch.setattr(env.ledger_a, "insert_record", without_idempotency)
-    _record_local_exposure(env, monkeypatch, cohort)  # the local classifier still says OOS
+    _record_local_exposure(env, monkeypatch, cohort, classify=False)
     monkeypatch.undo()
+    _forge_classification(env, cohort)  # the local classifier requires the record too
     with env.ledger_a._reader() as connection:
         rows = connection.execute(
             "SELECT * FROM record_idempotency WHERE table_name = 'cohorts'"
