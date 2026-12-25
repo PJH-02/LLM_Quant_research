@@ -527,6 +527,15 @@ class BudgetManager:
             self._settle_row(conn, row, actual, status, _now())
         self._deliver_events()
 
+    def reservation_status(self, reservation_id: str) -> str | None:
+        """The reservation's latest status, or ``None`` if this ledger does not know it."""
+        with self._transaction(write=False) as conn:
+            row = conn.execute(
+                "SELECT status FROM reservation_ledger WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+        return None if row is None else str(row["status"])
+
     def cancel_if_open(self, reservation_id: str) -> bool:
         """Cancel an open reservation and return whether it was cancelled."""
         with self._transaction() as conn:

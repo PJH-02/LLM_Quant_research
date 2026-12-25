@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import evaluation.candidate_report as reporting
 from core.budget import BudgetManager
 from core.contracts import OwnLifecycleState, ZoneId, canonical_json_hash
-from core.exceptions import ZoneAccessDeniedError
+from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
 from core.schemas import CohortContract, HypothesisCard, LedgerEvent
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from evaluation import freeze
@@ -852,6 +852,26 @@ def test_freeze_rejects_window_before_the_oos_start(case: Case, bounds: str, cam
     assert exc.value.code == "F_WINDOW_NOT_OOS"
     opening = {**changed, "start_utc": "2025-01-01T00:00:00Z"}
     require_oos_cohort(card, case.cohort.model_copy(update={bounds: opening}))
+
+
+@pytest.mark.parametrize(
+    "value", ["2025-03-01T00:00:00", "2025-03-01", "2025-03-01T09:00:00+09:00"]
+)
+@pytest.mark.parametrize(
+    "field", ["start_utc", "end_utc", "evaluation_at", "frozen_at", "release_at"]
+)
+def test_freeze_rejects_a_time_that_registration_would_refuse(
+    case: Case, field: str, value: str
+) -> None:
+    from evaluation.zone_b.trusted_runner import parse_utc
+
+    with pytest.raises(PolicyViolationError):
+        parse_utc(value, field)
+    window = case.cohort.evaluation_window
+    changed = {"evaluation_window": {**window, field: value}} if field in window else {field: value}
+    with pytest.raises(FreezeApprovalError) as exc:
+        require_oos_cohort(case.card, case.cohort.model_copy(update=changed))
+    assert exc.value.code == "F_NOT_UTC"
 
 
 def test_freeze_rejects_missing_trials(tmp_path: Path) -> None:

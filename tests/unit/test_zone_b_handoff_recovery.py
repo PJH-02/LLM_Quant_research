@@ -24,7 +24,7 @@ import pytest
 from core.budget import BudgetManager
 from core.contracts import OwnLifecycleState, ZoneId
 from core.schemas import CohortContract
-from evaluation.freeze import FrozenBundle13
+from evaluation.freeze import FreezeWorkflow, FrozenBundle13, sign_freeze_authorization
 from evaluation.freeze_trust import utc_time
 from evaluation.zone_b import freeze_handoff, trusted_runner
 from evaluation.zone_b.trusted_judge import ZoneBTrustedJudge
@@ -102,10 +102,12 @@ class Bench:
         self.cohort.write_text(case.cohort.model_dump_json(), encoding="utf-8")
         self.handoff = case.root / "handoff.json"
 
-    def write_funding(self, hours: range) -> None:
+    def write_funding(self, hours: range, late_ms: int = 0) -> None:
         pl.DataFrame(
             {
-                "ts": [utc_time(START) + timedelta(hours=hour) for hour in hours],
+                "ts": [
+                    utc_time(START) + timedelta(hours=hour, milliseconds=late_ms) for hour in hours
+                ],
                 "symbol": ["BTCUSDT"] * len(hours),
                 "funding_rate": [0.0] * len(hours),
             },
@@ -211,9 +213,10 @@ def test_incomplete_funding_is_refused_and_a_complete_feed_still_runs(bench: Ben
     bench.register()
     bench.now = ISSUED
     refusals = {
-        range(0): "must not be empty",
+        range(0): "DATA_GAP",
         range(1): "DATA_GAP",
         range(0, HOURS, 16): "DATA_GAP",
+        range(0, HOURS - 1, 8): "DATA_GAP",  # only the settlement on the last bar is lost
     }
     for hours, reason in refusals.items():
         bench.write_funding(hours)
@@ -224,6 +227,26 @@ def test_incomplete_funding_is_refused_and_a_complete_feed_still_runs(bench: Ben
     assert bench.count("ZONE_B_ATTEMPT_CLAIMED") == 0
     assert bench.charged() == (0, 0)
     bench.write_funding(range(0, HOURS, 8))
+    code, _, err = bench.zone_b_eval()
+    assert code == 0, err
+    bench.assert_done_once()
+
+
+@pytest.mark.parametrize("integer", [False, True])
+def test_settlements_stamped_late_are_put_on_their_minute(bench: Bench, integer: bool) -> None:
+    def write(late_ms: int) -> None:
+        bench.write_funding(range(0, HOURS, 8), late_ms=late_ms)
+        if integer:
+            frame = pl.read_parquet(bench.funding).with_columns(pl.col("ts").dt.epoch("ms"))
+            frame.write_parquet(bench.funding)
+
+    bench.register()
+    bench.now = ISSUED
+    write(101)  # not a stamping delay
+    code, _, err = bench.zone_b_eval()
+    assert code == 2 and "ms after its minute" in err
+    assert bench.count("ZONE_B_ATTEMPT_CLAIMED") == 0
+    write(47)
     code, _, err = bench.zone_b_eval()
     assert code == 0, err
     bench.assert_done_once()
@@ -311,6 +334,21 @@ def test_a_stopped_evaluation_is_finished_by_the_next_call(
     bench.assert_done_once()
 
 
+def test_an_admission_without_its_budget_record_is_not_taken_as_paid(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench.register()
+    bench.now = ISSUED
+    with monkeypatch.context() as patch:
+        STOPS["admitted-not-claimed"](patch)
+        with pytest.raises(Crash):
+            bench.zone_b_eval()
+    bench.case.a.db_path.with_suffix(".budget.sqlite").unlink()
+    code, _, err = bench.zone_b_eval()
+    assert code == 2 and "budget reservation" in err
+    assert bench.count("ZONE_B_ATTEMPT_CLAIMED") == 0
+
+
 def test_early_evaluation_waits_for_release_and_a_lost_handoff_is_issued_again(
     bench: Bench,
 ) -> None:
@@ -350,6 +388,8 @@ def _other_cohort(case: Case, defect: str) -> CohortContract:
     if defect == "window":
         for bounds in (scope, window):
             bounds.update(start_utc="2022-01-01T00:00:00Z", end_utc="2022-02-14T00:00:00Z")
+    elif defect == "naive":
+        window["end_utc"] = window["end_utc"].removesuffix("Z").removesuffix("+00:00")
     elif defect == "scope":
         scope["start_utc"] = "2024-12-31T23:00:00Z"
     elif defect == "version":
@@ -363,19 +403,13 @@ def _other_cohort(case: Case, defect: str) -> CohortContract:
 DEFECTS = {
     "window": "F_WINDOW_NOT_OOS",
     "scope": "F_WINDOW_NOT_OOS",
+    "naive": "F_NOT_UTC",
     "version": "F_COHORT_CARD",
     "candidates": "F_COHORT_CARD",
 }
 
 
-@pytest.mark.parametrize("defect", DEFECTS)
-def test_freeze_request_refuses_the_cohort_before_locking_it(
-    tmp_path_factory: pytest.TempPathFactory, capsys: pytest.CaptureFixture[str], defect: str
-) -> None:
-    case = make_case(
-        tmp_path_factory.mktemp("request"),
-        stage3={"run": {"payload_json": {"strategy_source": SOURCE}}},
-    )
+def _register_card(case: Case) -> None:
     card = case.card
     case.a.insert_record(
         "cards",
@@ -389,6 +423,76 @@ def test_freeze_request_refuses_the_cohort_before_locking_it(
             "payload_json": {"card": card.model_dump(mode="json")},
         },
     )
+
+
+def test_a_lost_bundle_file_is_exported_again_for_the_same_approval_only(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    case = make_case(tmp_path_factory.mktemp("approve"))
+    _register_card(case)
+    monkeypatch.setitem(FreezeWorkflow.__init__.__kwdefaults__, "clock", lambda: utc_time(case.at))
+    cohort = case.root / "cohort.json"
+    cohort.write_text(case.cohort.model_dump_json(), encoding="utf-8")
+
+    def authorize(name: str) -> Path:
+        signed = sign_freeze_authorization(case.request(), case.human, APPROVER)
+        path = case.root / name
+        path.write_text(json.dumps(signed.envelope()), encoding="utf-8")
+        return path
+
+    first, second = authorize("first.json"), authorize("second.json")
+
+    def approve(out: str, auth: Path = first, **files: Path) -> tuple[int, str]:
+        code = cli.main(
+            [
+                *("freeze-approve", "--ledger-path", str(case.a.db_path), "--card-id", CARD_ID),
+                *("--cohort-json", str(cohort), "--authorization", str(auth)),
+                *("--strategy", str(files.get("strategy", case.strategy))),
+                *("--release-policy", str(files.get("policy", case.release_policy))),
+                *("--trust-anchors", str(case.anchors), "--bundle-out", str(case.root / out)),
+            ]
+        )
+        return code, capsys.readouterr().err
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "_write_new", _crash)
+        with pytest.raises(Crash):
+            approve("bundle.json")
+    frozen = case.a.query_events()
+    strategy = case.strategy.with_name("other.py")
+    strategy.write_bytes(case.strategy.read_bytes() + b"\n")
+    policy = case.root / "other-policy.yaml"
+    policy.write_bytes(case.release_policy.read_bytes() + b"\n")
+    # A second signature over the same terms, or other inputs, is another approval.
+    for code, err in (
+        approve("bad.json", second),
+        approve("bad.json", strategy=strategy),
+        approve("bad.json", policy=policy),
+    ):
+        assert code == 2 and "F_" in err
+    assert not (case.root / "bad.json").exists()
+
+    code, err = approve("bundle.json")
+    assert code == 0, err
+    exported = (case.root / "bundle.json").read_bytes()
+    assert json.loads(exported) == case.record()["bundle"]
+    code, err = approve("bundle.json")
+    assert code == 2 and "refusing to overwrite" in err
+    assert (case.root / "bundle.json").read_bytes() == exported
+    assert case.a.query_events() == frozen
+
+
+@pytest.mark.parametrize("defect", DEFECTS)
+def test_freeze_request_refuses_the_cohort_before_locking_it(
+    tmp_path_factory: pytest.TempPathFactory, capsys: pytest.CaptureFixture[str], defect: str
+) -> None:
+    case = make_case(
+        tmp_path_factory.mktemp("request"),
+        stage3={"run": {"payload_json": {"strategy_source": SOURCE}}},
+    )
+    _register_card(case)
 
     def request(cohort: CohortContract, name: str) -> int:
         path = case.root / f"{name}.json"
@@ -425,6 +529,38 @@ def test_zone_b_refuses_a_cohort_frozen_before_these_checks(
     code, _, err = bench.zone_b_eval("--register-only")
     assert code == 2 and DEFECTS[defect] in err
     assert case.b.query_events() == []
+
+
+@pytest.mark.parametrize("wrong", ["approver", "policy"])
+def test_unapproved_terms_are_refused_before_registration(bench: Bench, wrong: str) -> None:
+    policy = bench.case.root / "other-policy.yaml"
+    policy.write_bytes(bench.case.release_policy.read_bytes() + b"\n")
+    flags = {
+        "approver": ("--approved-by", "human:other"),
+        "policy": ("--release-policy", str(policy)),
+    }[wrong]
+    code, _, err = bench.zone_b_eval("--register-only", *flags)
+    assert code == 2 and "H_REG" in err
+    assert bench.case.b.query_events() == []
+    bench.register()
+
+
+def test_a_stored_registration_nobody_approved_never_spends_the_attempt(bench: Bench) -> None:
+    case = bench.case
+    register_frozen_cohort(
+        case.b,
+        case.cohort,
+        code_sha256={CARD_ID: case.record()["bundle"]["code_hash"]},
+        approved_by="human:other",
+        release_policy_path=case.release_policy,
+        exposure_ledger=case.a,
+    )
+    bench.now = ISSUED
+    before = case.b.query_events()
+    code, _, err = bench.zone_b_eval()
+    assert code == 2 and "H_REG" in err
+    assert case.b.query_events() == before and bench.runs == []
+    assert bench.charged() == (0, 0)
 
 
 def test_the_recovered_handoff_finalizes(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:

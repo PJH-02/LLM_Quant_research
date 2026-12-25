@@ -19,7 +19,6 @@ import os
 import re
 import sys
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -50,6 +49,7 @@ from evaluation.candidate_report import (
 )
 from evaluation.cohort import LocalCohortManager
 from evaluation.freeze import (
+    FreezeApprovalError,
     FreezeWorkflow,
     FrozenBundle13,
     HumanFreezeAuthorization,
@@ -63,7 +63,7 @@ from evaluation.freeze import (
 from evaluation.freeze_trust import load_trust_anchors
 from evaluation.own_judge import OwnStage0To3Judge
 from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
-from evaluation.zone_b.freeze_handoff import issue_freeze_handoff
+from evaluation.zone_b.freeze_handoff import issue_freeze_handoff, require_approved_terms
 from evaluation.zone_b.trusted_judge import (
     ZoneBTrustedJudge,
     completion_event,
@@ -84,7 +84,7 @@ from research.hypothesis.registration import MandatePolicy, load_mandate_policy
 from research.hypothesis.triage import DeterministicTriageEngine
 from research.knowledge.fts_store import FTSKnowledgeStore
 
-from .controller import _OFFLINE_SOURCE, CycleController
+from .controller import _OFFLINE_SOURCE, CycleController, _on_settlement_minutes
 from .reopen_audit import ReopenAuditor
 
 _DEFAULT_MANDATE = _ROOT / "policies/mandates/crypto_evrl_lite_c1.yaml"
@@ -705,8 +705,15 @@ def _admit_once(ledger: AppendOnlyLedger, cohort: CohortContract, card_id: str) 
             cohort.cohort_id, card_id, canonical_json_hash(cohort)
         )
         return
-    with suppress(ValueError):  # already settled: the usual case
-        _budget(ledger).settle(admitted[0]["budget_reservation_id"], BudgetDelta(cohort_queries=1))
+    budget, reservation = _budget(ledger), admitted[0]["budget_reservation_id"]
+    status = budget.reservation_status(reservation)
+    if status is None:
+        raise _CommandError(
+            f"the cohort admission names budget reservation {reservation!r}, which "
+            f"{ledger.db_path.with_suffix('.budget.sqlite')} does not hold"
+        )
+    if status == "RESERVED":
+        budget.settle(reservation, BudgetDelta(cohort_queries=1))
 
 
 def _lock_cohort(ledger: AppendOnlyLedger, cohort: CohortContract) -> str:
@@ -880,23 +887,43 @@ def _cmd_freeze_approve(args: argparse.Namespace) -> dict[str, Any]:
     workflow = FreezeWorkflow(
         ledger, _cohort_manager(ledger), trust_anchors_path=args.trust_anchors
     )
-    bundle = workflow.approve_freeze(
-        card=card,
-        strategy_file=args.strategy,
-        cohort_contract=cohort,
-        authorization=authorization,
-        release_policy_path=args.release_policy,
-    )
+    approval: dict[str, Any] = {
+        "card": card,
+        "strategy_file": args.strategy,
+        "cohort_contract": cohort,
+        "authorization": authorization,
+        "release_policy_path": args.release_policy,
+    }
+    recorded = False
+    try:
+        bundle = workflow.approve_freeze(**approval)
+    except FreezeApprovalError as exc:
+        if exc.code != "F_ALREADY_FROZEN":
+            raise
+        # An earlier call may have stopped between FROZEN and its bundle file.
+        bundle, recorded = workflow.recorded_bundle(**approval), True
     _write_new(args.bundle_out, _json_bytes(bundle_plain(bundle)))
     return {
         "command": "freeze-approve",
         "card_id": card.card_id,
         "card_version": card.version,
         "state": OwnLifecycleState.FROZEN.value,
+        "already_frozen": recorded,
         "bundle_digest": bundle_digest(bundle),
         "code_hash": bundle.code_hash,
         "bundle_out": str(args.bundle_out),
     }
+
+
+def _funding_on_minutes(path: Path) -> pl.DataFrame:
+    """The funding file with its stamping delay dropped by Zone A's own rule."""
+    funding = pl.read_parquet(path)
+    if funding["ts"].dtype.is_integer():
+        funding = funding.with_columns(pl.col("ts").cast(pl.Datetime("ms", "UTC")))
+    try:
+        return _on_settlement_minutes(funding)
+    except ValueError as exc:
+        raise _CommandError(f"invalid funding rows: {exc}") from exc
 
 
 def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
@@ -920,6 +947,18 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
     bundle = frozen.get("bundle")
     if not isinstance(bundle, dict) or bundle.get("code_hash") != code_sha:
         raise _CommandError("the strategy file is not the frozen code")
+    # A registration is never rewritten and the attempt is single, so terms the handoff would
+    # refuse are refused here.
+    require_approved_terms(
+        frozen_record=frozen,
+        trust_anchors_path=args.trust_anchors,
+        cohort=cohort,
+        candidate_id=args.card_id,
+        contract_sha256=canonical_json_hash(cohort),
+        code_sha256=code_sha,
+        approved_by=args.approved_by,
+        release_policy_sha256=_sha256_file(args.release_policy),
+    )
     if not args.register_only:
         handoff_out: Path = args.handoff_out
         target = handoff_out.resolve()
@@ -952,6 +991,17 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
         )
     else:
         registration = require_registration(zone_b, cohort)
+    # What was stored may differ from this call's arguments: an older call wrote it.
+    require_approved_terms(
+        frozen_record=frozen,
+        trust_anchors_path=args.trust_anchors,
+        cohort=cohort,
+        candidate_id=args.card_id,
+        contract_sha256=registration.terms.contract_sha256,
+        code_sha256=registration.code_sha256.get(args.card_id),
+        approved_by=registration.approved_by,
+        release_policy_sha256=registration.release_policy_sha256,
+    )
     summary: dict[str, Any] = {
         "command": "zone-b-eval",
         "cohort_id": cohort.cohort_id,
@@ -977,7 +1027,7 @@ def _cmd_zone_b_eval(args: argparse.Namespace) -> dict[str, Any]:
                 cohort_contract=cohort,
                 oos_bars_loader=lambda: pl.read_parquet(bars_path),
                 candidate_id=args.card_id,
-                funding=lambda: pl.read_parquet(funding_path),
+                funding=lambda: _funding_on_minutes(funding_path),
                 bar_interval_ms=args.bar_interval_ms,
                 admit=lambda: _admit_once(zone_a, cohort, args.card_id),
             )
