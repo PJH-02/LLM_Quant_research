@@ -786,6 +786,26 @@ def test_setup_pin_and_wheel(tmp_path):
     assert not (tmp_path / "uv.exe").exists()
 
 
+def test_inventory_separates_every_entry(tmp_path, monkeypatch):
+    fed = []
+
+    class Recorder:
+        def update(self, data):
+            fed.append(data)
+
+        def hexdigest(self):
+            return ""
+
+    for name in ("python", "project", "GenomicWQB"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "file").write_bytes(b"x")
+    monkeypatch.setattr(b, "digest", lambda path: "d" * 64)
+    monkeypatch.setattr(b.hashlib, "sha256", Recorder)
+    b.inventory(tmp_path)
+    files = [data for data in fed if data.startswith(b"F")]
+    assert len(files) == 3 and all(data.endswith(b"\0") for data in files)
+
+
 def test_start_reuses_the_verified_release(tmp_path, monkeypatch):
     release = tmp_path / ("release-" + "a" * 32)
     python = release / "python/tools/python.exe"

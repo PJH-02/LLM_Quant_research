@@ -270,7 +270,7 @@ def inventory(folder: Path) -> str:
             require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
             library = path.is_relative_to(venv) or path.is_relative_to(lib)
             seen = f"{info.st_size} {info.st_mtime_ns}" if library else digest(path)
-            manifest.update(b"F" + seen.encode())
+            manifest.update(b"F" + seen.encode() + b"\0")
 
     for name in ("python", "project", "GenomicWQB"):
         visit(folder / name)
