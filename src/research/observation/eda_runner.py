@@ -252,14 +252,17 @@ class BoundedEDARunner:
         names = {name for name, dtype in schema.items() if dtype.is_numeric()} & _VARIABLES
         return sorted(names | ({"return"} if "close" in names else set()))
 
-    def requirements(self, mandate: ResearchMandate) -> list[str]:
-        """The rules of ``_validate`` in words, from the constants it checks with."""
+    def requirements(self, mandate: ResearchMandate, *, observed_until: str) -> list[str]:
+        """The rules of ``_validate`` in words, from the constants it checks with.
+
+        The variables listed are the columns the archive holds at ``observed_until``.
+        """
         windows = []
         for window in mandate.allowed_windows:
             start, end = _window_endpoints(window)
             label = _window_zone_label(window, listed(_ZONE_LABELS))
             windows.append((label, start, end))
-        _, start, end = windows[0]
+        _, start, _ = windows[0]
         event_ms = (start - datetime(1970, 1, 1, tzinfo=UTC)) // _MILLISECOND
         clock = dict(
             zip(
@@ -269,7 +272,7 @@ class BoundedEDARunner:
             )
         )
         datasets = {
-            dataset: self._variables(dataset, end)
+            dataset: self._variables(dataset, datetime.fromisoformat(observed_until))
             for dataset in mandate.allowed_dataset_ids
             if self._bridge.serves(dataset)
         }

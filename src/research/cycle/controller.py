@@ -39,7 +39,7 @@ import yaml
 from pydantic import ValidationError
 
 from adapters.crypto_legacy.bt_bridge import build_cost_model, run_legacy_backtest
-from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge
+from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge, MissingPartitionError
 from core.budget import BudgetManager
 from core.clock import utc_now_iso
 from core.context_compiler import ContextCompiler, ContextItem
@@ -54,11 +54,13 @@ from core.contracts import (
 from core.exceptions import (
     BudgetExceededError,
     CliQuotaExhaustedError,
+    HostStartFailedError,
     LookaheadViolationError,
     PolicyViolationError,
     ZoneAccessDeniedError,
 )
 from core.file_lock import exclusive_file_lock
+from core.host_memory import MemoryPlan
 from core.model_gateway import ModelGateway
 from core.paths import REPO_ROOT as _ROOT
 from core.prompt_compiler import EvrlMode, PromptCompiler
@@ -71,13 +73,20 @@ from core.schemas import (
     VerdictRecord,
 )
 from core.work_dir import process_work_dir
+from evaluation.candidate_report import IS_ATTEMPT_EVENT
+from evaluation.funding_coverage import missing_funding
 from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
-from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
-from evaluation.sandbox.leakage_checks import LEAKAGE_ATOL, audit_strategy_leakage
+from evaluation.sandbox.docker_runner import (
+    HOST_START_EXIT_CODES,
+    SANDBOX_DIR,
+    DockerTierARunner,
+)
+from evaluation.sandbox.leakage_checks import LEAKAGE_ATOL
 from evaluation.simulator import (
     SUPPORTED_ORDER_TYPES,
     SimulationResult,
-    simulate_target_positions,
+    simulate_chunks,
+    validate_funding,
 )
 from evaluation.statistics.bootstrap import BootstrapSummary, run_block_bootstrap
 from evaluation.statistics.cost_models import (
@@ -105,7 +114,7 @@ from research.hypothesis.registration import (
     register_and_lock_spec,
     resolve_mandate_policy,
 )
-from research.hypothesis.triage import DeterministicTriageEngine
+from research.hypothesis.triage import DeterministicTriageEngine, duration_seconds
 from research.knowledge.fts_store import FTSKnowledgeStore
 from research.observation.cross_eda import ALLOWED_STATISTICS
 from research.observation.eda_runner import BoundedEDARunner
@@ -119,6 +128,16 @@ from .autopsy import (
     AutopsyAndLessonExtractor,
     SkillRunner,
     stage_reached,
+)
+from .pieces import (
+    LOOKBACK_NAME,
+    SplitModeError,
+    check_group,
+    day_pieces,
+    declared_lookback,
+    epoch_grid,
+    run_pieces,
+    symbol_groups,
 )
 from .slot_allocator import FixedSlotAllocator, SlotAllocatorProtocol
 
@@ -202,9 +221,16 @@ _EDA_DEFINITION = {
 }
 _MAX_GROSS_LEVERAGE = 1.0
 HOST_CAPACITY = "HOST_CAPACITY"  # a Card this machine cannot backtest; not a verdict on it
+HOST_START_FAILED = "HOST_START_FAILED"  # the host could not start the sandbox; no verdict
+DATA_GAP = "DATA_GAP"  # the archive lacks bars the Card needs; not a verdict on it
+SPLIT_MODE_STOP = "SPLIT_MODE_STOP"  # a strategy only split mode refuses; not a verdict either
+STATISTIC_NOT_IMPLEMENTED = "STATISTIC_NOT_IMPLEMENTED"  # nothing computes it yet; no verdict
+# Statistics that ``run_mvs_bundle`` requires of a profile and that no code computes.
+_MISSING_STATISTICS = {"A2": "half_life_and_cusum", "A3": "date_cluster_ic"}
 _PROPOSED_NEW = "PROPOSED_NEW"
 # The bar columns a strategy may rely on.
-_BAR_COLUMNS = ("ts", "symbol", "open", "high", "low", "close", "volume")
+_BAR_VALUES = ("open", "high", "low", "close", "volume")
+_BAR_COLUMNS = ("ts", "symbol", *_BAR_VALUES)
 # Every archived settlement of 2020-2024 (1,023,177 rows, 423 symbols) is stamped 0-47 ms after
 # its minute, and no two of a symbol share a minute.
 _MAX_SETTLEMENT_DELAY = timedelta(milliseconds=100)
@@ -352,6 +378,21 @@ class _CycleLedger(AppendOnlyLedger):
         self._columns = target._require_initialized()
         self._connection = connection
         self._journal: list[Callable[[AppendOnlyLedger], Any]] = []
+        self._held = 0
+
+    def hold(self) -> None:
+        """Mark the writes that follow, none of them published yet, for ``withdraw``."""
+        self._held = len(self._journal)
+        self._connection.execute("SAVEPOINT held")
+
+    def release(self) -> None:
+        self._connection.execute("RELEASE held")
+
+    def withdraw(self) -> None:
+        """Drop every write since ``hold``, before anything reaches the real ledger."""
+        self._connection.execute("ROLLBACK TO held")
+        self._connection.execute("RELEASE held")
+        del self._journal[self._held :]
 
     @contextmanager
     def _reader(self) -> Iterator[sqlite3.Connection]:
@@ -462,6 +503,18 @@ class _Implementation:
     bars: pl.DataFrame
     signals: pl.DataFrame | None
     leakage_passed: bool
+    # Stored (bars, signals) of a split run, in time order; ``bars`` and ``signals`` are empty.
+    pieces: tuple[tuple[pl.LazyFrame, pl.LazyFrame], ...] = ()
+    costs: _CostData | None = None
+
+
+@dataclass(frozen=True)
+class _CostData:
+    """What the simulation needs beside the bars, read and checked before the strategy runs."""
+
+    funding: pl.DataFrame
+    ticks: dict[str, float]
+    data_version: str
 
 
 @dataclass(frozen=True)
@@ -503,8 +556,70 @@ class _Statistics:
     bootstrap: BootstrapSummary | None
 
 
+class _BarsRead:
+    """What a loader has read: rows for the exposure, and bars that no strategy may get.
+
+    Judged on the frames as the archive holds them, before a cast could hide anything.
+    """
+
+    def __init__(self) -> None:
+        self.rows = 0
+        self._assumed = False
+        self._unusable: dict[tuple[str, str], tuple[int, datetime | None]] = {}
+
+    def add(self, bars: pl.DataFrame) -> None:
+        self.rows += bars.height
+        schema = bars.select(_BAR_COLUMNS).schema
+        ts = pl.col("ts")
+        needs = {
+            "a timestamp on a minute": ts == ts.dt.truncate("1m"),
+            f"finite numbers for {', '.join(_BAR_VALUES)}": pl.all_horizontal(
+                pl.col(name).is_finite()
+                if schema[name].is_float() or schema[name].is_integer()
+                else pl.lit(False)
+                for name in _BAR_VALUES
+            ),
+            "a positive close": pl.col("close").cast(pl.Float64, strict=False) > 0,
+        }
+        if "available_ms" in bars.columns:
+            # A signal at bar t fills at the close of bar t+1, so bar t must be known before.
+            execution_ms = ts.dt.epoch("ms") + 2 * _MINUTE_MS - 1
+            needs["an availability before their execution"] = pl.col("available_ms") < execution_ms
+        else:
+            # The rule of the orders path: a bar without the column was known at its close.
+            self._assumed = self._assumed or bars.height > 0
+        for need, met in needs.items():
+            unusable = bars.filter(met.fill_null(False).not_())
+            for symbol, count, first in (
+                unusable.group_by("symbol").agg(pl.len(), ts.min()).iter_rows()
+            ):
+                known, earliest = self._unusable.get((need, symbol), (0, None))
+                stamps = [at for at in (earliest, first) if at is not None]
+                self._unusable[need, symbol] = (known + count, min(stamps, default=None))
+
+    def availability(self) -> str:
+        """Where the availability of the bars comes from, once every one of them is usable."""
+        if self._unusable:
+            raise _DataGapError(
+                "; ".join(
+                    f"{symbol} has {count} bars without {need}, "
+                    f"first {first.isoformat() if first else 'at an unknown time'}"
+                    for (need, symbol), (count, first) in sorted(self._unusable.items())
+                )
+            )
+        return "assumed at bar close" if self._assumed else "recorded"
+
+
+class _DataGapError(ValueError):
+    """The archive lacks what a Card needs or holds it malformed; nothing about the Card."""
+
+
 class _ExecutionError(ValueError):
     """An implementation did not produce data conforming to the execution contract."""
+
+
+def _iso_ms(stamp_ms: int) -> str:
+    return datetime.fromtimestamp(stamp_ms / 1000, UTC).isoformat()
 
 
 def _on_settlement_minutes(funding: pl.DataFrame) -> pl.DataFrame:
@@ -512,14 +627,14 @@ def _on_settlement_minutes(funding: pl.DataFrame) -> pl.DataFrame:
     minute = pl.col("ts").dt.truncate("1m")
     late = funding.filter(pl.col("ts") - minute > _MAX_SETTLEMENT_DELAY)
     if late.height:
-        raise _ExecutionError(
+        raise _DataGapError(
             f"Funding settlement of {late['symbol'][0]} at {late['ts'][0]} is more than "
             f"{_MAX_SETTLEMENT_DELAY // timedelta(milliseconds=1)} ms after its minute"
         )
     settled = funding.with_columns(minute)
     shared = settled.filter(pl.struct("symbol", "ts").is_duplicated())
     if shared.height:
-        raise _ExecutionError(
+        raise _DataGapError(
             f"Two funding settlements of {shared['symbol'][0]} fall on {shared['ts'][0]}"
         )
     return settled
@@ -540,6 +655,7 @@ class CycleController:
         triage_engine: DeterministicTriageEngine,
         own_judge: OwnStage0To3Judge,
         sandbox_runner: DockerTierARunner,
+        memory: MemoryPlan,
         slot_allocator: SlotAllocatorProtocol | None = None,
         map_updater: MapUpdaterProtocol | None = None,
         skill_dir: Path | None = None,
@@ -571,6 +687,7 @@ class CycleController:
         self._sandbox = sandbox_runner
         self._slots = slot_allocator if slot_allocator is not None else FixedSlotAllocator()
         self._map = map_updater if map_updater is not None else BasicEvrlLiteMapUpdater()
+        self._gateway = gateway
         self._skills = SkillRunner(
             mandate, budget_mgr, prompt_compiler, context_compiler, gateway, ledger
         )
@@ -588,12 +705,7 @@ class CycleController:
         # Production IS (no injected backtest) asks for the unified target-position contract.
         self._unified_contract = backtest is None
         self._backtest = backtest if backtest is not None else self._legacy_backtest
-        compute = yaml.safe_load(
-            (_ROOT / "policies/budget_defaults.yaml").read_text(encoding="utf-8")
-        )["compute"]
-        self._max_symbols = compute["max_full_is_backtest_symbols"]
-        if type(self._max_symbols) is not int or self._max_symbols < 1:
-            raise ValueError("max_full_is_backtest_symbols requires a positive integer")
+        self._memory = memory
         self._factsheet = yaml.safe_load(
             (_ROOT / self._policy.cost.factsheet).read_text(encoding="utf-8")
         )
@@ -694,7 +806,7 @@ class CycleController:
             "POLICY",
             {
                 "cost_basis": self._policy.cost.stage_3_primary_cost_model,
-                "profiles": self._policy.focus.profiles,
+                "profiles": self._evaluable_profiles(),
                 "dataset_ids": self.mandate.allowed_dataset_ids,
             },
         )
@@ -770,7 +882,7 @@ class CycleController:
             queries = list(_DEFAULT_KNOWLEDGE_QUERIES)
         profiles = [
             profile.get("description")
-            for profile in self._policy.focus.profiles
+            for profile in self._evaluable_profiles()
             if isinstance(profile, dict)
         ]
         for term in _keywords(self.mandate.objective, profiles):
@@ -813,7 +925,9 @@ class CycleController:
                 ]
             }
         )
-        requirements = self._eda.requirements(mandate)
+        requirements = self._eda.requirements(
+            mandate, observed_until=self._observation_window["end_utc"]
+        )
         refs = [item.item_id for item in observations]
         results: list[ContextItem] = []
         question = self.mandate.objective
@@ -908,6 +1022,14 @@ class CycleController:
                 return results, action
         return results, "EDA_CAP_REACHED"
 
+    def _evaluable_profiles(self) -> list[dict[str, str]]:
+        """The focus of the mandate without the profiles no Card can be judged on yet."""
+        return [
+            profile
+            for profile in self._policy.focus.profiles
+            if profile.get("profile") not in _MISSING_STATISTICS
+        ]
+
     def _card_requirements(self, route: str) -> list[str]:
         """Everything a Card must satisfy to be registered and then backtested in-sample."""
         window = self._window("is")
@@ -926,9 +1048,32 @@ class CycleController:
                 "was listed before that window began and traded throughout."
             ),
             (
-                f"primary_estimand.symbols names at most {self._max_symbols} different symbols: "
-                "the memory of this host cannot hold a larger one-minute backtest of the whole "
-                f"window. A larger Card is not run ({HOST_CAPACITY})."
+                f"primary_estimand.symbols names at most {self._memory.max_symbols} different symbols: "
+                "the memory of this host cannot hold a larger one-minute backtest in the chosen "
+                f"{self._memory.mode} mode. A larger Card is not run ({HOST_CAPACITY})."
+            ),
+            *(
+                [
+                    (
+                        "The host runs the window in pieces, so the signal at bar t may depend on at "
+                        f"most the {self._max_lookback()} one-minute bars before t. No expanding "
+                        "window, no statistic since the start of the data, and no position whose "
+                        "entry can be older than that."
+                    ),
+                    (
+                        "The host first tests the strategy on groups of only "
+                        f"{self._memory.group_symbols} of the symbols that together cover all of "
+                        "them, so the trading rule must be defined for any such group and hold "
+                        "positions with it: size any selection by the number of symbols present."
+                    ),
+                ]
+                if self._splits
+                else []
+            ),
+            (
+                f"profiles must not contain {' or '.join(_MISSING_STATISTICS)}: the statistics "
+                "they require are not implemented yet, so such a Card is not run "
+                f"({STATISTIC_NOT_IMPLEMENTED})."
             ),
             (
                 f"Only cost_feasibility.basis.order_type {listed(SUPPORTED_ORDER_TYPES)} can be "
@@ -968,8 +1113,34 @@ class CycleController:
         window = self._window("is")
         start, end = (datetime.fromisoformat(window[key]) for key in ("start_utc", "end_utc"))
         rows = (end - start) // timedelta(minutes=1) + 1
+        if self._splits:
+            longest = max(last - first + 1 for first, last in self._pieces()) // _MINUTE_MS
+            rows = longest + self._memory.overlap_days * 1440 + self._max_lookback()
         size = rows * _BAR_ROW_BYTES / 1024**3
-        return f"One symbol has {rows} rows, about {size:.2f} GB in memory before any computation."
+        return (
+            f"One symbol has {'at most ' if self._splits else ''}{rows} rows, about {size:.2f} GB "
+            "in memory before any computation."
+        )
+
+    def _pieces(self) -> list[tuple[int, int]]:
+        """The in-sample window as millisecond bounds: one piece unless the run splits it."""
+        window = self._window("is")
+        start, end = (
+            round(datetime.fromisoformat(window[key]).timestamp() * 1000)
+            for key in ("start_utc", "end_utc")
+        )
+        if self._memory.mode == "parallel":
+            return [(start, end)]
+        return day_pieces(start, end, self._memory.piece_days)
+
+    @property
+    def _splits(self) -> bool:
+        return len(self._pieces()) > 1
+
+    def _max_lookback(self) -> int:
+        """Most bars of history a split run can prove: the shortest piece less the overlap."""
+        shortest = min(last - first + 1 for first, last in self._pieces()) // _MINUTE_MS
+        return shortest - self._memory.overlap_days * 1440
 
     def _generate(
         self,
@@ -1124,6 +1295,18 @@ class CycleController:
                 f"supported: {listed(SUPPORTED_ORDER_TYPES)}"
             )
 
+    @staticmethod
+    def _missing_statistic(card: HypothesisCard) -> str | None:
+        """Why nothing could judge this Card however it performs, else ``None``."""
+        missing = [
+            f"{statistic} (profile {profile})"
+            for profile, statistic in _MISSING_STATISTICS.items()
+            if profile in card.profiles
+        ]
+        if not missing:
+            return None
+        return f"required statistic not implemented: {', '.join(missing)}; not run"
+
     def _above_capacity(self, card: HypothesisCard) -> str | None:
         """Why this host cannot backtest an otherwise runnable Card, else ``None``."""
         try:
@@ -1131,38 +1314,266 @@ class CycleController:
             size = len(self._universe(card))
         except _ExecutionError:
             return None  # not runnable on any host: its run records that failure
-        if size <= self._max_symbols:
+        if size <= self._memory.max_symbols:
             return None
         return (
-            f"{size} symbols exceed the {self._max_symbols} this host can backtest "
-            "(policies/budget_defaults.yaml compute.max_full_is_backtest_symbols); not run"
+            f"{size} symbols exceed the {self._memory.max_symbols} this host can backtest "
+            f"in {self._memory.mode} mode (policies/budget_defaults.yaml compute.memory_modes); "
+            "not run"
         )
 
-    def _bars(self, card: HypothesisCard, entry: str) -> pl.DataFrame:
+    def _archive_data(
+        self, card: HypothesisCard, entry: str, store: Path, metadata: dict[str, Any]
+    ) -> tuple[pl.DataFrame, list[pl.LazyFrame], _CostData]:
+        """Everything that the Card reads from the archive, checked before its strategy runs.
+
+        Later steps read nothing from the archive, so what fails there is the Card's own fault.
+        Whatever is absent or malformed here raises ``_DataGapError``.
+        """
+        symbols = self._universe(card)
+        try:
+            if self._splits:
+                bars = pl.DataFrame()
+                stored = self._stored_bars(card, store, metadata)
+            else:
+                bars = self._bars(card, entry, metadata)
+                stored = [bars.lazy()]
+            metadata["missing_minutes"] = self._missing_minutes(card, stored)
+            return bars, stored, self._cost_data(card, entry, pl.concat(stored))
+        except _DataGapError:
+            raise
+        except MissingPartitionError as exc:  # it concerns every symbol of the Card
+            raise _DataGapError(f"{', '.join(symbols)}: {exc}") from exc
+        except (ValueError, pl.exceptions.PolarsError) as exc:
+            raise _DataGapError(f"The archive data is malformed: {exc}") from exc
+
+    def _cost_data(self, card: HypothesisCard, entry: str, bars: pl.LazyFrame) -> _CostData:
+        """The funding and tick costs of the whole window, complete for every symbol."""
+        symbols, window = self._universe(card), self._window("is")
+        recorded = self._bridge.load_bars_window(
+            "funding",
+            "perp",
+            logical_window="is",
+            start_utc=window["start_utc"],
+            end_utc=window["end_utc"],
+            symbols=symbols,
+        )
+        funding = _on_settlement_minutes(recorded)
+        self._require_funding(funding, symbols)
+        validate_funding(funding, symbols)
+        self._require_settlement_bars(funding, bars)
+        try:
+            ticks = self._bridge.load_tick_bp_table()
+        except FileNotFoundError as exc:
+            raise _DataGapError(f"{', '.join(symbols)}: the archive has no tick sizes") from exc
+        if unpriced := [symbol for symbol in symbols if symbol not in ticks]:
+            raise _DataGapError(f"No tick size for {unpriced}: slippage cannot be costed")
+        _, data_version = self._bridge._data_root()
+        # The legacy engine gets the feed as recorded.
+        return _CostData(funding if entry == FORECAST_ENTRY else recorded, ticks, data_version)
+
+    def _bars(self, card: HypothesisCard, entry: str, metadata: dict[str, Any]) -> pl.DataFrame:
+        """The whole window in memory."""
         window = self._window("is")
-        universe = self._universe(card)
         # One symbol at a time: a dozen symbols of the whole archive table, sorted together,
         # need several times the memory of the result.
         parts = []
-        for symbol in universe:
-            part = self._bridge.load_bars_window(
-                "bars_1m",
-                "perp",
-                logical_window="is",
-                start_utc=window["start_utc"],
-                end_utc=window["end_utc"],
-                symbols=[symbol],
+        with self._exposing(card) as read:
+            for symbol in self._universe(card):
+                part = self._bridge.load_bars_window(
+                    "bars_1m",
+                    "perp",
+                    logical_window="is",
+                    start_utc=window["start_utc"],
+                    end_utc=window["end_utc"],
+                    symbols=[symbol],
+                )
+                read.add(part)
+                contract = part.select(_BAR_COLUMNS)
+                if entry == FORECAST_ENTRY:
+                    # Exactly the columns of its contract. Orders keep every column: the host
+                    # checks their clock against the bars' own ``available_ms``.
+                    part = contract
+                parts.append(part.sort("ts"))
+        metadata["bar_availability"] = read.availability()
+        return pl.concat(parts, rechunk=False)
+
+    def _stored_bars(
+        self, card: HypothesisCard, store: Path, metadata: dict[str, Any]
+    ) -> list[pl.LazyFrame]:
+        """The window as one parquet file per piece, for a forecast; only one is in memory."""
+        universe = self._universe(card)
+        stored: list[pl.LazyFrame] = []
+        with self._exposing(card) as read:
+            for number, bounds in enumerate(self._pieces()):
+                start, end = (datetime.fromtimestamp(ms / 1000, UTC).isoformat() for ms in bounds)
+                piece = self._bridge.load_bars_window(
+                    "bars_1m",
+                    "perp",
+                    logical_window="is",
+                    start_utc=start,
+                    end_utc=end,
+                    symbols=universe,
+                )
+                read.add(piece)
+                path = store / f"bars-{number:03d}.parquet"
+                piece.select(_BAR_COLUMNS).sort("symbol", "ts").write_parquet(path)
+                stored.append(pl.scan_parquet(path))
+        metadata["bar_availability"] = read.availability()
+        return stored
+
+    def _missing_minutes(self, card: HypothesisCard, stored: list[pl.LazyFrame]) -> dict[str, int]:
+        """Minutes without a bar for each symbol of the Card, once all of them span the window.
+
+        A declared symbol that has no bar on the first or the last day of the window, or in a
+        whole piece of it, or lacks a bar that another symbol has, raises ``_DataGapError``. A
+        shorter gap that all symbols share is only counted.
+        Both memory modes judge the pieces of split mode, so they give the same answer.
+        A repeated bar raises too.
+        """
+        stamp = pl.col("ts").dt.epoch("ms")
+        bounds = self._pieces()
+        pieces = stored
+        if not self._splits:
+            bounds = day_pieces(*bounds[0], self._memory.piece_days)
+            pieces = [stored[0].filter(stamp.is_between(*piece)) for piece in bounds]
+        by_piece = [
+            piece.group_by("symbol")
+            .agg(
+                pl.col("ts").min().alias("first"),
+                pl.col("ts").max().alias("last"),
+                pl.col("ts").n_unique().alias("bars"),
+                pl.len().alias("rows"),
             )
-            if entry == FORECAST_ENTRY:
-                # Exactly the columns of its contract. Orders keep every column: the host
-                # checks their clock against the bars' own ``available_ms``.
-                part = part.select(_BAR_COLUMNS)
-            parts.append(part.sort("ts"))
-        bars = pl.concat(parts, rechunk=False)
-        if bars.height < 2:
-            raise _ExecutionError("Insufficient IS bars")
-        _, data_version = self._bridge._data_root()
-        scope = {**self._scope(card, 0), "data_version": data_version, "bars_observed": bars.height}
+            .collect()
+            for piece in pieces
+        ]
+        for row in pl.concat(by_piece).sort("first", "symbol").iter_rows(named=True):
+            if repeated := row["rows"] - row["bars"]:
+                raise _DataGapError(
+                    f"{row['symbol']} has {repeated} repeated bars from {row['first'].isoformat()}"
+                )
+        spans = {
+            row["symbol"]: row
+            for row in pl.concat(by_piece)
+            .group_by("symbol")
+            .agg(
+                pl.col("first").min(),
+                pl.col("last").max(),
+                pl.col("bars").sum(),
+                pl.len().alias("pieces"),
+            )
+            .iter_rows(named=True)
+        }
+        grid = pl.concat([piece.select(stamp.unique()).collect() for piece in pieces])
+        window = self._window("is")
+        start, end = (datetime.fromisoformat(window[key]) for key in ("start_utc", "end_utc"))
+        minutes = (end - start) // timedelta(minutes=1) + 1
+        problems = []
+        for symbol in self._universe(card):
+            span = spans.get(symbol)
+            if (
+                span is None
+                or (span["first"].date(), span["last"].date()) != (start.date(), end.date())
+                or span["pieces"] < len(bounds)
+            ):
+                first, last = self._first_gap(stored, symbol)
+                problems.append(
+                    f"{symbol} lacks {minutes - (span['bars'] if span else 0)} minutes, "
+                    f"first gap {first} to {last}"
+                )
+            elif span["bars"] < grid.height:
+                lost = grid.join(self._bar_stamps(stored, symbol), on="ts", how="anti")["ts"]
+                problems.append(
+                    f"{symbol} lacks {lost.len()} minutes that other symbols have, "
+                    f"first {_iso_ms(cast(int, lost.min()))}"
+                )
+        if problems:
+            raise _DataGapError(
+                f"The archive does not cover {start.isoformat()} to {end.isoformat()}: "
+                f"{'; '.join(problems)}"
+            )
+        return {symbol: minutes - span["bars"] for symbol, span in sorted(spans.items())}
+
+    @staticmethod
+    def _bar_stamps(stored: list[pl.LazyFrame], symbol: str) -> pl.DataFrame:
+        """The distinct bar timestamps of one symbol in epoch milliseconds."""
+        return pl.concat(
+            [
+                piece.filter(pl.col("symbol") == symbol)
+                .select(pl.col("ts").dt.epoch("ms"))
+                .collect()
+                for piece in stored
+            ]
+        ).unique()
+
+    def _first_gap(self, stored: list[pl.LazyFrame], symbol: str) -> tuple[str, str]:
+        """The first and the last minute of the first gap in the bars of one symbol."""
+        stamps = self._bar_stamps(stored, symbol)["ts"]
+        start, end = self._pieces()[0][0], self._pieces()[-1][1]
+        edges = np.r_[
+            start - _MINUTE_MS, np.sort(stamps.to_numpy()), end - end % _MINUTE_MS + _MINUTE_MS
+        ]
+        gap = int(np.argmax(np.diff(edges) > _MINUTE_MS))
+        return _iso_ms(int(edges[gap]) + _MINUTE_MS), _iso_ms(int(edges[gap + 1]) - _MINUTE_MS)
+
+    def _require_funding(self, funding: pl.DataFrame, symbols: list[str]) -> None:
+        """Refuse a feed that lacks settlements of the window: each would count as zero.
+
+        Judged on the whole window in both memory modes, by the rule Zone B uses.
+        """
+        start, end = self._pieces()[0][0], self._pieces()[-1][1]
+        missing = missing_funding(funding, symbols, start, end)
+        if missing:
+            raise _DataGapError(
+                "; ".join(
+                    f"{symbol} lacks funding settlements: {len(gaps)} gap{'s'[: len(gaps) - 1]}, "
+                    f"first {_iso_ms(gaps[0][0])} to {_iso_ms(gaps[0][1])}"
+                    for symbol, gaps in missing.items()
+                )
+            )
+
+    def _require_settlement_bars(self, funding: pl.DataFrame, bars: pl.LazyFrame) -> None:
+        """Refuse bars that lack the one on which a settlement would be charged."""
+        key = ["symbol", "ts"]
+        settled = funding.select("symbol", pl.col("ts").dt.epoch("ms"))
+        present = (
+            bars.select("symbol", pl.col("ts").dt.epoch("ms"))
+            .filter(pl.col("ts").is_in(settled["ts"].unique().to_list()))
+            .collect()
+        )
+        lost = (
+            settled.join(present, on=key, how="anti")
+            .group_by("symbol")
+            .agg(pl.len().alias("count"), pl.col("ts").min())
+            .sort("symbol")
+        )
+        if lost.height:
+            raise _DataGapError(
+                "; ".join(
+                    f"{symbol} lacks the bar of {count} funding "
+                    f"settlement{'s' if count > 1 else ''}, first {_iso_ms(first)}"
+                    for symbol, count, first in lost.iter_rows()
+                )
+            )
+
+    @contextmanager
+    def _exposing(self, card: HypothesisCard) -> Iterator[_BarsRead]:
+        """Record the bars that the caller adds, also when reading then fails."""
+        _, data_version = self._bridge._data_root()  # of what is read, and known to be readable
+        read = _BarsRead()
+        try:
+            yield read
+        finally:
+            if read.rows:
+                self._expose(card, read.rows, data_version)
+
+    def _expose(self, card: HypothesisCard, bars_observed: int, data_version: str) -> None:
+        scope = {
+            **self._scope(card, 0),
+            "data_version": data_version,
+            "bars_observed": bars_observed,
+        }
         exposure_id = "is_" + canonical_json_hash(scope)
         self.ledger.insert_record(
             "exposures",
@@ -1174,7 +1585,6 @@ class CycleController:
             },
             idempotency_key=exposure_id,
         )
-        return bars
 
     def _docker_signal(
         self,
@@ -1194,6 +1604,8 @@ class CycleController:
                 spec_file=spec,
                 output_dir=out,
             )
+            if result.host_start_failed:
+                raise HostStartFailedError(result.stderr_snippet)
             if result.status != "OK" or result.signals_path is None:
                 raise _ExecutionError(f"Tier A {result.status}: {result.stderr_snippet}")
             return pl.read_parquet(result.signals_path)
@@ -1217,7 +1629,8 @@ class CycleController:
                 f"Define {FORECAST_ENTRY}(bars) as a top-level function with that one argument, "
                 "an eager polars DataFrame with columns "
                 f"{', '.join(_BAR_COLUMNS)}, sorted by symbol then ts. It holds one-minute bars "
-                f"of the Spec symbols from {window['start_utc']} to {window['end_utc']}; ts is the "
+                f"of the Spec symbols {'for one part of the window ' if self._splits else ''}"
+                f"from {window['start_utc']} to {window['end_utc']}; ts is the "
                 "UTC start of the minute as Datetime in ms, and prices and volume are Float64."
             ),
             (
@@ -1239,6 +1652,7 @@ class CycleController:
                 "resampled bar only from its last minute onward. Two identical runs must give "
                 "identical output."
             ),
+            *([self._lookback_requirement()] if self._splits else []),
             f"Installed packages: {', '.join(packages)} and the standard library.",
             (
                 f"Limits: {self._sandbox_limits()} {self._bar_size()} Use vectorised polars or numpy, and write no "
@@ -1249,6 +1663,24 @@ class CycleController:
                 "do not model them."
             ),
         ]
+
+    def _lookback_requirement(self) -> str:
+        return (
+            f"Assign the top-level constant {LOOKBACK_NAME} exactly once, as an integer literal "
+            f"from 0 to {self._max_lookback()}: how many bars before bar t can change the value at "
+            "t, counting nested windows one after another and any held position or other state. "
+            f"The host calls {FORECAST_ENTRY} on consecutive parts of the window, each with at "
+            f"least {LOOKBACK_NAME} earlier bars, and joins the results. The value at t must "
+            "therefore not depend on where the frame starts: no expanding or cumulative statistic, "
+            "no row counter, and calendar times taken from ts. The host first runs the module on "
+            f"groups of only {self._memory.group_symbols} Spec symbols in alphabetical order (all "
+            "at once when there are fewer) that together cover every symbol: each group on the "
+            "whole window, with the leakage audit, and in parts. It must run and hold positions "
+            "with every group, so derive every selection size from the symbols in the frame and "
+            "never require a certain name or number. The two results must agree "
+            f"on every bar, and with all symbols the parts must agree where they overlap: a "
+            f"difference above {LEAKAGE_ATOL:g} stops the run."
+        )
 
     def _execution_contract(self) -> tuple[str, dict[str, Any]]:
         """The contract an implementation is written to and audited against."""
@@ -1289,7 +1721,9 @@ class CycleController:
         *,
         seed: int,
         use_sandbox: bool,
+        store: Path,
     ) -> _Implementation:
+        """Write the strategy, run it and audit it; a split run keeps its data in ``store``."""
         metadata: dict[str, Any]
         spec_item = _item(lock_id, "REGISTERED_SPEC", card.model_dump(mode="json"))
         contract, capabilities = self._execution_contract()
@@ -1311,7 +1745,12 @@ class CycleController:
             )
         except ArtifactRejectedError as exc:
             # No code exists, so the run is recorded as INVALID without a code hash.
-            metadata = {"code_hash": None, "seed": seed, "spec_hash": spec_hash}
+            metadata = {
+                "code_hash": None,
+                "seed": seed,
+                "spec_hash": spec_hash,
+                "memory": self._memory.record(),
+            }
             metadata["failure"] = str(exc)
             return _Implementation(
                 card, spec_hash, lock_id, "", "", metadata, pl.DataFrame(), None, False
@@ -1332,9 +1771,12 @@ class CycleController:
                 _FORECAST_CONTRACT if entry == FORECAST_ENTRY else _ORDERS_CONTRACT
             ),
             "seed": seed,
+            "memory": self._memory.record(),
         }
         bars = pl.DataFrame()
         signals = None
+        pieces: tuple[tuple[pl.LazyFrame, pl.LazyFrame], ...] = ()
+        costs = None
         passed = False
         try:
             if entry is None:
@@ -1342,7 +1784,8 @@ class CycleController:
                     f"The implementation defines neither {FORECAST_ENTRY} nor {ORDERS_ENTRY}"
                 )
             self._check_order_type(card)
-            bars = self._bars(card, entry)
+            lookback = self._split_lookback(code, entry) if self._splits else 0
+            bars, stored, costs = self._archive_data(card, entry, store, metadata)
             with process_work_dir("evrl-strategy-") as directory:
                 work = directory
                 strategy, spec = work / "strategy.py", work / "spec.json"
@@ -1365,8 +1808,42 @@ class CycleController:
                     def invoke(frame: pl.DataFrame) -> pl.DataFrame:
                         return self._docker_signal(strategy, spec, work, frame)
 
-                    signals = invoke(bars)
-                    audit = asdict(audit_strategy_leakage(invoke, bars, n_cuts=3, seed=seed))
+                    def keep(number: int, frame: pl.DataFrame) -> pl.LazyFrame:
+                        if not self._splits:
+                            return frame.lazy()
+                        path = store / f"signals-{number:03d}.parquet"
+                        frame.write_parquet(path)
+                        return pl.scan_parquet(path)
+
+                    checks: dict[str, Any] = {
+                        "signal": _SIGNAL_COLUMN,
+                        "lookback_bars": lookback,
+                        "overlap_ms": self._memory.overlap_days * 86_400_000,
+                        "seed": seed,
+                    }
+                    kept: list[pl.LazyFrame] = []
+                    checked = None
+                    if self._splits:
+                        groups = symbol_groups(self._universe(card), self._memory.group_symbols)
+                        metadata["split_groups_passed"] = []
+                        for group in groups:
+                            metadata["split_group_failed"] = group  # until it has passed
+                            checked = check_group(
+                                invoke, stored, group, whole_card=len(groups) == 1, **checks
+                            )
+                            if checked is not None:
+                                break
+                            metadata["split_groups_passed"].append(group)
+                            del metadata["split_group_failed"]
+                    if checked is None:
+                        kept, checked = run_pieces(invoke, stored, keep=keep, **checks)
+                    audit = asdict(checked)
+                    if self._splits:
+                        pieces = tuple(zip(stored, kept, strict=False))  # fewer if it failed
+                    elif kept:
+                        signals = kept[0].collect()
+                elif self._splits:
+                    raise SplitModeError("Split mode runs strategies only in the sandbox")
                 else:
                     if code not in _TRUSTED_OFFLINE_SOURCES:
                         raise _ExecutionError(
@@ -1384,21 +1861,34 @@ class CycleController:
                         POLARS_MAX_THREADS="4",
                         OMP_NUM_THREADS="2",
                     )
-                    subprocess.run(
-                        [sys.executable, "-I", "-B", "-c", _OFFLINE_RUN, str(directory), str(seed)],
-                        cwd=work,
-                        env=env,
-                        check=True,
-                        timeout=90,
-                        capture_output=True,
-                        encoding="utf-8",
-                    )
+                    command = [sys.executable, "-I", "-B", "-c", _OFFLINE_RUN]
+                    try:
+                        subprocess.run(
+                            [*command, str(directory), str(seed)],
+                            cwd=work,
+                            env=env,
+                            check=True,
+                            timeout=90,
+                            capture_output=True,
+                            encoding="utf-8",
+                        )
+                    except subprocess.CalledProcessError as exc:
+                        # Only the trusted fixture runs here, so its exit code is no forgery.
+                        if exc.returncode in HOST_START_EXIT_CODES:
+                            raise HostStartFailedError(str(exc)) from exc
+                        raise
+                    except OSError as exc:
+                        raise HostStartFailedError(f"cannot start the process: {exc}") from exc
                     signals = pl.read_parquet(work / "signals.parquet")
                     audit = json.loads((work / "audit.json").read_text(encoding="utf-8"))
                 metadata["leakage_audit"] = audit
                 passed = audit["passed"] is True
-        except FileNotFoundError as exc:
-            metadata.update(failure_tag="DATA_GAP", failure=str(exc))
+        except SplitModeError as exc:
+            metadata.update(not_run=SPLIT_MODE_STOP, not_run_reason=str(exc))
+        except _DataGapError as exc:
+            metadata.update(not_run=DATA_GAP, not_run_reason=str(exc))
+        except HostStartFailedError as exc:
+            metadata.update(not_run=HOST_START_FAILED, not_run_reason=str(exc))
         except (
             _ExecutionError,
             ValueError,
@@ -1407,16 +1897,49 @@ class CycleController:
         ) as exc:
             metadata["failure"] = str(exc)
         return _Implementation(
-            card, spec_hash, lock_id, code, result.family, metadata, bars, signals, passed
+            card,
+            spec_hash,
+            lock_id,
+            code,
+            result.family,
+            metadata,
+            bars,
+            signals,
+            passed,
+            pieces,
+            costs,
         )
+
+    def _split_lookback(self, code: str, entry: str) -> int:
+        """The declared look-back of a strategy that split mode can run."""
+        if entry != FORECAST_ENTRY:
+            raise SplitModeError(
+                f"Split mode runs only {FORECAST_ENTRY}: the order-based engine needs the whole "
+                "window in memory"
+            )
+        lookback = declared_lookback(code)
+        if lookback > self._max_lookback():
+            raise SplitModeError(
+                f"{LOOKBACK_NAME} = {lookback} exceeds the {self._max_lookback()} bars that split "
+                "mode can verify"
+            )
+        return lookback
 
     def _assess(
         self, card: HypothesisCard, spec_hash: str, lock_id: str, *, seed: int, use_sandbox: bool
     ) -> _Assessment:
-        """Implement and test one Card, then release its bars and signals (GBs per Card)."""
-        impl = self._implement(card, spec_hash, lock_id, seed=seed, use_sandbox=use_sandbox)
-        assessment = self._test(impl, seed)
-        tested = replace(assessment.implementation, bars=pl.DataFrame(), signals=None)
+        """Implement and test one Card, then release its bars and signals (GBs per Card).
+
+        An assessment without a verdict is a stop that says nothing about the Card.
+        """
+        with process_work_dir("evrl-bars-") as store:
+            impl = self._implement(
+                card, spec_hash, lock_id, seed=seed, use_sandbox=use_sandbox, store=store
+            )
+            if "not_run" in impl.metadata:
+                return _Assessment(impl, [], None, {}, {})
+            assessment = self._test(impl, seed)
+        tested = replace(assessment.implementation, bars=pl.DataFrame(), signals=None, pieces=())
         return replace(assessment, implementation=tested)
 
     def _legacy_backtest(
@@ -1532,6 +2055,7 @@ class CycleController:
     def _placebo(
         self,
         impl: _Implementation,
+        prices: pl.DataFrame,
         orders: pl.DataFrame,
         seed: int,
         *,
@@ -1555,7 +2079,7 @@ class CycleController:
             or orders["symbol"].n_unique() != 1
         ):
             return None
-        bars = impl.bars.filter(pl.col("symbol") == orders["symbol"][0])
+        bars = prices.filter(pl.col("symbol") == orders["symbol"][0])
         available = bars.select(
             "ts",
             (pl.col(price).shift(-1 - horizon) / pl.col(price).shift(-1) - 1).alias("forward"),
@@ -1577,21 +2101,34 @@ class CycleController:
             seed=seed,
         )
 
+    def _record_attempt(self, impl: _Implementation) -> None:
+        """Put a backtest on the main ledger before it runs, so that a stopped cycle keeps it."""
+        attempt_id = uuid4().hex
+        self._event(
+            self.ledger,
+            IS_ATTEMPT_EVENT,
+            attempt_id,
+            {
+                "attempt_id": attempt_id,
+                "card_id": impl.card.card_id,
+                "card_version": impl.card.version,
+                "root_id": impl.card.root_id,
+                "cycle_id": impl.card.cycle_id,
+                "spec_hash": impl.spec_hash,
+                "code_hash": impl.metadata["code_hash"],
+            },
+            node_id=impl.card.card_id,
+            spec_hash=impl.spec_hash,
+        )
+        impl.metadata["is_attempt_id"] = attempt_id  # its run, if one is recorded, names it
+
     def _measure_legacy(self, impl: _Implementation, seed: int) -> _Measured:
         """Legacy ``propose_orders`` accounting through the injected or legacy backtest."""
-        card = impl.card
+        card, costs = impl.card, cast(_CostData, impl.costs)
         orders = self._orders(impl)
-        window = self._window("is")
-        _, data_version = self._bridge._data_root()
-        funding = self._bridge.load_bars_window(
-            "funding",
-            "perp",
-            logical_window="is",
-            start_utc=window["start_utc"],
-            end_utc=window["end_utc"],
-            symbols=orders["symbol"].unique().to_list(),
-        )
-        ticks = self._bridge.load_tick_bp_table()
+        ticks, data_version = costs.ticks, costs.data_version
+        funding = costs.funding.filter(pl.col("symbol").is_in(orders["symbol"].unique().to_list()))
+        self._record_attempt(impl)
         backtest = self._backtest(impl.bars, orders, funding, ticks)
         daily_result = cast(pl.DataFrame, backtest["daily_nav"])
         fills = cast(pl.DataFrame, backtest["fills"])
@@ -1664,21 +2201,20 @@ class CycleController:
             daily=daily.select("date", "net", "trades", "turnover"),
             cost=cost,
             nav=nav,
-            placebo=self._placebo(impl, orders, seed),
+            placebo=self._placebo(impl, impl.bars, orders, seed),
             data_version=data_version,
             fill_times=[datetime.fromtimestamp(int(ms) / 1000, UTC) for ms in stamps],
             fill_symbols=[str(symbol) for symbol in fills["symbol"].to_list()]
             if fills.height
             else [],
             fill_count=fills.height,
-            bar_minutes=self._bar_minutes(impl.bars),
+            bar_minutes=self._bar_minutes(epoch_grid(impl.bars.lazy())),
             calendar=(dates[0], dates[-1]),
         )
 
     @staticmethod
-    def _bar_minutes(bars: pl.DataFrame) -> float:
+    def _bar_minutes(stamps: np.ndarray[Any, np.dtype[np.int64]]) -> float:
         """The median bar interval in minutes (shared grid of every symbol)."""
-        stamps = np.unique(bars["ts"].dt.epoch("ms").to_numpy().astype(np.int64))
         if stamps.size < 2:
             raise _ExecutionError("Insufficient IS bars")
         return float(np.median(np.diff(stamps))) / _MINUTE_MS
@@ -1689,43 +2225,36 @@ class CycleController:
         This is the same simulator, cost model, funding convention and NAV rule the Zone B
         Trusted Runner applies out of sample.
         """
-        signals = impl.signals
-        bars = impl.bars
-        if (
-            signals is None
-            or signals.is_empty()
-            or not {"ts", _SIGNAL_COLUMN}.issubset(signals.columns)
-        ):
+        if not impl.pieces and (impl.signals is None or impl.signals.is_empty()):
             raise _ExecutionError("Missing target positions")
-        symbols = sorted(str(symbol) for symbol in bars["symbol"].unique().to_list())
-        if "symbol" not in signals.columns:
-            if len(symbols) != 1:
-                raise _ExecutionError("A cross-sectional forecast must name each symbol")
-            signals = signals.with_columns(pl.lit(symbols[0]).alias("symbol"))
-        signals = signals.select("ts", "symbol", _SIGNAL_COLUMN)
-        window = self._window("is")
-        _, data_version = self._bridge._data_root()
-        funding = self._bridge.load_bars_window(
-            "funding",
-            "perp",
-            logical_window="is",
-            start_utc=window["start_utc"],
-            end_utc=window["end_utc"],
-            symbols=symbols,
-        )
-        funding = _on_settlement_minutes(funding)
-        table = self._bridge.load_tick_bp_table()
-        unpriced = [symbol for symbol in symbols if symbol not in table]
-        if unpriced:
-            raise _ExecutionError(f"No tick size for {unpriced}: slippage cannot be costed")
-        ticks = {symbol: float(table[symbol]) for symbol in symbols}
+        # A whole window is one piece.
+        pieces = impl.pieces or ((impl.bars.lazy(), cast(pl.DataFrame, impl.signals).lazy()),)
+        all_bars = pl.concat([bars for bars, _ in pieces])
+        symbols = all_bars.select(pl.col("symbol").unique().sort()).collect()["symbol"].to_list()
+
+        def targets(signals: pl.LazyFrame) -> pl.DataFrame:
+            columns = signals.collect_schema().names()
+            if not {"ts", _SIGNAL_COLUMN}.issubset(columns):
+                raise _ExecutionError("Missing target positions")
+            if "symbol" not in columns:
+                if len(symbols) != 1:
+                    raise _ExecutionError("A cross-sectional forecast must name each symbol")
+                signals = signals.with_columns(pl.lit(symbols[0]).alias("symbol"))
+            return signals.select("ts", "symbol", _SIGNAL_COLUMN).collect()
+
+        costs = cast(_CostData, impl.costs)
+        funding, data_version = costs.funding, costs.data_version
+        ticks = {symbol: costs.ticks[symbol] for symbol in symbols}
         order_type = str(impl.card.cost_feasibility.basis["order_type"])
-        simulation = simulate_target_positions(
-            bars.select("ts", "symbol", "close"),
-            signals,
+        self._record_attempt(impl)
+        simulation = simulate_chunks(
+            (
+                (bars.select("ts", "symbol", "close").collect(), targets(signals))
+                for bars, signals in pieces
+            ),
             factsheet=self._factsheet,
             tick_bp_by_symbol=ticks,
-            funding=funding.select("ts", "symbol", "funding_rate") if funding.height else None,
+            funding=funding.select("ts", "symbol", "funding_rate"),
             max_gross_leverage=_MAX_GROSS_LEVERAGE,
             order_type=order_type,
         )
@@ -1748,8 +2277,49 @@ class CycleController:
         days, nav_returns = _daily_nav_returns(simulation.nav, simulation.bar_timestamps_ms)
         if days != cast(list[date], daily["date"].to_list()):
             raise _ExecutionError("Daily NAV returns do not align with the simulator's days")
-        bar_minutes = self._bar_minutes(bars)
-        bar_ts = bars.schema["ts"]
+        grid = np.concatenate([epoch_grid(bars) for bars, _ in pieces])
+        bar_minutes = self._bar_minutes(grid)
+        placebo = None
+        if len(symbols) == 1:
+            placebo = self._forecast_placebo(
+                impl,
+                all_bars.select("ts", "symbol", "close").collect(),
+                pl.concat([targets(signals) for _, signals in pieces]),
+                seed,
+                bar_ms=round(bar_minutes * _MINUTE_MS),
+            )
+        first, last = (
+            datetime.fromtimestamp(int(stamp) / 1000, UTC).date() for stamp in (grid[0], grid[-1])
+        )
+        fills = simulation.fills
+        return _Measured(
+            daily=daily,
+            cost=simulation.cost_result,
+            nav=self._judged_nav(simulation),
+            placebo=placebo,
+            data_version=data_version,
+            fill_times=[
+                datetime.fromtimestamp(int(ms) / 1000, UTC) for ms in fills["ts_ms"].to_list()
+            ],
+            fill_symbols=[str(symbol) for symbol in fills["symbol"].to_list()],
+            fill_count=simulation.trade_count,
+            bar_minutes=bar_minutes,
+            calendar=(first, last),
+            metrics=dict(simulation.metrics),
+            nav_returns=nav_returns,
+        )
+
+    def _forecast_placebo(
+        self,
+        impl: _Implementation,
+        prices: pl.DataFrame,
+        signals: pl.DataFrame,
+        seed: int,
+        *,
+        bar_ms: int,
+    ) -> PlaceboDiagnosticResult | None:
+        """A forecast executes at the close of bar t+1: its placebo uses close-to-close."""
+        bar_ts = prices.schema["ts"]
         signal_ts = pl.col("ts")
         if signals.schema["ts"].is_integer():
             # Integer epoch-ms timestamps (allowed by the contract) joined on the bars' clock.
@@ -1763,33 +2333,7 @@ class CycleController:
             signal_ts.alias("signal_ts"),
             pl.col(_SIGNAL_COLUMN).cast(pl.Float64).alias("target"),
         )
-        first, last = (
-            cast(date, value)
-            for value in bars.select(
-                pl.col("ts").min().dt.date().alias("first"),
-                pl.col("ts").max().dt.date().alias("last"),
-            ).row(0)
-        )
-        fills = simulation.fills
-        return _Measured(
-            daily=daily,
-            cost=simulation.cost_result,
-            nav=self._judged_nav(simulation),
-            # A forecast executes at the close of bar t+1: its placebo uses close-to-close.
-            placebo=self._placebo(
-                impl, orders, seed, bar_ms=round(bar_minutes * _MINUTE_MS), price="close"
-            ),
-            data_version=data_version,
-            fill_times=[
-                datetime.fromtimestamp(int(ms) / 1000, UTC) for ms in fills["ts_ms"].to_list()
-            ],
-            fill_symbols=[str(symbol) for symbol in fills["symbol"].to_list()],
-            fill_count=simulation.trade_count,
-            bar_minutes=bar_minutes,
-            calendar=(first, last),
-            metrics=dict(simulation.metrics),
-            nav_returns=nav_returns,
-        )
+        return self._placebo(impl, prices, orders, seed, bar_ms=bar_ms, price="close")
 
     @staticmethod
     def _judged_nav(simulation: SimulationResult) -> NAVMetrics:
@@ -1861,15 +2405,16 @@ class CycleController:
             symbols=measured.fill_symbols,
         )
         estimand = card.primary_estimand
-        horizon = estimand.get("horizon_bars")
-        holding = (
-            horizon * measured.bar_minutes
-            if type(horizon) is int and horizon >= 1 and measured.bar_minutes > 0
-            else None
+        # The Card may state its horizon twice; the longer one is the cautious reading.
+        bars = estimand.get("horizon_bars")
+        seconds = duration_seconds(estimand.get("horizon"))
+        holding = max(
+            bars * measured.bar_minutes if type(bars) is int and bars >= 1 else 0.0,
+            seconds / 60 if seconds is not None else 0.0,
         )
         declared = estimand.get("overlapping_horizon")
         # A card may declare overlap; it can never declare a multi-day holding away.
-        overlapping = declared is True or (holding is not None and holding > _DAY_MINUTES)
+        overlapping = declared is True or holding > _DAY_MINUTES
         hac = None
         if overlapping:
             # Daily observations: a multi-day holding sets the lag, otherwise the automatic one.
@@ -1877,7 +2422,7 @@ class CycleController:
                 compute_hac_t_stat(
                     net, holding_period_minutes=holding, obs_freq_minutes=_DAY_MINUTES
                 )
-                if holding is not None and holding > _DAY_MINUTES
+                if holding > _DAY_MINUTES
                 else compute_hac_t_stat(net)
             )
         bootstrap = None
@@ -1897,7 +2442,6 @@ class CycleController:
             return self._failed(
                 impl,
                 impl.metadata.get("failure", "Leakage checks failed"),
-                tag=impl.metadata.get("failure_tag", "IMPL_DEFECT"),
             )
         try:
             if impl.metadata.get("entry_fn") == FORECAST_ENTRY:
@@ -1905,8 +2449,6 @@ class CycleController:
             else:
                 measured = self._measure_legacy(impl, seed)
             stats = self._statistics(card, measured, seed)
-        except FileNotFoundError as exc:
-            return self._failed(impl, str(exc), tag="DATA_GAP")
         except (ValueError, KeyError, pl.exceptions.PolarsError) as exc:
             return self._failed(impl, str(exc))
         cost, nav, placebo, daily = measured.cost, measured.nav, measured.placebo, measured.daily
@@ -2112,6 +2654,8 @@ class CycleController:
         use_sandbox: bool,
     ) -> dict[str, Any]:
         cycle_id: str = plan["cycle_id"]
+        # A paused cycle is lost, so pause before the first call and before each implementation.
+        self._skills.require_reviewer()
         fixed = self._observe()
         for observation in fixed:
             staged.insert_record(
@@ -2128,16 +2672,32 @@ class CycleController:
                 idempotency_key=f"{cycle_id}:{observation.item_id}",
             )
         explored, eda_status = self._explore(cycle_id, fixed)
-        cards, rejected = self._generate(plan, base, [*fixed, *explored])
+        generated, rejected = self._generate(plan, base, [*fixed, *explored])
         for rejection in rejected:
             self._event(staged, "CARD_REJECTED", rejection["card_id"], rejection)
+        # Before triage, so that these Cards take no execution place from the others.
+        cards, refused = [], []
+        for card in generated:
+            reason = self._missing_statistic(card)
+            if reason is None:
+                cards.append(card)
+                continue
+            self._event(staged, STATISTIC_NOT_IMPLEMENTED, card.card_id, {"reason": reason})
+            refused.append(
+                {
+                    "card_id": card.card_id,
+                    "slot": card.slot,
+                    "state": STATISTIC_NOT_IMPLEMENTED,
+                    "reason": reason,
+                }
+            )
         decisions = self._triage.triage_batch(
             cards,
             mandate=self.mandate,
             m_limit=self._policy.budgets.ready_execute_m,
             seed=seed,
         )
-        registered: list[tuple[HypothesisCard, str, str]] = []
+        assessments: list[_Assessment] = []
         unregistered: dict[str, tuple[str, str]] = {}
         for card, decision in zip(cards, decisions, strict=True):
             if decision.next_lifecycle_state is not OwnLifecycleState.TRIAGED:
@@ -2148,19 +2708,39 @@ class CycleController:
                 self._event(staged, HOST_CAPACITY, card.card_id, {"reason": reason})
                 unregistered[card.card_id] = (HOST_CAPACITY, reason)
                 continue
+            self._skills.require_reviewer()
+            staged.hold()
             try:
                 spec_hash, lock_id = register_and_lock_spec(
                     card, mandate=self.mandate, ledger=staged
                 )
             except RefinementLimitExceededError as exc:
+                staged.release()
                 self._event(staged, "REFINEMENT_LIMIT", card.card_id, {"reason": str(exc)})
                 unregistered[card.card_id] = ("REFINEMENT_LIMIT", str(exc))
                 continue
-            registered.append((card, spec_hash, lock_id))
-        assessments = [
-            self._assess(card, spec, lock, seed=seed, use_sandbox=use_sandbox)
-            for card, spec, lock in registered
-        ]
+            assessment = self._assess(card, spec_hash, lock_id, seed=seed, use_sandbox=use_sandbox)
+            if assessment.verdicts:
+                staged.release()
+                assessments.append(assessment)
+                continue
+            # Like HOST_CAPACITY the Card stays new: no registration, verdict or trial. The event
+            # keeps what was tried, and bars that were read are already recorded as exposure.
+            staged.withdraw()
+            tried = assessment.implementation.metadata
+            state, reason = tried["not_run"], tried["not_run_reason"]
+            self._event(
+                staged,
+                state,
+                card.card_id,
+                {
+                    "reason": reason,
+                    "card": card.model_dump(mode="json"),
+                    "lock_id": lock_id,
+                    "implementation": tried,
+                },
+            )
+            unregistered[card.card_id] = (state, reason)
         freeze = self._record_assessments(staged, assessments, cycle_id)
         final = [assessment.verdicts[-1] for assessment in assessments]
         run_ids = {a.implementation.card.card_id: a.verdicts[-1].run_id for a in assessments}
@@ -2244,15 +2824,17 @@ class CycleController:
             "cycle_idx": plan["cycle_idx"],
             "cycle_plan": plan,
             "steps": _STEPS,
-            "generated": len(cards) + len(rejected),
-            "candidates": len(cards),
+            "memory": self._memory.record(),
+            "generated": len(generated) + len(rejected),
+            "candidates": len(generated),
             "valid": sum(
                 d.next_lifecycle_state is not OwnLifecycleState.INVALID for d in decisions
             ),
-            "registered": len(registered),
+            "registered": len(assessments),
             "backtests": sum(bool(assessment.backtest_summary) for assessment in assessments),
             "card_outcomes": [
                 *rejected,
+                *refused,
                 *(
                     {
                         "card_id": card.card_id,
@@ -2328,6 +2910,13 @@ class CycleController:
             previous = _payload(committed[0])
             if previous["cycle_plan"]["seed"] != seed or previous["use_sandbox"] != use_sandbox:
                 raise PolicyViolationError("Completed cycle was recorded with different parameters")
+            # Cycles recorded before the modes existed held the whole window in memory.
+            mode = previous.get("memory", {"mode": "parallel"})["mode"]
+            if mode != self._memory.mode:
+                raise PolicyViolationError(
+                    f"This ledger already holds cycle {cycle_idx} run in {mode} mode; use another "
+                    f"--ledger-path to run it in {self._memory.mode} mode"
+                )
             return previous
         plan, base = self._orient(cycle_idx, seed)
         with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
@@ -2344,8 +2933,10 @@ class CycleController:
                     "status": "PAUSED_QUOTA",
                     "cycle_idx": cycle_idx,
                     "cycle_plan": plan,
+                    "memory": self._memory.record(),
                     "provider": exc.provider,
                     "cooldown_until_utc": exc.cooldown_until_utc,
+                    "reason": str(exc),
                 }
                 self._event(self.ledger, "CYCLE_PAUSED_QUOTA", uuid4().hex, paused)
                 return paused

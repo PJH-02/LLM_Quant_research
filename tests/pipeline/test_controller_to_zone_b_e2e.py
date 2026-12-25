@@ -50,6 +50,7 @@ from core.budget import BudgetManager
 from core.cli_adapters import CliInvocationResult, sha256_hex
 from core.context_compiler import ContextCompiler
 from core.contracts import CliProvider, EvidenceClass, OwnLifecycleState, ZoneId
+from core.host_memory import plan_memory
 from core.model_gateway import ModelGateway
 from core.prompt_compiler import PromptCompiler
 from core.schemas import CohortContract, HypothesisCard
@@ -100,7 +101,7 @@ SEED = 7
 HOUR_MS = 3_600_000
 SYMBOL = "SYNTH-A"
 IS_START = datetime(2022, 1, 1, tzinfo=UTC)
-IS_HOURS = 24 * 120
+IS_HOURS = 24 * 1096  # the whole window
 # Zone B chronology (as in tests/security/test_canary_leakage.py): every Zone A row is
 # written at the real clock, the human freeze and the OOS window follow it.
 OOS_START = "2035-01-01T00:00:00Z"
@@ -344,6 +345,7 @@ def build_hourly_controller(
         triage_engine=DeterministicTriageEngine(factsheet, ledger),
         own_judge=OwnStage0To3Judge(),
         sandbox_runner=DockerTierARunner(),
+        memory=plan_memory("parallel", 16.0),
         observation_bounds=cli._FIXTURE_DISCOVERY_BOUNDS,
         evrl_mode=evrl_mode,
         sync_procedural_lessons=sync_procedural_lessons,
@@ -541,7 +543,7 @@ def test_controller_stage3_to_zone_b_candidate_report(
     mvs = json.loads(verdict["payload_json"])["uncertainty"]["mvs"]
     assert mvs["evidence"]["sufficient"] is True
     assert mvs["evidence"]["effective_trades"] > 0
-    assert mvs["evidence"]["calendar_days"] == 120
+    assert mvs["evidence"]["calendar_days"] == IS_HOURS // 24
     [run] = ledger.query_events(table="runs", filters={"run_id": verdict["run_id"]})
     run_payload = json.loads(run["payload_json"])
     assert run["stage"] == 3
@@ -732,6 +734,18 @@ def _parity_cohort(symbols: Sequence[str], cohort_id: str) -> CohortContract:
     )
 
 
+def measure_on(controller: CycleController, root: Path, bars: pl.DataFrame) -> None:
+    """Measure on these hourly bars, whose days become the in-sample window."""
+    window_of = controller._window
+    first, last = bars["ts"].min(), bars["ts"].max()
+    days = {
+        "start_utc": first.isoformat(),
+        "end_utc": (last + timedelta(hours=1, milliseconds=-1)).isoformat(),
+    }
+    controller._window = lambda name: {**window_of(name), **(days if name == "is" else {})}
+    controller._bridge = _ParityData(root, bars)
+
+
 @pytest.mark.parametrize(
     ("profile", "strategy", "symbols"),
     [
@@ -759,7 +773,7 @@ def test_controller_is_and_zone_b_oos_metrics_agree(
     controller = build_hourly_controller(
         zones[ZoneId.ZONE_A].ledger_db, strategy=strategy, symbols=symbols
     )
-    controller._bridge = _ParityData(zones[ZoneId.ZONE_A].root, bars)
+    measure_on(controller, zones[ZoneId.ZONE_A].root, bars)
     card_payload = _card(1, 1)
     card_payload.update(card_id="card-parity", root_id="root-parity", profiles=[profile])
     card_payload["primary_estimand"]["symbols"] = list(symbols)
@@ -779,6 +793,7 @@ def test_controller_is_and_zone_b_oos_metrics_agree(
         bars,
         signals,
         True,
+        costs=controller._cost_data(card, "compute_forecast", bars.lazy()),
     )
     measured = controller._measure_unified(impl, SEED)
     assert measured.metrics is not None

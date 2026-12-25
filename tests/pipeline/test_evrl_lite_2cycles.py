@@ -30,6 +30,7 @@ from core.budget import BudgetManager
 from core.cli_adapters import CliInvocationResult, sha256_hex
 from core.context_compiler import CompiledContextPack, ContextCompiler, ContextItem, ContextMode
 from core.contracts import CliProvider, ZoneId
+from core.host_memory import plan_memory
 from core.model_gateway import ModelGateway
 from core.prompt_compiler import (
     UNTRUSTED_CLOSE,
@@ -182,7 +183,9 @@ def _build_synthetic_data_root(root: Path) -> Path:
             for idx, symbol in enumerate(_SYMBOLS):
                 stamps: list[datetime] = []
                 prices: list[float] = []
-                for day in range(1, days + 1):
+                # The window has bars on its last day too, as a run requires.
+                closing = [31] if (year, month) == (2024, 12) else []
+                for day in [*range(1, days + 1), *closing]:
                     base = datetime(year, month, day, 0, 0, tzinfo=UTC)
                     exit_px = (99.7 if day % 5 == 0 else 101.5) if symbol == "BTCUSDT" else 100.0
                     # 00:00/00:01 entry, 01:00/01:01 exit (one hour later).
@@ -196,7 +199,6 @@ def _build_synthetic_data_root(root: Path) -> Path:
                     dense_ts = [dense_start + timedelta(minutes=i) for i in range(11 * 1440)]
                     walk = 100.0 + np.cumsum(dense_rng.normal(0.0, 0.05, len(dense_ts)))
                     frame = pl.concat([frame, _frame(symbol, dense_ts, walk)])
-                bar_rows.append(frame)
                 is_fund_ts: list[datetime] = []
                 cur = datetime(year, month, 1, 0, 0, tzinfo=UTC)
                 nxt = (
@@ -208,6 +210,17 @@ def _build_synthetic_data_root(root: Path) -> Path:
                     is_fund_ts.append(cur)
                     cur += timedelta(hours=8)
                 fund_rows.append(_funding(symbol, is_fund_ts))
+                # A run needs a bar at every settlement. The sparse strategy orders on those of
+                # days 3-15, so they get the next minute too, and the last one an exit. Every
+                # added bar has the entry price: a position held across them earns nothing.
+                added = {*is_fund_ts}
+                for day in range(days + 1, 16):
+                    base = datetime(year, month, day, 0, 0, tzinfo=UTC)
+                    added |= {
+                        base + timedelta(minutes=m) for m in (1, 60, 61)[: 3 if day == 15 else 1]
+                    }
+                new = sorted(added - {*frame["ts"]})
+                bar_rows.append(pl.concat([frame, _frame(symbol, new, [100.0 + idx] * len(new))]))
             for name, frames in (("kline_1m", bar_rows), ("funding", fund_rows)):
                 out = root / "is" / name / "venue=binance_um" / f"month={ym}"
                 out.mkdir(parents=True, exist_ok=True)
@@ -1062,6 +1075,7 @@ def _build_harness(tmp_path: Path) -> _Harness:
         triage_engine=DeterministicTriageEngine(factsheet, ledger),
         own_judge=OwnStage0To3Judge(),
         sandbox_runner=sandbox,
+        memory=plan_memory("parallel", 16.0),
         observation_bounds=("2021-01-01T00:00:00Z", "2021-01-01T23:59:59Z"),
     )
 

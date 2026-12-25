@@ -6,13 +6,33 @@ compute:
   host_ram_gb: 15.7
   max_concurrent_workers: 2  # Multiplier for the default campaign live RSS pool
   max_docker_memory_mb: 3072  # Per-job RSS ceiling in MB
-  # Most symbols a Card may backtest over the full IS window of one-minute bars (3 years, about
-  # 1.58M rows a symbol); a larger Card stops as HOST_CAPACITY before its bars are loaded.
-  # Measured 2026-12-24 on this 15.7 GB host with 3-5 GB free, one generated A3 strategy in the
-  # Tier A sandbox: 4 symbols = 10 sandbox runs and the whole leakage audit pass in 55 s, lowest
-  # free memory 1.0 GB; 8 symbols = one run passes, 1.3 GB, audit not tried; 12 symbols = stopped
-  # below 0.6 GB free. A machine with more memory may raise it after the same measurement.
-  max_full_is_backtest_symbols: 4
+  # Most symbols a Card may backtest over the IS window (3 years of one-minute bars, about
+  # 1.58M rows a symbol), by memory mode and installed RAM; a larger Card stops as HOST_CAPACITY.
+  # measured: 2026-12-25 on a 16 GB PC with 3.4-4.0 GB free, a cross-sectional strategy through
+  #   the sandbox, the checks and the simulator (symbols: seconds, lowest free memory). parallel
+  #   4: 109 s, 1.04 GB. split 4: 225 s, 1.92; 8: 266 s, 2.06; 16: 243 s, 1.87. Other work ran on the
+  #   PC, so the times are rough. The split figures predate the check of every symbol over the
+  #   whole window, in groups of the parallel limit of the same row: not measured again yet.
+  # estimate: measured limit x RAM / 16, at most the largest Card that has run at all: 16 symbols
+  #   split, 8 parallel (one sandbox run; its container has 3 GB whatever the RAM).
+  # Every run also needs about 4 GB for the monitoring panels, in both modes.
+  # How to measure again: docs/04_TEAM_COLLABORATION.md section 2.1.
+  memory_modes:
+    split_piece_days: 90   # longest piece; the window is cut into equal ones
+    split_overlap_days: 7  # computed by both neighbouring runs and compared
+    by_ram_gb:
+      8:
+        parallel: { symbols: 2, basis: estimate }
+        split: { symbols: 8, basis: estimate }
+      16:
+        parallel: { symbols: 4, basis: measured }
+        split: { symbols: 16, basis: measured }
+      32:
+        parallel: { symbols: 8, basis: estimate }
+        split: { symbols: 16, basis: estimate }
+      64:
+        parallel: { symbols: 8, basis: estimate }
+        split: { symbols: 16, basis: estimate }
   polars_max_threads: 4
   omp_num_threads: 2
   default_campaign_cpu_sec: 14400

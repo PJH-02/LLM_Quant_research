@@ -63,6 +63,7 @@ from numpy.typing import NDArray
 from core.contracts import SiloId, ZoneId, canonical_json_hash
 from core.exceptions import (
     AppendOnlyViolationError,
+    HostStartFailedError,
     LookaheadViolationError,
     PolicyViolationError,
     ZoneAccessDeniedError,
@@ -70,6 +71,7 @@ from core.exceptions import (
 from core.schemas import CohortContract, LedgerEvent
 from core.zones import ZonePaths, assert_zone_boundary
 from evaluation.exposure import known_scope_terms, scope_time
+from evaluation.funding_coverage import missing_funding
 from evaluation.sandbox.docker_runner import (
     STDERR_SNIPPET_CHARS,
     DockerTierARunner,
@@ -95,6 +97,7 @@ __all__ = [
     "ATTEMPT_EVENT_TYPE",
     "DECISION_STATISTICS",
     "HISTORY_TABLES",
+    "HOST_START_FAILED",
     "ISOLATION_DOCKER",
     "ISOLATION_SUBPROCESS",
     "LEAKAGE_COVERAGE_LIMITS",
@@ -121,6 +124,7 @@ __all__ = [
     "exposure_scope_covers_run",
     "frozen_terms",
     "load_registration",
+    "recorded_result",
     "register_frozen_cohort",
     "require_registration",
     "require_zone_b_ledger",
@@ -132,6 +136,7 @@ __all__ = [
 REDACTED_STRATEGY_ERROR: Final = "STRATEGY_RUNTIME_ERROR_REDACTED"
 LOOKAHEAD_REPLAY_ERROR: Final = "LOOKAHEAD_REPLAY_INCONSISTENT"
 LOOKAHEAD_COVERAGE_INSUFFICIENT: Final = "LOOKAHEAD_COVERAGE_INSUFFICIENT"
+HOST_START_FAILED: Final = "HOST_START_FAILED"  # technical: says nothing about the strategy
 AUDIT_WRITE_FAILED: Final = "ZONE_B_AUDIT_WRITE_FAILED"
 LEAKAGE_COVERAGE_LIMITS: Final = (
     "Finite replay checks exercise positions at or shortly before listed cuts. "
@@ -955,10 +960,14 @@ def _claim_attempt(
             )
         )
     except AppendOnlyViolationError:
-        raise PolicyViolationError(
-            f"candidate {candidate_id!r} of cohort {terms.cohort.cohort_id!r} already used its "
-            "single evaluation attempt; a re-run needs a new cohort"
-        ) from None
+        raise _attempt_used(terms.cohort.cohort_id, candidate_id) from None
+
+
+def _attempt_used(cohort_id: str, candidate_id: str) -> PolicyViolationError:
+    return PolicyViolationError(
+        f"candidate {candidate_id!r} of cohort {cohort_id!r} already used its "
+        "single evaluation attempt; a re-run needs a new cohort"
+    )
 
 
 def claimed_run_id(ledger: AppendOnlyLedger, cohort_id: str, candidate_id: str) -> str | None:
@@ -975,6 +984,23 @@ def claimed_run_id(ledger: AppendOnlyLedger, cohort_id: str, candidate_id: str) 
     return run_id if isinstance(run_id, str) else None
 
 
+def recorded_result(
+    ledger: AppendOnlyLedger, cohort_id: str, candidate_id: str
+) -> dict[str, Any] | None:
+    """The result of the candidate's finished run; ``None`` if there is none on record.
+
+    Runs recorded before results were kept have only its hash. The judge checks that hash.
+    """
+    run_id = claimed_run_id(ledger, cohort_id, candidate_id)
+    if run_id is None:
+        return None
+    rows = ledger.query_events(
+        table="events", filters={"event_type": RUN_EVENT_TYPE, "node_id": run_id}
+    )
+    result = json.loads(rows[0]["payload_json"]).get("result") if len(rows) == 1 else None
+    return result if isinstance(result, dict) else None
+
+
 def _simulation_event(result: Mapping[str, Any], *, audit_sha256: str | None = None) -> LedgerEvent:
     """The append-only record binding a run id to the hash of its full result."""
     payload: dict[str, Any] = {
@@ -989,6 +1015,8 @@ def _simulation_event(result: Mapping[str, Any], *, audit_sha256: str | None = N
         "leakage_coverage": result["leakage_coverage"],
         "audit_ref": result["audit_ref"],
         "audit_sha256": audit_sha256,
+        # The run is never repeated, so a judge interrupted after it needs the result itself.
+        "result": dict(result),
     }
     return zone_b_event(
         RUN_EVENT_TYPE,
@@ -1033,6 +1061,12 @@ import polars as pl
 bars = pl.read_parquet(bars_path)
 module_spec = importlib.util.spec_from_file_location("zone_b_strategy", strategy_path)
 module = importlib.util.module_from_spec(module_spec)
+# Tell the parent that the strategy starts now, then give up the pipe: nothing the strategy
+# does can take this back.
+os.write(1, b"1")
+null = os.open(os.devnull, os.O_WRONLY)
+os.dup2(null, 1)
+os.close(null)
 module_spec.loader.exec_module(module)
 signals = getattr(module, spec["entry_fn"])(bars)
 if not isinstance(signals, pl.DataFrame) or "ts" not in signals.columns:
@@ -1050,7 +1084,9 @@ class RestrictedSubprocessRunner:
     """Run a strategy in a child Python process with ``env={}`` (offline test path only).
 
     Same output contract as the Tier A sandbox (``signals.parquet`` + ``run_meta.json``;
-    stdout discarded; stderr kept as a bounded tail for the internal audit log). The child's
+    stdout discarded; stderr kept as a bounded tail for the internal audit log). A child that
+    ends before the harness reaches the strategy is a host start failure, whatever its exit
+    code; afterwards no exit code is one, because the strategy could choose it. The child's
     working directory and stderr file live in the caller's private ``scratch_dir``. It
     provides no network, filesystem or resource isolation, so the Trusted Judge never
     accepts its results as evidence (``NON_ISOLATED_EXECUTION``).
@@ -1097,19 +1133,25 @@ class RestrictedSubprocessRunner:
         ]
         stderr_path = Path(scratch_dir) / "stderr.log"
         with open(stderr_path, "xb") as stderr:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=stderr,
-                env={},
-                cwd=scratch_dir,
-            )
             try:
-                returncode: int | None = proc.wait(timeout=self.timeout_sec)
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr,
+                    env={},
+                    cwd=scratch_dir,
+                )
+            except OSError as exc:
+                wall, reason = time.monotonic() - started, f"cannot start the process: {exc}"
+                return SandboxExecutionResult("RUNTIME_ERROR", None, wall, -1, reason, True)
+            returncode: int | None
+            try:
+                began, _ = proc.communicate(timeout=self.timeout_sec)
+                returncode = proc.returncode
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait()
+                began, _ = proc.communicate()
                 returncode = None
         tail = _tail(stderr_path)
         wall = time.monotonic() - started
@@ -1126,7 +1168,7 @@ class RestrictedSubprocessRunner:
         _clear(Path(output_dir))
         snippet = f"{reason}\n{tail}"[-STDERR_SNIPPET_CHARS:]
         exit_code = -1 if returncode is None else returncode
-        return SandboxExecutionResult(status, None, wall, exit_code, snippet)
+        return SandboxExecutionResult(status, None, wall, exit_code, snippet, not began)
 
 
 def _tail(path: Path) -> str:
@@ -1594,6 +1636,24 @@ class ZoneBTrustedRunner:
         return source
 
     # ------------------------------------------------------------------ run
+    @staticmethod
+    def _check_funding(funding: pl.DataFrame, terms: FrozenTerms, grid: _DeclaredGrid) -> None:
+        if isinstance(funding, pl.DataFrame) and funding.is_empty():
+            window = (grid.start, grid.end)
+            raise PolicyViolationError(f"DATA_GAP: the funding feed is empty over {window} ms")
+        try:
+            rows = validate_funding(funding, terms.symbols)
+        except (ValueError, pl.exceptions.PolarsError) as exc:
+            raise PolicyViolationError(f"invalid funding rows: {exc}") from None
+        if not grid.contains_all(rows["ts_ms"].to_numpy().astype(np.int64, copy=False)):
+            raise PolicyViolationError(
+                "invalid funding rows: a funding timestamp is not on the bar grid"
+            )
+        missing = missing_funding(funding, terms.symbols, grid.start, grid.end)
+        if missing:
+            gaps = {s: f"{len(g)} gaps, first {g[0]} ms" for s, g in missing.items()}
+            raise PolicyViolationError(f"DATA_GAP: funding lacks settlements: {gaps}")
+
     def run_isolated_strategy(
         self,
         *,
@@ -1602,8 +1662,9 @@ class ZoneBTrustedRunner:
         cohort_contract: CohortContract,
         oos_bars_loader: Callable[[], pl.DataFrame],
         candidate_id: str | None = None,
-        funding: pl.DataFrame | None = None,
+        funding: pl.DataFrame | Callable[[], pl.DataFrame] | None = None,
         bar_interval_ms: int | None = None,
+        admit: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """4계층 실행:
         1. Strategy Code는 Docker(--network none --read-only) 안에서 승인된 view 데이터만 받아
@@ -1612,11 +1673,17 @@ class ZoneBTrustedRunner:
            /NAV 회계 직접 계산.
         3. 전략 코드의 예외/로그/stdout은 Zone B 내부 감사 로그에만 남기고 호출자에게 원문 미반환.
 
-        ``funding`` (optional, host-supplied ``ts``/``symbol``/``funding_rate`` rows) adds
-        realized funding cash flows through ``evaluation.simulator``. It requires the trusted
-        ``bar_interval_ms``: before the attempt is claimed (and before any OOS byte is read)
-        the rows are checked against the frozen instruments and the declared grid
+        ``funding`` (optional, host-supplied ``ts``/``symbol``/``funding_rate`` rows or their
+        loader) adds realized funding cash flows through ``evaluation.simulator``. A loader is
+        called only after ``evaluation_at`` and only while the attempt is unused. Funding
+        requires the trusted ``bar_interval_ms``: before the attempt is claimed (and before any
+        OOS bar is read) the rows are checked against the frozen instruments and the declared grid
         ``window_start + k * bar_interval_ms``; the loaded bars must then lie on that grid.
+        A feed that lacks settlements (``evaluation.funding_coverage``) is refused there too:
+        the simulator would count each one as zero.
+
+        ``admit`` runs once every check has passed, right before the attempt is claimed; if it
+        raises, the attempt stays unused.
         """
         if not isinstance(cohort_contract, CohortContract):
             raise TypeError("cohort_contract must be a CohortContract")
@@ -1625,15 +1692,6 @@ class ZoneBTrustedRunner:
         funding_grid: _DeclaredGrid | None = None
         if funding is not None:
             funding_grid = _declared_grid(terms, bar_interval_ms)
-            try:
-                rows = validate_funding(funding, terms.symbols)
-            except (ValueError, pl.exceptions.PolarsError) as exc:
-                raise PolicyViolationError(f"invalid funding rows: {exc}") from None
-            settled = rows["ts_ms"].to_numpy().astype(np.int64, copy=False)
-            if not funding_grid.contains_all(settled):
-                raise PolicyViolationError(
-                    "invalid funding rows: a funding timestamp is not on the bar grid"
-                )
         elif bar_interval_ms is not None:
             raise PolicyViolationError("bar_interval_ms is only used to align funding rows")
         candidate = _resolve_candidate(terms.cohort, candidate_id)
@@ -1642,12 +1700,18 @@ class ZoneBTrustedRunner:
             raise CodeHashMismatchError(
                 "expected_sha256 is not the frozen digest registered for this candidate"
             )
-        source = self._frozen_source(strategy_file, frozen_sha)
         now = self._clock()
         if now < terms.evaluation_at:
             raise PolicyViolationError(
                 "protected data may not be read before the cohort's evaluation_at"
             )
+        if claimed_run_id(self._ledger, terms.cohort.cohort_id, candidate) is not None:
+            raise _attempt_used(terms.cohort.cohort_id, candidate)
+        rows: pl.DataFrame | None = None
+        if funding is not None and funding_grid is not None:
+            rows = funding() if callable(funding) else funding
+            self._check_funding(rows, terms, funding_grid)
+        source = self._frozen_source(strategy_file, frozen_sha)
         run_id = f"zbrun_{uuid.uuid4().hex}"
         # Secret per-run replay randomness, drawn before the attempt is claimed. Neither seed
         # is ever placed in the result, the coverage, the ledger or the audit record.
@@ -1657,6 +1721,8 @@ class ZoneBTrustedRunner:
         perturb_seed = int(
             hashlib.sha256(f"{run_id}:{raw_seed}:perturb".encode()).hexdigest()[:16], 16
         ) & ((1 << 63) - 1)
+        if admit is not None:
+            admit()
         _claim_attempt(self._ledger, registration, candidate, run_id, now)
 
         # The private stage is created and verified before any OOS byte is read; the bars are
@@ -1680,17 +1746,22 @@ class ZoneBTrustedRunner:
                 rng_seed=raw_seed,
             )
             causal: bool | None = None
+            host_start_failed = sandbox.host_start_failed
             if positions is not None:
-                causal, replay_details = self._causality_replay(
-                    stage,
-                    view,
-                    positions,
-                    source,
-                    frozen_sha,
-                    coverage,
-                    perturb_seed=perturb_seed,
-                    multi_symbol=approved.row_symbols is not None,
-                )
+                try:
+                    causal, replay_details = self._causality_replay(
+                        stage,
+                        view,
+                        positions,
+                        source,
+                        frozen_sha,
+                        coverage,
+                        perturb_seed=perturb_seed,
+                        multi_symbol=approved.row_symbols is not None,
+                    )
+                except HostStartFailedError as exc:
+                    host_start_failed = True
+                    replay_details = [f"replay not run: {exc}"]
         finally:
             shutil.rmtree(stage)
 
@@ -1720,10 +1791,12 @@ class ZoneBTrustedRunner:
             "account_ruined": None,
             "audit_ref": None,
         }
-        if positions is not None and coverage["covered"] is not True:
+        if host_start_failed:
+            result["error"] = HOST_START_FAILED
+        elif positions is not None and coverage["covered"] is not True:
             result["error"] = LOOKAHEAD_COVERAGE_INSUFFICIENT
         elif positions is not None and causal is True:
-            result.update(self._simulate(approved, positions, terms, funding))
+            result.update(self._simulate(approved, positions, terms, rows))
             result["execution_status"] = "VALID"
             result["error"] = None
         elif positions is not None:
@@ -1735,7 +1808,7 @@ class ZoneBTrustedRunner:
         except (ZoneAccessDeniedError, TypeError, ValueError):
             result.update(
                 execution_status="INVALID",
-                error=AUDIT_WRITE_FAILED,
+                error=HOST_START_FAILED if host_start_failed else AUDIT_WRITE_FAILED,
                 metrics={},
                 period_start=None,
                 period_end=None,
@@ -1820,7 +1893,8 @@ class ZoneBTrustedRunner:
         A position at ``t`` must not change when bars after ``t`` are removed or perturbed
         (05 §5 dynamic prefix-truncation / future-perturbation checks). For a cross-section
         the signals carry ``symbol`` and are compared per ``(ts, symbol)``; every replay view
-        keeps whole timestamps, so a cut covers all instruments of a bar.
+        keeps whole timestamps, so a cut covers all instruments of a bar. A replay that the
+        host cannot start raises ``HostStartFailedError``.
         """
         counter = itertools.count(1)
         failures: list[str] = []
@@ -1848,6 +1922,8 @@ class ZoneBTrustedRunner:
                 )
             finally:
                 shutil.rmtree(call_dir)
+            if sandbox.host_start_failed:
+                raise HostStartFailedError(f"{detail}\n{sandbox.stderr_snippet}")
             if positions is None:
                 failures.append(f"{detail}\n{sandbox.stderr_snippet}")
                 raise _ReplayFailedError(detail)

@@ -3,8 +3,8 @@
 Covers knowledge seeding (default on outside the synthetic fixture, idempotent), dynamic
 knowledge queries, the ``run --mode full`` path, procedural lesson sync, and every new
 subcommand (``retrospective``, ``reopen-audit``, ``freeze-request``, ``freeze-approve``,
-``zone-b-eval``, ``finalize-report``) including their explicit error exits. The real-clock
-freeze chain reuses the synthetic hourly controller of
+``zone-b-eval``, ``finalize-report``) including their explicit error exits. The freeze
+chain reuses the synthetic hourly controller of
 ``tests/pipeline/test_controller_to_zone_b_e2e.py`` (loaded by path: ``tests/pipeline`` is
 not a package).
 """
@@ -15,26 +15,30 @@ import importlib.util
 import json
 import re
 import sys
-import time
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
 import polars as pl
 import pytest
+import yaml
 
+import core.clock
 from core.budget import BudgetManager
 from core.cli_adapters import CliInvocationResult, sha256_hex
 from core.contracts import CliProvider, ZoneId
+from core.host_memory import plan_memory
 from core.schemas import HypothesisCard
+from evaluation import freeze_trust
 from evaluation.cohort import LocalCohortManager
 from evaluation.freeze import build_freeze_authorization_request
 from evaluation.freeze_trust import (
     HumanFreezeAuthorization,
     sign_freeze_authorization,
 )
+from evaluation.zone_b import trusted_runner
 from evaluation.zone_b.trusted_runner import ATTEMPT_EVENT_TYPE
 from registry.ledger import AppendOnlyLedger
 from research.cycle import cli
@@ -81,15 +85,29 @@ def test_knowledge_seeding_is_explicit_for_fixture_and_idempotent(tmp_path: Path
     knowledge = ledger_path.with_suffix(".knowledge.sqlite")
     manifest = ROOT / "policies" / "doc_manifest.yaml"
 
-    unseeded = cli.build_controller(MANDATE, ledger_path, offline_fixture=True)
+    unseeded = cli.build_controller(
+        MANDATE, ledger_path, offline_fixture=True, memory=plan_memory("parallel", 16.0)
+    )
     assert unseeded._knowledge.search("funding", limit=12) == []
 
-    seeded = cli.build_controller(MANDATE, ledger_path, offline_fixture=True, seed_knowledge=True)
+    seeded = cli.build_controller(
+        MANDATE,
+        ledger_path,
+        offline_fixture=True,
+        seed_knowledge=True,
+        memory=plan_memory("parallel", 16.0),
+    )
     atoms = seeded._knowledge.search("funding", limit=50)
     assert atoms, "seed_knowledge=True must index knowledge/atoms"
     assert FTSKnowledgeStore(knowledge, manifest).seed_default_atoms() == 0
 
-    again = cli.build_controller(MANDATE, ledger_path, offline_fixture=True, seed_knowledge=True)
+    again = cli.build_controller(
+        MANDATE,
+        ledger_path,
+        offline_fixture=True,
+        seed_knowledge=True,
+        memory=plan_memory("parallel", 16.0),
+    )
     assert again._knowledge.search("funding", limit=50) == atoms
     assert again.evrl_mode == "LITE"
 
@@ -99,13 +117,19 @@ def test_build_controller_rejects_unknown_mode(tmp_path: Path) -> None:
         cli.build_controller(
             MANDATE,
             tmp_path / "zone_a.sqlite",
+            memory=plan_memory("parallel", 16.0),
             offline_fixture=True,
             evrl_mode="MEDIUM",  # type: ignore[arg-type]
         )
 
 
 def test_knowledge_queries_follow_cycle_state_before_defaults(tmp_path: Path) -> None:
-    controller = cli.build_controller(MANDATE, tmp_path / "zone_a.sqlite", offline_fixture=True)
+    controller = cli.build_controller(
+        MANDATE,
+        tmp_path / "zone_a.sqlite",
+        offline_fixture=True,
+        memory=plan_memory("parallel", 16.0),
+    )
 
     fallback = controller._knowledge_queries([], [], [])
     assert fallback[:3] == ("crypto", "funding", "momentum")
@@ -161,6 +185,8 @@ def test_cli_run_full_mode_offline_fixture(
         "run",
         "--mode",
         "full",
+        "--memory-mode",
+        "parallel",
         "--offline-fixture",
         "--cycles",
         "1",
@@ -188,7 +214,9 @@ def test_cli_run_full_mode_offline_fixture(
     )
     assert code == 0, err
     assert audit["command"] == "reopen-audit"
-    assert audit["target"] is None or audit["target"]["evidence_status"] == "REFUTED_IN_SCOPE"
+    # Nothing computes a refutation bound, so no verdict can be REFUTED yet.
+    assert audit["target"] is None
+    assert audit["scope_verdicts"] == 0 or "refutation bound" in audit["reason"]
 
     code, retro, err = _run_cli(
         capsys,
@@ -204,6 +232,41 @@ def test_cli_run_full_mode_offline_fixture(
     assert isinstance(retro["should_trigger"], bool)
     assert len(retro["inputs_sha256"]) == 64
     assert retro["proposal"] is None
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "reason"),
+    [
+        ([], "no scope verdict yet"),
+        (["INCONCLUSIVE", "SUPPORTED"], "no part of the program computes"),
+        (["REFUTED", "SUPPORTED"], "contradicted by a later one"),
+        (["REFUTED"], None),
+    ],
+)
+def test_reopen_audit_says_why_it_has_no_target(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    outcomes: list[str],
+    reason: str | None,
+) -> None:
+    path = tmp_path / "zone_a.sqlite"
+    AppendOnlyLedger(path, ZoneId.ZONE_A).initialize()
+    rows = [
+        {
+            "seq_id": n,
+            "verdict_id": "v",
+            "outcome": outcome,
+            "scope_json": "{}",
+            "payload_json": "{}",
+        }
+        for n, outcome in enumerate(outcomes)
+    ]
+    monkeypatch.setattr(AppendOnlyLedger, "query_events", lambda *_, **__: rows)
+    code, audit, err = _run_cli(capsys, "reopen-audit", "--ledger-path", str(path), "--json")
+    assert code == 0, err
+    assert (audit["target"] is None) is (reason is not None)
+    assert audit["reason"] is None if reason is None else reason in audit["reason"]
 
 
 def _seed_interrupted_cycle(ledger: AppendOnlyLedger, campaign: str) -> str:
@@ -287,6 +350,25 @@ def _frozen_events(ledger: AppendOnlyLedger) -> list[dict[str, Any]]:
     return ledger.query_events(filters={"event_type": "FROZEN"})
 
 
+class _AnyDatetime(type):
+    def __instancecheck__(cls, value: object) -> bool:
+        return isinstance(value, datetime)
+
+
+class _SteppedClock(datetime, metaclass=_AnyDatetime):
+    """``datetime`` whose ``now`` moves 1 ms a reading and otherwise only when told to.
+
+    The chronology of the chain is then the same on any machine, however slow.
+    """
+
+    current: datetime
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> Any:
+        cls.current += timedelta(milliseconds=1)
+        return cls.current.astimezone(tz)
+
+
 def test_cli_freeze_zone_b_and_report_chain(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
@@ -303,9 +385,13 @@ def test_cli_freeze_zone_b_and_report_chain(
     rows = controller.ledger.query_events(table="cards", filters={"card_id": card_id})
     card = HypothesisCard.model_validate(json.loads(rows[0]["payload_json"])["card"])
 
-    # Real-clock chronology: cohort lock (now) <= signed_at <= frozen_at <= approval <=
+    # Every timestamp of the chain comes from one of these three modules.
+    now = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=1)
+    _SteppedClock.current = now
+    for module in (core.clock, freeze_trust, trusted_runner):
+        monkeypatch.setattr(module, "datetime", _SteppedClock)
+    # Chronology: cohort lock (now) <= signed_at <= frozen_at <= approval <=
     # registration < evaluation_at <= evaluation. The OOS window is historical (exposed, H).
-    now = datetime.now(UTC).replace(microsecond=0)
     signed = now + timedelta(seconds=2)
     frozen_at = signed + timedelta(seconds=1)
     evaluation_at = frozen_at + timedelta(seconds=25)
@@ -377,8 +463,7 @@ def test_cli_freeze_zone_b_and_report_chain(
     assert HumanFreezeAuthorization(**json.loads(auth_json.read_text(encoding="utf-8")))
     bad_auth = export / "bad-authorization.json"
     bad_auth.write_text(json.dumps({"payload": request}), encoding="utf-8")
-    while datetime.now(UTC) <= frozen_at + timedelta(seconds=1):
-        time.sleep(0.25)
+    _SteppedClock.current = frozen_at + timedelta(seconds=1)
     approve = [
         "freeze-approve",
         *common,
@@ -492,8 +577,7 @@ def test_cli_freeze_zone_b_and_report_chain(
         cli.main([*zone_b_args, "--strategy", str(strategy)])
     assert exit_info.value.code == 2
 
-    while datetime.now(UTC) <= evaluation_at:
-        time.sleep(0.25)
+    _SteppedClock.current = evaluation_at
     code, evaluated, err = _run_cli(
         capsys, *zone_b_args, *evaluate, "--handoff-out", str(handoff_json), "--json"
     )
@@ -568,7 +652,7 @@ def _measuring_controller(
     case = e2e.make_zones(tmp_path_factory.mktemp("regw2"))
     zone_a = case.zones[ZoneId.ZONE_A]
     controller = e2e.build_hourly_controller(zone_a.ledger_db)
-    controller._bridge = e2e._ParityData(zone_a.root, bars)
+    e2e.measure_on(controller, zone_a.root, bars)
     return e2e, controller
 
 
@@ -586,7 +670,10 @@ def _implementation(
         {**payload, "version": 1, "campaign_id": controller.mandate.campaign_id}
     )
     metadata = {"entry_fn": "compute_forecast", "code_hash": "0" * 64}
-    return _Implementation(card, "spec", "lock", "x", "fixture", metadata, bars, signals, True)
+    costs = controller._cost_data(card, "compute_forecast", bars.lazy())
+    return _Implementation(
+        card, "spec", "lock", "x", "fixture", metadata, bars, signals, True, costs=costs
+    )
 
 
 def _shocked_bars(e2e: ModuleType, shocks: dict[int, float]) -> pl.DataFrame:
@@ -859,3 +946,37 @@ def test_subcommands_fail_explicitly(tmp_path: Path, capsys: pytest.CaptureFixtu
     with pytest.raises(SystemExit) as exit_info:
         cli.main(["run", "--mode", "medium", "--offline-fixture"])
     assert exit_info.value.code == 2
+
+
+def test_run_uses_the_chosen_routing_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    used: list[CliProvider] = []
+    invoke = cli._FixtureRunner.invoke
+
+    def spy(self: Any, provider: CliProvider, *args: Any, **kwargs: Any) -> CliInvocationResult:
+        used.append(provider)
+        return invoke(self, provider, *args, **kwargs)
+
+    monkeypatch.setattr(cli._FixtureRunner, "invoke", spy)
+    routing = ROOT / "policies" / "model_routing_gpt_claude.yaml"
+    run = ["run", "--offline-fixture", "--memory-mode", "parallel", "--cycles", "1", "--json"]
+    run += ["--ledger-path", str(tmp_path / "zone_a.sqlite"), "--routing-config"]
+    code, [result], err = _run_cli(capsys, *run, str(routing))
+    assert code == 0, err
+    assert result["status"] == "COMPLETED"
+    assert set(used) == {CliProvider.CLAUDE, CliProvider.CODEX}
+    with pytest.raises(SystemExit):
+        cli.main([*run, str(tmp_path / "absent.yaml")])
+    assert "routing config not found" in capsys.readouterr().err
+
+
+def test_the_gpt_claude_routing_differs_from_the_default_only_in_its_routes() -> None:
+    default, chosen = (
+        yaml.safe_load((ROOT / "policies" / name).read_text(encoding="utf-8"))
+        for name in ("model_routing.yaml", "model_routing_gpt_claude.yaml")
+    )
+    assert chosen["allowed_clis"] == ["claude", "codex"]
+    assert chosen["static_routing"].keys() == default["static_routing"].keys()
+    for key in default.keys() - {"allowed_clis", "static_routing"}:
+        assert chosen[key] == default[key], key

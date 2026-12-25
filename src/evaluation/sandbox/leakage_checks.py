@@ -30,7 +30,7 @@ import numpy.typing as npt
 import polars as pl
 
 from core.contracts import assert_market_clock
-from core.exceptions import LookaheadViolationError
+from core.exceptions import HostStartFailedError, LookaheadViolationError
 
 __all__ = [
     "LEAKAGE_ATOL",
@@ -244,8 +244,11 @@ def run_prefix_truncation_test(
     cut_timestamps_ms: list[int],
     *,
     atol: float = LEAKAGE_ATOL,
+    full: pl.DataFrame | None = None,
 ) -> tuple[bool, str]:
     """``signal_fn(bars[ts <= cut])`` must equal ``signal_fn(bars)[ts <= cut]`` for each cut.
+
+    ``full`` is the output for the whole ``bars`` when the caller already has it.
 
     The truncated run is compared whole: a row it emits after the cut (which the full run
     would not place there) is a mismatch, not something to filter away.
@@ -253,7 +256,7 @@ def run_prefix_truncation_test(
     _check_atol(atol)
     ts_ms = _ts_ms(bars, "bars")
     cuts = _check_cuts(cut_timestamps_ms, ts_ms)
-    full = _call(signal_fn, bars)
+    full = _call(signal_fn, bars) if full is None else full
     failures: list[str] = []
     for cut in cuts:
         truncated = _call(signal_fn, bars.filter(pl.Series(ts_ms <= cut)))
@@ -484,13 +487,17 @@ def run_future_perturbation_test(
     *,
     seed: int = 42,
     atol: float = LEAKAGE_ATOL,
+    full: pl.DataFrame | None = None,
 ) -> tuple[bool, str]:
-    """Perturbing OHLCV strictly after each cut must not move any signal at ``ts <= cut``."""
+    """Perturbing OHLCV strictly after each cut must not move any signal at ``ts <= cut``.
+
+    ``full`` is the output for the unchanged ``bars`` when the caller already has it.
+    """
     _check_atol(atol)
     ts_ms = _ts_ms(bars, "bars")
     cuts = _check_cuts(cut_timestamps_ms, ts_ms)
     rng = np.random.default_rng(seed)
-    baseline = _call(signal_fn, bars)
+    baseline = _call(signal_fn, bars) if full is None else full
     failures: list[str] = []
     for cut in cuts:
         perturbed = _call(signal_fn, _perturb_future(bars, ts_ms > cut, rng))
@@ -582,14 +589,21 @@ def audit_strategy_leakage(
     *,
     n_cuts: int = 5,
     seed: int = 42,
+    cuts_ms: list[int] | None = None,
+    signals: pl.DataFrame | None = None,
 ) -> LeakageAuditResult:
-    """Run prefix truncation, future perturbation, determinism and market clock checks."""
+    """Run prefix truncation, future perturbation, determinism and market clock checks.
+
+    ``cuts_ms`` replaces the ``n_cuts`` evenly spaced cuts. ``signals`` is the output the
+    caller is going to use: every other run is then compared with exactly that one.
+    """
     if isinstance(n_cuts, bool) or not isinstance(n_cuts, int) or n_cuts < 1:
         raise ValueError(f"n_cuts must be a positive integer, got {n_cuts!r}")
-    cuts = _default_cuts(_ts_ms(bars, "bars"), n_cuts)
+    cuts = _default_cuts(_ts_ms(bars, "bars"), n_cuts) if cuts_ms is None else cuts_ms
     details: list[str] = [f"cuts_ms={cuts}"]
 
-    first, second = _call(signal_fn, bars), _call(signal_fn, bars)
+    first = _call(signal_fn, bars) if signals is None else _call(lambda _: signals, bars)
+    second = _call(signal_fn, bars)
     nondeterminism = _compare_frames(first, second, 0.0)
     deterministic = not nondeterminism
     details.append(
@@ -598,9 +612,13 @@ def audit_strategy_leakage(
         else "determinism: FAILED " + "; ".join(nondeterminism[:_MAX_REPORTED])
     )
 
-    prefix_ok, prefix_detail = run_prefix_truncation_test(signal_fn, bars, cuts)
+    prefix_ok, prefix_detail = run_prefix_truncation_test(signal_fn, bars, cuts, full=signals)
     try:
-        future_ok, future_detail = run_future_perturbation_test(signal_fn, bars, cuts, seed=seed)
+        future_ok, future_detail = run_future_perturbation_test(
+            signal_fn, bars, cuts, seed=seed, full=signals
+        )
+    except HostStartFailedError:
+        raise  # not the strategy's doing, so there is nothing to report about it
     except Exception as exc:  # noqa: BLE001 - strategy code can raise arbitrary exceptions
         future_ok = False
         future_detail = f"future_perturbation: INCOMPLETE ({type(exc).__name__}: {exc})"

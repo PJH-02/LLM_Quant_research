@@ -225,3 +225,6 @@ __marimo__/
 # Quant Research OS orchestrator local runtime state
 plans/.orchestrator_state.json
 scratch/
+
+# Research ledgers and freeze files (docs/03)
+local/

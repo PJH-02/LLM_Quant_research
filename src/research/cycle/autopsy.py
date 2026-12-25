@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,7 +24,12 @@ from core.contracts import (
     ZoneId,
     canonical_json_hash,
 )
-from core.exceptions import CliQuotaExhaustedError, PolicyViolationError, SchemaValidationError
+from core.exceptions import (
+    BudgetExceededError,
+    CliQuotaExhaustedError,
+    PolicyViolationError,
+    SchemaValidationError,
+)
 from core.model_gateway import SCHEMA_REJECTED, ModelGateway
 from core.prompt_compiler import PromptCompiler
 from core.schemas import (
@@ -44,6 +51,7 @@ _FAMILY = {CliProvider.CODEX: "openai", CliProvider.CLAUDE: "anthropic", CliProv
 
 
 # The host reports a failed CLI call as TECHNICAL_FAILURE; a model may not claim one.
+_CALL_TIMEOUT_SEC = 180
 _MODEL_STATUSES = tuple(s for s in JobStatus if s is not JobStatus.TECHNICAL_FAILURE)
 _STATUS_RULE = (
     f"{JobStatus.OK.value} means that the artifact is complete. With any other status the host "
@@ -52,6 +60,7 @@ _STATUS_RULE = (
     f"finding is {JobStatus.OK.value}."
 )
 ARTIFACT_REJECTED = "ARTIFACT_REJECTED"  # ledger event type
+AUTOPSY_QUOTA_EXHAUSTED = "AUTOPSY_QUOTA_EXHAUSTED"  # ledger event type
 AUDIT_REJECTED = "AUDIT_REJECTED"  # failure tag of a run whose audit gave no usable answer
 
 
@@ -60,6 +69,19 @@ class ArtifactRejectedError(SchemaValidationError):
 
     A CLI failure (exit code, timeout) is a plain ``SchemaValidationError`` instead.
     """
+
+
+@contextmanager
+def _call_limit_as_quota(provider: CliProvider) -> Iterator[None]:
+    """Report a reached call limit as an exhausted quota: either way the cycle has to wait.
+
+    The gateway may have moved on from ``provider`` to the CLI whose limit it was.
+    Not for a prompt over its token budget, which waiting does not cure.
+    """
+    try:
+        yield
+    except BudgetExceededError as exc:
+        raise CliQuotaExhaustedError(exc.provider or provider.value, detail=str(exc)) from exc
 
 
 def stage_reached(verdict: VerdictRecord) -> int:
@@ -90,36 +112,58 @@ class SkillRunner:
     gateway: ModelGateway
     ledger: AppendOnlyLedger | None = None
 
+    def record(
+        self, event_type: str, skill: str, cycle_id: str, card_id: str | None, reason: str
+    ) -> None:
+        """Record why a skill gave no artifact."""
+        if self.ledger is None:
+            return
+        event_id = f"evrl:{self.mandate.campaign_id}:{event_type}:{uuid4().hex}"
+        payload: dict[str, Any] = {
+            "skill": skill,
+            "cycle_id": cycle_id,
+            "card_id": card_id,
+            "reason": reason,
+        }
+        self.ledger.append_event(
+            LedgerEvent(
+                event_id=event_id,
+                event_type=event_type,
+                timestamp=utc_iso(datetime.now(UTC)),
+                actor="cycle_controller",
+                node_id="local",
+                campaign_id=self.mandate.campaign_id,
+                silo=self.mandate.silo,
+                spec_hash=canonical_json_hash(payload),
+                policy_version=self.mandate.policy_version,
+                visibility="LOCAL",
+                correlation_id=cycle_id,
+                payload=payload,
+                idempotency_key=event_id,
+            )
+        )
+
     def rejection(
         self, skill: str, cycle_id: str, card_id: str | None, reason: str
     ) -> ArtifactRejectedError:
         """Record a model answer the host cannot use; the caller gives up only its own slot."""
-        if self.ledger is not None:
-            event_id = f"evrl:{self.mandate.campaign_id}:{ARTIFACT_REJECTED}:{uuid4().hex}"
-            payload: dict[str, Any] = {
-                "skill": skill,
-                "cycle_id": cycle_id,
-                "card_id": card_id,
-                "reason": reason,
-            }
-            self.ledger.append_event(
-                LedgerEvent(
-                    event_id=event_id,
-                    event_type=ARTIFACT_REJECTED,
-                    timestamp=utc_iso(datetime.now(UTC)),
-                    actor="cycle_controller",
-                    node_id="local",
-                    campaign_id=self.mandate.campaign_id,
-                    silo=self.mandate.silo,
-                    spec_hash=canonical_json_hash(payload),
-                    policy_version=self.mandate.policy_version,
-                    visibility="LOCAL",
-                    correlation_id=cycle_id,
-                    payload=payload,
-                    idempotency_key=event_id,
-                )
-            )
+        self.record(ARTIFACT_REJECTED, skill, cycle_id, card_id, reason)
         return ArtifactRejectedError(reason)
+
+    def require_reviewer(self) -> None:
+        """Raise as an exhausted quota if another family could not review an implementation now.
+
+        This reserves nothing: the reservation of the review itself decides.
+        """
+        provider = self.gateway.reviewer_provider()
+        call = BudgetRequest(
+            request_id="reviewer_check",
+            cli_provider=provider,
+            calls=1,
+            session_wall_sec=_CALL_TIMEOUT_SEC,
+        )
+        with _call_limit_as_quota(provider):
+            self.budget.require_capacity(call, campaign_id=self.mandate.campaign_id)
 
     def run(
         self,
@@ -141,21 +185,17 @@ class SkillRunner:
             candidates=items,
             strict=True,
         )
-        try:
-            provider, model, _ = self.gateway.select_route(role, exclude_family=exclude_family)
-        except CliQuotaExhaustedError:
-            if exclude_family is None:
-                raise
-            provider, model, _ = self.gateway.select_route(role)
-            exclude_family = None
+        # The exclusion holds when the other families are out of quota: the caller stops instead.
+        provider, model, _ = self.gateway.select_route(role, exclude_family=exclude_family)
         job_id = f"{skill}_{uuid4().hex}"
-        timeout = 180
-        reservation = self.budget.reserve(
-            BudgetRequest(
-                request_id=job_id, cli_provider=provider, calls=1, session_wall_sec=timeout
-            ),
-            campaign_id=self.mandate.campaign_id,
-        )
+        timeout = _CALL_TIMEOUT_SEC
+        with _call_limit_as_quota(provider):
+            reservation = self.budget.reserve(
+                BudgetRequest(
+                    request_id=job_id, cli_provider=provider, calls=1, session_wall_sec=timeout
+                ),
+                campaign_id=self.mandate.campaign_id,
+            )
         schema = {
             "type": "object",
             "required": ["status"],
@@ -212,7 +252,8 @@ class SkillRunner:
                 output_schema=schema,
                 cli_provider=provider.value,
             )
-            with process_work_dir("evrl-prompt-") as directory:
+            # The gateway reserves each repair and each other CLI it falls back to.
+            with process_work_dir("evrl-prompt-") as directory, _call_limit_as_quota(provider):
                 result = self.gateway.execute_job(
                     job,
                     compiled.text(),
@@ -351,12 +392,13 @@ class AutopsyAndLessonExtractor:
                     self._gateway,
                     cast(AppendOnlyLedger | None, self._gateway._ledger),
                 )
+            cycle_id = card.cycle_id or campaign_id
             try:
                 lesson = runner.run(
                     skill="symmetric_autopsy",
                     role="REVIEWER",
                     mode="EMPIRICAL",
-                    cycle_id=card.cycle_id or campaign_id,
+                    cycle_id=cycle_id,
                     card_id=card.card_id,
                     exclude_family=impl_family,
                     inputs={"hypothesis_version": version, "run_refs": source_runs},
@@ -393,6 +435,11 @@ class AutopsyAndLessonExtractor:
                 learned = lesson.artifact
             except ArtifactRejectedError:
                 learned = {}  # recorded by the runner; the verdict alone still gives a lesson
+            except CliQuotaExhaustedError as exc:
+                # A pause here would discard the backtests and verdicts this cycle already has.
+                runner.record(
+                    AUTOPSY_QUOTA_EXHAUSTED, "symmetric_autopsy", cycle_id, card.card_id, str(exc)
+                )
             proposed = LessonType(learned.get("type", category.value))
             if proposed in accepted:
                 category = proposed

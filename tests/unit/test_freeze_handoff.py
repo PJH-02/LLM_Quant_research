@@ -457,9 +457,13 @@ def test_producer_rejects_missing_stage4_verdict(
 
 @pytest.mark.parametrize("scope_version", ["missing", None, 2])
 def test_producer_rejects_unbound_stage4_card_version(
-    tmp_path: Path, scope_version: int | None | Literal["missing"]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scope_version: int | None | Literal["missing"],
 ) -> None:
     case = make_case(tmp_path, producer_key=True, scope_version=scope_version)
+    # A freeze recorded before F_COHORT_CARD existed.
+    monkeypatch.setattr("evaluation.freeze.require_oos_cohort", lambda *_: None)
     case.approve()
     evaluate(case)
     before = case.state()
@@ -612,6 +616,7 @@ GUARD_TESTS: dict[str, str] = {
     "F_CLI_KEY_ENCRYPTION": "test_sign_cli_rejects_unencrypted_key",
     "F_CLI_KEY_PATH": "test_sign_cli_rejects_key_inside_repository",
     "F_CLI_TTY": "test_sign_cli_rejects_noninteractive_input",
+    "F_COHORT_CARD": "test_freeze_rejects_cohort_of_another_card_version",
     "F_COST_CAPABILITY": "test_cost_maker_without_capability_rejected",
     "F_COST_MISSING": "test_cost_missing_primary_fee_rejected",
     "F_COST_PRIMARY": "test_cost_primary_scenario_swapped_rejected",
@@ -623,10 +628,12 @@ GUARD_TESTS: dict[str, str] = {
     "F_IS_RUN": "test_freeze_rejects_run_not_bound_to_code",
     "F_IS_STAGE": "test_freeze_rejects_stage2_run_with_stage3_verdict",
     "F_IS_VERDICT": "test_freeze_rejects_failing_is_verdict",
+    "F_NOT_UTC": "test_freeze_rejects_a_time_that_registration_would_refuse",
     "F_OUTCOME_CONFLICT": "test_second_outcome_with_other_handoff_rejected",
     "F_PENDING": "test_freeze_requires_single_pending_record",
     "F_TRIALS_MISSING": "test_freeze_rejects_missing_trials",
     "F_TRIALS_UNATTRIBUTABLE": "test_freeze_rejects_unattributable_trial_row",
+    "F_WINDOW_NOT_OOS": "test_freeze_rejects_window_before_the_oos_start",
     "F_ZONE": "test_wrong_ledger_role_refused",
     "H_AUTH": "test_producer_rejects_bundle_not_matching_authorization",
     "H_CHRONO": "test_producer_rejects_registration_before_signature",

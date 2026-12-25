@@ -445,15 +445,18 @@ class BudgetManager:
                 if not any(getattr(req, field) > 0 for field in fields):
                     continue
                 projected = resources[kind]
+            limited = provider.value if provider and kind == "MODEL_CLI" else None
             if self._throttle(kind, action, projected).blocked_actions:
-                raise BudgetExceededError(f"{kind} is at its hard-throttle threshold")
+                raise BudgetExceededError(f"{kind} is at its hard-throttle threshold", limited)
             for capacity in projected:
                 extra = getattr(req, capacity.field)
                 if extra and (
                     capacity.used + extra > capacity.limit
                     or capacity.percentage(extra) > self._hard_stop
                 ):
-                    raise BudgetExceededError(f"{kind} would exceed the limit for {capacity.field}")
+                    raise BudgetExceededError(
+                        f"{kind} would exceed the limit for {capacity.field}", limited
+                    )
 
     def reserve(self, req: BudgetRequest, *, campaign_id: str = "default") -> BudgetReservation:
         campaign_id = _identifier(campaign_id)
@@ -523,9 +526,20 @@ class BudgetManager:
                 raise ValueError("actual CLI provider does not match the reservation")
             for field in _AMOUNT_FIELDS:
                 if getattr(actual, field) > row[field]:
-                    raise BudgetExceededError(f"actual {field} exceeds reserved amount")
+                    raise BudgetExceededError(
+                        f"actual {field} exceeds reserved amount", row["cli_provider"]
+                    )
             self._settle_row(conn, row, actual, status, _now())
         self._deliver_events()
+
+    def reservation_status(self, reservation_id: str) -> str | None:
+        """The reservation's latest status, or ``None`` if this ledger does not know it."""
+        with self._transaction(write=False) as conn:
+            row = conn.execute(
+                "SELECT status FROM reservation_ledger WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+        return None if row is None else str(row["status"])
 
     def cancel_if_open(self, reservation_id: str) -> bool:
         """Cancel an open reservation and return whether it was cancelled."""
@@ -602,6 +616,12 @@ class BudgetManager:
         ).fetchall()
         latest = max((_parse_utc(row["cooldown_until_utc"]) for row in rows), default=now)
         return _timestamp(latest) if latest > now else None
+
+    def require_capacity(self, req: BudgetRequest, *, campaign_id: str = "default") -> None:
+        """Raise as ``reserve`` would for lack of capacity, without reserving anything."""
+        campaign_id = _identifier(campaign_id)
+        with self._transaction(write=False) as conn:
+            self._check_capacity(conn, req, campaign_id, _now())
 
     def is_cli_available(self, provider: CliProvider, now_utc: str | None = None) -> bool:
         now = _now() if now_utc is None else _parse_utc(now_utc)

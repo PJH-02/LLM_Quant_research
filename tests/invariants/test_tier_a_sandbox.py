@@ -1149,6 +1149,45 @@ def test_failed_runs_discard_partial_signals(
 
 
 @pytest.mark.parametrize(
+    ("code", "on_host"),
+    [
+        (0xC0000142, True),  # docker.exe itself could not load
+        (None, True),  # the host refused to create the process
+        (0x42, False),  # all that a container keeps of exit code 0xC0000142
+        (125, False),  # the daemon's, or the strategy's own: the parent cannot tell
+        (0xC0000005, False),  # docker.exe crashed, maybe after the strategy ran
+    ],
+)
+def test_only_a_docker_cli_that_never_ran_is_a_host_start_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int | None, on_host: bool
+) -> None:
+    def popen(cmd: list[str], **_: Any) -> _FakeProc:
+        if code is None:
+            raise OSError("not enough memory")
+        return _FakeProc(code, b"host_start_failed", hang=False)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    runner = DockerTierARunner(zone_map=_isolated_zone_map(tmp_path))
+    result = runner.run_strategy(**_sandbox_inputs(tmp_path))
+    assert result.status == "RUNTIME_ERROR" and result.host_start_failed is on_host
+
+
+def test_a_host_error_after_the_docker_cli_started_is_not_a_start_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Unwaitable(_FakeProc):
+        def wait(self, timeout: float | None = None) -> int:
+            raise OSError("the handle is invalid")
+
+    proc = Unwaitable(0, b"", hang=False)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_, **__: proc)
+    runner = DockerTierARunner(zone_map=_isolated_zone_map(tmp_path))
+    result = runner.run_strategy(**_sandbox_inputs(tmp_path))
+    assert result.status == "RUNTIME_ERROR" and "the handle is invalid" in result.stderr_snippet
+    assert proc.killed and result.host_start_failed is False
+
+
+@pytest.mark.parametrize(
     ("mode", "status"),
     [
         ("dir_signals_error", "RUNTIME_ERROR"),

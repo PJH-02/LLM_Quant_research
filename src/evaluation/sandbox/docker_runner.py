@@ -44,7 +44,12 @@ from typing import IO, Final, Literal
 import polars as pl
 
 from core.contracts import ZoneId
-from core.exceptions import PolicyViolationError, QuantOSException, ZoneAccessDeniedError
+from core.exceptions import (
+    HostStartFailedError,
+    PolicyViolationError,
+    QuantOSException,
+    ZoneAccessDeniedError,
+)
 from core.paths import REPO_ROOT as _REPO_ROOT
 from core.zones import ZonePaths, load_zone_config
 
@@ -75,6 +80,10 @@ STAGED_SPEC = "spec.json"
 STAGED_DATA_DIR = "data"
 OOM_EXIT_CODE = 137
 NO_EXIT_CODE = -1
+# Windows ended the process while loading it (bad image, DLL or entry point missing, DLL
+# initialization failed), before its first instruction. A container's exit code has 8 bits, so
+# no strategy can make the docker CLI return one of these.
+HOST_START_EXIT_CODES: Final = frozenset({0xC000007B, 0xC0000135, 0xC0000139, 0xC0000142})
 STDERR_SNIPPET_CHARS = 4_000
 
 _KIB = 1024
@@ -205,6 +214,7 @@ class SandboxExecutionResult:
     wall_time_sec: float
     exit_code: int
     stderr_snippet: str
+    host_start_failed: bool = False  # the parent knows that the strategy never ran
 
 
 # --------------------------------------------------------------------------------------
@@ -448,14 +458,20 @@ def _run_bounded(
     timeout_sec: float,
     on_timeout: Callable[[], str] | None = None,
 ) -> _BoundedRun:
-    """Run ``cmd`` with stdout discarded and stderr drained into a fixed-size tail."""
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        env=_docker_env(),
-    )
+    """Run ``cmd`` with stdout discarded and stderr drained into a fixed-size tail.
+
+    Only a process that was never created raises ``HostStartFailedError``.
+    """
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=_docker_env(),
+        )
+    except OSError as exc:
+        raise HostStartFailedError(f"{type(exc).__name__}: {exc}") from exc
     stream = proc.stderr
     if stream is None:  # pragma: no cover - Popen always creates the pipe requested above
         proc.kill()
@@ -878,8 +894,12 @@ class DockerTierARunner:
             run = _run_bounded(
                 cmd, timeout_sec=timeout, on_timeout=lambda: self._force_remove(name)
             )
+        except HostStartFailedError as exc:
+            reason = f"cannot start docker: {exc}"
+            failed = self._fail("RUNTIME_ERROR", started, NO_EXIT_CODE, reason, "", output)
+            return replace(failed, host_start_failed=True)
         except OSError as exc:
-            reason = f"cannot start docker: {type(exc).__name__}: {exc}"
+            reason = f"cannot run docker: {type(exc).__name__}: {exc}"
             return self._fail("RUNTIME_ERROR", started, NO_EXIT_CODE, reason, "", output)
         notes = "; ".join(run.notes)
         if run.timed_out or run.returncode is None:
@@ -892,7 +912,8 @@ class DockerTierARunner:
             return self._fail("OOM_KILLED", started, code, reason + suffix, run.stderr_tail, output)
         if code != 0:
             reason = f"container exited with code {code}{suffix}"
-            return self._fail("RUNTIME_ERROR", started, code, reason, run.stderr_tail, output)
+            failed = self._fail("RUNTIME_ERROR", started, code, reason, run.stderr_tail, output)
+            return replace(failed, host_start_failed=code in HOST_START_EXIT_CODES)
         problem = self._verify_outputs(output)
         if problem is not None:
             status, reason = problem
