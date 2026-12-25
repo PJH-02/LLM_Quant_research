@@ -1657,7 +1657,7 @@ def test_judge_full_matrix_matches_w2_classification(tmp_path: Path) -> None:
     assert policy is not None
     base_checks = [
         {"name": name, "result": "PASS"}
-        for name in policy.required
+        for name in [*policy.required, "LOW_2Y_SHARPE"]
         if name not in {"LOW_SHARPE", "SELF_CORRELATION", "PROD_CORRELATION"}
     ]
     results = ("PASS", "FAIL", "PENDING", "WARNING", "UNVERIFIED", "ERROR", None)
