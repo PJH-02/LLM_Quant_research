@@ -20,6 +20,7 @@ from statistics import median
 from typing import Any, Final
 
 from adapters.genomic_wqb.headless_runner import (
+    _UNKNOWN,
     HeadlessGenomicRunner,
     WQCandidateSpec,
     WQSimOutcome,
@@ -86,6 +87,11 @@ def _plain(text: str) -> str:
     return " ".join(text.split()).casefold().rstrip(" .!?,;:…。")
 
 
+def _claim_key(idea: str, direction: int, categories: tuple[str, ...], horizon: str) -> str:
+    claim = json.dumps([idea, direction, categories, horizon])
+    return hashlib.sha256(claim.encode()).hexdigest()[:8]
+
+
 def _quantity(field: CatalogField) -> str:
     """The description from the quantity on."""
     text = field.description.strip()
@@ -113,7 +119,6 @@ class Hypothesis:
     pools: tuple[frozenset[str], ...]
     settings: Mapping[str, Any]  # where it starts
     reasons: Mapping[str, str]  # by setting, for each one that the idea chose
-    keys: tuple[str, str]  # of the claim alone: now, and as versions before 2026-12-26 wrote it
 
     @classmethod
     def create(
@@ -130,15 +135,9 @@ class Hypothesis:
         reasons: Mapping[str, str],
     ) -> Hypothesis:
         """The id covers what is claimed, so one source can state several hypotheses."""
-
-        def key(text: str) -> str:
-            claim = json.dumps([text, direction, niche.categories, niche.horizon])
-            return hashlib.sha256(claim.encode()).hexdigest()[:8]
-
-        keys = key(_plain(idea)), key(idea)
+        key = _claim_key(_plain(idea), direction, niche.categories, niche.horizon)
         return cls(
-            id=f"{label}#{keys[0]}",
-            keys=keys,
+            id=f"{label}#{key}",
             idea=idea,
             direction=direction,
             horizon=niche.horizon,
@@ -149,6 +148,15 @@ class Hypothesis:
             settings=settings,
             reasons=reasons,
         )
+
+    @property
+    def key(self) -> str:
+        """The claim alone, without who proposed it."""
+        return self.id.rpartition("#")[2]
+
+    def spelled(self, idea: str) -> str:
+        """The key that versions before 2026-12-26 gave to this spelling of the idea."""
+        return _claim_key(idea, self.direction, self.categories, self.horizon)
 
     def record(self) -> dict[str, Any]:
         return {
@@ -312,7 +320,13 @@ class EvolveEngine:
         self._prior_settings: dict[str, set[str]] = {}  # by the key at the end of an id
         for name, used in (prior_settings or {}).items():
             self._prior_settings.setdefault(name.rpartition("#")[2], set()).update(used)
-        self._used_settings: dict[str, set[str]] = {}  # by hypothesis, earlier runs included
+        # Every spelling is known before the first candidate, so the order of the seeds is no matter.
+        self._spellings: dict[str, set[str]] = {}
+        ideas = [t.idea for t in templates]
+        ideas += [str((s.genome or {}).get("economic_idea", "")).strip() for s in w1_seeds]
+        for idea in ideas:
+            self._spellings.setdefault(_plain(idea), set()).add(idea)
+        self._held_settings: dict[str, dict[str, str]] = {}  # by hypothesis key, then candidate
         self._sent: set[str] = set()
         self._known: dict[str, tuple[WQSimOutcome, Measurement]] = {}
 
@@ -415,22 +429,24 @@ class EvolveEngine:
     def _key(self, tree: Node, settings: Mapping[str, Any]) -> str:
         return json.dumps([self.grammar.render(tree), dict(settings)], sort_keys=True)
 
-    def _settings_of(self, hypothesis: Hypothesis) -> set[str]:
+    def _settings_of(self, hypothesis: Hypothesis, without: Collection[str] = ()) -> set[str]:
         """All settings that this idea was searched with, however the candidate was made.
 
         The key leaves out who proposed the idea, so another family name starts no new count. The
-        test of a pass is not counted: it can only reject.
+        test of a pass is not counted: it can only reject. ``without`` names candidates to ignore.
         """
-        if (key := hypothesis.keys[0]) not in self._used_settings:
-            # Under "" stands what an old ledger row does not assign to an idea.
-            prior = [self._prior_settings.get(k, set()) for k in ("", *hypothesis.keys)]
-            self._used_settings[key] = set().union(*prior)
-        return self._used_settings[key]
+        older = map(hypothesis.spelled, self._spellings.get(_plain(hypothesis.idea), ()))
+        # Under "" stands what an old ledger row does not assign to an idea.
+        prior = [self._prior_settings.get(k, set()) for k in ("", hypothesis.key, *older)]
+        held = self._held_settings.get(hypothesis.key, {})
+        return set().union(*prior, (s for name, s in held.items() if name not in without))
 
-    def _too_many_settings(self, parts: Sequence[Part], settings: Mapping[str, Any]) -> bool:
+    def _too_many_settings(
+        self, parts: Sequence[Part], settings: Mapping[str, Any], without: Collection[str] = ()
+    ) -> bool:
         """Whether these settings would be one more than an idea may start from and vary to."""
         new, limit = settings_key(settings), 1 + self._policy.max_settings_variants
-        used = [self._settings_of(part.hypothesis) for part in parts]
+        used = [self._settings_of(part.hypothesis, without) for part in parts]
         return any(new not in found and len(found) >= limit for found in used)
 
     def _settings_child(self, parent: Candidate) -> Candidate | None:
@@ -570,6 +586,19 @@ class EvolveEngine:
                 before, after = self.grammar.render(node), self.grammar.render(fixed)
                 changes.append(f"{before} -> {after} (fixed)")
         return tree, changes
+
+    def _check_zeros(self, tree: Node) -> None:
+        """Refuse a zero for a missing day except where the rule of the field asks for it.
+
+        Fields without a rule are refused too: a missing price or profit is unknown, not zero, and
+        nothing in the catalogue says otherwise.
+        """
+        for _, node in walk(tree):
+            if node.kind == "op" and node.value == ZERO_FILL:
+                name = self._source(node.args[0])
+                if name is None or self._events[name].fill:
+                    text = self.grammar.render(node)
+                    raise GrammarError(f"{text}: only a raw count may be zero on a missing day")
 
     def _prepared(self, tree: Node, horizon: str) -> tuple[Node, list[str]]:
         """The same idea with every event field made continuous, and what was changed."""
@@ -788,8 +817,10 @@ class EvolveEngine:
             or not all(isinstance(atom, str) and atom.strip() for atom in atoms)
         ):
             raise GrammarError("a seed needs the ids of its source atoms, none of them blank")
-        tree = self.grammar.parse(spec.expression)
+        tree, repeated = self.grammar.read(spec.expression)
+        self._check_zeros(tree)
         tree, changes = self._filled(tree)
+        changes = repeated + changes
         for path, node in list(_outside(tree, self._operands(tree))):
             if node.kind == "window":
                 nearest = min(self._policy.windows, key=lambda w: (abs(w - int(node.value)), w))
@@ -979,7 +1010,7 @@ class EvolveEngine:
             if self.grammar.role_of.get(root.value) not in _NORMALISERS:
                 return None  # adding values of unlike scale would silently drop one idea
         ids = [part.hypothesis.id for part in parts]
-        if parts[0].hypothesis.keys[0] == parts[1].hypothesis.keys[0]:
+        if parts[0].hypothesis.key == parts[1].hypothesis.key:
             return None
         change = f"joined hypotheses {ids[0]} and {ids[1]}"
         if left.settings != right.settings:
@@ -1069,10 +1100,28 @@ class EvolveEngine:
         self._structure_trials[niche.structure] += 1
         self._sent.add(self._key(candidate.tree, candidate.settings))
         for part in candidate.parts:
-            self._settings_of(part.hypothesis).add(settings_key(candidate.settings))
+            held = self._held_settings.setdefault(part.hypothesis.key, {})
+            held[candidate.id] = settings_key(candidate.settings)
         if not candidate.variant:
             self._remember(candidate.tree)
         return candidate
+
+    def _give_back(self, candidate: Candidate) -> None:
+        """Free the places of a candidate that BRAIN never got.
+
+        The expression stays among the tried ones, or it would be proposed and refused forever.
+        """
+        niche = self.niche(candidate.tree)
+        self._category_trials.subtract(niche.categories)
+        self._structure_trials[niche.structure] -= 1
+        for part in candidate.parts:
+            del self._held_settings[part.hypothesis.key][candidate.id]
+
+    def _may_fit_later(self, candidate: Candidate) -> bool:
+        """Whether only running candidates, which may still be refused, hold the settings."""
+        running = {job.candidate.id for job in self._running.values()}
+        own = candidate.parts, candidate.settings
+        return self._too_many_settings(*own) and not self._too_many_settings(*own, without=running)
 
     def _set_caps(self) -> None:
         """A share of the budget, or an equal split when there are too few kinds to fill it."""
@@ -1095,8 +1144,13 @@ class EvolveEngine:
 
     def _next_seed(self, w1_turn: bool) -> Candidate | None:
         for _ in range(self._policy.max_draws):
-            if w1_turn and self._w1:
-                part, changes = self._w1.pop(0)
+            ready = (
+                n
+                for n, (part, _) in enumerate(self._w1)
+                if not self._may_fit_later(self._new([part], ()))
+            )
+            if w1_turn and (number := next(ready, None)) is not None:
+                part, changes = self._w1.pop(number)
             else:
                 drawn = self._template_seed()
                 if drawn is None:
@@ -1224,6 +1278,8 @@ class EvolveEngine:
         if job.kind == "robustness":
             self._robustness_slots += outcome.sim_slots_consumed
             self._owed[job.candidate.id] -= 1
+        if job.kind != "robustness" and _never_sent(outcome):
+            self._give_back(job.candidate)
         m = self._measure(outcome)
         if m is not None:
             self._known[self._key(job.tree, job.settings)] = outcome, m
@@ -1653,6 +1709,19 @@ class EvolveEngine:
                 - {option.category for option in self._options}
             ),
         }
+
+
+def _never_sent(outcome: WQSimOutcome) -> bool:
+    """Whether it is certain that BRAIN never ran this and nothing was spent.
+
+    A repeat of a request whose answer was lost earlier is not certain. A cached result was run.
+    """
+    report = outcome.tier1_metrics
+    if outcome.sim_slots_consumed or outcome.cache_hit or report.get("answer_lost"):
+        return False
+    if "locations" in report or "unfinished" in report:
+        return False
+    return "lint_issues" in report or ("error" in report and _UNKNOWN not in str(report["error"]))
 
 
 def _moved(neighbour: dict[str, Any], entry: dict[str, Any]) -> str:

@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from adapters.genomic_wqb.headless_runner import WQCandidateSpec, WQSimOutcome
+from adapters.genomic_wqb.headless_runner import _UNKNOWN, WQCandidateSpec, WQSimOutcome
 from core.contracts import JobStatus, ZoneId
 from core.schemas import JobResult
 from registry.ledger import AppendOnlyLedger
@@ -426,7 +426,7 @@ def test_the_settings_of_an_idea_are_limited_however_they_are_tried(seed: int) -
     ideas = ["Same idea", "same  idea.", " SAME idea ", "Same idea!", "same idea"]
     seeds = drafts(ideas, [0, 2, 4, 8, 16], family=["a", "b", "A", "c", "a"])
     e = search(policy=eager(crossover_share=0.6), w1_seeds=seeds, seed=seed)
-    assert len({p.hypothesis.keys[0] for p, _ in e._w1}) == 1 and len(e._w1) == 5
+    assert len({p.hypothesis.key for p, _ in e._w1}) == 1 and len(e._w1) == 5
     result = e.run(60)
     used = used_settings(result, SEARCHED)
     assert max(map(len, used.values())) == 1 + POLICY.max_settings_variants
@@ -455,13 +455,13 @@ def test_the_test_of_a_pass_is_not_counted() -> None:
     assert result["sims_for_robustness"] == 4
     (report,) = e.reports
     assert report["selection"]["settings_variants_of_its_hypotheses"] == 0
-    assert [len(used) for used in e._used_settings.values()] == [1]
+    assert [len(used) for used in e._held_settings.values()] == [1]
 
 
 def test_only_case_spaces_and_closing_punctuation_are_ignored() -> None:
     ideas = ["Slow news.", "slow   NEWS", "Slow news, fast price", "news slow", "slow (news)"]
     e = search(w1_seeds=drafts(ideas, [0] * 5))
-    keys = [part.hypothesis.keys[0] for part, _ in e._w1]
+    keys = [part.hypothesis.key for part, _ in e._w1]
     assert keys[0] == keys[1] and len(set(keys)) == 4
 
 
@@ -760,3 +760,79 @@ def test_command_counts_the_settings_of_earlier_runs(tmp_path: Path) -> None:
     mirror.record_search_trial({"kind": "seed", "hypotheses": ["h2"]}, campaign_id="old")
     found = cli._tried_settings(ledger, load_catalog(CATALOG_PATH))
     assert found[""] == {"unknown"} and found["h2"] == {key(decay=4), "unknown"}
+
+
+def old_key(idea: str) -> str:
+    """As versions before 2026-12-26 named the claims of ``drafts``."""
+    claim = json.dumps([idea, 1, ["Price Volume"], "short"])
+    return f"w1:drift:A#{hashlib.sha256(claim.encode()).hexdigest()[:8]}"
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+@pytest.mark.parametrize("spelling", ["slow news", "SLOW news!", " Slow  news. "])
+def test_the_order_of_spellings_does_not_matter(order: tuple[int, int], spelling: str) -> None:
+    prior = {old_key("Slow news."): {"a", "b"}, old_key(spelling.strip()): {"c"}}
+    ideas = [("Slow news.", spelling)[n] for n in order]
+    e = search(w1_seeds=drafts(ideas, [4, 8]), prior_settings=prior)
+    found = [e._settings_of(part.hypothesis) for part, _ in e._w1]
+    assert found == [{"a", "b", "c"}] * 2
+
+
+def test_a_spelling_of_the_list_and_of_a_rejected_seed_is_known_too() -> None:
+    first, second = drafts(["slow news", "Slow news."], [4, 8])
+    second = dc_replace(second, expression="rank(no_such_field)")
+    e = search(w1_seeds=[first, second], prior_settings={old_key("Slow news."): {"a", "b", "c"}})
+    ((part, _),) = e._w1
+    assert e._too_many_settings([part], part.hypothesis.settings)
+
+
+@pytest.mark.parametrize(
+    ("change", "kept"),
+    [
+        ({"tier1_metrics": {"error": "no slots left"}}, False),
+        ({"tier1_metrics": {"lint_issues": ["bad"]}}, False),
+        ({"tier1_metrics": {"error": "timeout", "answer_lost": True}}, True),
+        ({"tier1_metrics": {"error": f"Not sent again. {_UNKNOWN}"}}, True),
+        ({"tier1_metrics": {"error": "stopped", "unfinished": True}}, True),
+        ({"tier1_metrics": {"error": "timeout", "locations": ["/simulations/S1"]}}, True),
+        ({"tier1_metrics": {"error": "timeout"}, "sim_slots_consumed": 1}, True),
+        ({"cache_hit": True}, True),
+        ({"tier1_metrics": {}}, True),
+        ({"sim_slots_consumed": 1}, True),
+    ],
+)
+def test_only_a_certain_refusal_gives_the_place_back(change: dict[str, Any], kept: bool) -> None:
+    e = search(w1_seeds=drafts(["one"], [4]))
+    good = e._runner.iter_batch
+
+    def iter_batch(*args: Any, **kwargs: Any) -> Iterator[WQSimOutcome]:
+        for outcome in good(*args, **kwargs):
+            yield dc_replace(outcome, **{"sim_slots_consumed": 0, "tier2_result": None} | change)
+
+    e._runner.iter_batch = iter_batch  # type: ignore[method-assign]
+    e.run(1)
+    assert sum(map(len, e._held_settings.values())) == kept
+    assert sum(e._category_trials.values()) == sum(e._structure_trials.values()) == kept
+
+
+@pytest.mark.parametrize("jobs", [1, 2, 3])
+def test_a_refusal_leaves_the_last_settings_to_the_next_seed(jobs: int) -> None:
+    seeds = drafts(["one", "one"], [4, 8])
+    prior = {search(w1_seeds=seeds)._w1[0][0].hypothesis.id: {"a", "b"}}
+    e = search(lambda _: {"error": "no slots left"}, w1_seeds=seeds, prior_settings=prior)
+    at_once(e, jobs)
+    result = e.run(20)
+    tried = [t["settings"]["decay"] for t in result["trials"] if "ts_" in t["expression"]
+             and any(h.startswith("w1:") for h in t["hypotheses"])]  # fmt: skip
+    assert {4, 8} <= set(tried) and result["sim_slots_consumed"] == 0
+
+
+def test_a_paid_run_still_keeps_the_next_seed_out() -> None:
+    seeds = drafts(["one", "one"], [4, 8])
+    prior = {search(w1_seeds=seeds)._w1[0][0].hypothesis.id: {"a", "b"}}
+    e = search(w1_seeds=seeds, prior_settings=prior)
+    at_once(e, 3)
+    result = e.run(20)
+    used = {t["settings"]["decay"] for t in result["trials"]
+            if any(h.startswith("w1:") for h in t["hypotheses"])}  # fmt: skip
+    assert used == {4} and result["skipped_before_simulation"]["settings_limit"]

@@ -330,3 +330,38 @@ def test_without_the_operators_event_fields_cannot_be_used() -> None:
 def test_a_broken_pattern_is_refused_when_the_policy_is_read() -> None:
     with pytest.raises(ValueError, match="regular expression"):
         policy(not_per_stock=["(open"])
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [
+        "scl_buzz",  # its rule fills with the last value
+        "ts_backfill(scl_buzz, 21)",
+        "ts_mean(scl_buzz, 5)",
+        "returns",  # no rule: a missing price is unknown and not zero
+        "ts_delta(close, 5)",
+        "vec_sum(nws_item_volume) + 1",
+        "ts_mean(vec_sum(nws_item_volume), 5)",
+        "-vec_sum(nws_item_volume)",
+    ],
+)
+def test_a_zero_is_refused_where_no_rule_asks_for_it(inner: str) -> None:
+    e = engine(w1_seeds=[seed_spec(f"rank(ts_mean(add({inner}, 0, filter=true), 21))")])
+    (refused,) = e.rejected_seeds
+    assert not e._w1 and "only a raw count may be zero" in str(refused)
+
+
+@pytest.mark.parametrize("times", [1, 2, 3])
+def test_a_count_may_say_zero_itself(times: int) -> None:
+    text = "vec_sum(nws_item_volume)"
+    for _ in range(times):
+        text = f"add({text}, 0, filter=true)"
+    e = engine(w1_seeds=[seed_spec(f"rank(ts_mean({text}, 21))")])
+    ((part, _),) = e._w1
+    assert e.grammar.render(part.tree).count("filter=true") == 1 and not e.rejected_seeds
+
+
+def test_a_seed_says_what_was_left_out() -> None:
+    e = engine(w1_seeds=[seed_spec("rank(rank(ts_mean(returns, 21)))")])
+    ((_, changes),) = e._w1
+    assert any("the same" in change for change in changes)
