@@ -123,11 +123,13 @@ def stated(reported: Mapping[Any, Any]) -> list[tuple[str, Any]]:
     ]
 
 
-def contradictions(requested: Mapping[str, Any], reported: Mapping[Any, Any]) -> list[str]:
-    """What BRAIN says it simulated otherwise. What it does not say is no contradiction."""
+def contradictions(
+    requested: Mapping[str, Any], reported: Mapping[Any, Any]
+) -> list[tuple[str, Any]]:
+    """Names and values that BRAIN reports otherwise. What it does not say is no contradiction."""
     wanted = _ALWAYS_SENT | dict(requested)
     return [
-        f"BRAIN reports {name} {str(value)[:40]!r}, requested was {wanted[name]!r}"
+        (name, value)
         for name, value in stated(reported)
         if name in wanted and not _same(value, wanted[name])
     ]
@@ -143,7 +145,12 @@ def differences(requested: Mapping[str, Any], reported: object) -> list[str]:
         for name, wanted in requested.items()
         if name not in names
     ]
-    return contradictions(requested, reported) + missing
+    wrong = [
+        f"BRAIN reports {name} {str(value)[:40]!r}, requested was "
+        f"{(_ALWAYS_SENT | dict(requested))[name]!r}"
+        for name, value in contradictions(requested, reported)
+    ]
+    return wrong + missing
 
 
 class AllowedSettings(BaseModel):

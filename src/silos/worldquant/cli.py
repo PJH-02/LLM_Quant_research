@@ -959,6 +959,7 @@ def _tried_settings(ledger: AppendOnlyLedger, catalog: WQCatalog) -> dict[str, s
 
     A row of an old version may lack a value. Then it counts for more, never for less: without
     settings as one more unknown set, without hypotheses (under "") for every one of them.
+    What was sent counts even if its trial row is missing. The same settings count once.
     """
     limit = 100_000
     rows = ledger.query_events(filters={"event_type": "WQ_SEARCH_TRIAL"}, limit=limit)
@@ -966,8 +967,8 @@ def _tried_settings(ledger: AppendOnlyLedger, catalog: WQCatalog) -> dict[str, s
         raise ValueError(f"more than {limit} recorded trials: the count would be incomplete")
     grid = _catalog_grid(catalog)
     found: dict[str, set[str]] = {}
-    for row in rows:
-        trial = json.loads(row["payload_json"])
+    trials = [json.loads(row["payload_json"]) for row in rows]
+    for trial in trials + WQZoneCLedgerMirror(ledger).searches():
         if trial.get("kind") == "robustness" or not trial.get("accepted", True):
             continue
         settings = trial.get("settings")
