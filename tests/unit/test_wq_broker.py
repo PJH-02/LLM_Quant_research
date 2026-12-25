@@ -851,6 +851,7 @@ def test_launch_boundaries():
     assert r'Assert-BrokerProtection "$base\inbox"' in launcher
     assert r'Assert-BrokerProtection "$base\outbox"' in launcher
     assert r"$run\inbox" not in launcher
+    assert launcher.index(r'"$release\python\tools\DLLs"') < launcher.index("& $python")
     for suffix in ("", r"\zones", r"\zones\zone_c"):
         check = r"Assert-BrokerProtection 'C:\QuantResearchOS" + suffix + "'"
         assert launcher.index(check) < launcher.index("& $python")

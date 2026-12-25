@@ -67,7 +67,8 @@ if ($version -cnotmatch '\Arelease-[0-9a-f]{32}\z') { throw 'Invalid release nam
 $release = "$base\$version"
 $python = "$release\python\tools\python.exe"
 foreach ($path in @($release, "$release\python", "$release\python\tools", $python,
-                    "$release\python\tools\Lib", "$release\python\tools\python312.dll")) {
+                    "$release\python\tools\Lib", "$release\python\tools\DLLs",
+                    "$release\python\tools\python312.dll")) {
     Assert-BrokerProtection $path
 }
 
