@@ -61,7 +61,7 @@ broker does not know are left out and named in `omitted`. The full text is in th
 In tools/wq_broker.py: ARGUMENTS, the check in command(), and FIELDS or DATA for new output.
 For PJH-02/wq-parallel (44cd9c1) that is `parallel` on evolve, `recover` with cost 0, and the
 output names proposal, results_known_at_proposal, completion, unfinished, open_simulations,
-simulations and status_counts. Its BRAIN_BUSY already maps to RATE_LIMITED. Then update
+simulations and status_counts. Its stop_reason BRAIN_BUSY already gives the notice RATE_LIMITED. Then update
 brokerSha256 in the setup script, which a unit test compares, and run setup again.
 
 ## Decisions

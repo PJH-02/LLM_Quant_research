@@ -225,6 +225,11 @@ def test_error_codes(line, code):
     assert reply["error"] == code and reply["error_text"] == (line or None)
 
 
+def test_a_busy_brain_is_a_notice():
+    reply = b.answer(0, b'{"stop_reason": "BRAIN_BUSY"}', "")
+    assert reply["notices"] == ["RATE_LIMITED"]
+
+
 @pytest.mark.parametrize(
     "secret",
     [

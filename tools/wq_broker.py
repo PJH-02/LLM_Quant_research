@@ -583,7 +583,7 @@ HIDDEN = "[hidden: may hold a link or private data, see the broker window]"
 # Texts of this repository's CLI and transport. The first match names the error.
 ERRORS = (
     ("QUOTA_USED", r"used its daily simulations|BudgetExceededError|BUDGET: "),
-    ("RATE_LIMITED", r"HTTP 429|BrainBusyError"),
+    ("RATE_LIMITED", r"HTTP 429|BrainBusyError|BRAIN_BUSY"),
     (
         "LOGIN_REQUIRED",
         r"Not logged in|[Ss]ession expired|Persona (pending|expired|link unavailable)|HTTP 401",

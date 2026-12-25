@@ -14,7 +14,7 @@ trap { Write-Host "$_"; [void](Read-Host 'Press Enter to close'); exit 1 }
 $ErrorActionPreference = 'Stop'
 $base = 'C:\Program Files\WQBroker'
 $pythonSha256 = '0eb85c2dfccccf1b17352de4c397f69194035b7d37149eacc16f1147d93de3b8'
-$brokerSha256 = '0411d90eabb33dbd066a5671e6a643d90dfd1cfb5ec25ffccd4c34ef78e9dae1'
+$brokerSha256 = 'b615443afe127a8ac136da880f4a251debd5e94e858ebbf9d8bb5b3efc07a3c5'
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProcess -or
     [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
     throw 'Use a private elevated 64-bit Windows PowerShell 5.1 window with -NoProfile.'
