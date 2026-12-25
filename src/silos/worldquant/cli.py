@@ -31,7 +31,7 @@ from adapters.genomic_wqb.headless_runner import (
 from adapters.genomic_wqb.live_session import BrainSession, authenticate
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
 from adapters.genomic_wqb.vault import WqbCredentialVault, _git_work_tree, _is_reparse_point
-from core.budget import BudgetManager
+from core.budget import BudgetManager, usable_sim_slots
 from core.cli_adapters import CliInvocationResult, CliRunner, SubprocessCliRunner, sha256_hex
 from core.contracts import CliProvider, JobStatus, SiloId, WQLifecycleState, ZoneId
 from core.exceptions import (
@@ -47,7 +47,12 @@ from core.paths import REPO_ROOT
 from core.schemas import JobResult, PromptJob, WQCheckSnapshot
 from core.zones import ZonePaths, assert_zone_boundary, load_zone_config
 from registry.ledger import AppendOnlyLedger
-from silos.worldquant.account_router import AccountRoleError, WQAccountRouter, _parse_accounts
+from silos.worldquant.account_router import (
+    AccountRoleError,
+    WQAccountConfig,
+    WQAccountRouter,
+    _parse_accounts,
+)
 from silos.worldquant.catalog import WQCatalog, load_catalog
 from silos.worldquant.catalog_collect import (
     add_settings,
@@ -375,6 +380,32 @@ def _candidate(value: object) -> WQCandidateSpec:
     )
 
 
+def _simulations_today(
+    args: argparse.Namespace, zone: _ZoneC, accounts: dict[str, WQAccountConfig]
+) -> dict[str, dict[str, int]]:
+    """What each account used and may still start, by the two rules that stop a run.
+
+    A database that does not exist yet is not created.
+    """
+    usable = usable_sim_slots(yaml.safe_load(args.budget_defaults.read_text(encoding="utf-8")))
+    together, mirror = usable, None
+    if zone.budget_db.is_file():
+        together = BudgetManager(zone.budget_db, args.budget_defaults).sims_left()
+    if zone.ledger_db.is_file():
+        ledger = AppendOnlyLedger(zone.ledger_db, ZoneId.ZONE_C)
+        ledger.initialize()
+        mirror = WQZoneCLedgerMirror(ledger)
+    found = {}
+    for alias, account in accounts.items():
+        used = mirror.simulations_today(alias) if mirror else 0
+        found[alias] = {
+            "limit": min(account.daily_sim_quota, usable),
+            "used": used,
+            "left": min(max(0, account.daily_sim_quota - used), together),
+        }
+    return found
+
+
 def _status(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     accounts = _parse_accounts(args.accounts_config)
     for path in (args.budget_defaults, args.routing_config):
@@ -401,6 +432,7 @@ def _status(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         },
         "budget_defaults_ok": True,
         "routing_config_ok": True,
+        "simulations_today": _simulations_today(args, zone, accounts),
         "catalogs": catalog_status(zone.paths.root / _CATALOGS),
     }
 

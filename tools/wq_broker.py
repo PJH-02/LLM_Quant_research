@@ -638,7 +638,7 @@ DATA = frozenset(
         """
     metrics settings failed_datasets by_kind skipped_before_simulation correlation_limits
     high_correlations excluded_operators unusable_templates
-    fixed_settings settings_reasons allowed_settings status_counts
+    fixed_settings settings_reasons allowed_settings status_counts simulations_today
     """,
     )
 )
@@ -847,6 +847,17 @@ def reserve(
     return "LIMIT_EXCEEDED" if refused else None
 
 
+# The codes whose cause ERRORS knows. After any other error a simulation may be missing in the
+# CLI's own records, so the whole reservation stays used.
+UNDERSTOOD = {None, *(code for code, _ in ERRORS)}
+
+
+def today_of(status: Json) -> Json | None:
+    """The account's simulations today, from the reply of the CLI's status command."""
+    found = (status["output"] or {}).get("simulations_today", {}).get(ACCOUNT)
+    return found if not status["error"] else None
+
+
 # Runs one command. The callables tell it when to stop, and report a login that needs the user.
 Launch = Callable[[list[str], Callable[[], bool], Callable[[], None]], Json]
 
@@ -860,6 +871,7 @@ def process(
     limit: int,
     daily: int,
     launch: Callable[[list[str]], Json],
+    usage: Callable[[], Json],
 ) -> Json:
     day = datetime.now(UTC).date().isoformat()
     refusal, argv, cost = "", [""], 0
@@ -869,7 +881,12 @@ def process(
         argv, cost = command(request, rid, catalogs, seeds)
     except (OSError, TypeError, ValueError, RecursionError) as exc:
         refusal = f"{type(exc).__name__}: {exc}. Send it again under a new id"
-    reason = reserve(db, rid, day, cost, limit, daily)
+    # The CLI has a daily quota of its own, which also counts simulations started without the
+    # broker. A request that it could not finish is refused here, before anything is spent.
+    status = usage() if cost and not refusal else None
+    before = today_of(status) if status else None
+    short = status is not None and (before is None or before["left"] < cost)
+    reason = reserve(db, rid, day, 0 if short else cost, limit, daily)
     if reason == "INTERRUPTED":
         text = "The broker ended during this request. Simulations may have run: check the ledger"
         return result(None, reason, None, text)
@@ -878,6 +895,12 @@ def process(
     if reason:
         text = f"{cost} simulations asked. At most {limit} per request and {daily} per UTC day"
         return result(None, reason, None, text)
+    if status and before is None:
+        text = f"Today's simulations could not be read. {status['error_text'] or ''}".strip()
+        return result(None, status["error"] or "INVALID_OUTPUT", None, text)
+    if before and short:
+        text = f"{cost} simulations asked. {before['left']} of {before['limit']} are left today"
+        return result(None, "QUOTA_USED", None, f"{text}, with those of other programs counted")
     print("Running", rid, json.dumps(request, ensure_ascii=True), flush=True)
     reply = launch(argv)
     today = datetime.now(UTC).date().isoformat()
@@ -887,6 +910,15 @@ def process(
         carried = min(cost, used) if type(used) is int and used >= 0 else cost
         with db:  # no request id contains @
             db.execute("INSERT INTO requests VALUES(?,?,?)", (f"{rid}@{today}", today, carried))
+    elif before and reply["error"] in UNDERSTOOD and (after := today_of(usage())):
+        # The CLI writes every simulation down before it waits for it, a lost answer included.
+        used = (reply["output"] or {}).get("sim_slots_consumed")
+        used = max(after["used"] - before["used"], used if type(used) is int else 0)
+        if 0 <= used < cost and datetime.now(UTC).date().isoformat() == day:
+            with db:
+                db.execute(
+                    "INSERT INTO requests VALUES(?,?,?)", (f"{rid}@unused", day, used - cost)
+                )
     return reply
 
 
@@ -919,6 +951,7 @@ def serve(
     end: datetime,
     launch: Launch,
     halt: threading.Event,
+    usage: Callable[[Callable[[], bool]], Json],
 ) -> None:
     """Admit requests until the end time, STOP or ``halt``. A running one outlives the end time."""
     inbox, outbox = home / "inbox", home / "outbox"
@@ -994,7 +1027,10 @@ def serve(
             return launch(argv, closed if argv[0] == "login" else stopped, waiting)
 
         seeds = run / f"seed-{path.stem}.json"
-        reply = process(request, path.stem, db, catalogs, seeds, limit, daily, guarded)
+        reply = process(
+            *(request, path.stem, db, catalogs, seeds, limit, daily, guarded),
+            usage=lambda: usage(stopped),
+        )
         publish_reply(path.stem, reply, ending)
         print("Finished", path.stem, reply["error"] or "OK", flush=True)
 
@@ -1112,10 +1148,14 @@ def deadline(value: str, now: datetime) -> datetime:
 
 
 def limits(project: Path, prompt: Callable[[str], str]) -> tuple[int, int, datetime]:
+    import yaml
+
+    from core.budget import usable_sim_slots
     from silos.worldquant.account_router import _parse_accounts
 
     accounts = _parse_accounts(project / "policies/wq_accounts.yaml")
-    quota = accounts[ACCOUNT].daily_sim_quota
+    budget = (project / "policies/budget_defaults.yaml").read_text(encoding="utf-8")
+    quota = min(accounts[ACCOUNT].daily_sim_quota, usable_sim_slots(yaml.safe_load(budget)))
 
     def choose(label: str) -> int:
         default = min(1, quota)
@@ -1160,11 +1200,14 @@ def start(run: Path) -> None:
                 return run_cli([*prefix, *argv], project, stop, waiting, LOGIN_GRACE_SEC)
             return run_cli([*prefix, *argv], project, stop)
 
+        def usage(stop: Callable[[], bool]) -> Json:
+            return launch(["status"], stop, lambda: None)
+
         halt = threading.Event()
         for number in (signal.SIGINT, signal.SIGBREAK):
             signal.signal(number, lambda *_: halt.set())
         with closing(sqlite3.connect(state / "requests.sqlite")) as db:
-            serve(home, run, db, catalogs, limit, daily, end, launch, halt)
+            serve(home, run, db, catalogs, limit, daily, end, launch, halt, usage)
 
 
 if __name__ == "__main__":

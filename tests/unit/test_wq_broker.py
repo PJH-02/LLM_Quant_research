@@ -715,8 +715,15 @@ def test_interrupt_names_the_accepted_simulation(tmp_path):
     assert reply["error"] == "INTERRUPTED" and "/simulations/abc" in reply["error_text"]
 
 
-def serve(home, db, limit, daily, end, launch, halt=None):
-    b.serve(home, home, db, home, limit, daily, end, launch, halt or threading.Event())
+def today(used, left=400):
+    counts = {"limit": 380, "used": used, "left": left}
+    return b.result(0, None, {"simulations_today": {b.ACCOUNT: counts}})
+
+
+def serve(home, db, limit, daily, end, launch, halt=None, usage=None):
+    used = iter(range(0, 10**6, 1000))  # everything that was reserved was used
+    usage = usage or (lambda stop: today(next(used)))
+    b.serve(home, home, db, home, limit, daily, end, launch, halt or threading.Event(), usage)
 
 
 @pytest.mark.parametrize("name", ["check", "login"])
@@ -959,6 +966,55 @@ def test_queue_and_persistent_limits(tmp_path):
         (outbox / path.name).unlink()
         serve(tmp_path, db, 1, 1, now - timedelta(seconds=1), launch)
         assert not (outbox / path.name).exists()
+
+
+@pytest.mark.parametrize(
+    ("reply", "counts", "kept"),
+    [
+        (b.result(0, None, {"sim_slots_consumed": 2}), (5, 7), 2),
+        (b.result(1, "LOGIN_REQUIRED"), (5, 5), 0),
+        (b.result(1, "LOGIN_REQUIRED"), (5, 6), 1),  # a lost answer is in the CLI's own count
+        (b.result(0, None, {"sim_slots_consumed": 3}), (5, 5), 3),  # the larger one counts
+        (b.result(0, None, {"sim_slots_consumed": 2}), (5, 105), 4),  # another program's too
+        (b.result(1, "INTERRUPTED", {"sim_slots_consumed": 1}), (5, 6), 4),
+        (b.result(1, "CLI_FAILED"), (5, 5), 4),  # nobody knows what was not written down
+        (b.result(0, "INVALID_OUTPUT"), (5, 5), 4),
+        (b.result(0, None, {"sim_slots_consumed": 2}), (5, None), 4),
+    ],
+)
+def test_unused_simulations_come_back(tmp_path, reply, counts, kept):
+    """The broker's limit counts what the CLI's quota counts, and more when that is unknown."""
+    (tmp_path / "grid.json").write_text("{}", encoding="utf-8")
+    asked = request("evolve", campaign_id="c", catalog="grid.json", sims=4)
+    answers = iter([today(n) if n is not None else b.result(1, "CLI_FAILED") for n in counts])
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE requests(id TEXT PRIMARY KEY, day TEXT, cost INTEGER)")
+        common = (db, tmp_path, tmp_path / "s", 4, 4)
+        got = b.process(asked, "job-1", *common, lambda argv: reply, lambda: next(answers))
+        assert got == reply
+        assert db.execute("SELECT sum(cost) FROM requests").fetchone() == (kept,)
+        day = datetime.now(UTC).date().isoformat()
+        assert b.reserve(db, "next", day, 4 - kept + 1, 9, 4) == "LIMIT_EXCEEDED"
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "text"),
+    [
+        (today(376, 3), "QUOTA_USED", "3 of 380 are left today"),
+        (b.result(1, "CLI_FAILED", None, "database is locked"), "CLI_FAILED", "is locked"),
+        (b.result(0, None, {"status": "OK"}), "INVALID_OUTPUT", "could not be read"),
+    ],
+)
+def test_a_request_that_the_cli_could_not_finish_starts_nothing(tmp_path, status, code, text):
+    (tmp_path / "grid.json").write_text("{}", encoding="utf-8")
+    asked = request("evolve", campaign_id="c", catalog="grid.json", sims=4)
+    launch = lambda argv: pytest.fail("started")
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE requests(id TEXT PRIMARY KEY, day TEXT, cost INTEGER)")
+        common = (db, tmp_path, tmp_path / "s", 9, 9)
+        reply = b.process(asked, "job-1", *common, launch, lambda: status)
+        assert db.execute("SELECT id, cost FROM requests").fetchall() == [("job-1", 0)]
+    assert reply["error"] == code and text in reply["error_text"]
 
 
 def test_confirm_and_verify_snapshot(tmp_path):
@@ -1220,6 +1276,13 @@ def test_end_time():
             b.deadline(value, now)
 
 
+def test_the_start_question_offers_what_the_cli_allows():
+    """95 % of the 400 daily slots, where the CLI's own budget stops."""
+    asked = []
+    b.limits(Path(b.__file__).parents[1], lambda text: asked.append(text) or "")
+    assert "(0..380)" in asked[0] and "(0..380)" in asked[1]
+
+
 @pytest.mark.parametrize("quota", [0, 7])
 def test_verified_policy_caps_both_limits(tmp_path, quota):
     policies = tmp_path / "policies"
@@ -1237,6 +1300,8 @@ def test_verified_policy_caps_both_limits(tmp_path, quota):
     ]
     path = policies / "wq_accounts.yaml"
     path.write_text(json.dumps({"accounts": rows}), encoding="utf-8")
+    budget = {"wq_sim": {"daily_sim_slots": 100}, "hard_stop_threshold_pct": 95.0}
+    (policies / "budget_defaults.yaml").write_text(json.dumps(budget), encoding="utf-8")
     answers = iter(["-1", "8", str(quota), "8", str(quota), "169", "168"])
     before = datetime.now(UTC)
     per_request, daily, end = b.limits(tmp_path, lambda _: next(answers))
