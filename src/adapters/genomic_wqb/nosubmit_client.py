@@ -437,12 +437,16 @@ class SafeWqbSessionFacade:
         return self._client.cancel(*args, **kwargs)
 
     def harvest_alpha(self, *args: Any, **kwargs: Any) -> Any:
-        """The pinned parser drops the settings that BRAIN reports, so they are added here."""
-        harvest = self._client.harvest_alpha(*args, **kwargs)
+        return self._client.harvest_alpha(*args, **kwargs)
+
+    @property
+    def described_alpha(self) -> dict[str, Any] | None:
+        """The alpha as BRAIN described it to the last request, which the pinned parser drops.
+
+        Empty if that request described none. None for an offline fixture, which has no BRAIN.
+        """
         session = self._client.session
-        if isinstance(session, BrainSession) and isinstance(harvest, dict):
-            harvest = {**harvest, "settings": session.alpha_settings}
-        return harvest
+        return session.alpha if isinstance(session, BrainSession) else None
 
     def simulation_options(self) -> Any:
         """OPTIONS /simulations: what this account may simulate. None without a JSON answer."""

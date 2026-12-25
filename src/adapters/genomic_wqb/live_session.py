@@ -52,7 +52,7 @@ class BrainSession(requests.Session):
         self.error: str | None = None
         self.status: int | None = None
         self.retry_after: str | None = None
-        self.alpha_settings: object = None  # of the alpha that the last request read
+        self.alpha: dict[str, Any] = {}  # as the last request described it
         # A simulation was sent, and nothing proves that BRAIN refused it.
         self.unanswered_post = False
         # Of the last simulation, if BRAIN accepted it. Kept until the next one is sent, so that
@@ -71,7 +71,8 @@ class BrainSession(requests.Session):
             raise PolicyViolationError("Refused non-BRAIN request")
         if request.method == "POST" and target.path == "/authentication" and not self.login:
             raise PolicyViolationError("Session expired. Run login first.")
-        self.error = self.status = self.retry_after = self.alpha_settings = None
+        self.error = self.status = self.retry_after = None
+        self.alpha = {}
         simulation = request.method == "POST" and target.path == "/simulations"
         if simulation:
             self.accepted_location = None
@@ -125,7 +126,7 @@ class BrainSession(requests.Session):
                 ):
                     self.error = "Unverified BRAIN response"
                 elif target.path.count("/") == 2:
-                    self.alpha_settings = data.get("settings")
+                    self.alpha = data
         return response
 
 

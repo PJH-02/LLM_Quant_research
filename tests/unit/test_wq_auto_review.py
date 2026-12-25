@@ -2,24 +2,25 @@
 
 from __future__ import annotations
 
-import json
 import signal
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-from adapters.genomic_wqb.headless_runner import WQSimOutcome
 from core.contracts import WQLifecycleState
 from silos.worldquant.sim_settings import DEFAULT_SETTINGS
 from tests.unit import test_wq_live_transport, test_wq_parallel
-from tests.unit.test_wq_cli_and_vault_cli import _args, _json_file, _output, baseline_args, wqb_root
-from tests.unit.test_wq_cli_and_vault_cli import zone_c, zone_root
-from tests.unit.test_wq_live_transport import ALPHA, CHECK, CORRELATION, EXISTING, SIM, Wire
-from tests.unit.test_wq_live_transport import _ledger_events, _pending
-from tests.unit.test_wq_parallel import RC, STD, World, drain, spec
-from tests.unit.test_wq_parallel_review import CODE, GRID, charged, left_open, places
-from tests.unit.test_wq_settings import OPEN_CATALOG, _catalog_file
+from tests.unit.test_wq_cli_and_vault_cli import (
+    baseline_args,
+    wqb_root,
+    zone_c,
+    zone_root,
+)
+from tests.unit.test_wq_live_transport import (
+    SIM,
+)
+from tests.unit.test_wq_parallel import RC, STD, World, drain
+from tests.unit.test_wq_parallel_review import GRID, charged, places
 
 __all__ = ["baseline_args", "wqb_root", "zone_c", "zone_root"]  # fixtures
 world = test_wq_parallel.world
@@ -114,3 +115,42 @@ def test_a_location_that_the_client_drops_is_still_read(
     (outcome,) = list(world.outcomes(1))
     assert outcome.tier1_alpha_id == "A1" and "error" not in outcome.tier1_metrics
     assert world.mirror.simulations_today(RC) == 1 == charged(world)
+
+
+# ------------------------------------------------------------------ 2: a fresh verdict
+
+OTHERS: list[dict[str, Any]] = [
+    {"regular": {"code": "rank(close)"}},
+    {"regular": ...},
+    {"id": "Z9"},
+    {"id": ...},
+    {"type": "SUPER"},
+    {"type": ...},
+    {"settings": {**DEFAULT_SETTINGS, "decay": 12}},
+    {"settings": GRID},
+]
+
+
+@pytest.mark.parametrize("sharpe", [2.0, 0.8])
+@pytest.mark.parametrize("change", OTHERS)
+def test_a_fresh_verdict_needs_the_alpha_that_was_sent(
+    world: World, change: dict[str, Any], sharpe: float
+) -> None:
+    world.brain.sharpe = lambda _: sharpe
+    reported(world, **change)
+    (outcome,) = list(world.outcomes(1))
+    result = outcome.tier2_result
+    assert result is not None and result.lifecycle_state is S.CHECK_UNVERIFIED
+    assert result.check_snapshot.source == "UNVERIFIED"
+    assert places(world) == [f"{SIM}/1"]
+
+
+def test_both_accounts_must_report_the_alpha_that_was_sent(passing: World) -> None:
+    passing.router._accounts[RC] = test_wq_parallel.headless_runner.replace(
+        passing.router._accounts[RC], tier1_sim_enabled=False
+    )
+    reported(passing, regular={"code": "rank(close)"})
+    (outcome,) = list(passing.outcomes(1, check_account=None))
+    assert outcome.sim_slots_consumed == 1 and outcome.tier2_result is None
+    assert "expression" in outcome.tier1_metrics["error"]
+    assert places(passing, STD) == [f"{SIM}/1"]

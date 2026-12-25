@@ -43,7 +43,7 @@ from tests.unit.test_wq_evolve import (
     seed_spec,
 )
 from tests.unit.test_wq_evolve_live import LIVE, LiveBrain, brain, passing
-from tests.unit.test_wq_live_transport import ALPHA, CHECK, METRICS, PASS, SIM, Wire, clock, wire
+from tests.unit.test_wq_live_transport import ALPHA, CHECK, PASS, SIM, Wire, clock, described, wire
 from tests.unit.test_wq_parallel import World, world
 from tests.unit.test_wq_w1_seeder import gateway, public_atom
 
@@ -192,7 +192,7 @@ def test_check_sends_the_settings_and_believes_only_the_same_ones(
     wire.add("OPTIONS", SIM)
     wire.add("POST", SIM, 201, Location="/simulations/1")
     wire.add("GET", SIM + "/1", body={"status": "COMPLETE", "alpha": "A1"})
-    wire.add("GET", ALPHA, body={"settings": reported, "is": {**METRICS, "checks": [PASS]}})
+    wire.add("GET", ALPHA, body=described([PASS], reported))
     wire.correlations()
     from tests.unit.test_wq_live_transport import _pending
 

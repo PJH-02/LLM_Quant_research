@@ -229,12 +229,47 @@ def _failure_text(task: _Task, exc: _SimFailure) -> str:
 
 def _is_final(result: WQEvaluationResult) -> bool:
     pending = result.lifecycle_state is WQLifecycleState.CHECKS_PENDING
-    return not pending and "not_read" not in result.report_summary
+    return not pending and not {"not_read", "identity_problems"} & result.report_summary.keys()
 
 
 def _plain(code: object) -> str | None:
     """An expression without spaces, which mean nothing in it."""
     return "".join(code.split()) if isinstance(code, str) else None
+
+
+def _code_of(alpha: dict[str, Any]) -> str | None:
+    code = alpha.get("regular")
+    code = code.get("code") if isinstance(code, dict) else code
+    return code if isinstance(code, str) and code.strip() else None
+
+
+def _identity_problems(
+    alpha: dict[str, Any], alpha_id: str, expression: str | None, settings: dict[str, Any]
+) -> list[str]:
+    """Why BRAIN's description does not show the alpha that was asked for. Every path uses this.
+
+    A verdict needs the ID, the type REGULAR, the expression and all nine settings.
+    """
+    if not alpha:
+        return ["BRAIN did not describe this alpha"]
+    problems = [] if alpha.get("id") == alpha_id else ["BRAIN described an alpha with another ID"]
+    if alpha.get("type") != "REGULAR":
+        problems.append("BRAIN does not say that this alpha is REGULAR")
+    code = _code_of(alpha)
+    if code is None:
+        problems.append("BRAIN reports no expression")
+    elif _plain(code) != _plain(expression):
+        problems.append("BRAIN reports another expression than was sent")
+    if unknown := [name for name in DEFAULT_SETTINGS if name not in settings]:
+        problems.append(f"unknown settings: {', '.join(unknown)}")
+    try:
+        full = complete_settings(settings)
+        usable = all(full[name] == value for name, value in settings.items())
+    except SettingsError:
+        usable = False
+    if not usable:
+        problems.append("BRAIN reports a setting with an unusable value")
+    return problems + differences(settings, alpha.get("settings"))
 
 
 def _with_types(settings: dict[str, Any] | None) -> dict[str, Any]:
@@ -538,24 +573,34 @@ class HeadlessGenomicRunner:
             task.session_lost = isinstance(exc, _SessionLost)
             return None
         reader = PoliteReader(client, wait_sec=_ALPHA_WAIT_SEC, shared=True)
-        task.state, task.metrics = yield from self._harvest(reader, task.alpha_id, settings)
+        task.state, task.metrics = yield from self._harvest(
+            reader, task.alpha_id, settings, task.spec.expression
+        )
         task.session_lost = reader.session_lost
         return reader
 
     @staticmethod
     def _harvest(
-        reader: PoliteReader, alpha_id: str, requested: dict[str, Any]
+        reader: PoliteReader, alpha_id: str, requested: dict[str, Any], expression: str | None
     ) -> Steps[tuple[WQLifecycleState, dict[str, Any]]]:
         client = reader.client
+        harvest, stopped = None, None
         try:
             harvest = yield from reader.read_steps(lambda guarded: guarded.harvest_alpha(alpha_id))
         except BrainStopError as exc:
-            return WQLifecycleState.SIMULATED, {"error": str(exc)}
-        if not isinstance(harvest, dict) or not isinstance(harvest.get("metrics"), dict):
-            error = client.request_error or "harvest returned no metrics"
-            return WQLifecycleState.SIMULATED, {"error": error}
+            stopped = str(exc)
         # Another simulation than the one that was asked for proves nothing about this alpha.
-        wrong = differences(requested, harvest["settings"]) if "settings" in harvest else []
+        described = client.described_alpha
+        wrong = (
+            []
+            if described is None
+            else _identity_problems(described, alpha_id, expression, requested)
+        )
+        wrong = [client.explain(text) for text in wrong]
+        identity = {"identity_problems": wrong} if wrong else {}
+        if not isinstance(harvest, dict) or not isinstance(harvest.get("metrics"), dict):
+            error = stopped or client.request_error or "harvest returned no metrics"
+            return WQLifecycleState.SIMULATED, {"error": error, **identity}
         errored = _bucket(harvest, "error")
         failed = _failed_check_names(harvest)
         payload: dict[str, Any] = _normalize_metrics(dict(harvest["metrics"]))
@@ -565,9 +610,10 @@ class HeadlessGenomicRunner:
         if client.request_error:
             report["error"] = client.request_error
         elif wrong:
-            report["error"] = client.explain("; ".join(wrong))
+            report["error"] = "; ".join(wrong)
         elif errored:
             report["error"] = f"harvest is_status error checks: {_check_names(errored)}"
+        report |= identity
         report["failed_checks"] = failed
         # Always provisional right after a simulation. Only /check decides about them.
         report["pending_checks"] = _check_names(_bucket(harvest, "pending"))
@@ -594,7 +640,7 @@ class HeadlessGenomicRunner:
                 task.tier2 = self._unverified(f"rc-unsimulated-{uuid.uuid4().hex[:8]}", rc_alias)
                 return
             reader = PoliteReader(client, wait_sec=_ALPHA_WAIT_SEC, shared=True)
-            state, metrics = yield from self._harvest(reader, alpha_id, settings)
+            state, metrics = yield from self._harvest(reader, alpha_id, settings, spec.expression)
         assert alpha_id is not None
         task.tier2 = yield from self._verdict(
             reader,
@@ -625,11 +671,12 @@ class HeadlessGenomicRunner:
     ) -> Steps[WQEvaluationResult]:
         """Read the correlations and the official checks, judge them and record one new row.
 
-        ``doubt`` is a reason why this alpha can never be SUBMITTABLE. ``not_read`` in the summary
-        lists what another try may still read.
+        ``doubt`` is a reason why nothing can show that this is the alpha that was sent. Such a
+        row stays CHECK_UNVERIFIED. ``not_read`` in the summary lists what another try may read.
         """
         errors: list[str] = [report["error"]] if report.get("error") else []
-        known = [doubt] if doubt else []
+        identity = [*([doubt] if doubt else []), *report.get("identity_problems", [])]
+        known: list[str] = []
         if not errors and state is not WQLifecycleState.METRIC_CHECKED:
             known.append(f"Tier-1: {state.value}")
         # Correlations come first: asking for them starts the calculation that /check reports.
@@ -670,6 +717,7 @@ class HeadlessGenomicRunner:
             prod_corr=prod.value if prod else None,
             self_peers=own.peers if own else (),
             verification_errors=(*known, *errors),
+            identity_problems=tuple(identity),
         )
         if errors:
             result.report_summary["not_read"] = errors
@@ -719,8 +767,9 @@ class HeadlessGenomicRunner:
     ) -> tuple[WQEvaluationResult, dict[str, Any]]:
         """Judge an alpha that is already on BRAIN. Uses no simulation slot.
 
-        ``settings`` and ``expression`` are what was requested, and BRAIN must report the same. The
-        grid that ``settings`` does not name is the alpha's own. ``doubt`` rules out SUBMITTABLE.
+        ``settings`` and ``expression`` are what was requested, and BRAIN must report the same.
+        What they do not name is the alpha's own. If BRAIN does not report all of it, or with
+        ``doubt``, the numbers are shown without a final verdict.
         """
         if not _ALPHA_ID.fullmatch(alpha_id):
             raise PolicyViolationError("alpha id must be 1 to 32 ASCII letters or digits")
@@ -736,16 +785,16 @@ class HeadlessGenomicRunner:
             raise PolicyViolationError(f"BRAIN returned no settings for alpha {alpha_id}")
         if alpha.get("type") != "REGULAR":
             raise PolicyViolationError("Only REGULAR alphas are judged, and this is another type")
-        settings = {key: actual.get(key) for key in GRID_KEYS} | settings
+        own = {name: actual[name] for name in DEFAULT_SETTINGS if name in actual}
+        settings = {key: actual.get(key) for key in GRID_KEYS} | own | settings
         self._assert_check_route(account, str(settings["region"]))
         # The policy depends on the grid, so a wrong option must not pick another grid's rules.
         if wrong := differences(settings, actual):
             raise PolicyViolationError(client.explain(f"Alpha {alpha_id}: {'; '.join(wrong)}"))
-        code = alpha.get("regular")
-        code = code.get("code") if isinstance(code, dict) else code
+        code = _code_of(alpha)
         if expression is not None and _plain(code) != _plain(expression):
             raise PolicyViolationError(f"Alpha {alpha_id} has another expression than was sent")
-        state, report = run_steps(self._harvest(reader, alpha_id, settings))
+        state, report = run_steps(self._harvest(reader, alpha_id, settings, expression or code))
         result = run_steps(
             self._verdict(
                 reader,
@@ -753,7 +802,7 @@ class HeadlessGenomicRunner:
                 settings,
                 state,
                 report,
-                expression=client.explain(code) if isinstance(code, str) else None,
+                expression=client.explain(code) if code else None,
                 own_metrics=True,
                 sim_slots=0,
                 campaign_id=campaign_id,
