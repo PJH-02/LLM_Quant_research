@@ -567,6 +567,23 @@ class BudgetManager:
         self._deliver_events()
         return True
 
+    def settle_stale_sims(self, before: datetime) -> int:
+        """Charge WorldQuant simulations reserved before this time and never settled.
+
+        Only the runner reserves them, for one request of about a minute, so its process is gone.
+        """
+        with self._transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM reservation_ledger WHERE status = 'RESERVED' "
+                "AND wq_sim_slots > 0 AND request_id LIKE 'wqsim-%' AND created_at_utc < ?",
+                (_timestamp(before),),
+            ).fetchall()
+            for row in rows:
+                used = BudgetDelta(wq_sim_slots=row["wq_sim_slots"])
+                self._settle_row(conn, row, used, "SETTLED", _now())
+        self._deliver_events()
+        return len(rows)
+
     def _settle_row(
         self,
         conn: sqlite3.Connection,

@@ -13,11 +13,11 @@ from typing import Any, Final
 
 from silos.worldquant.sim_settings import folded
 
-__all__ = ["IDENTITY_CHECK", "canonical_expression", "conflicts", "same_expression"]
+__all__ = ["IDENTITY_CHECK", "METADATA", "canonical_expression", "conflicts", "same_expression"]
 
 # Marks an evaluation whose alpha was compared with the request by this module. A new number makes
 # recover read the simulations again that only older evaluations could close.
-IDENTITY_CHECK: Final = 1
+IDENTITY_CHECK: Final = 2  # 1 did not look into the checks
 
 _NUMBER = r"(?P<whole>\d*)(?:\.(?P<part>\d*))?(?:[eE](?P<power>[+-]?\d{1,9})(?!\d))?"
 _TOKEN: Final = re.compile(
@@ -25,6 +25,14 @@ _TOKEN: Final = re.compile(
     rf"|(?P<number>(?=\.?\d){_NUMBER})|(?P<sign><=|>=|==|!=|&&|\|\||\S))",
     re.ASCII,
 )
+
+
+METADATA: Final = frozenset({"themes", "classifications", "competitions", "pyramids"})
+# What stands below these is about other things than the subject: metadata and correlated alphas.
+_OTHER_THINGS: Final = METADATA | {
+    *("selfcorrelated", "prodcorrelated", "schema", "records"),
+    *("blockedids", "corrblockedids", "alphaids", "relatedalphas"),
+}
 
 
 def _tokens(code: str) -> list[str]:
@@ -70,10 +78,10 @@ def canonical_expression(code: object) -> str | None:
     """The same text for every way to write one expression, or None if it is none."""
     if not isinstance(code, str) or not code.strip():
         return None
-    tokens = _tokens(code)
+    tokens = _tokens(code.rstrip("; \t\r\n"))  # a semicolon at the end only ends the statement
     while needless := _needless_brackets(tokens):
         tokens = [token for at, token in enumerate(tokens) if at not in needless]
-    return " ".join(tokens)
+    return " ".join(tokens) or None
 
 
 def same_expression(left: object, right: object) -> bool:
@@ -81,28 +89,54 @@ def same_expression(left: object, right: object) -> bool:
     return known is not None and known == canonical_expression(right)
 
 
+def _names_other_code(value: object, expression: str) -> bool:
+    """``regular`` is the code or an object with it. An object without any names no known code."""
+    if not isinstance(value, dict):
+        return not same_expression(value, expression)
+    codes = [code for key, code in value.items() if folded(key) in ("code", "expression")]
+    return not codes or any(not same_expression(code, expression) for code in codes)
+
+
 def conflicts(body: Mapping[str, Any], alpha_id: str, expression: str | None) -> list[str]:
     """What ``body`` says about its alpha that is not true of the one that was sent.
 
-    Something that it does not say is no conflict. Settings are compared in sim_settings.
+    Something that it does not say is no conflict. Settings are compared in check_response. Some
+    names always mean the subject. ``id``, ``type`` and ``code`` mean it only in some places: a
+    check has an id of its own.
     """
     found: list[str] = []
-    owners: list[tuple[Any, int]] = [(body, 0)]
-    for owner, depth in owners:
-        if not isinstance(owner, dict):
+    seen: set[int] = set()
+    todo: list[tuple[Any, str]] = [(body, "subject")]
+    while todo:
+        node, place = todo.pop()
+        if not isinstance(node, (dict, list)) or id(node) in seen:
             continue
-        for key, value in owner.items():
+        seen.add(id(node))
+        if isinstance(node, list):
+            todo += [(item, place) for item in node]
+            continue
+        for key, value in node.items():
             name = folded(key)
-            if name in ("is", "alpha") and isinstance(value, dict) and depth < 3:
-                owners.append((value, depth + 1))
-            elif name in ("id", "alphaid", "alpha") and value != alpha_id:
+            if name in _OTHER_THINGS:
+                continue
+            wrong_id = name == "alphaid" or (name == "id" and place == "subject")
+            wrong_id |= name == "alpha" and not isinstance(value, dict)
+            if wrong_id and value != alpha_id:
                 found.append("it belongs to another alpha")
-            elif name in ("type", "alphatype") and value != "REGULAR":
+            is_type = name == "alphatype" or (name == "type" and place != "inside")
+            if is_type and value != "REGULAR":
                 found.append("its type is not REGULAR")
-            elif name in ("combo", "selection") and value:
+            if name in ("combo", "selection") and value:
                 found.append("it describes a SUPER alpha")
-            elif name in ("regular", "code", "expression") and expression is not None:
-                code = value.get("code", expression) if isinstance(value, dict) else value
-                if not same_expression(code, expression):
-                    found.append("it has another expression than was sent")
+            is_code = name in ("regular", "expression") or (name == "code" and place != "inside")
+            if is_code and expression is not None and _names_other_code(value, expression):
+                found.append("it has another expression than was sent, or an unknown one")
+            if name == "checks":  # a list of checks, or their results by name
+                todo += [
+                    (v, "check") for v in (value.values() if isinstance(value, dict) else [value])
+                ]
+            elif name == "alpha" or (name == "is" and place == "subject"):
+                todo.append((value, "subject"))
+            else:
+                todo.append((value, "inside"))
     return list(dict.fromkeys(found))

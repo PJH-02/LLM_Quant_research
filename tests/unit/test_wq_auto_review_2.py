@@ -288,10 +288,19 @@ def test_an_older_evaluation_closes_nothing(passing: World, code: str) -> None:
 # ------------------------------------------------------------------ 6: a killed process
 
 
+# The guard of tests/conftest.py does not reach a child, so this runs before its script.
+_NO_NETWORK = """
+import socket
+def refuse(*args, **kwargs):
+    raise OSError("a test process tried to reach the network")
+socket.getaddrinfo = socket.socket.connect = socket.socket.connect_ex = refuse
+"""
+
+
 def killed(script: str, folder: Path) -> None:
     """Run the script until it creates the file ``sent``, then kill it as Task Manager does."""
     child = subprocess.Popen(
-        [sys.executable, "-c", textwrap.dedent(script), str(folder)],
+        [sys.executable, "-c", _NO_NETWORK + textwrap.dedent(script), str(folder)],
         cwd=Path(__file__).parents[2],
         stderr=subprocess.PIPE,
         text=True,

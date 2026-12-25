@@ -221,8 +221,12 @@ class WQZoneCLedgerMirror:
         campaign_id: str,
         expression: str,
         settings: dict[str, Any],
+        search: dict[str, JsonValue] | None = None,
     ) -> str:
-        """Record that one simulation is about to be sent, so that a crash cannot hide it."""
+        """Record that one simulation is about to be sent, so that a crash cannot hide it.
+
+        ``search`` is the kind and the hypotheses of a proposal of evolve.
+        """
         return self._record_send(
             _SIM_SENDING,
             account_alias,
@@ -232,6 +236,7 @@ class WQZoneCLedgerMirror:
             location=f"unknown:{reservation_id}",
             expression=expression,
             settings=dict(settings),
+            search=search,
         )
 
     def record_refused(self, account_alias: str, *, reservation_id: str, campaign_id: str) -> str:
@@ -350,6 +355,16 @@ class WQZoneCLedgerMirror:
             if account_alias in (None, item["account"])
         ]
         return sorted(found, key=lambda sim: sim.accepted_at_utc)
+
+    def searches(self) -> list[dict[str, Any]]:
+        """Kind, hypotheses and settings of every proposal of evolve that BRAIN may have run."""
+        sending = self._payloads(_SIM_SENDING)  # first: another process may answer one meanwhile
+        refused = {item["reservation_id"] for _, item in self._payloads(_SIM_REFUSED)}
+        return [
+            {**item["search"], "settings": item["settings"]}
+            for _, item in sending
+            if item.get("search") and item["reservation_id"] not in refused
+        ]
 
     def has_final_check(
         self, alpha_id: str, account_alias: str, *, expression: str, settings: dict[str, Any]

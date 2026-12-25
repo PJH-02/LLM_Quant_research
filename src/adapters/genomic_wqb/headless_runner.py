@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -287,6 +287,14 @@ def _with_types(settings: dict[str, Any] | None) -> dict[str, Any]:
         return given  # compared as it is, so it can only be refused
 
 
+def _search_of(spec: WQCandidateSpec) -> dict[str, Any] | None:
+    """What the settings limit of evolve needs after a restart, when the trial row is missing."""
+    genome = spec.genome or {}
+    if spec.source_tag != "evolve" or "hypotheses" not in genome:
+        return None
+    return {"kind": genome.get("origin"), "hypotheses": list(genome["hypotheses"])}
+
+
 def _alpha_id_of(poll_result: object) -> str | None:
     if not isinstance(poll_result, dict) or poll_result.get("status") not in (
         "COMPLETE",
@@ -485,6 +493,7 @@ class HeadlessGenomicRunner:
                 campaign_id=task.campaign_id,
                 expression=task.spec.expression,
                 settings=settings,
+                search=_search_of(task.spec),
             )
         except BaseException:  # nothing was sent
             self._budget.settle(reservation, BudgetDelta(), "CANCELLED")
@@ -720,7 +729,11 @@ class HeadlessGenomicRunner:
                     body = yield from reader.get_steps(
                         f"/alphas/{alpha_id}/correlations/{kind}", pending_until=until
                     )
-                    correlations[kind] = parse_correlation(kind, body, alpha_id, client.explain)
+                    correlations[kind] = parse_correlation(
+                        *(kind, body, alpha_id, client.explain),
+                        settings=settings,
+                        expression=expression,
+                    )
                 except BrainStopError:
                     raise
                 except BrainReadError as exc:
@@ -1106,6 +1119,9 @@ class HeadlessGenomicRunner:
         """
         self._router.assert_tier2_allowed(account)
         client = self._client(account)
+        # A crash left these open, and each would count again on every later day.
+        grace = timedelta(seconds=_SENDING_MAX_SEC)
+        self._budget.settle_stale_sims(datetime.now(UTC) - grace)
         rows: list[dict[str, Any]] = []
         stopped: str | None = None
         for sim in self._mirror.open_simulations(account):
@@ -1128,20 +1144,6 @@ class HeadlessGenomicRunner:
             row |= {"status": "NOT_READ", "reason": stopped}
         return rows
 
-    def _settled(self, sim: OpenSimulation) -> bool:
-        """Charge a simulation whose process ended before it could. False while one may still run.
-
-        An open reservation would count again on every later day.
-        """
-        reservation = sim.reservation_id
-        if reservation is None or self._budget.reservation_status(reservation) != "RESERVED":
-            return True
-        age = datetime.now(UTC) - datetime.fromisoformat(sim.accepted_at_utc)
-        if age.total_seconds() < _SENDING_MAX_SEC:
-            return False
-        self._budget.settle(reservation, BudgetDelta(wq_sim_slots=1))
-        return True
-
     def _recover_one(self, client: SafeWqbSessionFacade, sim: OpenSimulation) -> dict[str, Any]:
         alias = client.account_alias
 
@@ -1150,9 +1152,11 @@ class HeadlessGenomicRunner:
                 alias, sim.location, alpha_id=alpha_id, state=state, campaign_id=sim.campaign_id
             )
 
-        if self._settled(sim) and sim.answer_lost:
-            close(None, "UNKNOWN")
         if sim.answer_lost:
+            # Until its reservation is settled, another process may still wait for the answer.
+            reservation = sim.reservation_id
+            if not reservation or self._budget.reservation_status(reservation) != "RESERVED":
+                close(None, "UNKNOWN")
             return {"status": "UNKNOWN", "reason": _UNKNOWN}
         reader = PoliteReader(client, wait_sec=_RECOVER_WAIT_SEC)
         try:

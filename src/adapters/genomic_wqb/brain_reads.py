@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade
 from core.exceptions import PolicyViolationError
-from silos.worldquant.check_response import identifier, trust_problems
+from silos.worldquant.check_response import identifier, subject_problems, trust_problems
 
 __all__ = [
     "BrainReadError",
@@ -162,7 +162,13 @@ def _ratio(value: object, label: str) -> float:
 
 
 def parse_correlation(
-    kind: str, body: object, alpha_id: str, explain: Callable[[object], str]
+    kind: str,
+    body: object,
+    alpha_id: str,
+    explain: Callable[[object], str],
+    *,
+    settings: Mapping[str, Any] | None = None,
+    expression: str | None = None,
 ) -> Correlation:
     """Read one /alphas/{id}/correlations/{self|prod} body. Any unexpected shape raises.
 
@@ -173,8 +179,8 @@ def parse_correlation(
         raise BrainReadError("not a JSON object")
     if problems := trust_problems(body):
         raise BrainReadError("; ".join(problems))
-    if any(body.get(key, alpha_id) != alpha_id for key in ("id", "alpha_id")):
-        raise BrainReadError("it belongs to another alpha")
+    if wrong := subject_problems(body, alpha_id, settings, expression):  # its rows are peers
+        raise BrainReadError("; ".join(wrong))
     if kind == "prod":
         return Correlation(_ratio(body.get("max"), "max"))
     schema, records = body.get("schema"), body.get("records")

@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from silos.worldquant.identity import METADATA as _METADATA
 from silos.worldquant.identity import conflicts
 from silos.worldquant.sim_settings import contradictions, stated
 
@@ -23,6 +24,7 @@ __all__ = [
     "is_correlation_check",
     "is_correlation_value",
     "read_check_response",
+    "subject_problems",
     "trust_problems",
 ]
 
@@ -35,8 +37,6 @@ _CORR_TOO_HIGH = "CORR_TOO_HIGH"
 _FALLBACK_FLAGS = frozenset({"is_summary_fallback", "summary_fallback", "fallback"})
 _FALLBACK_REASONS = frozenset({"fallback_reason", "summary_fallback_reason"})
 _FINAL = frozenset({"COMPLETE", "COMPLETED", "OK", "PASS", "SUCCESS", "UNSUBMITTED"})
-# These describe other things, so a grid, source or status in them is not the response's own.
-_METADATA = frozenset({"themes", "classifications", "competitions", "pyramids"})
 # These state a requirement or a block, wherever they are.
 _CONTROL = frozenset(
     {
@@ -121,6 +121,21 @@ def trust_problems(root: object) -> list[str]:
     return list(dict.fromkeys(problems))
 
 
+def subject_problems(
+    body: dict[str, Any],
+    alpha_id: str,
+    requested: Mapping[str, Any] | None,
+    expression: str | None,
+) -> list[str]:
+    """Every sign, at any depth, that a body is about another alpha or simulation."""
+    found = [
+        f"{name} differs from the requested simulation"
+        for part in _dicts(body, skip=_METADATA)
+        for name, _ in contradictions(requested or {}, part)
+    ]
+    return list(dict.fromkeys([*found, *conflicts(body, alpha_id, expression)]))
+
+
 @dataclass(frozen=True)
 class CheckResponse:
     """A /check body after validation. With ``problems`` it must not support any verdict."""
@@ -187,9 +202,7 @@ def read_check_response(
     envelopes = _dicts(body, skip=_METADATA | {"checks"})
     grid = _read_grid([dict(requested or {}), *envelopes], problems)
     # Not every answer repeats the other settings, but one that does must repeat the same.
-    others = {k: v for k, v in (requested or {}).items() if k not in GRID_KEYS}
-    problems += [text for envelope in envelopes for text in contradictions(others, envelope)]
-    problems += conflicts(body, alpha_id, expression)
+    problems += subject_problems(body, alpha_id, requested, expression)
     submit_only = False
 
     def flag(owner: dict[str, Any], key: str, label: str) -> bool:
