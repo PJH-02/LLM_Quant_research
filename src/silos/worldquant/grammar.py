@@ -42,9 +42,15 @@ _RESERVED: Final = frozenset({"true", "false", "nan", "null", "none", "inf"})
 _ARITHMETIC_ROLES: Final = frozenset({"combine", "ratio", "arithmetic"})
 # The size of the input does not change the result, only its sign does.
 _SCALE_FREE: Final = frozenset({"cross_section", "group_norm", "own_history", "comovement"})
+# A constant added to the input does not change the result.
+_SHIFT_FREE: Final = _SCALE_FREE | {"change", "dispersion", "group_center", "recency"}
+# By BRAIN's text the result lies between 0 and 1, so a reversed input gives 1 - y and not -y.
+_ZERO_TO_ONE: Final = frozenset({"rank", "group_rank", "ts_rank", "ts_scale"})
+_CONSTANT, _DAILY = 1, 2  # an added number: the same always, or the same for all stocks of a day
 
 # The argument kinds an operator must have to play a role of the policy file. Every role returns
 # a MATRIX and passes a minus sign of its input on, except dispersion, orthogonal and recency.
+# The operators of _ZERO_TO_ONE also add 1 then, which matters beside another varying input.
 ROLE_SHAPES: Final[dict[str, tuple[ArgKind, ...]]] = {
     "cross_section": ("MATRIX",),
     "group_norm": ("MATRIX", "GROUP"),
@@ -192,6 +198,16 @@ def _text(terms: Mapping[str, Fraction]) -> str:
     return "+".join(f"{factor / _lead(terms)}*{term}" for term, factor in sorted(terms.items()))
 
 
+def _reversed(tree: Node) -> bool:
+    """Whether a minus sign acts on data anywhere, also where two of them cancel."""
+    return any(
+        node.value == "reverse"
+        or (node.kind == "number" and node.value.startswith("-"))
+        or (node.value == "subtract" and node.args[0].kind == "number")
+        for _, node in walk(tree)
+    )
+
+
 def _times(left: int | None, right: int | None) -> int | None:
     return None if left is None or right is None else left * right
 
@@ -335,7 +351,7 @@ class Grammar:
             factor = numbers[0] if node.value == "multiply" else 1 / numbers[0]
             data = next(arg for arg in args if any(arg))
             return {term: value * factor for term, value in data.items()}
-        if role == "comovement":  # a constant offset does not change a correlation
+        if role in _SHIFT_FREE or node.value == "normalize":
             args = [{term: value for term, value in arg.items() if term} for arg in args]
         texts = [_text(arg) for arg in args]
         if role in ("ratio", "comovement", "orthogonal") and texts[0] == texts[1]:
@@ -354,7 +370,10 @@ class Grammar:
             factor = abs(factor)
         if node.value in self._commutative:
             texts.sort()
-        return {f"{node.value}({','.join(texts)})": factor}
+        term = f"{node.value}({','.join(texts)})"
+        if node.value in _ZERO_TO_ONE and factor < 0:
+            return {term: factor, "": Fraction(1)}
+        return {term: factor}
 
     # ---------------------------------------------------------------- sign and shape
 
@@ -364,35 +383,79 @@ class Grammar:
         The direction is None when it cannot be told, as for ``x - y`` or ``1 / x``. This is the
         only place that knows how a minus sign can be written.
         """
+        return self._signed(node)[:2]
+
+    def _signed(self, node: Node) -> tuple[int | None, Node, int]:
+        """``signed`` and which offset it left out: ``1 - y`` is -1, y and _CONSTANT."""
         if node.kind != "op":
             negative = node.kind == "number" and node.value.startswith("-")
-            return (-1, Node("number", node.value[1:])) if negative else (1, node)
-        signs, cores = zip(*(self.signed(arg) for arg in node.args), strict=True)
+            return (-1, Node("number", node.value[1:]), 0) if negative else (1, node, 0)
+        parts = [self._signed(arg) for arg in node.args]
+        signs = [part[0] for part in parts]
+        cores = [part[1] for part in parts]
+        offsets = [part[2] for part in parts]
         role = self.role_of[node.value]
         numbers = [index for index, arg in enumerate(node.args) if arg.kind == "number"]
         if role == "reverse":
-            return _times(-1, signs[0]), cores[0]
-        if role == "combine" or node.value == "subtract":
-            if node.value == "subtract":
-                signs = (signs[0], _times(-1, signs[1]))
-            if numbers:
-                kept = 1 - numbers[0]
-                return signs[kept], cores[kept]
-            return (signs[0] if signs[0] == signs[1] else None), Node("op", "add", cores)
+            return _times(-1, signs[0]), cores[0], offsets[0]
+        adds = role == "combine" or node.value == "subtract"
+        if node.value == "subtract":
+            signs[1] = _times(-1, signs[1])
+        if adds and numbers:
+            kept = 1 - numbers[0]
+            return signs[kept], cores[kept], max(offsets[kept], _CONSTANT)
+        if numbers and (node.value == "multiply" or numbers == [1]):
+            kept = 1 - numbers[0]
+            return _times(signs[0], signs[1]), cores[kept], offsets[kept]
+        alike = len(cores) > 1 and cores[0] == cores[1]
+        offset = 0
+        for index, found in enumerate(offsets):
+            if (after := self._offset_after(node.value, found)) is not None:
+                offset = max(offset, after)
+                continue
+            # This operator does not just pass the offset on, so it stays part of the tree. A
+            # reversal behind it cannot be taken out: (1 - y) * z is not a reversed y * z.
+            if signs[index] is not None:
+                one, old = Node("number", "1"), cores[index]
+                cores[index] = (
+                    Node("op", "add", (old, one))
+                    if signs[index] == 1
+                    else Node("op", "subtract", (one, old))
+                )
+            if _reversed(node.args[index]):
+                signs[index] = None
+        core = Node("op", "add" if adds else node.value, tuple(cores))
+        if adds:
+            return (signs[0] if signs[0] == signs[1] else None), core, offset
         if role == "orthogonal":
-            return signs[0], Node("op", node.value, cores)
+            return signs[0], core, offset
         if role == "recency":
-            return (1 if signs[0] == 1 else None), Node("op", node.value, cores)
+            return (1 if signs[0] == 1 else None), core, offset
         sign: int | None = 1
         for factor in signs:
             sign = _times(sign, factor)
-        if numbers and (node.value == "multiply" or numbers == [1]):
-            return sign, cores[1 - numbers[0]]
         if role == "dispersion":
             sign = 1
-        elif numbers or (len(cores) > 1 and cores[0] == cores[1]):
+        elif numbers or alike:
             sign = None  # 1 / x falls when x rises; (x + 1) / x and x * x follow no single input
-        return sign, Node("op", node.value, cores)
+        if node.value in _ZERO_TO_ONE and sign == -1:
+            offset = _CONSTANT
+        return sign, core, offset
+
+    def _offset_after(self, name: str, offset: int) -> int | None:
+        """What an offset of an input becomes in the result, None when it does more than shift it."""
+        role = self.role_of[name]
+        if not offset or role in ("cross_section", "group_norm"):
+            return 0
+        if role == "combine" or name == "subtract":
+            return offset if offset == _CONSTANT else None
+        if offset == _CONSTANT:
+            if role in _SHIFT_FREE or name == "normalize":
+                return 0
+            if role in ("level", "windowed") or name == "winsorize":
+                return _CONSTANT
+            return _DAILY if name == "scale" else None  # divided by a sum that the offset changes
+        return _DAILY if name in ("winsorize", "scale", "normalize", "group_neutralize") else None
 
     def shape(self, core: Node) -> str:
         """Text of a signless tree, without its numbers and the order of commutative operands."""
