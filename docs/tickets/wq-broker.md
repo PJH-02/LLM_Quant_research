@@ -1,0 +1,252 @@
+# WQ broker · task_a9f0a648f184
+
+Current state after the review of 1e6a9e5 (FAIL: 1 BLOCKER, 9 MAJOR). User steps are in
+docs/04 section 6. Older records are at the end and no longer describe the code.
+
+## Request format
+
+One UTF-8 file without BOM, at most 64 KiB, in `C:\Program Files\WQBroker\inbox`, named
+`<id>.json`. Write it under another ending and rename it. An id has 1 to 48 lower-case letters,
+digits, `-` or `_`, starts with a letter or digit and is used once.
+
+`{"id": "<id>", "command": "<command>", "args": {...}}`
+
+| command | args (optional ones in brackets) | simulations |
+| --- | --- | --- |
+| status | none | 0 |
+| login | [account] | 0, at most 6 per hour |
+| catalog | [datasets, region, universe, delay] | 0 |
+| check | expression, [region, universe, delay] | 1 |
+| correlation | alpha_id, [region, universe, delay] | 0 |
+| evolve | catalog (file name in Zone C catalogs), campaign_id, sims, [seed, seeds] | sims |
+
+The only account is wq_rc_main. A seed has expression, settings (exactly region, universe, delay)
+and genome (source_atom_ids, economic_idea). There is no submission command.
+
+## Reply format
+
+`C:\Program Files\WQBroker\outbox\<id>.json` with id, finished_utc, exit_code, error, error_text,
+notices and output. `error` is null or one of these codes. `notices` lists codes of the same kind
+found inside the output, for example a 429 in one trial of a run that went on.
+
+A login that needs a face check gets two files. `<id>.json` says WAITING_FOR_USER at once and is
+never changed. When that login ends, `<id>.final.json` appears with the same fields: error null and
+output.status `authenticated`, or a code such as LOGIN_REQUIRED (stopped with `q`), LOGIN_FAILED,
+RATE_LIMITED or INTERRUPTED (STOP, Ctrl+C, the end time or a closed window; after a closed window
+it is written at the next start). No other request gets a final file.
+
+| code | meaning |
+| --- | --- |
+| LOGIN_REQUIRED | send a login request |
+| WAITING_FOR_USER | the user must finish the face check in the window; later requests wait, at most 30 minutes; read `<id>.final.json` next |
+| FACE_CHECK_TIMEOUT | only in `<id>.final.json`: the face check was not finished within 30 minutes of the link. The login ended and later requests run; those that need a session say LOGIN_REQUIRED. Send a new login when the user is there |
+| LOGIN_FAILED | BRAIN refused the login itself, for example wrong credentials; do not repeat it |
+| LOGIN_LIMIT | too many logins in the last hour |
+| RATE_LIMITED | HTTP 429, try later |
+| QUOTA_USED | the CLI's own daily or campaign budget is used up |
+| LIMIT_EXCEEDED | more than the user allowed at the start |
+| ACCESS_DENIED | HTTP 403, a permission or the session |
+| BRAIN_UNREACHABLE | timeout or no connection |
+| INVALID_REQUEST | error_text says which part; use a new id |
+| INTERRUPTED | STOP, Ctrl+C or a closed window; output holds what was saved |
+| CLI_FAILED, INVALID_OUTPUT | anything else, see error_text |
+
+`catalog` returns the new catalogue in `output.path`, and `status` lists all of them in
+`output.catalogs.finished[].path`. The last part of that path is the `catalog` argument of evolve.
+
+Texts that may hold a link, credential, cookie or token are replaced by a note. Fields that the
+broker does not know are left out and named in `omitted`. The full text is in the window only.
+
+## Adding commands or settings
+
+In tools/wq_broker.py: ARGUMENTS, the check in command(), and FIELDS or DATA for new output.
+For PJH-02/wq-parallel (44cd9c1) that is `parallel` on evolve, `recover` with cost 0, and the
+output names proposal, results_known_at_proposal, completion, unfinished, open_simulations,
+simulations and status_counts. Its stop_reason BRAIN_BUSY already gives the notice RATE_LIMITED. Then update
+brokerSha256 in the setup script, which a unit test compares, and run setup again.
+
+## Decisions
+
+- Python: the setup unpacks python 3.12.10 from nuget.org into its own release folder. The
+  package is published by the Python Software Foundation and documented by
+  [python.org](https://docs.python.org/3.12/using/windows.html#the-nuget-org-packages) for
+  machines without a system-wide install. The pinned SHA-256 belongs to the file whose SHA-512
+  equals the packageHash in NuGet's catalogue, and python.exe and python312.dll carry a valid
+  signature of the foundation. The user's per-user 3.12.2 is not touched.
+- m8: python.org documents that per-user and all-users installs can both exist and that the
+  launcher prefers per-user ones. It does not say what the all-users 3.12.10 installer does to
+  an existing per-user 3.12.2. No installer is used, so the question no longer matters here.
+- Start check: every file name, link and hard link, the content of our code, the client and
+  Python's binaries, but only size and time of the libraries. Hashing all 0.5 GB took 298 s the
+  first time and 22 s the second time on this PC, the present check 5 to 7 s under load.
+- Limits: a request counts for its UTC day of admission. If it ends on another day, the
+  simulations it reports (or its full amount if it reports none) count for that day as well.
+- The end time stops admission. STOP and Ctrl+C close the input of the CLI, which raises
+  KeyboardInterrupt there. After 120 s it is ended. A login ends with the session.
+
+## What the user trusts, and gaps that remain
+
+- **The setup script is started from the writable checkout and cannot check itself.** It is
+  trusted like brain_session.ps1 today. It checks everything else against fixed hashes and the
+  ids that the user confirms.
+- **HKCU\Environment.** Windows gives an elevated process the user's variables before any script
+  line runs. A program of the user can set .NET profiler variables (COR_ENABLE_PROFILING,
+  COR_PROFILER, COR_PROFILER_PATH) there and so load its own DLL into the elevated PowerShell.
+  Neither the shortcut nor the script can prevent this. Before setup, look at the output of
+  `Get-Item HKCU:\Environment`: no name should start with COR_, CORECLR_ or COMPLUS_.
+- Any program of the user can place its own shortcut with the same name elsewhere. Start only
+  from the Start folder. The UAC window shows the command line under "Show more details".
+- Any program of the user can use the allowance, read results, queue logins, stop the broker or
+  hold files open. A reply that stays locked for 10 s ends the broker. Its copy is then in the
+  run folder.
+- Administrators, the system, the approved commits, the locked packages and the content of
+  Zone C are trusted. At start the owner and write permissions of C:\QuantResearchOS, zones and
+  zone_c are checked, not each file below.
+- Closing the window or a crash ends the CLI at once. The request is answered INTERRUPTED at
+  the next start, without its results. The ledger has the accepted simulations. The share of
+  such a request that ran after midnight is not counted for the new day.
+- An interrupt that arrives while the CLI writes its report or its last line can still lose
+  that output, as in the CLI itself.
+
+## Face check: what is missing in src
+
+The user presses Enter in the window, and the CLI completes the link that it showed, without
+asking for a new one. If the login ends before that (q, 30 minutes, STOP, closed window), the next login asks
+BRAIN for a new link, and a face check that was finished meanwhile is lost. To complete it first,
+`authenticate()` in src/adapters/genomic_wqb/live_session.py would need, for `login=True` and
+before `client.authenticate()`: read `client.pending_persona(resolve=False)`; if it has an
+`inquiry`, call `client.complete_persona(inquiry=...)`; on success save the session and return;
+otherwise go on as now. Whether that result carries the inquiry must be checked in the pinned
+client.
+
+## Checks by hand (not run yet)
+
+1. Setup: cancel once and see that nothing was written. Then confirm. Time it. Change one byte
+   of a staged file in a copy and see it refused.
+2. As the normal user: the Start folder opens in Explorer, files can be added to inbox but not
+   folders, outbox can be read but not written, release and state cannot be opened.
+3. The shortcut asks for elevation and shows the questions within seconds. Start it twice: the
+   second window reports the lock.
+4. With limits 0: status, an unknown command, a reused id, a symbolic link in inbox.
+5. STOP and Ctrl+C during a request, and closing the window. No python.exe is left.
+6. Live, after approval: a login with a face check. Only this shows whether BRAIN accepts the
+   Enter, how long a link stays valid, and that no link reaches the outbox.
+
+## Commands
+
+```powershell
+$env:PYTHONUTF8=1; $env:OMP_NUM_THREADS=2; $env:POLARS_MAX_THREADS=4
+uv run --frozen pytest -q tests/unit/test_wq_broker.py
+uv run --frozen ruff check
+uv run --frozen ruff format --check
+uv run --frozen mypy src tools
+```
+
+# History
+
+
+## Follow-up task_6b278b986a28
+
+At e78509d the setup script was absent and serve stopped at every date change.
+First commit adds scripts/wq_broker_setup.ps1 and non-elevated staging, replacing
+manual copying with one confirmation and verification before activation.
+Second commit permits 12-hour default sessions up to seven days, caps admission
+using the verified account policy and resets reservations by UTC date. Keep the
+existing file scope plus the new script. Run the commands below and parse both
+scripts. No elevation, live services, real protected files or external checkouts.
+
+Baseline a416042b has no tracked broker and Test-Path scripts/wq_broker.ps1 returned False.
+Implement a user-started Windows PS 5.1 broker in scripts/wq_broker.ps1 and tools/wq_broker.py.
+Limit other changes to this ticket, tests/unit/test_wq_broker.py and docs/04_TEAM_COLLABORATION.md.
+Follow the Orca single-worker restriction. No live or external checkout access, submission,
+installation, edits to existing ACLs or changes to the CLI. No Docker or broad pytest run.
+
+Verify full approved Git object identities for both snapshots before execution, isolate imports
+and frozen dependencies, confine untrusted queue data to six typed commands, persist reservations
+and IDs before launch, and expose only safe output. Exercise rejection, budgets, interruption,
+snapshot integrity, fake CLI and private login handling in temporary directories. Document manual
+elevated acceptance. Run with PYTHONUTF8=1, OMP_NUM_THREADS=2, POLARS_MAX_THREADS=4.
+
+```powershell
+uv run --frozen pytest -q tests/unit/test_wq_broker.py
+uv run --frozen ruff check
+uv run --frozen ruff format --check
+uv run --frozen mypy src tools
+uv run --frozen python -c "from pathlib import Path; from tools.dev_gate import scan_forbidden_ast; errors=scan_forbidden_ast(Path.cwd()); print(errors); raise SystemExit(bool(errors))"
+$tokens=$null; $errors=$null
+[void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/wq_broker.ps1).Path,[ref]$tokens,[ref]$errors)
+if ($errors) { throw $errors }
+git diff --check
+```
+
+## Follow-up review record
+
+Orca required direct single-worker implementation. No additional provider.
+Clean baseline. Two confirmed changes on PJH-02/wq-broker.
+
+1. Setup (90a34e8). The absent script is now scripts/wq_broker_setup.ps1:1.
+   Trust and provisioning checks start at :49, commit metadata at :81 and
+   confirmation and protected copying at :124. In the final module,
+   tools/wq_broker.py:166 exports unprivileged, :205 checks both full IDs,
+   :217 verifies uv, :231–257 publishes and rechecks approved artifacts.
+   tests/unit/test_wq_broker.py:283 and :295 exercise the verifier pin,
+   wheel rejection and preservation of state and runs. The first commit
+   passed 40 tests with one skip. docs/04_TEAM_COLLABORATION.md:172 contains
+   the short Korean procedure.
+2. Duration and budgets. The new test at tests/unit/test_wq_broker.py:320
+   failed before the change when the active request crossed UTC midnight.
+   tools/wq_broker.py:620–698 now reserves each entire request on its
+   admission date, even if it finishes tomorrow. The next request uses
+   the new UTC day without changing earlier records. At :753–806 the
+   verified account quota caps both limits. Default duration is 12 hours,
+   maximum 168 hours or an explicit UTC deadline within seven days.
+   The command argument table is at :35. No parallel or recovery commands.
+   Tests at :361 and :373 cover deadlines and caps including zero quota.
+
+PASS for scoped checks. 44 passed, one skipped for Windows file symlink
+privilege. Real hardlink and junction tests passed. Ruff check and format
+(236 files), mypy (137 files), forbidden AST and diff checks passed. Both
+BOM scripts parsed on Windows PowerShell 5.1.26100.10248. The isolated
+commit-display function printed a real project subject/date and refused
+a different ID. The published uv wheel digest and archive entry were checked
+without executing the binary.
+
+BLOCKED for live acceptance. No elevation, protected data, real external
+repository, actual update, live services, Docker or full repository gate.
+Complete the checklist above, cross-family review and later repository gate
+including Docker Tier A sandbox and canary tests. The setup script is
+trusted directly from the writable checkout. Untrusted staging paths can
+change and disrupt copying. Integrity depends on the independently trusted
+script and verifier pin, approved full IDs and official wheel hash.
+Preexisting machine/tool trust and residual risks below still apply.
+
+Suggested docs/03 wording for the coordinator:
+
+> WQ 브로커는 관리자 설치와 최대 7일 실행을 지원한다. 설치 스크립트의
+> 출처, 관리자 권한 및 실제 업데이트는 별도 검증이 필요하다. 교차 계열
+> 리뷰와 수동 점검이 끝날 때까지 실운영은 보류한다. 제출은 계속 수동이다.
+
+## Original review record (e78509d, before guided setup)
+
+Confirmed missing on the clean baseline. Orca assigned direct single-worker
+implementation. No additional worker or provider was used.
+
+* scripts/wq_broker.ps1:1 starts only in an elevated x64 console. Lines 34–94
+  cover trusted inputs and new ACLs. tools/wq_broker.py:44 verifies the Git
+  object stream, :145 prepares dependencies and redirects the default module
+  root, :208 reads by handle, :270 validates the six commands, :422 filters
+  output, :503 reserves IDs and limits, :540 serializes requests, :603 handles
+  private login, and :631 contains children. Manual steps are in
+  docs/04_TEAM_COLLABORATION.md:172.
+* PASS for the scoped checks. tests/unit/test_wq_broker.py:39–282 had 38
+  passes and one skip (no Windows file symlink creation privilege). The
+  junction and hardlink checks passed. PowerShell 5.1.26100.10248 parsed the
+  BOM script. The four directory security descriptors parsed in memory.
+  Ruff check and format (236 files), mypy (137 files), forbidden AST scan
+  and an offline uv sync dry run passed. No new diff diagnostics.
+* BLOCKED for operational approval pending independent cross-family review
+  and the manual procedure, including a real file symlink test. No elevation,
+  real external snapshot, protected data, live account, Persona or real
+  dependency download was tested. Run the repository gate without the Docker
+  exclusion later on a suitable host, including Tier A sandbox and canary
+  tests. The dispatch permitted only this pytest file.
