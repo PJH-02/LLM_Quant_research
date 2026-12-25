@@ -50,7 +50,7 @@ GRID = {"region", "universe", "delay"}
 ARGUMENTS = {
     "status": set(),
     "login": {"account"},
-    "check": GRID | {"account", "expression", "catalog", "settings"},
+    "check": GRID | {"account", "expression", "catalog", "settings", "collect_evidence"},
     "correlation": GRID | {"account", "alpha_id"},
     "recover": {"account"},
     "catalog": GRID | {"account", "datasets", "add_settings_to"},
@@ -592,6 +592,9 @@ def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[
             argv += ["--catalog-file", catalogue(args["catalog"], catalogs, "catalog")]
         expression(args.get("expression"))
         argv.append("--expression=" + args["expression"])
+        if "collect_evidence" in args:
+            require(args["collect_evidence"] is True, "collect_evidence, expected true")
+            argv.append("--collect-evidence")
         return argv, 1
     if name == "correlation":
         require(matches("[A-Za-z0-9]{1,32}", args.get("alpha_id")), "alpha_id")
@@ -937,8 +940,9 @@ def process(
         # Which part ran after midnight is unknown here, so all of it counts for each later day as
         # well. Only a request that ended without an error proves that it used less than asked.
         used = (reply["output"] or {}).get("sim_slots_consumed")
-        proven = reply["error"] is None and type(used) is int and used >= 0
-        carried = min(cost, used) if proven else cost
+        carried = cost
+        if reply["error"] is None and type(used) is int and used >= 0:
+            carried = min(cost, used)
         with db:  # no request id contains @
             for number in range(1, (last - first).days + 1):
                 later = (first + timedelta(days=number)).isoformat()

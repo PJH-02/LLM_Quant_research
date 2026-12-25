@@ -24,7 +24,7 @@
 #   Another region: the same, and whether region-specific checks (such as a robust universe or a
 #     single-country limit) exist.
 #   How to get one: collect a catalogue with catalog --universe ... --delay ..., simulate one
-#     expression with check --catalog-file, and keep the response as a fixture.
+#     expression with check --collect-evidence --catalog-file, and keep the response as a fixture.
 schema_version: 1
 version: "2026-12-25.2"
 grids:

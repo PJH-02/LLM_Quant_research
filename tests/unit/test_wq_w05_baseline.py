@@ -183,6 +183,7 @@ class Env:
             lambda alias: self.brain.attach(alias, roles[alias], WQB_ROOT),
             self.budget,
             self.mirror,
+            refuse_settings=lambda _: None,
             wqb_root=WQB_ROOT,
         )
         self.reports = tmp_path / "reports"
@@ -229,7 +230,12 @@ def test_headless_runner_rejects_unguarded_client(env: Env) -> None:
     plain = MagicMock()
     plain._nosubmit_guarded = True  # a copied marker must not be trusted
     runner = HeadlessGenomicRunner(
-        env.router, lambda alias: plain, env.budget, env.mirror, wqb_root=WQB_ROOT
+        env.router,
+        lambda alias: plain,
+        env.budget,
+        env.mirror,
+        refuse_settings=lambda _: None,
+        wqb_root=WQB_ROOT,
     )
     with pytest.raises(PolicyViolationError):
         runner.run_batch([spec(3)], campaign_id="c1")
@@ -560,7 +566,12 @@ def test_safe_facade_subclass_is_rejected_before_any_call(env: Env) -> None:
     real = env.brain.attach(STD, "standard", WQB_ROOT)
     sub = Sub(real._client, STD, "standard")
     runner = HeadlessGenomicRunner(
-        env.router, lambda alias: sub, env.budget, env.mirror, wqb_root=WQB_ROOT
+        env.router,
+        lambda alias: sub,
+        env.budget,
+        env.mirror,
+        refuse_settings=lambda _: None,
+        wqb_root=WQB_ROOT,
     )
     with pytest.raises(PolicyViolationError):
         runner.run_batch([spec(3)], campaign_id="c1")

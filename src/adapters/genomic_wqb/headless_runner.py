@@ -351,10 +351,15 @@ class HeadlessGenomicRunner:
         budget_mgr: BudgetManager,
         mirror: WQZoneCLedgerMirror,
         *,
+        refuse_settings: Callable[[dict[str, Any]], str | None],
         wqb_root: Path | None = None,
         max_parallel: int | None = None,
     ) -> None:
-        """``max_parallel`` lowers the number of simulations at once that the policy allows."""
+        """``refuse_settings`` says why complete settings must not be sent, or None. It is asked
+        before every simulation. ``max_parallel`` lowers the number of simulations at once that
+        the policy allows.
+        """
+        self._refuse_settings = refuse_settings
         module_guard.install_import_guard()
         self._router = router
         self._client_factory = client_factory
@@ -854,6 +859,9 @@ class HeadlessGenomicRunner:
         ok, issues, key = self.lint_and_canonicalize(spec)
         if not ok:
             task.state, task.metrics = WQLifecycleState.GENERATED, {"lint_issues": issues}
+            return
+        if problem := self._refuse_settings(complete_settings(spec.settings)):
+            task.metrics["error"] = problem
             return
         while key in self._active_keys:  # the same alpha is running, so its result is reused
             yield math.inf
