@@ -330,6 +330,39 @@ def test_duplicate_symbol_window_cells_are_deduplicated_before_selection() -> No
     assert set(_row_keys(secondary)).isdisjoint(keys)
 
 
+def test_mixed_int_and_string_window_aliases_normalize_to_one_group() -> None:
+    cells = [
+        _Cell("AAA", 60, 10.0, {}),
+        _Cell("AAA", "60", -10.0, {}),
+        _Cell("BBB", "60", 10.0, {}),
+        _Cell("CCC", 60, -7.0, {}),
+        _Cell("DDD", " 60 ", 4.0, dict(_PERSISTENT)),
+        _Cell("EEE", 60, 1.0, {}),
+        _Cell("FFF", "60", 1.0, {}),
+        _Cell("GGG", 60, 1.0, {}),
+    ]
+    rows = _rank_cells(cells, residuals=False)
+    assert rows == _rank_cells(list(reversed(cells)), residuals=False)
+    assert [row["symbol"] for row in rows] == ["AAA", "BBB", "CCC"]
+    assert {row["window"] for row in rows} == {"60"}
+    assert all(isinstance(row["window"], str) for row in rows)
+    secondary = _secondary_cells(cells, rows, residuals=False)
+    assert [(row["symbol"], row["window"], row["observation_kind"]) for row in secondary] == [
+        ("DDD", "60", "PERSISTENT_WEAK")
+    ]
+    assert secondary == _secondary_cells(list(reversed(cells)), rows, residuals=False)
+    # A singleton string alias must join the same z-score pool as integer siblings.
+    three = [
+        _Cell("AAA", 60, 10.0, {}),
+        _Cell("BBB", "60", -10.0, {}),
+        _Cell("CCC", 60, 0.0, {}),
+    ]
+    ranked = _rank_cells(three, residuals=False)
+    assert [row["symbol"] for row in ranked] == ["AAA", "BBB", "CCC"]
+    assert {row["window"] for row in ranked} == {"60"}
+    assert ranked == _rank_cells(list(reversed(three)), residuals=False)
+
+
 def test_nonfinite_cell_values_are_ignored_not_fatal() -> None:
     bad: list[Any] = [math.nan, math.inf, -math.inf, True, None]
     cells = [_Cell(f"BAD{i}", "w1", value, {}) for i, value in enumerate(bad)]

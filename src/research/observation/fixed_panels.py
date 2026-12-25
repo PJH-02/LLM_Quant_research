@@ -219,7 +219,7 @@ class _Panel:
     name: str
     instruments: str | list[str]
     transform: str
-    window: list[str | int]
+    window: list[str]
     statistic: str
     soft_diagnostic_only: bool = False
 
@@ -232,6 +232,15 @@ class _Cell:
     metrics: dict[str, Any]
 
 
+def _window_key(window: str | int) -> str:
+    if isinstance(window, bool) or not isinstance(window, (str, int)):
+        raise TypeError(f"Panel window must be a string or integer: {window!r}")
+    normalized = str(window).strip()
+    if not normalized:
+        raise ValueError("Panel window must be non-empty")
+    return normalized
+
+
 def _policy(path: Path) -> tuple[str, str, list[_Panel]]:
     policy = yaml.safe_load(path.read_text(encoding="utf-8"))
     dataset, venue = policy["dataset"], policy["venue"]
@@ -239,11 +248,14 @@ def _policy(path: Path) -> tuple[str, str, list[_Panel]]:
     for item in policy["panels"]:
         if item["notable_rule"] != {"top_k_abs_z": 3}:
             raise ValueError("Fixed monitoring requires top_k_abs_z of 3")
+        raw_windows = item["window"]
+        if not isinstance(raw_windows, list):
+            raise TypeError(f"Panel windows must be a list: {item['name']}")
         panel = _Panel(
             name=item["name"],
             instruments=item["instruments"],
             transform=item["transform"],
-            window=item["window"],
+            window=[_window_key(window) for window in raw_windows],
             statistic=item["statistic"],
             soft_diagnostic_only=item.get("soft_diagnostic_only", False),
         )
@@ -561,7 +573,7 @@ def _finite(value: Any) -> float | None:
 
 
 def _row_key(row: dict[str, Any]) -> tuple[str, str]:
-    return row["symbol"], str(row["window"])
+    return row["symbol"], _window_key(row["window"])
 
 
 def _sign_consistency(values: pl.Series) -> float | None:
@@ -607,10 +619,11 @@ def _has_persistence(metrics: dict[str, Any]) -> bool:
 
 def _unique_cells(cells: list[_Cell], window: str | int) -> list[_Cell]:
     """Finite cells of one window, one per symbol, chosen independently of input order."""
+    target = _window_key(window)
     chosen: dict[str, tuple[Any, _Cell]] = {}
     for cell in cells:
         value = _finite(cell.value)
-        if cell.window != window or value is None:
+        if _window_key(cell.window) != target or value is None:
             continue
         tie = (-abs(value), value, json.dumps(cell.metrics, sort_keys=True, default=str))
         if cell.symbol not in chosen or tie < chosen[cell.symbol][0]:
@@ -629,7 +642,7 @@ def _z_score(value: float, center: float, scale: float) -> float | None:
 def _scored_rows(cells: list[_Cell], *, residuals: bool) -> list[dict[str, Any]]:
     """Z-score every finite cell per window (one cell per symbol); never emit a non-finite z."""
     scored: list[dict[str, Any]] = []
-    for window in dict.fromkeys(cell.window for cell in cells):
+    for window in dict.fromkeys(_window_key(cell.window) for cell in cells):
         group = _unique_cells(cells, window)
         values = [cast(float, _finite(cell.value)) for cell in group]
         if not values:

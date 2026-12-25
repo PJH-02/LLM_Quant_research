@@ -25,7 +25,7 @@ from research.observation import (
     run_fixed_monitoring,
     scan_response,
 )
-from research.observation.fixed_panels import _split_by_symbol
+from research.observation.fixed_panels import _policy, _split_by_symbol
 
 ROOT = Path(__file__).resolve().parents[2]
 LEGACY = Path.home() / "Desktop" / "crypto_research"
@@ -998,3 +998,40 @@ def test_symbol_split_matches_one_sorted_table_across_mixed_months() -> None:
     _, both = _split_by_symbol(iter([second, first.drop("available_ms")]), end)
     assert both["A"]["close"].to_list() == [2.0, 3.0, 4.0]
     assert both["A"]["_return"].to_list() == [None, 0.5, 4.0 / 3.0 - 1]
+
+
+@pytest.mark.parametrize(
+    ("windows", "exc_type"),
+    [
+        ([60, "60"], ValueError),
+        ([" 60 ", 60], ValueError),
+        ([True], TypeError),
+        ([""], ValueError),
+    ],
+    ids=["int_and_str_alias", "padded_str_and_int", "bool_window", "blank_window"],
+)
+def test_fixed_panel_policy_rejects_aliased_or_invalid_windows(
+    tmp_path: Path, windows: list[Any], exc_type: type[Exception]
+) -> None:
+    path = tmp_path / "panels.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "dataset": "bars_1m",
+                "venue": "perp",
+                "panels": [
+                    {
+                        "name": "P_alias",
+                        "instruments": "ALL",
+                        "transform": "realized_volatility",
+                        "window": windows,
+                        "statistic": "quartile_transitions",
+                        "notable_rule": {"top_k_abs_z": 3},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(exc_type):
+        _policy(path)
