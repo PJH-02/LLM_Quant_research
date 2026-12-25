@@ -16,9 +16,11 @@ from typing import Any
 import pytest
 
 import evaluation.candidate_report as reporting
+import registry.ledger as ledger_module
 from evaluation.candidate_report import (
     IS_ATTEMPT_EVENT,
     REPORT_ACTOR,
+    RUNS_SEEN,
     CandidateReportInputs,
     ParityReport,
     SchemaValidationError,
@@ -297,22 +299,30 @@ def _attempt(case: Case, name: str) -> None:
     )
 
 
-def _run(case: Case, name: str, attempt: str | None) -> None:
+def _run(
+    case: Case,
+    name: str,
+    attempt: str | None,
+    *,
+    execution_status: str = "VALID",
+    created_at_utc: str | None = None,
+    keyed: bool = True,
+) -> int:
     [run] = case.a.query_events(table="runs", filters={"card_id": CARD_ID})
-    case.a.insert_record(
-        "runs",
-        {
-            **{key: run[key] for key in ("policy_version", "spec_hash", "code_hash", "stage")},
-            "run_id": name,
-            "attempt": 1,
-            "card_id": "other",
-            "card_version": 1,
-            "root_id": case.card.root_id,
-            "campaign_id": run["campaign_id"],
-            "execution_status": "VALID",
-            "payload_json": {} if attempt is None else {"is_attempt_id": attempt},
-        },
-    )
+    record: dict[str, Any] = {
+        **{key: run[key] for key in ("policy_version", "spec_hash", "code_hash", "stage")},
+        "run_id": name,
+        "attempt": 1,
+        "card_id": "other",
+        "card_version": 1,
+        "root_id": case.card.root_id,
+        "campaign_id": run["campaign_id"],
+        "execution_status": execution_status,
+        "payload_json": {} if attempt is None else {"is_attempt_id": attempt},
+    }
+    if created_at_utc is not None:
+        record["created_at_utc"] = created_at_utc
+    return case.a.insert_record("runs", record, idempotency_key=name if keyed else None)
 
 
 def _with_attempts(
@@ -390,6 +400,107 @@ def test_resume_counts_the_attempts_as_of_the_report(case: Case) -> None:
     assert case.state() == before
 
 
+@pytest.mark.parametrize("keyed", [True, False], ids=["backdated-keyed", "keyless"])
+def test_resume_refuses_backdated_runs_inserted_after_reported(
+    case: Case, monkeypatch: pytest.MonkeyPatch, keyed: bool
+) -> None:
+    """Reproduction A: post-REPORTED runs with caller-backdated created_at_utc (or no key)
+    cannot satisfy a forged runs_seen_seq_id to hide lost IS_ATTEMPTs."""
+    bundle = case.ready()
+    existing = case.a.query_events(
+        table="runs", filters={"campaign_id": str(case.card.campaign_id)}
+    )
+    max_seq_before = max(row["seq_id"] for row in existing)
+    for number in range(5):
+        _attempt(case, f"lost-{number}")
+    saved = case.root / "with_5.sqlite"
+    _copy(case.a.db_path, saved)
+
+    for number in range(5):
+        _run(case, f"tmp-cover-{number}", f"lost-{number}", execution_status="INVALID")
+    md_zero, js_zero, payload_zero = _unrecorded(case, bundle)
+    assert json.loads(js_zero)["sections"][RESULTS]["attempts_without_run"]["family"] == 0
+
+    _copy(saved, case.a.db_path)
+    predicted_seen = max_seq_before + 5
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger_module, "_utc_now", lambda: "2035-02-04T00:00:00.000000Z")
+        _forge_reported(case, payload_zero, md_zero, js_zero, **{RUNS_SEEN: predicted_seen})
+        patch.setattr(ledger_module, "_utc_now", lambda: "2035-02-04T00:01:00.000000Z")
+        last_seq = 0
+        for number in range(5):
+            last_seq = _run(
+                case,
+                f"post-cover-{number}",
+                f"lost-{number}",
+                execution_status="INVALID",
+                created_at_utc="2020-01-01T00:00:00Z",
+                keyed=keyed,
+            )
+    assert last_seq == predicted_seen
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_REPORTED_EVENT"
+    assert case.state() == before
+
+
+@pytest.mark.parametrize("when", ["after-backdated", "before-postdated"])
+def test_honest_resume_uses_idempotency_time_not_caller_created_at_utc(
+    case: Case, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """Reproduction B: caller-supplied runs.created_at_utc (backdated after REPORTED or
+    postdated before REPORTED) does not break an honest resume."""
+    bundle = case.ready()
+    _attempt(case, "lost-0")
+    if when == "before-postdated":
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger_module, "_utc_now", lambda: "2035-02-03T23:59:00.000000Z")
+            _run(case, "early-postdated", "other", created_at_utc="2099-01-01T00:00:00Z")
+
+    append = reporting.append_card_event
+    saved = case.root / "after_reported.sqlite"
+
+    def stop_before_next(*args: Any, **kwargs: Any) -> str:
+        if kwargs["event_type"] == "NEXT_RESEARCH":
+            _copy(case.a.db_path, saved)
+            raise RuntimeError("crash before NEXT_RESEARCH")
+        return append(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger_module, "_utc_now", lambda: "2035-02-04T00:00:00.000000Z")
+        patch.setattr(reporting, "append_card_event", stop_before_next)
+        with pytest.raises(RuntimeError, match="crash before NEXT_RESEARCH"):
+            case.report(bundle)
+    _copy(saved, case.a.db_path)
+    assert len(case.a.query_events(filters={"event_type": "REPORTED"})) == 1
+    assert not case.a.query_events(filters={"event_type": "NEXT_RESEARCH"})
+
+    if when == "after-backdated":
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger_module, "_utc_now", lambda: "2035-02-04T00:01:00.000000Z")
+            _run(case, "late-backdated", "lost-0", created_at_utc="2020-01-01T00:00:00Z")
+
+    path = case.report(bundle)
+    assert path == case.root / "report.md"
+    assert len(case.a.query_events(filters={"event_type": "NEXT_RESEARCH"})) == 1
+    results = json.loads(path.with_suffix(".json").read_bytes())["sections"][RESULTS]
+    assert results["attempts_without_run"] == {"family": 1, "campaign": 1, "complete": False}
+
+
+def test_resume_refuses_a_run_without_idempotency_proof(case: Case) -> None:
+    """A run row with no record_idempotency entry has no ledger clock proof and is refused."""
+    bundle = case.ready()
+    _run(case, "unkeyed-run", "some-attempt", keyed=False)
+    markdown, sidecar, payload = _unrecorded(case, bundle)
+    _forge_reported(case, payload, markdown, sidecar)
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_REPORTED_EVENT"
+    assert case.state() == before
+
+
 @pytest.mark.parametrize("moved", ["attempt", "run"])
 def test_report_is_not_recorded_with_counts_that_moved_meanwhile(
     case: Case, monkeypatch: pytest.MonkeyPatch, moved: str
@@ -461,6 +572,29 @@ def test_retry_refuses_and_keeps_a_file_that_differs(
     before = case.state()
     with pytest.raises(SchemaValidationError) as exc:
         case.report(bundle)
+    assert exc.value.code == "R_PATH_EXISTS"
+    assert case.state() == before
+
+
+def test_retry_checks_file_size_before_reading_a_different_file(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = case.ready()
+    _unrecorded(case, bundle)
+    target = case.root / "report.md"
+    target.write_bytes(b"short")
+    real_read_bytes = Path.read_bytes
+
+    def guard_read(self: Path) -> bytes:
+        if self == target:
+            raise AssertionError("read_bytes must not run when file size differs")
+        return real_read_bytes(self)
+
+    before = case.state()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", guard_read)
+        with pytest.raises(SchemaValidationError) as exc:
+            case.report(bundle)
     assert exc.value.code == "R_PATH_EXISTS"
     assert case.state() == before
 
@@ -638,7 +772,12 @@ def test_next_research_before_any_report_is_refused(case: Case) -> None:
 # --------------------------------------------------------------------------- outcome and path
 @pytest.mark.parametrize(
     ("column", "value"),
-    [*COLUMNS.items(), *ENVELOPE.items(), ("event_timestamp_utc", EVALUATED)],
+    [
+        *COLUMNS.items(),
+        *ENVELOPE.items(),
+        ("event_id", "another-event"),
+        ("event_timestamp_utc", EVALUATED),
+    ],
 )
 def test_each_outcome_event_field_is_checked(
     published: tuple[Case, FrozenBundle13], column: str, value: Any
@@ -758,7 +897,11 @@ def test_anchors_without_a_file_never_match_a_pinned_path(
 # --------------------------------------------------------------------------- FROZEN
 @pytest.mark.parametrize(
     ("column", "value"),
-    [*(item for item in COLUMNS.items() if item[0] != "spec_hash"), *ENVELOPE.items()],
+    [
+        *(item for item in COLUMNS.items() if item[0] != "spec_hash"),
+        *ENVELOPE.items(),
+        ("event_id", "another-event"),
+    ],
 )
 def test_each_frozen_event_field_is_checked(
     published: tuple[Case, FrozenBundle13], column: str, value: Any

@@ -365,21 +365,19 @@ def _record_stage3(
         "campaign_id": card.campaign_id,
     }
     spec = compute_spec_hash(card)
-    case.a.insert_record(
-        "runs",
-        {
-            **identity,
-            "run_id": "is-run",
-            "attempt": 1,
-            "stage": 3,
-            "spec_hash": spec,
-            "code_hash": hashlib.sha256(case.strategy.read_bytes()).hexdigest(),
-            "execution_status": "VALID",
-            "seed": 473,
-            "data_manifest_id": "synthetic-manifest",
-            **(run or {}),
-        },
-    )
+    run_record = {
+        **identity,
+        "run_id": "is-run",
+        "attempt": 1,
+        "stage": 3,
+        "spec_hash": spec,
+        "code_hash": hashlib.sha256(case.strategy.read_bytes()).hexdigest(),
+        "execution_status": "VALID",
+        "seed": 473,
+        "data_manifest_id": "synthetic-manifest",
+        **(run or {}),
+    }
+    case.a.insert_record("runs", run_record, idempotency_key=str(run_record["run_id"]))
     case.a.insert_record(
         "verdicts",
         {

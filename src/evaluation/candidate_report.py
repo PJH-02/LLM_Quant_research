@@ -390,12 +390,14 @@ def _count_attempts(
     """Attempts without a run, and the last run of the campaign that was taken into account.
 
     With ``reported``, a recorded REPORTED event, the counts are those of that moment. Events have
-    one order. Runs have their own, so the event names the last run it saw, and the times that the
-    ledger gave to both rows leave a forger no other choice (``ValueError``).
+    one order. Runs have their own, so the event names the last run it saw, and the ledger-clock
+    times on the event and each run's ``record_idempotency`` row leave a forger no other choice
+    (``ValueError``). A run without a unique ``record_idempotency`` row is refused rather than
+    guessed.
     """
     campaign = str(card.campaign_id)
     runs = conn.execute(
-        "SELECT seq_id, execution_status, payload_json, created_at_utc FROM runs "
+        "SELECT seq_id, execution_status, payload_json FROM runs "
         "WHERE campaign_id = ? ORDER BY seq_id",
         (campaign,),
     ).fetchall()
@@ -405,9 +407,23 @@ def _count_attempts(
         before, seen = reported["seq_id"], ledger_payload(reported)[RUNS_SEEN]
         if type(seen) is not int or seen not in {0, *(row["seq_id"] for row in runs)}:
             raise ValueError(RUNS_SEEN)
+        recorded_at: dict[int, datetime] = {}
+        for item in conn.execute(
+            "SELECT ri.row_seq_id, ri.created_at_utc "
+            "FROM record_idempotency ri "
+            "JOIN runs r ON r.seq_id = ri.row_seq_id "
+            "WHERE ri.table_name = 'runs' AND r.campaign_id = ?",
+            (campaign,),
+        ):
+            seq_id = int(item["row_seq_id"])
+            if seq_id in recorded_at:
+                raise ValueError(RUNS_SEEN)
+            recorded_at[seq_id] = utc_time(item["created_at_utc"])
         at = utc_time(reported["created_at_utc"])
         for row in runs:
-            created = utc_time(row["created_at_utc"])
+            created = recorded_at.get(row["seq_id"])
+            if created is None:
+                raise ValueError(RUNS_SEEN)
             if created > at if row["seq_id"] <= seen else created < at:
                 raise ValueError(RUNS_SEEN)
         runs = [row for row in runs if row["seq_id"] <= seen]
@@ -784,7 +800,12 @@ def _published(
 
 
 def _is_file_with(path: Path, content: bytes) -> bool:
-    return path.is_file() and not path.is_symlink() and path.read_bytes() == content
+    return (
+        not path.is_symlink()
+        and path.is_file()
+        and path.stat().st_size == len(content)
+        and path.read_bytes() == content
+    )
 
 
 def _place(staged: Path, path: Path) -> None:
