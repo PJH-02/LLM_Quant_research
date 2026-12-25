@@ -1,6 +1,7 @@
 ﻿#requires -Version 5.1
 #requires -RunAsAdministrator
 # Start only from a separately trusted, administrator-controlled bootstrap.
+[Environment]::SetEnvironmentVariable('PSModulePath','C:\Windows\System32\WindowsPowerShell\v1.0\Modules','Process')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $base = 'C:\Program Files\WQBroker'
@@ -33,7 +34,7 @@ $env:POLARS_MAX_THREADS = '4'
 # The launcher itself must already be trusted before PowerShell reads it.
 $trusted = @('S-1-5-18', 'S-1-5-32-544',
     'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
-function Assert-BrokerProtection([string]$Path) {
+function Assert-BrokerProtection([string]$Path, [string]$ZoneWriter = '') {
     $attributes = [IO.File]::GetAttributes($Path)
     if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Redirected path $Path" }
     if ($attributes -band [IO.FileAttributes]::Directory) {
@@ -48,6 +49,7 @@ function Assert-BrokerProtection([string]$Path) {
     foreach ($rule in $rules) {
         if (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0 -and
             $rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
+            $rule.IdentityReference.Value -ne $ZoneWriter -and
             ([int]$rule.FileSystemRights -band 0x500D0156)) {
             throw "Untrusted write permission on $Path"
         }
@@ -59,6 +61,13 @@ foreach ($path in @('C:\Program Files', $base, "$base\wq_broker.ps1", "$base\wq_
     Assert-BrokerProtection $path
 }
 
+# Match Protect-ZoneBase and Set-ZoneAcl. Only the dedicated Zone C principal
+# may additionally modify Zone C, never its ancestors or broker code.
+Assert-BrokerProtection 'C:\QuantResearchOS'
+Assert-BrokerProtection 'C:\QuantResearchOS\zones'
+$zoneUser = [Security.Principal.NTAccount]::new([Environment]::MachineName, 'wq_user')
+$zoneSid = $zoneUser.Translate([Security.Principal.SecurityIdentifier]).Value
+Assert-BrokerProtection 'C:\QuantResearchOS\zones\zone_c' $zoneSid
 $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 # Explicit OWNER RIGHTS suppress the default implicit owner WRITE_DAC.
 $private = 'O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)'

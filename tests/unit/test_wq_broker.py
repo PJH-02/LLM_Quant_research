@@ -292,6 +292,23 @@ def test_setup_pin_and_wheel(tmp_path):
     assert not (tmp_path / "uv.exe").exists()
 
 
+def test_launch_boundaries():
+    scripts = Path(b.__file__).parents[1] / "scripts"
+    launcher = (scripts / "wq_broker.ps1").read_text(encoding="utf-8-sig")
+    setup = (scripts / "wq_broker_setup.ps1").read_text(encoding="utf-8-sig")
+    for text in (launcher, setup.split("\n)\n", 1)[1]):
+        first = next(line for line in text.splitlines() if line and not line.startswith("#"))
+        assert first == (
+            r"[Environment]::SetEnvironmentVariable('PSModulePath',"
+            r"'C:\Windows\System32\WindowsPowerShell\v1.0\Modules','Process')"
+        )
+    assert b.GENOMIC_ID == "2f57dd234a665e372237439860b7d8b650cf51c5"
+    assert f"ValidateSet('{b.GENOMIC_ID}')" in setup
+    for suffix in ("", r"\zones", r"\zones\zone_c"):
+        check = r"Assert-BrokerProtection 'C:\QuantResearchOS" + suffix + "'"
+        assert launcher.index(check) < launcher.index("& $python")
+
+
 def test_repeat_activation(tmp_path):
     state = tmp_path / "state"
     state.mkdir()

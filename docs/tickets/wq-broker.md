@@ -1,5 +1,15 @@
 # WQ broker · task_a9f0a648f184
 
+## Review remediation task_b77a1fe0ded0
+
+Baseline 1e6a9e5 had no changes or diff diagnostics. Handle B1, M1–M9 and
+m1–m5, m7–m9 in this ticket's existing scope. Keep the six commands, frozen
+dependencies, isolated user-started console and no submission. No src edits,
+external checkout, elevation, protected state, live access, Docker or software
+installation. Use the scoped commands below, fake CLI and temporary paths.
+Add static launch-order, pin and access checks, test error filtering, stop,
+midnight, throttling and artifact integrity. Parse both scripts in PS 5.1.
+
 ## Follow-up task_6b278b986a28
 
 At e78509d the setup script was absent and serve stopped at every date change.

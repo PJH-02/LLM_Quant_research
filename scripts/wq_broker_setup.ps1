@@ -5,13 +5,14 @@
 param(
     [Parameter(Mandatory)][string]$Source,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{40}$')][string]$Project,
-    [Parameter(Mandatory)][ValidatePattern('^2[fF]57[dD][dD]2[0-9a-fA-F]{33}$')][string]$Genomic
+    [Parameter(Mandatory)][ValidateSet('2f57dd234a665e372237439860b7d8b650cf51c5')][string]$Genomic
 )
+[Environment]::SetEnvironmentVariable('PSModulePath','C:\Windows\System32\WindowsPowerShell\v1.0\Modules','Process')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $base = 'C:\Program Files\WQBroker'
 $python = 'C:\Program Files\Python312\python.exe'
-$brokerSha256 = 'c231ff621e27e9b1133de24e67f5126a6e86a9cfdae6cb7dc1f4293f16cbe6eb'
+$brokerSha256 = '42301d9d83d0c0207c3a4a97fb16743faf7ae0143eeb7059eebdbbd9ac27995a'
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProcess -or
     [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
     throw 'Use a private elevated 64-bit Windows PowerShell 5.1 window with -NoProfile.'

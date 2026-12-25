@@ -31,6 +31,7 @@ ID = r"[a-z0-9][a-z0-9_-]{0,47}"
 NAME = r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}"
 CATALOG = NAME + r"\.json"
 ACCOUNT = "wq_rc_main"
+GENOMIC_ID = "2f57dd234a665e372237439860b7d8b650cf51c5"
 GRID = {"region", "universe", "delay"}
 ARGUMENTS = {
     "status": set(),
@@ -101,7 +102,7 @@ def walk_objects(
     commit = read("commit", "")
     revision = hashlib.sha1(f"commit {len(commit)}\0".encode() + commit).hexdigest()
     if destination:
-        require(project or revision.startswith("2f57dd2"))
+        require(project or revision == GENOMIC_ID)
         require(expected == revision)
         destination.mkdir()
     root = commit.split(b"\n", 1)[0].decode("ascii")
@@ -179,8 +180,7 @@ def stage() -> None:
         )
 
     project_id = git(root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
-    genomic_id = git(genomic, "rev-parse", "--verify", "2f57dd2^{commit}").decode().strip()
-    require(genomic_id.startswith("2f57dd2"))
+    genomic_id = GENOMIC_ID
     export(root, project_id, scratch / "project.objects", True)
     export(genomic, genomic_id, scratch / "genomic.objects", False)
     broker = git(root, "cat-file", "blob", project_id + ":tools/wq_broker.py")
@@ -266,7 +266,7 @@ def prepare(home: Path, run: Path) -> Path:
     policy = project / "policies/wq_accounts.yaml"
     text, count = re.subn(
         r"(?m)^genomic_wqb_root:.*$",
-        "genomic_wqb_root: " + json.dumps(genomic.as_posix()),
+        lambda _: "genomic_wqb_root: " + json.dumps(genomic.as_posix()),
         policy.read_text(encoding="utf-8"),
     )
     require(count == 1 and (genomic / "server/wqb_api.py").is_file())
