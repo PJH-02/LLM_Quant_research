@@ -145,7 +145,7 @@ flowchart LR
 
 | 모듈 | 실행 방식 | 용도 |
 |---|---|---|
-| `research.cycle.cli` | `uv run python -m research.cycle.cli {run --mode lite\|full --memory-mode split\|parallel, retrospective, reopen-audit, freeze-request, freeze-approve, zone-b-eval, finalize-report} [...]` | Own Zone A EVRL-Lite/Full 실행(시작 시 `knowledge/atoms/*.yaml` 자동 시딩, 메모리 모드는 실행 전 필수 선택 — `docs/04` 2.1절), 동결 요청/승인, Zone B 보호 평가(`exposure_ledger` 고정, 평가 시 `--bars-parquet`·`--funding-parquet`·`--bar-interval-ms`(1분봉은 `60000`)·`--handoff-out` 필수, `release_at` 전에는 `RELEASE_PENDING`만 출력하므로 이후 같은 명령을 다시 실행), `Candidate Report`(`Evidence grade: H\|P`) 발행 |
+| `research.cycle.cli` | `uv run python -m research.cycle.cli {run --mode lite\|full --memory-mode split\|parallel, retrospective, reopen-audit, freeze-request, freeze-approve, zone-b-eval, finalize-report} [...]` | Own Zone A EVRL-Lite/Full 실행(시작 시 `knowledge/atoms/*.yaml` 자동 시딩, 메모리 모드는 실행 전 필수 선택 — `docs/04` 2.1절), 동결 요청/승인, Zone B 보호 평가(`exposure_ledger` 고정, 평가 시 `--bars-parquet`·`--funding-parquet`·`--handoff-out` 필수, `--bar-interval-ms` 기본값은 1분봉 `60000`, `release_at` 전에는 `RELEASE_PENDING`만 출력하므로 이후 같은 명령을 다시 실행), `Candidate Report`(`Evidence grade: H\|P`) 발행 |
 | `evaluation.freeze` | `uv run python -m evaluation.freeze sign --request ... --key ... --out ...` | 인간 오프라인 Ed25519 동결 요청 서명(TTY + 암호화된 개인키 필수) |
 | `evaluation.trust_setup` | `uv run python -m evaluation.trust_setup --approver-id human:... --display-name ...` | Zone B 핸드오프 키와 암호화된 인간 승인자 키를 1회 생성하고 `policies/trust_anchors.yaml`에 등록(관리자 셸 + TTY 필수, 실패 시 롤백) |
 | `evaluation.sandbox.entrypoint` | Docker Tier A 컨테이너 `ENTRYPOINT` | 샌드박스 내부 전략 격리 실행 |

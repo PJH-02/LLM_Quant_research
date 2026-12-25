@@ -1224,7 +1224,15 @@ def _add_subcommands(commands: Any) -> None:
     zone_b.add_argument("--register-only", action="store_true")
     zone_b.add_argument("--bars-parquet", type=Path)
     zone_b.add_argument("--funding-parquet", type=Path)
-    zone_b.add_argument("--bar-interval-ms", type=int)
+    zone_b.add_argument(
+        "--bar-interval-ms",
+        type=int,
+        default=60_000,
+        help=(
+            "Interval of the bars (default: one minute, as in Campaign 1). A wrong value uses up "
+            "the single attempt: the bars that would show it are opened only afterwards."
+        ),
+    )
     zone_b.add_argument(
         "--isolation", choices=("docker", "restricted-subprocess"), default="docker"
     )

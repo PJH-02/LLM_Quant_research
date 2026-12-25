@@ -124,7 +124,9 @@ class Bench:
         out, err = self.capsys.readouterr()
         return code, out, err
 
-    def zone_b_eval(self, *extra: str, funding: bool = True) -> tuple[int, str, str]:
+    def zone_b_eval(
+        self, *extra: str, funding: bool = True, interval_ms: int | None = STEP * 3_600_000
+    ) -> tuple[int, str, str]:
         case = self.case
         return self.run(
             "zone-b-eval",
@@ -132,7 +134,8 @@ class Bench:
             *("--card-id", CARD_ID, "--cohort-json", str(self.cohort)),
             *("--strategy", str(case.strategy), "--approved-by", APPROVER),
             *("--trust-anchors", str(case.anchors), "--release-policy", str(case.release_policy)),
-            *("--bars-parquet", str(self.bars), "--bar-interval-ms", str(STEP * 3_600_000)),
+            *("--bars-parquet", str(self.bars)),
+            *(("--bar-interval-ms", str(interval_ms)) if interval_ms else ()),
             *(("--funding-parquet", str(self.funding)) if funding else ()),
             *("--handoff-out", str(self.handoff)),
             *extra,
@@ -248,6 +251,22 @@ def test_settlements_stamped_late_are_put_on_their_minute(bench: Bench, integer:
     assert bench.count("ZONE_B_ATTEMPT_CLAIMED") == 0
     write(47)
     code, _, err = bench.zone_b_eval()
+    assert code == 0, err
+    bench.assert_done_once()
+
+
+def test_one_minute_bars_need_no_interval(bench: Bench) -> None:
+    ts = pl.datetime_range(
+        utc_time(START), utc_time(START) + timedelta(hours=HOURS - 1), "1m", eager=True
+    ).cast(pl.Datetime("ms", "UTC"))
+    bars = pl.DataFrame({"ts": ts}).with_columns(
+        pl.lit("BTCUSDT").alias("symbol"),
+        (100.0 + pl.int_range(pl.len()) * 0.001).alias("close"),
+    )
+    bars.write_parquet(bench.bars)
+    bench.register()
+    bench.now = ISSUED
+    code, _, err = bench.zone_b_eval(interval_ms=None)
     assert code == 0, err
     bench.assert_done_once()
 

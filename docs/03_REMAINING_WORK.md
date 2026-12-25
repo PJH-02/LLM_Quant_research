@@ -48,9 +48,9 @@ $env:PYTHONUTF8 = "1"
    ```powershell
    uv run python -m research.cycle.cli zone-b-eval --register-only --zone-root C:/QuantResearchOS/zones --ledger-path local/own.sqlite --card-id <CARD_ID> --cohort-json local/cohort.json --strategy local/strategy.py --approved-by human:<id>
    ```
-9. **평가** (**관리자**, `evaluation_at` 이후). 전략은 한 번만 실행됩니다. `RELEASE_PENDING`이 나오면 `release_at` 이후 같은 명령을 다시 실행합니다. 이미 끝난 평가는 반복하지 않습니다. `--bar-interval-ms`는 봉 간격(1분봉 `60000`)이며, 틀리면 한 번뿐인 평가를 잃을 수 있으니 확인하고 실행합니다.
+9. **평가** (**관리자**, `evaluation_at` 이후). 전략은 한 번만 실행됩니다. `RELEASE_PENDING`이 나오면 `release_at` 이후 같은 명령을 다시 실행합니다. 이미 끝난 평가는 반복하지 않습니다. 봉 간격 `--bar-interval-ms`의 기본값은 1분봉(`60000`)이고 Campaign 1은 1분봉만 쓰므로 적지 않아도 됩니다. 실제 봉 간격은 보호된 봉 파일을 열어야 알 수 있고 그 파일은 평가 기회를 쓴 뒤에만 열리므로, 간격이 틀려도 미리 막지 못하고 한 번뿐인 평가를 잃습니다. 1분봉이 아닌 파일은 쓰지 마십시오.
    ```powershell
-   uv run python -m research.cycle.cli zone-b-eval --zone-root C:/QuantResearchOS/zones --ledger-path local/own.sqlite --card-id <CARD_ID> --cohort-json local/cohort.json --strategy local/strategy.py --approved-by human:<id> --bars-parquet C:/QuantResearchOS/zones/zone_b/sealed_vault/<봉>.parquet --funding-parquet C:/QuantResearchOS/zones/zone_b/sealed_vault/<펀딩>.parquet --bar-interval-ms 60000 --handoff-out local/handoff.json
+   uv run python -m research.cycle.cli zone-b-eval --zone-root C:/QuantResearchOS/zones --ledger-path local/own.sqlite --card-id <CARD_ID> --cohort-json local/cohort.json --strategy local/strategy.py --approved-by human:<id> --bars-parquet C:/QuantResearchOS/zones/zone_b/sealed_vault/<봉>.parquet --funding-parquet C:/QuantResearchOS/zones/zone_b/sealed_vault/<펀딩>.parquet --handoff-out local/handoff.json
    ```
 10. **보고서** (일반). `LIVE_PILOT_READY`일 때만 보고서가 나오며, 자동화는 여기서 끝납니다(`UD-03`).
     ```powershell
