@@ -31,7 +31,14 @@ from core.exceptions import BudgetExceededError
 from silos.worldquant.catalog import CatalogField, WQCatalog
 from silos.worldquant.evolve_policy import EventFields, EvolvePolicy, HypothesisTemplate
 from silos.worldquant.grammar import ROLE_SHAPES, Grammar, GrammarError, Node, replace, walk
-from silos.worldquant.sim_settings import GRID_NAMES, SettingsError, complete_settings, refusal
+from silos.worldquant.sim_settings import (
+    GRID_NAMES,
+    SettingsError,
+    brain_names,
+    complete_settings,
+    refusal,
+    settings_key,
+)
 
 __all__ = ["EvolveEngine", "report_lines"]
 
@@ -59,10 +66,16 @@ _PREFIX: Final = re.compile(
     r"|value of (?:annual|quarterly) field:\s*)*",
     re.IGNORECASE,
 )
+_COPY: Final = re.compile(r"(?:_fast_d1|_v?\d+)+$")  # the end of the name of a second copy
 _FILL: Final = "ts_backfill"
 _SMOOTH: Final = "ts_mean"
 _KINDS: Final = ("seed", "mutation", "crossover", "settings", "robustness")  # how it was made
 _SWAPPABLE: Final = _NORMALISERS | {*_MEASURES, "vector_reduce", "ratio"}
+
+
+def _plain(text: str) -> str:
+    """The text without case, extra white space and closing punctuation. Only that is ignored."""
+    return " ".join(text.split()).casefold().rstrip(" .!?,;:…。")
 
 
 @dataclass(frozen=True)
@@ -79,6 +92,7 @@ class Hypothesis:
     pools: tuple[frozenset[str], ...]
     settings: Mapping[str, Any]  # where it starts
     reasons: Mapping[str, str]  # by setting, for each one that the idea chose
+    keys: tuple[str, str]  # of the claim alone: now, and as versions before 2026-12-26 wrote it
 
     @classmethod
     def create(
@@ -95,10 +109,15 @@ class Hypothesis:
         reasons: Mapping[str, str],
     ) -> Hypothesis:
         """The id covers what is claimed, so one source can state several hypotheses."""
-        claim = json.dumps([idea, direction, niche.categories, niche.horizon])
-        name = f"{label}#{hashlib.sha256(claim.encode()).hexdigest()[:8]}"
+
+        def key(text: str) -> str:
+            claim = json.dumps([text, direction, niche.categories, niche.horizon])
+            return hashlib.sha256(claim.encode()).hexdigest()[:8]
+
+        keys = key(_plain(idea)), key(idea)
         return cls(
-            id=name,
+            id=f"{label}#{keys[0]}",
+            keys=keys,
             idea=idea,
             direction=direction,
             horizon=niche.horizon,
@@ -226,7 +245,7 @@ class EvolveEngine:
         w1_seeds: Sequence[WQCandidateSpec] = (),
         prior_expressions: Iterable[str] = (),
         fixed_settings: Mapping[str, Any] | None = None,
-        prior_variants: Mapping[str, int] | None = None,
+        prior_settings: Mapping[str, Collection[str]] | None = None,
     ) -> None:
         self._runner = runner
         self._catalog = catalog
@@ -266,8 +285,11 @@ class EvolveEngine:
         if (problem := refusal(self._base, catalog.allowed_settings, grid=self._grid)) is not None:
             raise SettingsError(problem)
         self._ladders = self._allowed_ladders()
-        self._per_pass = 2 * _NEIGHBOURS if self._ladders else _NEIGHBOURS
-        self._variants = Counter(prior_variants or {})  # settings tried, by hypothesis
+        self._per_pass = 2 * _NEIGHBOURS if self._ladders else _NEIGHBOURS  # at most
+        self._prior_settings: dict[str, set[str]] = {}  # by the key at the end of an id
+        for name, used in (prior_settings or {}).items():
+            self._prior_settings.setdefault(name.rpartition("#")[2], set()).update(used)
+        self._used_settings: dict[str, set[str]] = {}  # by hypothesis, earlier runs included
         self._sent: set[str] = set()
         self._known: dict[str, tuple[WQSimOutcome, Measurement]] = {}
 
@@ -370,11 +392,26 @@ class EvolveEngine:
     def _key(self, tree: Node, settings: Mapping[str, Any]) -> str:
         return json.dumps([self.grammar.render(tree), dict(settings)], sort_keys=True)
 
+    def _settings_of(self, hypothesis: Hypothesis) -> set[str]:
+        """All settings that this idea was searched with, however the candidate was made.
+
+        The key leaves out who proposed the idea, so another family name starts no new count. The
+        test of a pass is not counted: it can only reject.
+        """
+        if (key := hypothesis.keys[0]) not in self._used_settings:
+            # Under "" stands what an old ledger row does not assign to an idea.
+            prior = [self._prior_settings.get(k, set()) for k in ("", *hypothesis.keys)]
+            self._used_settings[key] = set().union(*prior)
+        return self._used_settings[key]
+
+    def _too_many_settings(self, parts: Sequence[Part], settings: Mapping[str, Any]) -> bool:
+        """Whether these settings would be one more than an idea may start from and vary to."""
+        new, limit = settings_key(settings), 1 + self._policy.max_settings_variants
+        used = [self._settings_of(part.hypothesis) for part in parts]
+        return any(new not in found and len(found) >= limit for found in used)
+
     def _settings_child(self, parent: Candidate) -> Candidate | None:
         """The same expression with one setting one step away. A trial, but not a new idea."""
-        ids = [part.hypothesis.id for part in parent.parts]
-        if any(self._variants[i] >= self._policy.max_settings_variants for i in ids):
-            return None
         options = [
             (name, value)
             for name in self._ladders
@@ -385,6 +422,7 @@ class EvolveEngine:
             (name, value)
             for name, value in options
             if self._key(parent.tree, {**parent.settings, name: value}) not in self._sent
+            and not self._too_many_settings(parent.parts, {**parent.settings, name: value})
         ]
         if not options:
             return None
@@ -760,11 +798,12 @@ class EvolveEngine:
         return Part(hypothesis, tree), tuple(changes)
 
     def _own_settings(self, spec: WQCandidateSpec, reason: object) -> tuple[dict[str, Any], str]:
-        """What a seed sets beyond the grid. It needs a reason and allowed values."""
-        own = {name: value for name, value in spec.settings.items() if name not in GRID_NAMES}
+        """What a seed itself chose beyond the grid. It needs a reason and allowed values."""
         if {name: spec.settings.get(name) for name in GRID_NAMES} != self._grid:
             raise GrammarError(f"settings must be for the catalogue grid {self._grid}")
         try:
+            given = brain_names(spec.settings)
+            own = {name: value for name, value in given.items() if name not in GRID_NAMES}
             complete = complete_settings({**self._base, **own})
         except SettingsError as exc:
             raise GrammarError(str(exc)) from exc
@@ -774,6 +813,8 @@ class EvolveEngine:
             raise GrammarError(problem)
         if other := sorted(n for n in own if n in self._fixed and complete[n] != self._fixed[n]):
             raise GrammarError(f"{', '.join(other)}: the command line fixed another value")
+        # w1 writes the settings that the user fixed into every seed. Those are no choice of it.
+        own = {name: value for name, value in own.items() if name not in self._fixed}
         if not own:
             return {}, ""
         if not isinstance(reason, str) or not reason.strip():
@@ -781,12 +822,21 @@ class EvolveEngine:
         return {name: complete[name] for name in own}, reason.strip()
 
     def _related(self, field: CatalogField) -> frozenset[str]:
+        """Copies of a W1 field. Only the same description under the same name shows one quantity.
+
+        Shared words do not: volume is no price, and assets are no ratio to assets.
+        """
+
+        def copy_of(f: CatalogField) -> tuple[str, str]:
+            return _COPY.sub("", f.id), _plain(f.description)
+
         related = {
             f.id
             for f in self.grammar.fields.values()
             if f.category == field.category
             and f.type == field.type
-            and self._field_similarity(f.id, field.id) >= self._policy.related_field_min
+            and f.description.strip()
+            and copy_of(f) == copy_of(field)
             and self._per_stock(f)
         }
         return frozenset(related | {field.id})
@@ -900,7 +950,7 @@ class EvolveEngine:
             if self.grammar.role_of.get(root.value) not in _NORMALISERS:
                 return None  # adding values of unlike scale would silently drop one idea
         ids = [part.hypothesis.id for part in parts]
-        if ids[0] == ids[1]:
+        if parts[0].hypothesis.keys[0] == parts[1].hypothesis.keys[0]:
             return None
         change = f"joined hypotheses {ids[0]} and {ids[1]}"
         if left.settings != right.settings:
@@ -965,6 +1015,8 @@ class EvolveEngine:
             return "invalid"
         if self._broken(candidate):
             return "broken_hypothesis"
+        if self._too_many_settings(candidate.parts, candidate.settings):
+            return "settings_limit"
         niche = self.niche(candidate.tree)
         if any(self._category_trials[c] >= self._category_cap for c in niche.categories):
             return "category_cap"
@@ -987,9 +1039,9 @@ class EvolveEngine:
         self._category_trials.update(niche.categories)
         self._structure_trials[niche.structure] += 1
         self._sent.add(self._key(candidate.tree, candidate.settings))
-        if candidate.variant:
-            self._variants.update({part.hypothesis.id for part in candidate.parts})
-        else:
+        for part in candidate.parts:
+            self._settings_of(part.hypothesis).add(settings_key(candidate.settings))
+        if not candidate.variant:
             self._remember(candidate.tree)
         return candidate
 
@@ -1084,10 +1136,11 @@ class EvolveEngine:
         A pass without its test is not reported. When too little is left for a test in any case,
         waiting protects nothing, so the last simulations run together.
         """
-        after, needed = self._left() - 1, self._per_pass
-        searching = any(job.kind != "robustness" for job in self._running.values())
-        # Without one that runs, only the proposal itself could need the test.
-        return after < needed <= self._reachable() - (not searching)
+        after, reachable = self._left() - 1, self._reachable()
+        searching = [job.candidate for job in self._running.values() if job.kind != "robustness"]
+        if not searching:  # only the proposal itself could need it, and it is not known yet
+            return after < self._per_pass <= reachable - 1
+        return any(after < len(self._unmeasured(c)) <= reachable for c in searching)
 
     def _search_job(self) -> _Job | None:
         """The next proposal, or None when there is no budget or no idea for one."""
@@ -1254,21 +1307,30 @@ class EvolveEngine:
             found.append(moved)
         return found
 
+    def _cases(self, candidate: Candidate) -> list[tuple[str, Node, Mapping[str, Any]]] | None:
+        """What the test of a pass simulates, or None when it cannot be tested."""
+        own = candidate.settings
+        neighbours = self._neighbours(candidate.tree)
+        if any(tree == candidate.tree or self._invalid(tree) for tree in neighbours):
+            return None
+        cases = [("look-back", tree, own) for tree in neighbours]
+        return cases + [("settings", candidate.tree, s) for s in self._settings_neighbours(own)]
+
+    def _unmeasured(self, candidate: Candidate) -> set[str]:
+        """The cases that still need a simulation. A settings variant may have measured some."""
+        cases = self._cases(candidate) or []
+        return {self._key(tree, settings) for _, tree, settings in cases} - set(self._known)
+
     def _robustness(
         self, candidate: Candidate, center: Measurement, rows: list[dict[str, Any]]
     ) -> Generator[_Request | None, _Reply | None, str]:
         """The verdict. ``rows`` gets every finished neighbour, also if a later one raises."""
-        own = candidate.settings
-        neighbours = self._neighbours(candidate.tree)
-        if any(tree == candidate.tree or self._invalid(tree) for tree in neighbours):
+        if (cases := self._cases(candidate)) is None:
             return "UNVERIFIED"
-        cases = [("look-back", tree, own) for tree in neighbours]
-        cases += [("settings", candidate.tree, s) for s in self._settings_neighbours(own)]
         floor = self._policy.min_neighbour_sharpe_ratio * center.metrics["Sharpe"]
         try:
             while True:
-                # A settings variant may already have measured some of them.
-                new = {self._key(tree, settings) for _, tree, settings in cases} - set(self._known)
+                new = self._unmeasured(candidate)
                 if self._stop_error is not None:
                     return "NOT_FINISHED"
                 if len(new) <= self._left():
@@ -1407,7 +1469,13 @@ class EvolveEngine:
     def _settings_test(self, settings: Mapping[str, Any]) -> str:
         if self._settings_neighbours(settings):
             return f"one step around {', '.join(self._ladders)}"
-        return f"NOT TESTED: {self._settings_status()}"
+        if not self._ladders:
+            return f"NOT TESTED: {self._settings_status()}"
+        stuck = [
+            f"{name} {settings[name]} has no neighbour in {', '.join(map(str, ladder))}"
+            for name, ladder in self._ladders.items()
+        ]
+        return f"NOT TESTED: {'; '.join(stuck)}"
 
     def _settings_status(self) -> str:
         if self._ladders:
@@ -1441,8 +1509,9 @@ class EvolveEngine:
                     "simulations_before_in_run": before,
                     "simulations_in_run_after_robustness": self._slots,
                     "distinct_hypotheses_tried_in_run": len(self._hypotheses),
+                    # Beside the first one of each idea.
                     "settings_variants_of_its_hypotheses": sum(
-                        self._variants[i] for i in {p.hypothesis.id for p in candidate.parts}
+                        len(self._settings_of(part.hypothesis)) - 1 for part in candidate.parts
                     ),
                     "checks_in_ledger_before_run": self.prior_checks,
                 },

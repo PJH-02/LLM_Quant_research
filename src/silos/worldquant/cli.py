@@ -73,6 +73,7 @@ from silos.worldquant.sim_settings import (
     complete_settings,
     parse_setting,
     refusal,
+    settings_key,
 )
 from silos.worldquant.w05_baseline import W05BaselineEngine
 from silos.worldquant.w05_baseline import report_lines as w05_lines
@@ -947,19 +948,27 @@ def _w05(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     }
 
 
-def _tried_variants(ledger: AppendOnlyLedger, catalog: WQCatalog) -> Counter[str]:
-    """Settings variants that earlier evolve runs simulated on this grid, by hypothesis."""
+def _tried_settings(ledger: AppendOnlyLedger, catalog: WQCatalog) -> dict[str, set[str]]:
+    """The settings that earlier evolve runs searched with on this grid, by hypothesis.
+
+    A row of an old version may lack a value. Then it counts for more, never for less: without
+    settings as one more unknown set, without hypotheses (under "") for every one of them.
+    """
     limit = 100_000
     rows = ledger.query_events(filters={"event_type": "WQ_SEARCH_TRIAL"}, limit=limit)
     if len(rows) == limit:
         raise ValueError(f"more than {limit} recorded trials: the count would be incomplete")
-    found: Counter[str] = Counter()
+    grid = _catalog_grid(catalog)
+    found: dict[str, set[str]] = {}
     for row in rows:
         trial = json.loads(row["payload_json"])
-        if trial.get("kind") != "settings" or not trial["accepted"]:
+        if trial.get("kind") == "robustness" or not trial.get("accepted", True):
             continue
-        if _catalog_grid(catalog).items() <= trial["settings"].items():
-            found.update(set(trial["hypotheses"]))
+        settings = trial.get("settings")
+        if settings and not grid.items() <= settings.items():
+            continue
+        for name in trial.get("hypotheses") or [""]:
+            found.setdefault(name, set()).add(settings_key(settings) if settings else "unknown")
     return found
 
 
@@ -1013,7 +1022,7 @@ def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
         w1_seeds=seeds,
         prior_expressions=_tried_expressions(ledger, catalog),
         fixed_settings=_given_settings(args),
-        prior_variants=_tried_variants(ledger, catalog),
+        prior_settings=_tried_settings(ledger, catalog),
     )
     output = {
         "mode": zone.mode,

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
-from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict
+from dataclasses import replace as dc_replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -29,6 +30,7 @@ from silos.worldquant.sim_settings import (
     parse_options,
     parse_setting,
     refusal,
+    settings_key,
 )
 from silos.worldquant.w1_seeder import W1KnowledgeSeeder, WQTemplateDraft, draft_to_candidates
 from tests.unit.test_wq_evolve import (
@@ -112,6 +114,23 @@ def test_options_of_another_shape_give_no_list(name: str) -> None:
         body["actions"]["POST"]["settings"]["children"][name] = broken  # type: ignore[index]
         with pytest.raises(SettingsError, match=name):
             parse_options(body, "USA")
+
+
+@pytest.mark.parametrize(
+    ("name", "entry"),
+    [
+        ("delay", {"choices": _by_region("0", "1")}),
+        ("neutralization", {"choices": _by_region("NONE", 1)}),
+        ("decay", {"minValue": 10, "maxValue": 0}),
+        ("truncation", {"minValue": 0, "maxValue": float("nan")}),
+        ("truncation", {"minValue": 0, "maxValue": float("inf")}),
+    ],
+)
+def test_options_that_no_setting_could_meet_give_no_list(name: str, entry: dict[str, Any]) -> None:
+    body = copy.deepcopy(OPTIONS)
+    body["actions"]["POST"]["settings"]["children"][name] = entry
+    with pytest.raises(SettingsError, match=name):
+        parse_options(body, "USA")
 
 
 @pytest.mark.parametrize("body", [None, [], {}, {"actions": {"POST": {}}}])
@@ -366,9 +385,8 @@ def test_a_settings_variant_changes_one_setting_and_is_no_new_idea() -> None:
         assert parent in trial["settings_reasons"][name]
     others = [t["expression"] for t in result["trials"] if t["kind"] != "settings"]
     assert len(set(others)) == len(others)
-    limit = POLICY.max_settings_variants
-    used = Counter(h for t in variants for h in set(t["hypotheses"]))
-    assert max(used.values()) <= limit
+    used = used_settings(result, SEARCHED)
+    assert max(map(len, used.values())) <= 1 + POLICY.max_settings_variants
     ledger = [t for t in recorded if t["kind"] == "settings"]
     assert [t["settings"] for t in ledger] == [t["settings"] for t in variants]
     assert all(t["hypotheses"] and t["changes"] for t in ledger)
@@ -376,13 +394,98 @@ def test_a_settings_variant_changes_one_setting_and_is_no_new_idea() -> None:
     assert len(set(pairs)) == len(pairs)
 
 
+def used_settings(result: dict[str, Any], kinds: set[str]) -> dict[str, set[str]]:
+    """By hypothesis, whatever family or source stands before the key."""
+    found: dict[str, set[str]] = {}
+    for t in result["trials"]:
+        if t["kind"] in kinds:
+            for h in t["hypotheses"]:
+                found.setdefault(h.split("#")[1], set()).add(json.dumps(t["settings"]))
+    return found
+
+
+def drafts(ideas: list[str], decays: list[int], **change: Any) -> list[WQCandidateSpec]:
+    """One idea in several expressions, each with its own decay."""
+    names = ["ts_mean", "ts_delta", "ts_rank", "ts_zscore", "ts_std_dev"]
+    return [
+        seed_spec(
+            f"rank({name}(returns, 21))",
+            settings={**GRID, "decay": decay},
+            genome={"source_atom_ids": ["A"], "economic_idea": idea, "settings_reason": "why"},
+            **{key: value[n] for key, value in change.items()},
+        )
+        for n, (name, decay, idea) in enumerate(zip(names, decays, ideas, strict=False))
+    ]
+
+
+SEARCHED = {"seed", "mutation", "crossover", "settings"}
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_the_settings_of_an_idea_are_limited_however_they_are_tried(seed: int) -> None:
+    ideas = ["Same idea", "same  idea.", " SAME idea ", "Same idea!", "same idea"]
+    seeds = drafts(ideas, [0, 2, 4, 8, 16], family=["a", "b", "A", "c", "a"])
+    e = search(policy=eager(crossover_share=0.6), w1_seeds=seeds, seed=seed)
+    assert len({p.hypothesis.keys[0] for p, _ in e._w1}) == 1 and len(e._w1) == 5
+    result = e.run(60)
+    used = used_settings(result, SEARCHED)
+    assert max(map(len, used.values())) == 1 + POLICY.max_settings_variants
+    assert result["skipped_before_simulation"]["settings_limit"] >= 2
+    assert {t["kind"] for t in result["trials"]} == {"seed", "mutation", "crossover", "settings"}
+
+
+def test_a_crossover_counts_for_both_ideas() -> None:
+    seeds = [
+        *drafts(["one"], [0]),
+        dc_replace(drafts(["two"], [4])[0], expression="rank(ts_delta(cap, 63))"),
+    ]
+    e = search(w1_seeds=seeds, policy=policy(max_settings_variants=0))
+    e._limit = 20
+    e._set_caps()
+    left, right = (e._admit(e._new([part], ())) for part, _ in e._w1)
+    assert left is not None and right is not None
+    joined = e._crossover(left, right)
+    assert joined is not None and joined.settings["decay"] == 0
+    assert e._refusal(joined) == "settings_limit"  # the right idea was tried with decay 4
+
+
+def test_the_test_of_a_pass_is_not_counted() -> None:
+    e = search(lambda _: {"sharpe": 1.8})
+    result = e.run(5)
+    assert result["sims_for_robustness"] == 4
+    (report,) = e.reports
+    assert report["selection"]["settings_variants_of_its_hypotheses"] == 0
+    assert [len(used) for used in e._used_settings.values()] == [1]
+
+
+def test_only_case_spaces_and_closing_punctuation_are_ignored() -> None:
+    ideas = ["Slow news.", "slow   NEWS", "Slow news, fast price", "news slow", "slow (news)"]
+    e = search(w1_seeds=drafts(ideas, [0] * 5))
+    keys = [part.hypothesis.keys[0] for part, _ in e._w1]
+    assert keys[0] == keys[1] and len(set(keys)) == 4
+
+
 def test_variants_of_earlier_runs_count() -> None:
     first = search(policy=eager())
     first.run(60)
-    used = {h: POLICY.max_settings_variants for h in first._hypotheses}
-    result = search(policy=eager(), prior_variants=used).run(60)
+    used = {h: {"a", "b", settings_key(DEFAULT_SETTINGS)} for h in first._hypotheses}
+    result = search(policy=eager(), prior_settings=used).run(60)
     late = [t for t in result["trials"] if t["kind"] == "settings"]
     assert not {h for t in late for h in t["hypotheses"]} & used.keys()
+    old = [t for t in result["trials"] if set(t["hypotheses"]) & used.keys()]
+    assert old and all(t["settings"] == DEFAULT_SETTINGS for t in old)
+
+
+def test_ids_of_the_version_before_are_still_counted() -> None:
+    (spec,) = drafts(["Slow news."], [4])
+    earlier = "w1:drift:A#" + hashlib.sha256(
+        json.dumps(["Slow news.", 1, ["Price Volume"], "short"]).encode()
+    ).hexdigest()[:8]  # fmt: skip
+    for name in (earlier, ""):  # "": a row that does not name its idea
+        e = search(w1_seeds=[spec], prior_settings={name: {"a", "b", "c"}})
+        part, _ = e._w1[0]
+        assert part.hypothesis.id != earlier
+        assert e._too_many_settings([part], part.hypothesis.settings), name
 
 
 def test_a_pass_is_tested_at_neighbouring_settings() -> None:
@@ -395,6 +498,65 @@ def test_a_pass_is_tested_at_neighbouring_settings() -> None:
     assert result["sims_for_robustness"] == 4
     lines = "\n".join(report_lines(1, report))
     assert "robustness (settings)" in lines and "one step around decay" in lines
+
+
+def at_once(e: EvolveEngine, jobs: int) -> None:
+    """Let the runner ask for so many simulations before it returns the first result."""
+
+    def iter_batch(candidates: Iterator[Any], **_: Any) -> Iterator[WQSimOutcome]:
+        running: list[WQCandidateSpec] = []
+        while (spec := next(candidates, False)) is not False or running:
+            if spec:
+                running.append(spec)
+            if len(running) == jobs or not spec:
+                yield e._runner._one(running.pop(0))  # type: ignore[attr-defined]
+
+    e._runner.iter_batch = iter_batch  # type: ignore[method-assign, assignment]
+
+
+EDGE = seed_spec(  # MARKET and decay 0 are the first of their lists, so there is no step down
+    "rank(ts_mean(returns, 21))",
+    settings={**GRID, "decay": 0, "neutralization": "MARKET"},
+    genome={**(seed_spec("x").genome or {}), "settings_reason": "edge"},
+)
+
+
+@pytest.mark.parametrize("sims", [4, 5, 8])
+def test_parallel_runs_keep_the_test_that_a_pass_really_needs(sims: int) -> None:
+    for jobs in (1, 2, 3):
+        e = search(lambda s: {"sharpe": 1.8 if "returns" in s.expression else 0.5}, w1_seeds=[EDGE])
+        at_once(e, jobs)
+        result = e.run(sims)
+        assert result["attempts"] <= sims
+        first = next(t for t in result["trials"] if t["id"] == "c1")
+        assert first["robustness"]["verdict"] == "PASSED", jobs
+        assert len(first["robustness"]["neighbours"]) == 3
+        assert e.reports[0]["expression"] == "rank(ts_mean(returns, 21))"
+
+
+def test_the_reserve_counts_what_is_not_measured_yet() -> None:
+    e = search(w1_seeds=[EDGE])
+    e._limit = 5
+    e._set_caps()
+    job = e._search_job()
+    assert job is not None and len(e._unmeasured(job.candidate)) == 3
+    e._running[1] = job
+    assert e._left() == 4 and not e._reserved()  # one more leaves the three
+    e._limit = 4
+    assert e._reserved()
+    tree, settings = job.candidate.tree, e._settings_neighbours(job.candidate.settings)[0]
+    e._known[e._key(tree, settings)] = None  # type: ignore[assignment]
+    assert not e._reserved()
+    e._limit = 2  # too little for the test in any case, so waiting protects nothing
+    assert not e._reserved()
+
+
+def test_settings_that_cannot_be_tested_say_why() -> None:
+    base = {**POLICY.settings, "neutralization": "NONE"}
+    e = search(policy=policy(settings=base), fixed_settings={"decay": 4})
+    text = e._settings_test({**DEFAULT_SETTINGS, "neutralization": "NONE"})
+    assert text.startswith("NOT TESTED: neutralization NONE has no neighbour in MARKET, SECTOR")
+    assert "searched" not in text
 
 
 def test_a_pass_at_one_setting_only_is_a_lone_spike() -> None:
@@ -466,6 +628,9 @@ def test_policy_refuses_impossible_settings() -> None:
 # ------------------------------------------------------------------ w1
 
 
+UNITS = {"unitHandling": "VERIFY"}
+
+
 def _draft(**extra: Any) -> WQTemplateDraft:
     return WQTemplateDraft(
         economic_idea="Volume shows pressure.",
@@ -480,12 +645,14 @@ def _draft(**extra: Any) -> WQTemplateDraft:
     )
 
 
-def _candidates(allowed: Any = ALLOWED, **extra: Any) -> list[WQCandidateSpec]:
+def _candidates(
+    allowed: Any = ALLOWED, fixed: dict[str, Any] | None = None, **extra: Any
+) -> list[WQCandidateSpec]:
     return draft_to_candidates(
         _draft(**extra),
         allowed_fields={"volume"},
         allowed_ops={"rank", "ts_mean"},
-        settings=dict(GRID),
+        settings=GRID | (fixed or {}),
         source_atom_ids={"A"},
         allowed_settings=allowed,
     )
@@ -499,9 +666,33 @@ def test_w1_draft_may_propose_allowed_settings() -> None:
     assert (chosen.genome or {})["settings_reason"] == "It is fast."
 
 
+def test_w1_settings_can_be_read_back_by_evolve() -> None:
+    fixed = {"decay": 4}
+    (plain,) = _candidates(fixed=fixed)
+    (chosen,) = _candidates(
+        fixed=fixed, settings={"unit_handling": "VERIFY"}, settings_reason="Mixed units."
+    )
+    assert chosen.settings == {**GRID, "decay": 4, "unitHandling": "VERIFY"}
+    unexplained = dc_replace(chosen, genome=plain.genome)
+    e = search(w1_seeds=[plain, chosen, unexplained], fixed_settings=fixed)
+    assert [p.hypothesis.reasons for p, _ in e._w1] == [{}, {"unitHandling": "Mixed units."}]
+    # The user fixed the decay. The other one was chosen, and nobody says why.
+    assert [r["reason"] for r in e.rejected_seeds] == ["settings need a reason"]
+    # Nothing tells this run that a user had fixed the decay.
+    assert search(w1_seeds=[plain]).rejected_seeds
+
+
+def test_a_seed_may_use_the_other_spelling() -> None:
+    genome = {**(seed_spec("x").genome or {}), "settings_reason": "gaps"}
+    settings = {**GRID, "nan_handling": "ON"}
+    e = search(w1_seeds=[seed_spec("rank(ts_delta(close, 5))", settings=settings, genome=genome)])
+    assert e._w1[0][0].hypothesis.settings["nanHandling"] == "ON"
+
+
 @pytest.mark.parametrize(
     "extra",
     [
+        {"settings": {"unit_handling": "VERIFY"}, "settings_reason": "w", "fixed": UNITS},
         {"settings": {"decay": 4}},
         {"settings_reason": "why"},
         {"settings": {"decay": 900}, "settings_reason": "why"},
@@ -539,7 +730,7 @@ def test_w1_prompt_lists_what_may_be_chosen(gateway: MagicMock) -> None:
 # ------------------------------------------------------------------ memory between runs
 
 
-def test_command_counts_the_variants_of_earlier_runs(tmp_path: Path) -> None:
+def test_command_counts_the_settings_of_earlier_runs(tmp_path: Path) -> None:
     from silos.worldquant import cli
     from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 
@@ -547,9 +738,25 @@ def test_command_counts_the_variants_of_earlier_runs(tmp_path: Path) -> None:
     ledger.initialize()
     mirror = WQZoneCLedgerMirror(ledger)
     base = {"kind": "settings", "accepted": True, "hypotheses": ["h1"], "settings": dict(GRID)}
-    for number, change in enumerate(
-        [{}, {"accepted": False}, {"kind": "seed"}, {"settings": {**GRID, "delay": 0}}]
-    ):
+    changes: list[dict[str, Any]] = [
+        {},
+        {"kind": "seed", "settings": dict(DEFAULT_SETTINGS)},  # the same ones, written in full
+        {"kind": "mutation", "settings": {**GRID, "decay": 2}},
+        {"kind": "crossover", "settings": {**GRID, "decay": 4}, "hypotheses": ["h1", "h2"]},
+        {"kind": "robustness", "settings": {**GRID, "decay": 8}},
+        {"accepted": False, "settings": {**GRID, "decay": 16}},
+        {"settings": {**GRID, "delay": 0}},
+    ]
+    for number, change in enumerate(changes):
         mirror.record_search_trial({**base, **change, "n": number}, campaign_id="c")
-    mirror.record_search_trial({"kind": "seed", "accepted": True}, campaign_id="old")
-    assert cli._tried_variants(ledger, load_catalog(CATALOG_PATH)) == {"h1": 1}
+
+    def key(**change: Any) -> str:
+        return settings_key({**GRID, **change})
+
+    found = cli._tried_settings(ledger, load_catalog(CATALOG_PATH))
+    assert found == {"h1": {key(), key(decay=2), key(decay=4)}, "h2": {key(decay=4)}}
+    # Rows of the first version named neither the idea nor the settings, nor whether BRAIN took it.
+    mirror.record_search_trial({"kind": "seed", "expression": "rank(x)"}, campaign_id="old")
+    mirror.record_search_trial({"kind": "seed", "hypotheses": ["h2"]}, campaign_id="old")
+    found = cli._tried_settings(ledger, load_catalog(CATALOG_PATH))
+    assert found[""] == {"unknown"} and found["h2"] == {key(decay=4), "unknown"}

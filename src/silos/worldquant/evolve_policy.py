@@ -98,7 +98,6 @@ class EvolvePolicy(_Strict):
     not_per_stock: tuple[Pattern, ...]
     units: _Units
     event_fields: tuple[EventFields, ...]
-    related_field_min: Share
     max_similarity: Share
     correlation_limit: Share
     min_parent_sharpe: float

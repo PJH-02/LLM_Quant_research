@@ -59,6 +59,32 @@ def test_only_the_simple_operators_are_generated() -> None:
         ("-rank(ts_arg_max(close, 252))", -1),
         ("rank(ts_arg_max(-close, 252))", None),
         ("rank(ts_arg_min(close - vwap, 252))", None),
+        # Between 0 and 1, so the reversed input gives 1 - y. Alone that is a plain reversal,
+        ("rank(ts_scale(-returns, 21))", -1),
+        ("rank(ts_mean(rank(-returns), 21))", -1),
+        ("ts_zscore(rank(-returns), 21)", -1),
+        ("rank(1 - ts_scale(returns, 21))", -1),
+        ("rank(ts_scale(-returns, 21) - rank(ts_mean(close, 21)))", -1),
+        ("ts_corr(rank(-returns), volume, 21)", -1),
+        ("scale(ts_scale(-returns, 21))", -1),
+        # but not beside another input that varies.
+        ("rank(ts_scale(-returns, 21) * close)", None),
+        ("rank(ts_rank(-returns, 21) * close)", None),
+        ("rank(close / ts_scale(-returns, 21))", None),
+        ("rank(ts_mean(rank(-returns) * volume, 21))", None),
+        ("rank(ts_mean(group_rank(-returns, sector) * volume, 21))", None),
+        ("rank(ts_mean((1 - returns) * volume, 21))", None),
+        ("vector_neut(ts_scale(-returns, 21), close)", None),
+        ("rank(ts_mean(scale(rank(-returns)), 21))", None),  # 1 - y over another sum each day
+        ("rank(-ts_scale(-returns, 21) * close)", None),  # (y - 1) * z
+        ("rank((ts_mean(close - vwap, 5) + 1) * volume)", None),
+        # These reverse exactly, or nothing is reversed at all.
+        ("rank(ts_mean((rank(returns) - 0.5) * volume, 21))", 1),
+        ("rank(ts_zscore(-returns, 21) * close)", -1),
+        ("rank(ts_scale(returns, 21) * close)", 1),
+        ("rank(-ts_scale(returns, 21) * close)", -1),
+        ("rank(ts_mean((returns + 1) * volume, 21))", 1),
+        ("vector_neut(ts_scale(returns, 21), ts_scale(-close, 21))", 1),
     ],
 )
 def test_direction_of_a_seed(text: str, direction: int | None) -> None:
@@ -89,6 +115,46 @@ def test_direction_of_a_seed(text: str, direction: int | None) -> None:
 def test_constant_or_mistyped_uses_are_refused(text: str) -> None:
     with pytest.raises(GrammarError):
         engine(catalog=REAL).grammar.parse(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "vector_neut(ts_scale(returns, 21), ts_scale(-returns, 21))",
+        "rank(ts_scale(returns, 21) / ts_scale(-returns, 21))",
+        "rank(ts_scale(returns, 21) - ts_scale(-returns, 21))",  # 2 * y - 1
+        "rank(ts_scale(-returns, 21) * close + ts_scale(returns, 21) * volume)",
+    ],
+)
+def test_an_offset_is_no_proof_that_two_inputs_are_the_same(text: str) -> None:
+    engine(catalog=REAL).grammar.parse(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rank(ts_scale(returns, 21) + ts_scale(-returns, 21))",  # always 1
+        "rank(rank(rank(-close)) + rank(rank(close)))",
+        "ts_corr(ts_scale(returns, 21), ts_scale(-returns, 21), 21)",
+        "rank(ts_delta(close + 1, 5) - ts_delta(close, 5))",
+    ],
+)
+def test_a_constant_is_found_behind_an_offset(text: str) -> None:
+    with pytest.raises(GrammarError):
+        engine(catalog=REAL).grammar.parse(text)
+
+
+def test_an_unproven_reversal_has_a_shape_of_its_own() -> None:
+    e = engine(catalog=REAL)
+
+    def shape(text: str) -> str:
+        return e.profile(e.grammar.parse(text)).shape
+
+    plain = "rank(ts_scale(returns, 21) * close)"
+    assert shape(plain) != shape("rank(ts_scale(-returns, 21) * close)")
+    assert shape(plain) != shape("rank((ts_scale(returns, 21) + 1) * close)")
+    assert shape(plain) == shape("-rank(ts_scale(returns, 63) * close)")
+    assert shape("rank(ts_scale(returns, 21))") == shape("rank(ts_scale(-returns, 21))")
 
 
 def test_the_high_of_a_reversed_input_is_another_thing() -> None:
