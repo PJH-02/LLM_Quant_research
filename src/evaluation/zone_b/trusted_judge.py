@@ -16,6 +16,8 @@ same records (one verdict per candidate, one completion event).
 
 Verdict mapping (03 §6.2, UD-01):
 
+* a process that the host could not start -> ``INVALID`` with ``HOST_START_FAILED`` only (no
+  evidence, no decision, nothing about the strategy; the attempt stays used);
 * non-isolated, failed or causality-inconsistent execution -> ``INVALID`` (no evidence,
   no decision; tags ``NON_ISOLATED_EXECUTION`` / ``LOOKAHEAD`` / redaction token);
 * short sample -> ``INCONCLUSIVE + REJECT`` with ``INSUFFICIENT_EVIDENCE``;
@@ -53,6 +55,7 @@ from core.exceptions import AppendOnlyViolationError, PolicyViolationError
 from core.schemas import CohortContract, VerdictRecord
 from evaluation.exposure import ExposureGraph, evidence_scopes_overlap, scope_time
 from evaluation.zone_b.trusted_runner import (
+    HOST_START_FAILED,
     ISOLATION_DOCKER,
     LOOKAHEAD_COVERAGE_INSUFFICIENT,
     LOOKAHEAD_REPLAY_ERROR,
@@ -682,6 +685,8 @@ class ZoneBTrustedJudge:
     # ------------------------------------------------------------------ assessment
     @staticmethod
     def _assess(result: Mapping[str, Any], terms: FrozenTerms) -> _Outcome:
+        if result.get("error") == HOST_START_FAILED:
+            return _Outcome(ExecutionStatus.INVALID, None, None, [HOST_START_FAILED])
         coverage = result.get("leakage_coverage")
         missing_coverage = not isinstance(coverage, Mapping) or coverage.get("covered") is not True
         if result.get("error") == LOOKAHEAD_COVERAGE_INSUFFICIENT or (

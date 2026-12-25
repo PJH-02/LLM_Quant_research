@@ -54,6 +54,7 @@ from core.contracts import (
 from core.exceptions import (
     BudgetExceededError,
     CliQuotaExhaustedError,
+    HostStartFailedError,
     LookaheadViolationError,
     PolicyViolationError,
     ZoneAccessDeniedError,
@@ -75,7 +76,11 @@ from core.work_dir import process_work_dir
 from evaluation.candidate_report import IS_ATTEMPT_EVENT
 from evaluation.funding_coverage import missing_funding
 from evaluation.own_judge import OwnStage0To3Judge, lifecycle_after_verdict, record_verdict
-from evaluation.sandbox.docker_runner import SANDBOX_DIR, DockerTierARunner
+from evaluation.sandbox.docker_runner import (
+    HOST_START_EXIT_CODES,
+    SANDBOX_DIR,
+    DockerTierARunner,
+)
 from evaluation.sandbox.leakage_checks import LEAKAGE_ATOL
 from evaluation.simulator import (
     SUPPORTED_ORDER_TYPES,
@@ -216,6 +221,7 @@ _EDA_DEFINITION = {
 }
 _MAX_GROSS_LEVERAGE = 1.0
 HOST_CAPACITY = "HOST_CAPACITY"  # a Card this machine cannot backtest; not a verdict on it
+HOST_START_FAILED = "HOST_START_FAILED"  # the host could not start the sandbox; no verdict
 DATA_GAP = "DATA_GAP"  # the archive lacks bars the Card needs; not a verdict on it
 SPLIT_MODE_STOP = "SPLIT_MODE_STOP"  # a strategy only split mode refuses; not a verdict either
 STATISTIC_NOT_IMPLEMENTED = "STATISTIC_NOT_IMPLEMENTED"  # nothing computes it yet; no verdict
@@ -559,7 +565,7 @@ class _BarsRead:
     def __init__(self) -> None:
         self.rows = 0
         self._assumed = False
-        self._unusable: dict[tuple[str, str], tuple[int, datetime]] = {}
+        self._unusable: dict[tuple[str, str], tuple[int, datetime | None]] = {}
 
     def add(self, bars: pl.DataFrame) -> None:
         self.rows += bars.height
@@ -587,15 +593,17 @@ class _BarsRead:
             for symbol, count, first in (
                 unusable.group_by("symbol").agg(pl.len(), ts.min()).iter_rows()
             ):
-                known, earliest = self._unusable.get((need, symbol), (0, first))
-                self._unusable[need, symbol] = (known + count, min(earliest, first))
+                known, earliest = self._unusable.get((need, symbol), (0, None))
+                stamps = [at for at in (earliest, first) if at is not None]
+                self._unusable[need, symbol] = (known + count, min(stamps, default=None))
 
     def availability(self) -> str:
         """Where the availability of the bars comes from, once every one of them is usable."""
         if self._unusable:
             raise _DataGapError(
                 "; ".join(
-                    f"{symbol} has {count} bars without {need}, first {first.isoformat()}"
+                    f"{symbol} has {count} bars without {need}, "
+                    f"first {first.isoformat() if first else 'at an unknown time'}"
                     for (need, symbol), (count, first) in sorted(self._unusable.items())
                 )
             )
@@ -1596,6 +1604,8 @@ class CycleController:
                 spec_file=spec,
                 output_dir=out,
             )
+            if result.host_start_failed:
+                raise HostStartFailedError(result.stderr_snippet)
             if result.status != "OK" or result.signals_path is None:
                 raise _ExecutionError(f"Tier A {result.status}: {result.stderr_snippet}")
             return pl.read_parquet(result.signals_path)
@@ -1851,15 +1861,22 @@ class CycleController:
                         POLARS_MAX_THREADS="4",
                         OMP_NUM_THREADS="2",
                     )
-                    subprocess.run(
-                        [sys.executable, "-I", "-B", "-c", _OFFLINE_RUN, str(directory), str(seed)],
-                        cwd=work,
-                        env=env,
-                        check=True,
-                        timeout=90,
-                        capture_output=True,
-                        encoding="utf-8",
-                    )
+                    command = [sys.executable, "-I", "-B", "-c", _OFFLINE_RUN]
+                    try:
+                        subprocess.run(
+                            [*command, str(directory), str(seed)],
+                            cwd=work,
+                            env=env,
+                            check=True,
+                            timeout=90,
+                            capture_output=True,
+                            encoding="utf-8",
+                        )
+                    except subprocess.CalledProcessError as exc:
+                        # Only the trusted fixture runs here, so its exit code is no forgery.
+                        if exc.returncode in HOST_START_EXIT_CODES:
+                            raise HostStartFailedError(str(exc)) from exc
+                        raise
                     signals = pl.read_parquet(work / "signals.parquet")
                     audit = json.loads((work / "audit.json").read_text(encoding="utf-8"))
                 metadata["leakage_audit"] = audit
@@ -1868,6 +1885,8 @@ class CycleController:
             metadata.update(not_run=SPLIT_MODE_STOP, not_run_reason=str(exc))
         except _DataGapError as exc:
             metadata.update(not_run=DATA_GAP, not_run_reason=str(exc))
+        except HostStartFailedError as exc:
+            metadata.update(not_run=HOST_START_FAILED, not_run_reason=str(exc))
         except (
             _ExecutionError,
             ValueError,

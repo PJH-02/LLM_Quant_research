@@ -63,6 +63,7 @@ from numpy.typing import NDArray
 from core.contracts import SiloId, ZoneId, canonical_json_hash
 from core.exceptions import (
     AppendOnlyViolationError,
+    HostStartFailedError,
     LookaheadViolationError,
     PolicyViolationError,
     ZoneAccessDeniedError,
@@ -96,6 +97,7 @@ __all__ = [
     "ATTEMPT_EVENT_TYPE",
     "DECISION_STATISTICS",
     "HISTORY_TABLES",
+    "HOST_START_FAILED",
     "ISOLATION_DOCKER",
     "ISOLATION_SUBPROCESS",
     "LEAKAGE_COVERAGE_LIMITS",
@@ -134,6 +136,7 @@ __all__ = [
 REDACTED_STRATEGY_ERROR: Final = "STRATEGY_RUNTIME_ERROR_REDACTED"
 LOOKAHEAD_REPLAY_ERROR: Final = "LOOKAHEAD_REPLAY_INCONSISTENT"
 LOOKAHEAD_COVERAGE_INSUFFICIENT: Final = "LOOKAHEAD_COVERAGE_INSUFFICIENT"
+HOST_START_FAILED: Final = "HOST_START_FAILED"  # technical: says nothing about the strategy
 AUDIT_WRITE_FAILED: Final = "ZONE_B_AUDIT_WRITE_FAILED"
 LEAKAGE_COVERAGE_LIMITS: Final = (
     "Finite replay checks exercise positions at or shortly before listed cuts. "
@@ -1058,6 +1061,12 @@ import polars as pl
 bars = pl.read_parquet(bars_path)
 module_spec = importlib.util.spec_from_file_location("zone_b_strategy", strategy_path)
 module = importlib.util.module_from_spec(module_spec)
+# Tell the parent that the strategy starts now, then give up the pipe: nothing the strategy
+# does can take this back.
+os.write(1, b"1")
+null = os.open(os.devnull, os.O_WRONLY)
+os.dup2(null, 1)
+os.close(null)
 module_spec.loader.exec_module(module)
 signals = getattr(module, spec["entry_fn"])(bars)
 if not isinstance(signals, pl.DataFrame) or "ts" not in signals.columns:
@@ -1075,7 +1084,9 @@ class RestrictedSubprocessRunner:
     """Run a strategy in a child Python process with ``env={}`` (offline test path only).
 
     Same output contract as the Tier A sandbox (``signals.parquet`` + ``run_meta.json``;
-    stdout discarded; stderr kept as a bounded tail for the internal audit log). The child's
+    stdout discarded; stderr kept as a bounded tail for the internal audit log). A child that
+    ends before the harness reaches the strategy is a host start failure, whatever its exit
+    code; afterwards no exit code is one, because the strategy could choose it. The child's
     working directory and stderr file live in the caller's private ``scratch_dir``. It
     provides no network, filesystem or resource isolation, so the Trusted Judge never
     accepts its results as evidence (``NON_ISOLATED_EXECUTION``).
@@ -1122,19 +1133,25 @@ class RestrictedSubprocessRunner:
         ]
         stderr_path = Path(scratch_dir) / "stderr.log"
         with open(stderr_path, "xb") as stderr:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=stderr,
-                env={},
-                cwd=scratch_dir,
-            )
             try:
-                returncode: int | None = proc.wait(timeout=self.timeout_sec)
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr,
+                    env={},
+                    cwd=scratch_dir,
+                )
+            except OSError as exc:
+                wall, reason = time.monotonic() - started, f"cannot start the process: {exc}"
+                return SandboxExecutionResult("RUNTIME_ERROR", None, wall, -1, reason, True)
+            returncode: int | None
+            try:
+                began, _ = proc.communicate(timeout=self.timeout_sec)
+                returncode = proc.returncode
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait()
+                began, _ = proc.communicate()
                 returncode = None
         tail = _tail(stderr_path)
         wall = time.monotonic() - started
@@ -1151,7 +1168,7 @@ class RestrictedSubprocessRunner:
         _clear(Path(output_dir))
         snippet = f"{reason}\n{tail}"[-STDERR_SNIPPET_CHARS:]
         exit_code = -1 if returncode is None else returncode
-        return SandboxExecutionResult(status, None, wall, exit_code, snippet)
+        return SandboxExecutionResult(status, None, wall, exit_code, snippet, not began)
 
 
 def _tail(path: Path) -> str:
@@ -1729,17 +1746,22 @@ class ZoneBTrustedRunner:
                 rng_seed=raw_seed,
             )
             causal: bool | None = None
+            host_start_failed = sandbox.host_start_failed
             if positions is not None:
-                causal, replay_details = self._causality_replay(
-                    stage,
-                    view,
-                    positions,
-                    source,
-                    frozen_sha,
-                    coverage,
-                    perturb_seed=perturb_seed,
-                    multi_symbol=approved.row_symbols is not None,
-                )
+                try:
+                    causal, replay_details = self._causality_replay(
+                        stage,
+                        view,
+                        positions,
+                        source,
+                        frozen_sha,
+                        coverage,
+                        perturb_seed=perturb_seed,
+                        multi_symbol=approved.row_symbols is not None,
+                    )
+                except HostStartFailedError as exc:
+                    host_start_failed = True
+                    replay_details = [f"replay not run: {exc}"]
         finally:
             shutil.rmtree(stage)
 
@@ -1769,7 +1791,9 @@ class ZoneBTrustedRunner:
             "account_ruined": None,
             "audit_ref": None,
         }
-        if positions is not None and coverage["covered"] is not True:
+        if host_start_failed:
+            result["error"] = HOST_START_FAILED
+        elif positions is not None and coverage["covered"] is not True:
             result["error"] = LOOKAHEAD_COVERAGE_INSUFFICIENT
         elif positions is not None and causal is True:
             result.update(self._simulate(approved, positions, terms, rows))
@@ -1784,7 +1808,7 @@ class ZoneBTrustedRunner:
         except (ZoneAccessDeniedError, TypeError, ValueError):
             result.update(
                 execution_status="INVALID",
-                error=AUDIT_WRITE_FAILED,
+                error=HOST_START_FAILED if host_start_failed else AUDIT_WRITE_FAILED,
                 metrics={},
                 period_start=None,
                 period_end=None,
@@ -1869,7 +1893,8 @@ class ZoneBTrustedRunner:
         A position at ``t`` must not change when bars after ``t`` are removed or perturbed
         (05 §5 dynamic prefix-truncation / future-perturbation checks). For a cross-section
         the signals carry ``symbol`` and are compared per ``(ts, symbol)``; every replay view
-        keeps whole timestamps, so a cut covers all instruments of a bar.
+        keeps whole timestamps, so a cut covers all instruments of a bar. A replay that the
+        host cannot start raises ``HostStartFailedError``.
         """
         counter = itertools.count(1)
         failures: list[str] = []
@@ -1897,6 +1922,8 @@ class ZoneBTrustedRunner:
                 )
             finally:
                 shutil.rmtree(call_dir)
+            if sandbox.host_start_failed:
+                raise HostStartFailedError(f"{detail}\n{sandbox.stderr_snippet}")
             if positions is None:
                 failures.append(f"{detail}\n{sandbox.stderr_snippet}")
                 raise _ReplayFailedError(detail)

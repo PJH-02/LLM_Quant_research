@@ -75,6 +75,10 @@ STAGED_SPEC = "spec.json"
 STAGED_DATA_DIR = "data"
 OOM_EXIT_CODE = 137
 NO_EXIT_CODE = -1
+# Windows ended the process while loading it (bad image, DLL or entry point missing, DLL
+# initialization failed), before its first instruction. A container's exit code has 8 bits, so
+# no strategy can make the docker CLI return one of these.
+HOST_START_EXIT_CODES: Final = frozenset({0xC000007B, 0xC0000135, 0xC0000139, 0xC0000142})
 STDERR_SNIPPET_CHARS = 4_000
 
 _KIB = 1024
@@ -205,6 +209,7 @@ class SandboxExecutionResult:
     wall_time_sec: float
     exit_code: int
     stderr_snippet: str
+    host_start_failed: bool = False  # the parent knows that the strategy never ran
 
 
 # --------------------------------------------------------------------------------------
@@ -880,7 +885,8 @@ class DockerTierARunner:
             )
         except OSError as exc:
             reason = f"cannot start docker: {type(exc).__name__}: {exc}"
-            return self._fail("RUNTIME_ERROR", started, NO_EXIT_CODE, reason, "", output)
+            failed = self._fail("RUNTIME_ERROR", started, NO_EXIT_CODE, reason, "", output)
+            return replace(failed, host_start_failed=True)
         notes = "; ".join(run.notes)
         if run.timed_out or run.returncode is None:
             reason = f"timed out after {timeout}s; {notes}"
@@ -892,7 +898,8 @@ class DockerTierARunner:
             return self._fail("OOM_KILLED", started, code, reason + suffix, run.stderr_tail, output)
         if code != 0:
             reason = f"container exited with code {code}{suffix}"
-            return self._fail("RUNTIME_ERROR", started, code, reason, run.stderr_tail, output)
+            failed = self._fail("RUNTIME_ERROR", started, code, reason, run.stderr_tail, output)
+            return replace(failed, host_start_failed=code in HOST_START_EXIT_CODES)
         problem = self._verify_outputs(output)
         if problem is not None:
             status, reason = problem

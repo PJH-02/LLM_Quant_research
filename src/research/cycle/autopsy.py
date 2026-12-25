@@ -75,12 +75,13 @@ class ArtifactRejectedError(SchemaValidationError):
 def _call_limit_as_quota(provider: CliProvider) -> Iterator[None]:
     """Report a reached call limit as an exhausted quota: either way the cycle has to wait.
 
+    The gateway may have moved on from ``provider`` to the CLI whose limit it was.
     Not for a prompt over its token budget, which waiting does not cure.
     """
     try:
         yield
     except BudgetExceededError as exc:
-        raise CliQuotaExhaustedError(provider.value, detail=str(exc)) from exc
+        raise CliQuotaExhaustedError(exc.provider or provider.value, detail=str(exc)) from exc
 
 
 def stage_reached(verdict: VerdictRecord) -> int:

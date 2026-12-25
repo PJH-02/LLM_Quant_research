@@ -6,6 +6,8 @@ Offline: synthetic hourly bars over the whole window and the fake CLI of ``test_
 from __future__ import annotations
 
 import json
+import subprocess
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -18,13 +20,17 @@ import pytest
 from adapters.crypto_legacy.data_bridge import MissingPartitionError
 from core.clock import utc_iso
 from core.contracts import CliProvider
+from core.host_memory import plan_memory
 from core.model_gateway import ModelGateway
 from core.schemas import BudgetRequest, HypothesisCard, PromptJob
 from evaluation.freeze import append_card_event
+from evaluation.sandbox.docker_runner import SandboxExecutionResult
+from research.cycle import cli
 from research.cycle.controller import CycleController, _Measured
 
 from .test_freeze_and_report import Case, case  # noqa: F401 - ``case`` is a fixture
 from .test_split_mode import (
+    MANDATE,
     RANKING_SOURCE,
     START,
     SYMBOLS,
@@ -506,6 +512,25 @@ def test_a_reviewer_lost_during_the_cycle_pauses_before_the_implementation(
     assert "implement_and_debug" not in jobs and not heights
 
 
+def test_the_cli_that_hit_the_limit_is_the_one_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    first = controller._gateway.reviewer_provider()
+    [second] = {CliProvider.AGY, CliProvider.CLAUDE} - {first}
+    _use_calls(controller, second, 190)
+    answer = cli._FixtureRunner.invoke
+
+    def invoke(self: Any, provider: CliProvider, *args: Any, **kwargs: Any) -> Any:
+        result = answer(self, provider, *args, **kwargs)
+        return replace(result, quota_exhausted=provider is first)
+
+    monkeypatch.setattr(cli._FixtureRunner, "invoke", invoke)
+    result = _one_card_cycle(controller, monkeypatch)
+    assert result["status"] == "PAUSED_QUOTA" and "MODEL_CLI" in result["reason"]
+    assert result["provider"] == second.value
+
+
 def _use_calls(controller: CycleController, provider: CliProvider, calls: int) -> None:
     """Spend so many of the 200 calls a day; at 190 (95%) the budget refuses the next one."""
     spent = BudgetRequest(request_id="spent", cli_provider=provider, calls=calls)
@@ -622,6 +647,69 @@ def test_a_bar_a_microsecond_off_its_minute_is_a_data_gap(
         "first 2023-05-16T01:00:00.000001+00:00"
         for symbol in SYMBOLS
     )
+
+
+@BOTH
+def test_a_bar_without_a_timestamp_is_a_data_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    none = pl.lit(None, pl.Datetime("ms", "UTC"))
+    at = (pl.col("symbol") == "B") & (pl.col("ts") == LOST + timedelta(hours=1))
+    lost = pl.when(at).then(none).otherwise("ts").alias("ts")
+    reason = _refused_bars(tmp_path, monkeypatch, mode, lambda f: f.with_columns(lost))
+    assert reason == "B has 1 bars without a timestamp on a minute, first at an unknown time"
+
+
+# --------------------------------------------------------------------------------------
+# A sandbox that the host could not start says nothing about the strategy
+# --------------------------------------------------------------------------------------
+
+
+@BOTH
+@pytest.mark.parametrize("failing", [1, 2, 7])  # the main run, a repeat, a perturbed run
+def test_a_host_start_failure_is_not_a_result_of_the_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, failing: int
+) -> None:
+    controller, heights = _controller(tmp_path / "c", monkeypatch, mode, RANKING_SOURCE)
+    failed = SandboxExecutionResult("RUNTIME_ERROR", None, 0.0, 0xC0000142, "died", True)
+    monkeypatch.setattr(controller._sandbox, "run_strategy", lambda **_: failed)
+    run = controller._docker_signal
+
+    def signal(strategy: Path, spec: Path, work: Path, bars: pl.DataFrame) -> pl.DataFrame:
+        if len(heights) == failing - 1:
+            return CycleController._docker_signal(controller, strategy, spec, work, bars)
+        return run(strategy, spec, work, bars)
+
+    monkeypatch.setattr(controller, "_docker_signal", signal)
+    result = _one_card_cycle(controller, monkeypatch)
+    _not_judged(controller, result)
+    assert len(heights) == failing - 1 and _attempts(controller) == []
+    assert len(controller.ledger.query_events(table="exposures")) == 1
+
+
+def test_a_host_start_failure_offline_is_not_a_result_of_the_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = cli.build_controller(
+        MANDATE, tmp_path / "a.sqlite", offline_fixture=True, memory=plan_memory("parallel", 16.0)
+    )
+
+    def died(cmd: list[str], **_: Any) -> Any:
+        raise subprocess.CalledProcessError(0xC0000142, "python")
+
+    monkeypatch.setattr(subprocess, "run", died)
+    result = controller.run_cycle(1, use_sandbox=False)
+    assert result["registered"] == 0
+    states = {o["state"] for o in result["card_outcomes"]}
+    assert "HOST_START_FAILED" in states
+    assert controller.ledger.query_events(table="verdicts") == []
+
+
+def _not_judged(controller: CycleController, result: dict[str, Any]) -> None:
+    [outcome] = result["card_outcomes"]
+    assert outcome["state"] == "HOST_START_FAILED", outcome
+    for table in ("cards", "runs", "trials", "verdicts", "lessons"):
+        assert controller.ledger.query_events(table=table) == [], table
 
 
 FINITE = "finite numbers for open, high, low, close, volume"
