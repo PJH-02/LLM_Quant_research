@@ -1196,6 +1196,20 @@ def limits(project: Path, prompt: Callable[[str], str]) -> tuple[int, int, datet
             print("Choose a future time within seven days.")
 
 
+def launcher(
+    script: list[str], project: Path
+) -> tuple[Launch, Callable[[Callable[[], bool]], Json]]:
+    """How the snapshot's CLI is started, and how its count of today's simulations is read."""
+    prefix = [sys.executable, "-I", "-S", "-B", "-X", "utf8", *script]
+
+    def launch(argv: list[str], stop: Callable[[], bool], waiting: Callable[[], None]) -> Json:
+        if argv[0] == "login":
+            return run_cli([*prefix, *argv], project, stop, waiting, LOGIN_GRACE_SEC)
+        return run_cli([*prefix, *argv], project, stop)
+
+    return launch, lambda stop: launch(["status"], stop, lambda: None)
+
+
 def start(run: Path) -> None:
     import msvcrt
 
@@ -1214,16 +1228,7 @@ def start(run: Path) -> None:
         limit, daily, end = limits(project, input)
         catalogs = ZONE / "catalogs"
 
-        def launch(argv: list[str], stop: Callable[[], bool], waiting: Callable[[], None]) -> Json:
-            script = str(project / "tools/wq_broker.py")
-            prefix = [sys.executable, "-I", "-S", "-B", "-X", "utf8", script, "cli"]
-            if argv[0] == "login":
-                return run_cli([*prefix, *argv], project, stop, waiting, LOGIN_GRACE_SEC)
-            return run_cli([*prefix, *argv], project, stop)
-
-        def usage(stop: Callable[[], bool]) -> Json:
-            return launch(["status"], stop, lambda: None)
-
+        launch, usage = launcher([str(project / "tools/wq_broker.py"), "cli"], project)
         halt = threading.Event()
         for number in (signal.SIGINT, signal.SIGBREAK):
             signal.signal(number, lambda *_: halt.set())
