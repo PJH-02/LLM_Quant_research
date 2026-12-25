@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import datetime
+from typing import Any
 
 from pydantic import JsonValue
 
@@ -18,7 +20,7 @@ from evaluation.exposure import (
     known_scope_terms,
     scope_time,
 )
-from registry.ledger import APPEND_ONLY_MESSAGE, AppendOnlyLedger
+from registry.ledger import AppendOnlyLedger
 
 _BUDGET_METADATA = "evidence_budget_is_not_fdr_control"
 _CANDIDATE_ACCESS = "COHORT_CANDIDATE_ACCESS"
@@ -35,12 +37,26 @@ def _campaign_id(value: object) -> str:
     return value
 
 
+def cohort_registered_at(ledger: AppendOnlyLedger, cohort: Mapping[str, Any]) -> str | None:
+    """When the ledger itself recorded this ``cohorts`` row, or None without that proof.
+
+    ``cohorts.created_at_utc`` proves nothing: ``insert_record`` keeps a value its caller
+    supplies. The idempotency record always carries the ledger's own clock.
+    """
+    with ledger.snapshot() as connection:
+        row = connection.execute(
+            "SELECT created_at_utc FROM record_idempotency "
+            "WHERE table_name = 'cohorts' AND idempotency_key = ? AND row_seq_id = ?",
+            (cohort["cohort_id"], cohort["seq_id"]),
+        ).fetchone()
+    return None if row is None else str(row["created_at_utc"])
+
+
 class LocalCohortManager:
     def __init__(self, ledger: AppendOnlyLedger, budget_mgr: BudgetManager) -> None:
         self._ledger = ledger
         self._budget = budget_mgr
         self._access_lock = ledger.db_path.with_suffix(".cohort.lock")
-        self._install_cohort_guards()
 
     def preregister_cohort(self, contract: CohortContract) -> str:
         """Lock the candidate list, policy and evidence scope in one local record."""
@@ -91,24 +107,6 @@ class LocalCohortManager:
             raise CohortMutationError(f"Cohort {contract.cohort_id!r} is already locked") from exc
         return contract.cohort_id
 
-    def _install_cohort_guards(self) -> None:
-        # The shared migration is also used by ledgers outside this task.
-        with self._ledger._writer() as connection:
-            connection.execute(
-                "CREATE TRIGGER IF NOT EXISTS trg_cohorts_no_update BEFORE UPDATE ON cohorts "
-                f"BEGIN SELECT RAISE(ABORT, '{APPEND_ONLY_MESSAGE}'); END"
-            )
-            connection.execute(
-                "CREATE TRIGGER IF NOT EXISTS trg_cohorts_no_delete BEFORE DELETE ON cohorts "
-                f"BEGIN SELECT RAISE(ABORT, '{APPEND_ONLY_MESSAGE}'); END"
-            )
-            connection.execute(
-                "CREATE TRIGGER IF NOT EXISTS trg_cohorts_no_replace BEFORE INSERT ON cohorts "
-                "WHEN EXISTS (SELECT 1 FROM cohorts WHERE seq_id = NEW.seq_id "
-                "OR cohort_id = NEW.cohort_id) "
-                f"BEGIN SELECT RAISE(ABORT, '{APPEND_ONLY_MESSAGE}'); END"
-            )
-
     def assert_candidate_in_locked_cohort(
         self, cohort_id: str, card_id: str, policy_hash: str
     ) -> None:
@@ -154,7 +152,7 @@ class LocalCohortManager:
             self._budget.settle(reservation.reservation_id, BudgetDelta(cohort_queries=1))
 
     def _was_admitted(self, cohort_id: str, card_id: str, access_id: str) -> bool:
-        with self._ledger._reader() as connection:
+        with self._ledger.snapshot() as connection:
             return (
                 int(
                     connection.execute(
@@ -194,7 +192,8 @@ class LocalCohortManager:
         frozen = scope_time(frozen_at_utc, allow_date=False)
         minimum = scope_time(data_min_event_utc, allow_date=False)
         captured = scope_time(prospective_captured_utc, allow_date=False)
-        registered = scope_time(locked["created_at_utc"], allow_date=False)
+        registered_at = cohort_registered_at(self._ledger, locked)
+        registered = scope_time(registered_at, allow_date=False)
         prospective = (
             scope.get("window_exposed_before_evaluation") is False
             and bool(known_scope_terms(scope.get("markets")))
@@ -227,7 +226,7 @@ class LocalCohortManager:
                     _BUDGET_METADATA: True,
                     "policy_hash": policy_hash,
                     "frozen_at_utc": frozen_at_utc,
-                    "registered_at_utc": locked["created_at_utc"],
+                    "registered_at_utc": registered_at,
                     "data_min_event_utc": data_min_event_utc,
                     "prospective_captured_utc": prospective_captured_utc,
                     "prospective_excluded_months": excluded_months,
@@ -243,7 +242,7 @@ class LocalCohortManager:
         return evidence_class
 
     def _scope_used_by_other_cohort(self, cohort_id: str, scope: dict[str, JsonValue]) -> bool:
-        with self._ledger._reader() as connection:
+        with self._ledger.snapshot() as connection:
             rows = connection.execute(
                 """
                 SELECT c.evidence_scope_json

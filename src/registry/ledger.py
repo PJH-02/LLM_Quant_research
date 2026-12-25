@@ -43,8 +43,9 @@ MIGRATIONS: Final[tuple[tuple[int, str, Path], ...]] = (
         MIGRATION_PATH.with_name("002_skill_proposals_append_only.sql"),
     ),
     (3, "003_eda_append_only", MIGRATION_PATH.with_name("003_eda_append_only.sql")),
+    (4, "004_cohorts_append_only", MIGRATION_PATH.with_name("004_cohorts_append_only.sql")),
 )
-SCHEMA_VERSION: Final = 3
+SCHEMA_VERSION: Final = 4
 APPEND_ONLY_MESSAGE: Final = "append_only_table_mutation_forbidden"
 ZONE_MISMATCH_MESSAGE: Final = "zone_mismatch"
 
@@ -86,6 +87,7 @@ APPEND_ONLY_TABLES: Final[frozenset[str]] = frozenset(
         "trials",
         "verdicts",
         "scope_verdicts",
+        "cohorts",
         "exposures",
         "lessons",
         "map_cells_history",
@@ -722,6 +724,12 @@ class AppendOnlyLedger:
         return submission_id
 
     # ------------------------------------------------------------------ reads
+    @contextmanager
+    def snapshot(self) -> Iterator[sqlite3.Connection]:
+        """One read snapshot, for SQL that ``query_events`` cannot express."""
+        with self._reader() as conn:
+            yield conn
+
     def query_events(
         self,
         *,

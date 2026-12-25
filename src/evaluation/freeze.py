@@ -25,7 +25,7 @@ from core.file_lock import exclusive_file_lock
 from core.paths import REPO_ROOT, SRC_ROOT
 from core.schemas import CohortContract, HypothesisCard, LedgerEvent
 from core.zones import load_zone_config
-from evaluation.cohort import LocalCohortManager
+from evaluation.cohort import LocalCohortManager, cohort_registered_at
 from evaluation.exposure import scope_time
 from evaluation.freeze_trust import (
     APPROVER_ID,
@@ -342,9 +342,8 @@ def append_card_event(
     )
 
 
-def _locked_cohort(
-    ledger: AppendOnlyLedger, cohort_id: str
-) -> tuple[CohortContract, dict[str, Any]]:
+def _locked_cohort(ledger: AppendOnlyLedger, cohort_id: str) -> tuple[CohortContract, str | None]:
+    """The locked contract and when the ledger recorded it."""
     rows = ledger.query_events(table="cohorts", filters={"cohort_id": cohort_id}, limit=2)
     if len(rows) != 1:
         raise ValueError("Expected one locked cohort")
@@ -358,7 +357,7 @@ def _locked_cohort(
     )
     if canonical_json_hash(contract) != data.get("policy_hash"):
         raise ValueError("Locked cohort payload does not match its policy")
-    return contract, row
+    return contract, cohort_registered_at(ledger, row)
 
 
 @dataclass(frozen=True)
@@ -624,9 +623,9 @@ def _request(
     approver: str,
     signed_at: str,
     nonce: str,
-) -> tuple[dict[str, Any], FrozenBundle13, ISEvidence, dict[str, Any]]:
+) -> tuple[dict[str, Any], FrozenBundle13, ISEvidence, str | None]:
     try:
-        locked, row = _locked_cohort(ledger, cohort.cohort_id)
+        locked, registered_at = _locked_cohort(ledger, cohort.cohort_id)
         if (
             canonical_json_hash(locked) != canonical_json_hash(cohort)
             or card.card_id not in locked.candidate_ids
@@ -659,7 +658,7 @@ def _request(
         "is_evidence": evidence.identity,
         "pending_event_id": evidence.identity["pending_event_id"],
     }
-    return data, bundle, evidence, row
+    return data, bundle, evidence, registered_at
 
 
 def build_freeze_authorization_request(
@@ -698,7 +697,7 @@ def _verify_human(auth: HumanFreezeAuthorization, anchors: TrustAnchors) -> None
 
 def _approval_chronology(
     cohort: CohortContract,
-    row: Mapping[str, Any],
+    registered_at: str | None,
     evidence: ISEvidence,
     signed_at: object,
     at: datetime,
@@ -706,7 +705,7 @@ def _approval_chronology(
     try:
         frozen = utc_time(cohort.frozen_at)
         if not (
-            utc_time(row["created_at_utc"])
+            utc_time(registered_at)
             <= utc_time(signed_at)
             <= frozen
             <= at
@@ -749,7 +748,7 @@ def read_frozen(
         stored = ledger_payload(row)
         card = HypothesisCard.model_validate(stored["card"])
         auth = HumanFreezeAuthorization(**stored["authorization"])
-        cohort, cohort_row = _locked_cohort(ledger, auth.payload["cohort_id"])
+        cohort, registered_at = _locked_cohort(ledger, auth.payload["cohort_id"])
     except (KeyError, TypeError, ValueError):
         raise FreezeApprovalError(code="F_AUTH_BINDING") from None
     if (
@@ -795,7 +794,7 @@ def read_frozen(
         raise FreezeApprovalError(code="F_IS_DRIFT")
     _approval_chronology(
         cohort,
-        cohort_row,
+        registered_at,
         evidence,
         approved["signed_at_utc"],
         utc_time(row["event_timestamp_utc"]),
@@ -922,7 +921,7 @@ class FreezeWorkflow:
         with exclusive_file_lock(card_lock(self._ledger, card.card_id)):
             if versioned_events(self._ledger, "FROZEN", card.card_id, card.version):
                 raise FreezeApprovalError(code="F_ALREADY_FROZEN")
-            expected, bundle, evidence, cohort_row = _request(
+            expected, bundle, evidence, registered_at = _request(
                 self._ledger,
                 card,
                 strategy_file,
@@ -936,7 +935,7 @@ class FreezeWorkflow:
                 raise FreezeApprovalError(code="F_AUTH_BINDING")
             at = self._clock()
             _approval_chronology(
-                cohort_contract, cohort_row, evidence, approved["signed_at_utc"], at
+                cohort_contract, registered_at, evidence, approved["signed_at_utc"], at
             )
             append_card_event(
                 self._ledger,

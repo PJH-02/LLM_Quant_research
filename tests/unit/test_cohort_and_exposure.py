@@ -13,7 +13,7 @@ from core.budget import BudgetManager
 from core.contracts import EvidenceClass, ZoneId, canonical_json_hash
 from core.exceptions import BudgetExceededError, PolicyViolationError
 from core.schemas import CohortContract
-from evaluation.cohort import CohortMutationError, LocalCohortManager
+from evaluation.cohort import CohortMutationError, LocalCohortManager, cohort_registered_at
 from evaluation.exposure import ExposureGraph, HumanDirectionRequiredError
 from registry.ledger import AppendOnlyLedger
 
@@ -178,6 +178,31 @@ def test_backdated_freeze_cannot_make_preexisting_data_independent(
     (record,) = ledger.query_events(table="cohorts")
     assert datetime.fromisoformat(record["created_at_utc"]) > datetime.fromisoformat(DATA_MIN)
     assert _classify(manager, ExposureGraph(ledger), cohort) is EvidenceClass.HISTORICAL_PASS
+
+
+@pytest.mark.parametrize("keyed", [True, False], ids=["backdated", "no-ledger-proof"])
+def test_registration_time_comes_from_the_ledger_not_from_the_cohort_row(
+    ledger: AppendOnlyLedger, manager: LocalCohortManager, keyed: bool
+) -> None:
+    cohort = _cohort()
+    ledger.insert_record(
+        "cohorts",
+        {
+            "cohort_id": cohort.cohort_id,
+            "evidence_scope_json": cohort.evidence_scope,
+            "frozen_at_utc": cohort.frozen_at,
+            "payload_json": {"policy_hash": canonical_json_hash(cohort)},
+            "created_at_utc": "2025-05-01T00:00:00Z",  # a claim made after the data existed
+        },
+        idempotency_key=cohort.cohort_id if keyed else None,
+    )
+    (row,) = ledger.query_events(table="cohorts")
+    assert row["created_at_utc"] < DATA_MIN
+    proof = cohort_registered_at(ledger, row)
+    assert (proof is not None and proof > CAPTURED) if keyed else proof is None
+    assert _classify(manager, ExposureGraph(ledger), cohort) is EvidenceClass.HISTORICAL_PASS
+    (record,) = ledger.query_events(table="exposures")
+    assert json.loads(record["payload_json"])["registered_at_utc"] == proof
 
 
 def test_new_cohort_reusing_admitted_and_classified_scope_is_historical(
@@ -378,11 +403,8 @@ def test_locked_legacy_cohort_without_campaign_cannot_consume_budget(
     assert ledger.query_events(filters={"event_type": "RESERVE"}) == []
 
 
-def test_manager_protects_existing_cohorts_on_construction(
-    ledger: AppendOnlyLedger, budget: BudgetManager
-) -> None:
+def test_ledger_protects_cohorts_without_a_manager(ledger: AppendOnlyLedger) -> None:
     ledger.insert_record("cohorts", {"cohort_id": "foreign", "evidence_scope_json": {}})
-    LocalCohortManager(ledger, budget)
     with closing(sqlite3.connect(ledger.db_path)) as connection:
         for statement in (
             "UPDATE cohorts SET purpose = 'changed' WHERE cohort_id = 'foreign'",

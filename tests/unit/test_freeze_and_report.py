@@ -17,6 +17,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import evaluation.candidate_report as reporting
+import registry.ledger as ledger_module
 from core.budget import BudgetManager
 from core.contracts import OwnLifecycleState, ZoneId, canonical_json_hash
 from core.exceptions import PolicyViolationError, ZoneAccessDeniedError
@@ -670,6 +671,30 @@ def test_freeze_rejects_signature_after_cohort_frozen_at(case: Case) -> None:
     before = case.state()
     with pytest.raises(FreezeApprovalError) as exc:
         case.approve(auth)
+    assert exc.value.code == "F_CHRONO"
+    assert case.state() == before
+
+
+@pytest.mark.parametrize("proof", ["later", "absent"])
+def test_freeze_takes_cohort_registration_time_from_the_ledger_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proof: str
+) -> None:
+    insert = AppendOnlyLedger.insert_record
+
+    def claim_early(ledger: AppendOnlyLedger, table: str, row: Any, **kwargs: Any) -> int:
+        if table == "cohorts":
+            row = {**row, "created_at_utc": "2034-12-01T00:00:00Z"}  # before SIGNED
+            if proof == "absent":
+                kwargs = {}
+        return insert(ledger, table, row, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AppendOnlyLedger, "insert_record", claim_early)
+        patch.setattr(ledger_module, "_utc_now", lambda: "2034-12-26T00:00:00Z")  # after SIGNED
+        case = make_case(tmp_path)
+    before = case.state()
+    with pytest.raises(FreezeApprovalError) as exc:
+        case.approve()
     assert exc.value.code == "F_CHRONO"
     assert case.state() == before
 

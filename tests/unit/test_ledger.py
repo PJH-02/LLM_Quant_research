@@ -67,6 +67,7 @@ MINIMAL_RECORDS: dict[str, dict[str, Any]] = {
         "outcome": "SUPPORTED",
         "verdict_id": "verdict-1",
     },
+    "cohorts": {"cohort_id": "cohort-1", "evidence_scope_json": {"window": "OOS"}},
     "exposures": {"exposure_id": "exposure-1", "evidence_scope_json": {"window": "IS"}},
     "lessons": {
         "lesson_id": "lesson-1",
@@ -189,6 +190,7 @@ def test_schema_initializes_all_tables_and_views(ledger: AppendOnlyLedger) -> No
             (1, "001_init"),
             (2, "002_skill_proposals_append_only"),
             (3, "003_eda_append_only"),
+            (4, "004_cohorts_append_only"),
         ]
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert conn.execute("SELECT zone FROM ledger_identity").fetchall() == [("ZONE_A",)]
@@ -206,7 +208,7 @@ def test_schema_initializes_all_tables_and_views(ledger: AppendOnlyLedger) -> No
         "skill_version",
         "context_mode",
     ]
-    assert len(APPEND_ONLY_TABLES) == 15
+    assert len(APPEND_ONLY_TABLES) == 16
 
 
 def test_v1_ledger_upgrades_to_skill_proposal_triggers(
@@ -245,9 +247,24 @@ def _dump(db_path: Path) -> list[str]:
         return list(conn.iterdump())
 
 
+# What LocalCohortManager ran on every ledger it opened before migration 004.
+_FORMER_COHORT_GUARDS = tuple(
+    f"CREATE TRIGGER IF NOT EXISTS {head} BEGIN SELECT RAISE(ABORT, '{APPEND_ONLY_MESSAGE}'); END"
+    for head in (
+        "trg_cohorts_no_update BEFORE UPDATE ON cohorts",
+        "trg_cohorts_no_delete BEFORE DELETE ON cohorts",
+        (
+            "trg_cohorts_no_replace BEFORE INSERT ON cohorts WHEN EXISTS (SELECT 1 FROM cohorts "
+            "WHERE seq_id = NEW.seq_id OR cohort_id = NEW.cohort_id)"
+        ),
+    )
+)
+
+
+@pytest.mark.parametrize("former_guards", [(), _FORMER_COHORT_GUARDS], ids=["bare", "guarded"])
 @pytest.mark.parametrize("zone", [ZoneId.ZONE_A, ZoneId.ZONE_C])
 def test_v2_ledger_with_rows_upgrades_without_loss_and_only_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zone: ZoneId
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zone: ZoneId, former_guards: tuple[str, ...]
 ) -> None:
     ledger = AppendOnlyLedger(tmp_path / "ledger.sqlite", zone)
     with monkeypatch.context() as patch:
@@ -259,7 +276,9 @@ def test_v2_ledger_with_rows_upgrades_without_loss_and_only_once(
         for table, record in MINIMAL_RECORDS.items():
             row = {**record, "zone": zone.value} if "zone" in record else record
             ledger.insert_record(table, row, idempotency_key=f"key-{table}")
-        ledger.insert_record("cohorts", {"cohort_id": "cohort-1", "evidence_scope_json": {}})
+    with closing(_raw(ledger.db_path)) as conn:
+        for statement in former_guards:
+            conn.execute(statement)
     before = _dump(ledger.db_path)
 
     ledger.initialize()
