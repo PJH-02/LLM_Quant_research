@@ -1242,3 +1242,42 @@ def test_tally_rejects_invalid_candidate_family(tmp_path: Path, family: Any) -> 
     with pytest.raises(PolicyViolationError, match="family_attempts key must be non-blank"):
         runner.compute_arm_metrics(_cfg(), [bad])
     assert _events(ledger) == before
+
+
+@pytest.mark.parametrize(
+    "checks",
+    [
+        {"IS_SHARPE": "PASS", "SELF_CORRELATION": "FAIL"},
+        {"IS_SHARPE": "FAIL", "PROD_CORRELATION": "FAIL"},
+        {"IS_SHARPE": "PENDING", "SELF_CORRELATION": "FAIL"},
+    ],
+    ids=["corr_only_fail", "mixed_fail_with_corr", "incomplete_with_corr_fail"],
+)
+def test_checks_fail_with_failing_correlation_check_is_rejected(
+    tmp_path: Path, checks: dict[str, str]
+) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    before = _events(ledger)
+    disagreeing = _tamper_snapshot(_outcome(2, "fail"), checks=checks, required_checks=list(checks))
+    for tally in (runner.compute_arm_metrics, runner.family_attempts):
+        with pytest.raises(
+            PolicyViolationError, match="CHECKS_FAIL.*failing official correlation check"
+        ):
+            tally(_cfg(), [_outcome(1, "submittable"), disagreeing])
+    assert _events(ledger) == before
+
+
+def test_checks_fail_without_any_failing_check_is_rejected(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path)
+    runner = W2BenchmarkRunner(ledger)
+    before = _events(ledger)
+    all_pass = _tamper_snapshot(
+        _outcome(2, "fail"),
+        checks={"IS_SHARPE": "PASS", "SELF_CORRELATION": "PASS"},
+        required_checks=["IS_SHARPE", "SELF_CORRELATION"],
+    )
+    for tally in (runner.compute_arm_metrics, runner.family_attempts):
+        with pytest.raises(PolicyViolationError, match="CHECKS_FAIL.*no failing official check"):
+            tally(_cfg(), [_outcome(1, "corr"), all_pass])
+    assert _events(ledger) == before

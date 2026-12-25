@@ -288,6 +288,12 @@ def _evidence_state(arm: W2ArmConfig, outcome: WQSimOutcome) -> WQLifecycleState
         return WQLifecycleState.CHECK_UNVERIFIED
 
     state = result.lifecycle_state
+    if state is WQLifecycleState.CHECKS_FAIL and any(
+        value == "FAIL" and is_correlation_check(name) for name, value in snap.checks.items()
+    ):
+        raise PolicyViolationError(
+            f"CHECKS_FAIL result {result.alpha_id!r} has a failing official correlation check"
+        )
     required = set(snap.required_checks)
     complete = (
         bool(required)
@@ -311,6 +317,12 @@ def _evidence_state(arm: W2ArmConfig, outcome: WQSimOutcome) -> WQLifecycleState
     ):
         raise PolicyViolationError(
             f"CORR_BLOCKED result {result.alpha_id!r} has no failing official correlation check"
+        )
+    if state is WQLifecycleState.CHECKS_FAIL and not any(
+        value == "FAIL" for value in snap.checks.values()
+    ):
+        raise PolicyViolationError(
+            f"CHECKS_FAIL result {result.alpha_id!r} has no failing official check"
         )
     return state
 
