@@ -244,7 +244,7 @@ class EvolveEngine:
         w1_seeds: Sequence[WQCandidateSpec] = (),
         prior_expressions: Iterable[str] = (),
         fixed_settings: Mapping[str, Any] | None = None,
-        prior_variants: Mapping[str, int] | None = None,
+        prior_settings: Mapping[str, Collection[str]] | None = None,
     ) -> None:
         self._runner = runner
         self._catalog = catalog
@@ -286,9 +286,8 @@ class EvolveEngine:
         self._ladders = self._allowed_ladders()
         self._per_pass = 2 * _NEIGHBOURS if self._ladders else _NEIGHBOURS  # at most
         self._prior_settings: dict[str, set[str]] = {}  # by the key at the end of an id
-        for name, count in (prior_variants or {}).items():
-            found = self._prior_settings.setdefault(name.rpartition("#")[2], set())
-            found.update(f"earlier {number}" for number in range(count))
+        for name, used in (prior_settings or {}).items():
+            self._prior_settings.setdefault(name.rpartition("#")[2], set()).update(used)
         self._used_settings: dict[str, set[str]] = {}  # by hypothesis, earlier runs included
         self._sent: set[str] = set()
         self._known: dict[str, tuple[WQSimOutcome, Measurement]] = {}
@@ -399,7 +398,8 @@ class EvolveEngine:
         test of a pass is not counted: it can only reject.
         """
         if (key := hypothesis.keys[0]) not in self._used_settings:
-            prior = [self._prior_settings.get(k, set()) for k in hypothesis.keys]
+            # Under "" stands what an old ledger row does not assign to an idea.
+            prior = [self._prior_settings.get(k, set()) for k in ("", *hypothesis.keys)]
             self._used_settings[key] = set().union(*prior)
         return self._used_settings[key]
 

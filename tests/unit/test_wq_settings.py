@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import asdict
@@ -29,6 +30,7 @@ from silos.worldquant.sim_settings import (
     parse_options,
     parse_setting,
     refusal,
+    settings_key,
 )
 from silos.worldquant.w1_seeder import W1KnowledgeSeeder, WQTemplateDraft, draft_to_candidates
 from tests.unit.test_wq_evolve import (
@@ -466,10 +468,24 @@ def test_only_case_spaces_and_closing_punctuation_are_ignored() -> None:
 def test_variants_of_earlier_runs_count() -> None:
     first = search(policy=eager())
     first.run(60)
-    used = {h: 1 + POLICY.max_settings_variants for h in first._hypotheses}
-    result = search(policy=eager(), prior_variants=used).run(60)
+    used = {h: {"a", "b", settings_key(DEFAULT_SETTINGS)} for h in first._hypotheses}
+    result = search(policy=eager(), prior_settings=used).run(60)
     late = [t for t in result["trials"] if t["kind"] == "settings"]
     assert not {h for t in late for h in t["hypotheses"]} & used.keys()
+    old = [t for t in result["trials"] if set(t["hypotheses"]) & used.keys()]
+    assert old and all(t["settings"] == DEFAULT_SETTINGS for t in old)
+
+
+def test_ids_of_the_version_before_are_still_counted() -> None:
+    (spec,) = drafts(["Slow news."], [4])
+    earlier = "w1:drift:A#" + hashlib.sha256(
+        json.dumps(["Slow news.", 1, ["Price Volume"], "short"]).encode()
+    ).hexdigest()[:8]  # fmt: skip
+    for name in (earlier, ""):  # "": a row that does not name its idea
+        e = search(w1_seeds=[spec], prior_settings={name: {"a", "b", "c"}})
+        part, _ = e._w1[0]
+        assert part.hypothesis.id != earlier
+        assert e._too_many_settings([part], part.hypothesis.settings), name
 
 
 def test_a_pass_is_tested_at_neighbouring_settings() -> None:
@@ -714,7 +730,7 @@ def test_w1_prompt_lists_what_may_be_chosen(gateway: MagicMock) -> None:
 # ------------------------------------------------------------------ memory between runs
 
 
-def test_command_counts_the_variants_of_earlier_runs(tmp_path: Path) -> None:
+def test_command_counts_the_settings_of_earlier_runs(tmp_path: Path) -> None:
     from silos.worldquant import cli
     from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
 
@@ -722,9 +738,25 @@ def test_command_counts_the_variants_of_earlier_runs(tmp_path: Path) -> None:
     ledger.initialize()
     mirror = WQZoneCLedgerMirror(ledger)
     base = {"kind": "settings", "accepted": True, "hypotheses": ["h1"], "settings": dict(GRID)}
-    for number, change in enumerate(
-        [{}, {"accepted": False}, {"kind": "seed"}, {"settings": {**GRID, "delay": 0}}]
-    ):
+    changes: list[dict[str, Any]] = [
+        {},
+        {"kind": "seed", "settings": dict(DEFAULT_SETTINGS)},  # the same ones, written in full
+        {"kind": "mutation", "settings": {**GRID, "decay": 2}},
+        {"kind": "crossover", "settings": {**GRID, "decay": 4}, "hypotheses": ["h1", "h2"]},
+        {"kind": "robustness", "settings": {**GRID, "decay": 8}},
+        {"accepted": False, "settings": {**GRID, "decay": 16}},
+        {"settings": {**GRID, "delay": 0}},
+    ]
+    for number, change in enumerate(changes):
         mirror.record_search_trial({**base, **change, "n": number}, campaign_id="c")
-    mirror.record_search_trial({"kind": "seed", "accepted": True}, campaign_id="old")
-    assert cli._tried_variants(ledger, load_catalog(CATALOG_PATH)) == {"h1": 1}
+
+    def key(**change: Any) -> str:
+        return settings_key({**GRID, **change})
+
+    found = cli._tried_settings(ledger, load_catalog(CATALOG_PATH))
+    assert found == {"h1": {key(), key(decay=2), key(decay=4)}, "h2": {key(decay=4)}}
+    # Rows of the first version named neither the idea nor the settings, nor whether BRAIN took it.
+    mirror.record_search_trial({"kind": "seed", "expression": "rank(x)"}, campaign_id="old")
+    mirror.record_search_trial({"kind": "seed", "hypotheses": ["h2"]}, campaign_id="old")
+    found = cli._tried_settings(ledger, load_catalog(CATALOG_PATH))
+    assert found[""] == {"unknown"} and found["h2"] == {key(decay=4), "unknown"}
