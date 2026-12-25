@@ -315,3 +315,82 @@ def test_repeat_activation(tmp_path):
         assert (tmp_path / "wq_broker.ps1").read_bytes() == version
         assert (state / "requests.sqlite").read_bytes() == b"preserve"
         assert old.is_dir()
+
+
+def test_continues_across_midnight(tmp_path, monkeypatch):
+    now = datetime(2024, 12, 31, 23, 59, 59, tzinfo=UTC)
+    end = now + timedelta(seconds=6)
+
+    class Clock:
+        @staticmethod
+        def now(zone):
+            assert zone == UTC
+            return now
+
+    monkeypatch.setattr(b, "datetime", Clock)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (tmp_path / "outbox").mkdir()
+
+    def queue(rid):
+        payload = request("check", expression="rank(close)") | {"id": rid}
+        (inbox / (rid + ".json")).write_text(json.dumps(payload), encoding="utf-8")
+
+    queue("before")
+    days = []
+
+    def launch(argv, stopped):
+        nonlocal now
+        days.append(now.date().isoformat())
+        if len(days) == 1:
+            now += timedelta(seconds=2)
+            assert not stopped()
+            queue("after")
+        else:
+            (inbox / "STOP").touch()
+        return b.result(0, None, {"status": "OK"})
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        b.serve(tmp_path, db, tmp_path, 1, 1, end, launch)
+        assert days == ["2024-12-31", "2025-01-01"]
+        assert db.execute("SELECT day,cost FROM requests ORDER BY day").fetchall() == [
+            (day, 1) for day in days
+        ]
+
+
+def test_end_time():
+    now = datetime(2024, 2, 28, 18, tzinfo=UTC)
+    assert b.deadline("", now) == now + timedelta(hours=12)
+    assert b.deadline("168", now) == now + timedelta(days=7)
+    assert b.deadline("2024-02-29 02:00", now) == now + timedelta(hours=8)
+    assert b.deadline("2024-02-29T05:00+09:00", now) == now + timedelta(hours=2)
+    for value in ("0", "169", "-1", "2024-02-28 18:00", "2024-03-06 18:01"):
+        with pytest.raises(ValueError):
+            b.deadline(value, now)
+
+
+@pytest.mark.parametrize("quota", [0, 7])
+def test_verified_policy_caps_both_limits(tmp_path, quota):
+    policies = tmp_path / "policies"
+    policies.mkdir()
+    account = {
+        "role": "research_consultant",
+        "tier1_sim_enabled": True,
+        "tier2_check_enabled": True,
+        "regions": ["USA"],
+        "default_delay": 1,
+    }
+    rows = [
+        dict(account, alias="other", daily_sim_quota=100),
+        dict(account, alias=b.ACCOUNT, daily_sim_quota=quota),
+    ]
+    path = policies / "wq_accounts.yaml"
+    path.write_text(json.dumps({"accounts": rows}), encoding="utf-8")
+    answers = iter(["-1", "8", str(quota), "8", str(quota), "169", "168"])
+    before = datetime.now(UTC)
+    per_request, daily, end = b.limits(tmp_path, lambda _: next(answers))
+    assert per_request == daily == quota
+    assert before + timedelta(days=7) <= end <= datetime.now(UTC) + timedelta(days=7)
+    per_request, daily, end = b.limits(tmp_path, lambda _: "")
+    assert per_request == daily == min(1, quota)
+    assert before + timedelta(hours=12) <= end <= datetime.now(UTC) + timedelta(hours=12)

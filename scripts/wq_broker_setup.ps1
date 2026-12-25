@@ -11,7 +11,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $base = 'C:\Program Files\WQBroker'
 $python = 'C:\Program Files\Python312\python.exe'
-$brokerSha256 = '30ce48d0d015c014910c89ca6a3fa1ae6649e5bdc91c812a4a6f57712dc08b99'
+$brokerSha256 = 'c231ff621e27e9b1133de24e67f5126a6e86a9cfdae6cb7dc1f4293f16cbe6eb'
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProcess -or
     [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
     throw 'Use a private elevated 64-bit Windows PowerShell 5.1 window with -NoProfile.'
@@ -160,5 +160,5 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Verification or update failed. Repeat setup before starting.' }
     [IO.Directory]::Delete($stage, $false)
     Write-Host 'Ready. Start with:'
-    Write-Host "& 'C:\Program Files\WQBroker\wq_broker.ps1'"
+    Write-Host "& 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile -File 'C:\Program Files\WQBroker\wq_broker.ps1'"
 } finally { $lock.Dispose() }

@@ -31,6 +31,15 @@ ID = r"[a-z0-9][a-z0-9_-]{0,47}"
 NAME = r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}"
 CATALOG = NAME + r"\.json"
 ACCOUNT = "wq_rc_main"
+GRID = {"region", "universe", "delay"}
+ARGUMENTS = {
+    "status": set(),
+    "login": {"account"},
+    "check": GRID | {"account", "expression"},
+    "correlation": GRID | {"account", "alpha_id"},
+    "catalog": GRID | {"account", "datasets"},
+    "evolve": {"account", "catalog", "campaign_id", "sims", "seed", "seeds"},
+}
 Json = dict[str, Any]
 
 
@@ -373,16 +382,7 @@ def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[
     require(set(request) == {"id", "command", "args"} and request["id"] == rid)
     name, args = request["command"], request["args"]
     require(isinstance(args, dict) and isinstance(name, str))
-    options = {"region", "universe", "delay"}
-    allowed = {
-        "status": set(),
-        "login": {"account"},
-        "check": options | {"account", "expression"},
-        "correlation": options | {"account", "alpha_id"},
-        "catalog": options | {"account", "datasets"},
-        "evolve": {"account", "catalog", "campaign_id", "sims", "seed", "seeds"},
-    }
-    require(name in allowed and args.keys() <= allowed[name])
+    require(name in ARGUMENTS and args.keys() <= ARGUMENTS[name])
     if name == "status":
         return [name], 0
     require(args.get("account", ACCOUNT) == ACCOUNT)
@@ -415,7 +415,7 @@ def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[
             for row in rows:
                 require(isinstance(row, dict) and set(row) == {"expression", "settings", "genome"})
                 expression(row["expression"])
-                require(isinstance(row["settings"], dict) and row["settings"].keys() == options)
+                require(isinstance(row["settings"], dict) and row["settings"].keys() == GRID)
                 grid(row["settings"])
                 genome = row["genome"]
                 require(
@@ -435,7 +435,7 @@ def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[
             argv += ["--seeds-file", str(seeds)]
         return argv, cost
     grid(args)
-    for key in sorted(options & args.keys()):
+    for key in sorted(GRID & args.keys()):
         argv.append(f"--{key}={args[key]}")
     if name == "check":
         expression(args.get("expression"))
@@ -623,7 +623,6 @@ def process(
     catalogs: Path,
     limit: int,
     daily: int,
-    day: str,
     launch: Callable[[list[str]], Json],
 ) -> Json:
     rid = path.stem
@@ -631,8 +630,11 @@ def process(
         request = parse(request_bytes(path))
         argv, cost = command(request, rid, catalogs, path.parent.parent / f"seed-{rid}.json")
     except (OSError, TypeError, ValueError, RecursionError):
-        return result(None, reserve(db, rid, day, 0, limit, daily) or "Invalid request")
-    reason = reserve(db, rid, day, cost, limit, daily)
+        reason = reserve(db, rid, datetime.now(UTC).date().isoformat(), 0, limit, daily)
+        return result(None, reason or "Invalid request")
+    # The admission date owns the whole reservation, including any work still
+    # running at midnight. Never mutate or reset a prior day's ledger entries.
+    reason = reserve(db, rid, datetime.now(UTC).date().isoformat(), cost, limit, daily)
     if reason:
         return result(None, reason)
     print("Running", rid, json.dumps(request, ensure_ascii=True), flush=True)
@@ -650,7 +652,6 @@ def serve(
 ) -> None:
     inbox = run / "inbox"
     outbox = run / "outbox"
-    day = datetime.now(UTC).date()
     until = time.monotonic() + (end - datetime.now(UTC)).total_seconds()
     db.executescript("""
         CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, day TEXT, cost INTEGER);
@@ -663,12 +664,7 @@ def serve(
 
     def stopped() -> bool:
         now = datetime.now(UTC)
-        return (
-            now >= end
-            or now.date() != day
-            or time.monotonic() >= until
-            or os.path.lexists(inbox / "STOP")
-        )
+        return now >= end or time.monotonic() >= until or os.path.lexists(inbox / "STOP")
 
     def guarded(argv: list[str]) -> Json:
         if stopped():
@@ -676,7 +672,7 @@ def serve(
         return launch(argv, stopped)
 
     print(
-        f"Ready until {end.isoformat()} UTC (or midnight). Inbox {inbox} Outbox {outbox}",
+        f"Ready until {end.isoformat()}. Inbox {inbox} Outbox {outbox}",
         flush=True,
     )
     try:
@@ -690,7 +686,7 @@ def serve(
                 if dest.exists():
                     continue
                 active = path.stem
-                reply = process(path, db, catalogs, limit, daily, day.isoformat(), guarded)
+                reply = process(path, db, catalogs, limit, daily, guarded)
                 temp = outbox / "reply.tmp"
                 temp.write_text(json.dumps(reply, allow_nan=False), encoding="utf-8")
                 temp.replace(dest)
@@ -702,9 +698,13 @@ def serve(
         print("Broker stopped. Active request:", active or "none", flush=True)
 
 
-def child(project: Path, argv: list[str], resume: bool) -> int:
+def use_snapshot(project: Path) -> None:
     # -I -S: add only the two protected import roots, never process .pth.
     sys.path[:0] = [str(project / "src"), str(project / ".venv/Lib/site-packages")]
+
+
+def child(project: Path, argv: list[str], resume: bool) -> int:
+    use_snapshot(project)
     from silos.worldquant.cli import main
 
     # The CLI requires a real private console. Answer q on a challenge.
@@ -750,6 +750,43 @@ def contain_children() -> int:
     return int(handle)
 
 
+def deadline(value: str, now: datetime) -> datetime:
+    if not value:
+        return now + timedelta(hours=12)
+    if matches("[0-9]{1,3}", value):
+        return now + timedelta(hours=integer(int(value), 1, 168))
+    end = datetime.fromisoformat(value)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=UTC)
+    end = end.astimezone(UTC)
+    require(now < end <= now + timedelta(days=7))
+    return end
+
+
+def limits(project: Path, prompt: Callable[[str], str]) -> tuple[int, int, datetime]:
+    from silos.worldquant.account_router import _parse_accounts
+
+    accounts = _parse_accounts(project / "policies/wq_accounts.yaml")
+    quota = accounts[ACCOUNT].daily_sim_quota
+
+    def choose(label: str) -> int:
+        default = min(1, quota)
+        while True:
+            value = prompt(f"Simulations per {label} (0..{quota}) [{default}]: ").strip()
+            try:
+                return integer(int(value or str(default)), 0, quota)
+            except ValueError:
+                print(f"Enter an integer between 0 and {quota}.")
+
+    limit, daily = choose("request"), choose("UTC day")
+    while True:
+        value = prompt("End time UTC (YYYY-MM-DD HH:MM) or hours 1..168 [12]: ").strip()
+        try:
+            return limit, daily, deadline(value, datetime.now(UTC))
+        except (ValueError, OverflowError):
+            print("Choose a future time within seven days.")
+
+
 def start(run: Path) -> None:
     import msvcrt
 
@@ -764,16 +801,8 @@ def start(run: Path) -> None:
         lock.seek(0)
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         project = prepare(home, run)
-        limit = integer(int(input("Simulations per request [1]: ") or "1"), 0, 2**31 - 1)
-        daily = integer(int(input("Simulations per UTC day [1]: ") or "1"), 0, 2**31 - 1)
-        minutes = integer(
-            int(input("End after minutes [15], at latest midnight UTC: ") or "15"), 1, 1440
-        )
-        now = datetime.now(UTC)
-        end = min(
-            now + timedelta(minutes=minutes),
-            (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0),
-        )
+        use_snapshot(project)
+        limit, daily, end = limits(project, input)
         pending = False
         catalogs = ZONE / "catalogs"
 

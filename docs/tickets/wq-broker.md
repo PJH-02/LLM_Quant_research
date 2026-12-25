@@ -84,6 +84,53 @@ dependencies, Zone C and existing broker state must be trusted.
    array. Each seed has expression, settings (region, universe, delay) and
    genome (source_atom_ids and economic_idea).
 
+## Follow-up review record
+
+Orca required direct single-worker implementation. No additional provider.
+Clean baseline. Two confirmed changes on PJH-02/wq-broker.
+
+1. Setup (90a34e8). The absent script is now scripts/wq_broker_setup.ps1:1.
+   Trust and provisioning checks start at :49, commit metadata at :81 and
+   confirmation and protected copying at :124. In the final module,
+   tools/wq_broker.py:166 exports unprivileged, :205 checks both full IDs,
+   :217 verifies uv, :231–257 publishes and rechecks approved artifacts.
+   tests/unit/test_wq_broker.py:283 and :295 exercise the verifier pin,
+   wheel rejection and preservation of state and runs. The first commit
+   passed 40 tests with one skip. docs/04_TEAM_COLLABORATION.md:172 contains
+   the short Korean procedure.
+2. Duration and budgets. The new test at tests/unit/test_wq_broker.py:320
+   failed before the change when the active request crossed UTC midnight.
+   tools/wq_broker.py:620–698 now reserves each entire request on its
+   admission date, even if it finishes tomorrow. The next request uses
+   the new UTC day without changing earlier records. At :753–806 the
+   verified account quota caps both limits. Default duration is 12 hours,
+   maximum 168 hours or an explicit UTC deadline within seven days.
+   The command argument table is at :35. No parallel or recovery commands.
+   Tests at :361 and :373 cover deadlines and caps including zero quota.
+
+PASS for scoped checks. 44 passed, one skipped for Windows file symlink
+privilege. Real hardlink and junction tests passed. Ruff check and format
+(236 files), mypy (137 files), forbidden AST and diff checks passed. Both
+BOM scripts parsed on Windows PowerShell 5.1.26100.10248. The isolated
+commit-display function printed a real project subject/date and refused
+a different ID. The published uv wheel digest and archive entry were checked
+without executing the binary.
+
+BLOCKED for live acceptance. No elevation, protected data, real external
+repository, actual update, live services, Docker or full repository gate.
+Complete the checklist above, cross-family review and later repository gate
+including Docker Tier A sandbox and canary tests. The setup script is
+trusted directly from the writable checkout. Untrusted staging paths can
+change and disrupt copying. Integrity depends on the independently trusted
+script and verifier pin, approved full IDs and official wheel hash.
+Preexisting machine/tool trust and residual risks below still apply.
+
+Suggested docs/03 wording for the coordinator:
+
+> WQ 브로커는 관리자 설치와 최대 7일 실행을 지원한다. 설치 스크립트의
+> 출처, 관리자 권한 및 실제 업데이트는 별도 검증이 필요하다. 교차 계열
+> 리뷰와 수동 점검이 끝날 때까지 실운영은 보류한다. 제출은 계속 수동이다.
+
 ## Original review record (e78509d, before guided setup)
 
 Confirmed missing on the clean baseline. Orca assigned direct single-worker

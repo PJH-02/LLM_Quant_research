@@ -179,7 +179,7 @@ uv run --frozen python tools/wq_broker.py stage
 
 출력된 명령을 관리자 PowerShell에 붙여 넣는다. 이때 **일반 사용자가 수정할 수 있는 저장소의 설치 스크립트가 관리자 권한으로 실행된다.** 실행 전에 `scripts/wq_broker_setup.ps1`의 출처를 확인한다. 두 커밋의 전체 ID, 제목, 날짜가 검토한 버전과 맞으면 `y`를 한 번 입력한다. 기존 사용량과 이전 실행 폴더는 보존된다.
 
-**매번 시작할 때** 관리자 PowerShell에서 아래 한 줄을 실행한다. 요청당 한도, 하루 한도, 실행 시간을 입력하거나 Enter로 기본값을 선택한다.
+**매번 시작할 때** 관리자 PowerShell에서 아래 한 줄을 실행한다. Enter를 세 번 누르면 요청당 1회, 하루 1회, 12시간으로 시작한다. 두 한도는 계정의 하루 한도까지 설정할 수 있다. 종료 시각은 UTC 기준 `YYYY-MM-DD HH:MM`으로, 실행 시간은 최대 168시간까지 숫자로 입력한다. UTC 자정(한국 오전 9시)에 새 요청의 하루 한도가 초기화된다. 진행 중인 요청은 시작한 날에 계산한다.
 
 ```powershell
 & 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile -File 'C:\Program Files\WQBroker\wq_broker.ps1'
