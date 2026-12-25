@@ -162,6 +162,11 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --catalog
 - [ ] **경고 세 개의 뜻 확인하기**: `POOL_ORTHOGONAL`, `POWER_POOL_DESCRIPTION_LENGTH`, `POWER_POOL_DESCRIPTION_FORMAT`의 `WARNING`이 제출을 막는지 근거가 없다. 그래서 이 경고가 있는 알파는 필수 검사를 모두 통과해도 `CHECK_UNVERIFIED`이고, `reason`에 경고 이름이 나온다. BRAIN 화면에서 확인한 뒤 막지 않는다면 `policies/wq_required_checks.yaml`의 `informational`에 추가한다. 그다음 6단계 명령으로 같은 알파를 다시 판정한다. 시뮬레이션 횟수를 쓰지 않는다. 실제 응답 두 개에 모두 `POOL_ORTHOGONAL` 경고가 있었다.
 - [ ] **필수 검사 목록 넓히기**: 여러 데이터셋을 쓰는 알파의 실제 응답을 확인해 `IS_LADDER_SHARPE`를 넣었다. `LOW_2Y_SHARPE`와 둘 중 정확히 하나가 `PASS`여야 한다. 다른 지역, universe, delay 0은 실제 응답이 없어 `CHECK_UNVERIFIED`로 남는다.
 - [ ] **뉴스·소셜 필드의 회전율 확인하기**: 뉴스 건수는 값이 없는 날을 0으로 보고, 다른 뉴스·소셜 필드는 21일까지 채운 뒤 평균해서 쓴다. 첫 실행의 회전율 158%·165%가 빈 날과 하루치 잡음 때문이라는 설명은 계산으로만 확인했다. 처리한 수식과 처리하지 않은 수식을 한 번씩 `check`해서 회전율과 `CONCENTRATED_WEIGHT`를 비교한다.
+- **알려진 제한 (고치지 않음)**
+  - 중단된 시뮬레이션의 예산 예약은 `recover`가 10분 뒤에 정리한다. 강제 종료나 정전 뒤에는 10분 넘게 기다렸다가 `recover`를 한 번 실행한다. 그 전까지는 하루 한도가 1회씩 줄어 있다. 정리한 1회는 정리한 날의 사용량으로 센다.
+  - 이전 버전의 요청 기록이 있는 PC에서 새 브로커를 처음 시작하면, 가장 최근 요청의 횟수를 그 뒤의 날마다 한 번 더 센다. 그날 한도가 모두 찰 수 있고, 다음 UTC 날짜에는 풀린다.
+  - 수식 비교는 공백, 숫자 표기, 의미 없는 괄호, 끝의 세미콜론만 같은 것으로 본다. 주석이나 부호 표기(`x + 0`과 `x + -0`)가 다르면 다른 수식이다. 그런 알파는 `CHECK_UNVERIFIED`로 남을 수 있고, 응답을 잃은 뒤 다르게 적어 보내면 1회를 더 쓸 수 있다.
+  - 원장은 같은 종류의 기록이 100,000건이 되면 탐색과 `recover`를 오류로 멈춘다. 하루 380회면 약 264일이고, 재시도가 있으면 더 빠르다. 그 전에 나눠 읽기를 만들어야 한다. 최종 판정이 없는 알파가 쌓이면 `recover`도 매번 오래 걸린다.
 - [ ] **WQ 브로커 실제 점검**: 설정, 동시 실행 3개, `recover`까지 브로커에 연결했고, 가짜 BRAIN으로 로그인부터 중지와 복구까지 이어서 시험했다. 교차 계열 리뷰, 관리자 창 점검, 실제 얼굴 확인이 남았다. 순서는 [티켓](tickets/wq-broker.md)의 "Checks by hand"에 있고, 설치와 사용법은 [협업 문서](04_TEAM_COLLABORATION.md) 6절에 있다. 제출은 계속 수동이다.
 
 ### 3. [PARTIALLY RESOLVED] Own Crypto Full EVRL + Zone B 통합 실행 CLI & 지식 자동 시딩 (`12f88da`, `aa2853b`)

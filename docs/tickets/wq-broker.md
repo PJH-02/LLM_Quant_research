@@ -147,6 +147,15 @@ setup script, which a unit test compares too, and run setup again.
   the request until then, because nobody knows when it stopped. The ledger has the accepted
   simulations and `recover` reads them. It also has the intention to send, written before each
   POST, so one that was cut off there is charged, shown once as UNKNOWN and not sent again.
+- After a forced kill or a power cut, wait ten minutes and send `recover`. Only then does it settle
+  a reservation that the crash left open. Until that, the day has one simulation less.
+- The first start on a requests database of an older version charges its newest request once more
+  to every later day, today included. Today's allowance may be gone, and is back the next UTC day.
+- Write whole numbers in a request: `"decay": 4`, not `4.0`, which is refused before spending.
+- Do not write a lost expression in another way, for example with a comment or `-0`: only spaces,
+  the form of a number, needless brackets and a semicolon at the end are known to mean the same.
+- The CLI stops with an error at 100,000 ledger events of one kind, after about 264 days with 380
+  simulations a day. See docs/03_REMAINING_WORK.md.
 - An interrupt that arrives while the CLI writes its report or its last line can still lose
   that output, as in the CLI itself.
 
