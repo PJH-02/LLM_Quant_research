@@ -863,7 +863,9 @@ class HeadlessGenomicRunner:
             task.cache_hit = True  # without a verdict: SUBMITTABLE never comes from the cache
             return
         if key in self._lost_keys:
-            task.metrics["error"] = f"Not sent again. {_UNKNOWN}"
+            task.metrics["error"] = (
+                f"Not sent again. {_UNKNOWN}. If it is not there, a person may use check --repeat-lost"
+            )
             return
         if account is None:  # without a second simulation the first one leads to nothing
             region = spec.settings.get("region", "USA")

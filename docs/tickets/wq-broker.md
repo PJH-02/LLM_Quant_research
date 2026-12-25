@@ -60,6 +60,10 @@ it is written at the next start). No other request gets a final file.
 BRAIN had accepted, after STOP, Ctrl+C or a lost session. It lists their locations. Send `recover`
 (after a login if needed). They are paid for, so do not send the same expressions again.
 
+`unknown_simulations` lists simulations whose answer was lost. Each is charged, and BRAIN may or
+may not run it. No request sends such an expression again: a `check` or `evolve` leaves it out,
+and only the user, who can look in BRAIN, may use the CLI's own `check --repeat-lost`.
+
 | code | meaning |
 | --- | --- |
 | LOGIN_REQUIRED | send a login request |

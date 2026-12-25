@@ -655,6 +655,7 @@ SECRET_TEXT = re.compile(
 # enough to look like a key. Only a "path" may hold it.
 COLLECTED = r"[A-Z]{3}_[A-Z][A-Z0-9_]{1,31}_D[01]_[0-9]{8}T[0-9]{12}Z\.json"
 PLACE = re.compile(r"/simulations/[A-Za-z0-9_-]{1,64}")
+LOST = re.compile(r"unknown:[A-Za-z0-9_-]{1,80}")  # a name of the CLI's own
 RECOVER = "Send recover to read the simulations that BRAIN still has"
 HIDDEN = "[hidden: may hold a link or private data, see the broker window]"
 # Texts of this repository's CLI and transport. The first match names the error.
@@ -724,9 +725,13 @@ def codes(text: str) -> list[str]:
     return [code for code, pattern in ERRORS if re.search(pattern, text)]
 
 
-def unread(output: Any, text: str) -> list[str]:
-    """Simulations that BRAIN accepted and whose result this command did not read."""
-    found = PLACE.findall(text)
+def unread(output: Any, text: str) -> Json:
+    """Simulations that were used without a result, as fields of the reply.
+
+    BRAIN accepted the unread ones, and recover reads them. Of the unknown ones the answer was
+    lost: each counts as one used, and only the user can look for it in BRAIN.
+    """
+    found, unknown = PLACE.findall(text), LOST.findall(text)
     pending = [output]
     while pending:
         item = pending.pop()
@@ -734,9 +739,12 @@ def unread(output: Any, text: str) -> list[str]:
             pending += item
         elif isinstance(item, dict):
             pending += item.values()
+            places = item.get("locations", [])
+            unknown += [p for p in places if matches(LOST.pattern, p)]
             if item.get("unfinished") is True:
-                found += [p for p in item.get("locations", []) if matches(PLACE.pattern, p)]
-    return sorted(set(found))
+                found += [p for p in places if matches(PLACE.pattern, p)]
+    lists = {"unread_simulations": found, "unknown_simulations": unknown}
+    return {name: sorted(set(places)) for name, places in lists.items() if places}
 
 
 def result(code: int | None, error: str | None, output: Json | None = None, text: str = "") -> Json:
@@ -845,10 +853,9 @@ def run_cli(
             "error": "INTERRUPTED",
             "error_text": f"Stopped by the user. {how}{RECOVER}. {reply['error_text'] or ''}".strip(),
         }
-    if waiting is None and reply["error"]:
+    if waiting is None:
         stopped = errors[-1] if errors and "KeyboardInterrupt" in errors[-1] else ""
-        if places := unread(reply["output"], stopped):
-            reply["unread_simulations"] = places
+        reply |= unread(reply["output"], stopped)
     return reply
 
 

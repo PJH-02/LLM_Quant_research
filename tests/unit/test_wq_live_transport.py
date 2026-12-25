@@ -887,14 +887,11 @@ def test_every_failure_after_acceptance_shows_the_location(
         monkeypatch.setattr(WQZoneCLedgerMirror, "record_simulation", broken)
     else:
         monkeypatch.setattr(headless_runner.SafeWqbSessionFacade, "poll_once", broken)
-    if failure == "interrupt":
-        with pytest.raises(KeyboardInterrupt) as caught:
-            wire.run(CHECK)
-        assert "/simulations/1, 1 slot used" in caught.value.__notes__[0]
-    else:
-        assert wire.run(CHECK) == 1
-        error = capsys.readouterr().err
-        assert "OSError: disk full (accepted by BRAIN as /simulations/1, 1 slot used)" in error
+    assert wire.run(CHECK) == 1
+    shown = capsys.readouterr()
+    text = "KeyboardInterrupt:" if failure == "interrupt" else "OSError: disk full"
+    assert f"{text} (accepted by BRAIN as /simulations/1, 1 slot used)" in shown.err
+    assert json.loads(shown.out)["locations"] == ["/simulations/1"]
     recorded = _ledger_events(wire, "WQ_SIM_ACCEPTED")
     assert len(recorded) == (0 if failure == "ledger" else 1)
     (settled,) = _ledger_events(wire, "SETTLE")

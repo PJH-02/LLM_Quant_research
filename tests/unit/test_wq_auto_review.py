@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import signal
 from typing import Any
 
@@ -18,7 +19,9 @@ from tests.unit.test_wq_cli_and_vault_cli import (
     zone_root,
 )
 from tests.unit.test_wq_live_transport import (
+    CHECK,
     SIM,
+    Wire,
 )
 from tests.unit.test_wq_parallel import RC, STD, World, drain
 from tests.unit.test_wq_parallel_review import CODE, GRID, charged, left_open, places
@@ -224,6 +227,45 @@ def test_the_same_settings_in_the_official_answer_change_nothing(passing: World)
     (outcome,) = list(passing.outcomes(1))
     assert outcome.tier2_result is not None
     assert outcome.tier2_result.lifecycle_state is S.SUBMITTABLE
+
+
+# ------------------------------------------------------------------ 5: a lost simulation
+
+
+def posts(wire: Wire) -> int:
+    return sum(r.method == "POST" and r.path_url == SIM for r in wire.sent)
+
+
+def test_only_a_person_repeats_a_lost_check(wire: Wire, capsys: pytest.CaptureFixture[str]) -> None:
+    wire.login(capsys)
+    wire.add("OPTIONS", SIM)
+    wire.add("POST", SIM, 0)
+    assert wire.run(CHECK) == 1
+    shown = capsys.readouterr()
+    lost = json.loads(shown.out)
+    assert lost["sim_slots_consumed"] == 1 and lost["error_kind"] == "unknown"
+    assert lost["locations"][0].startswith("unknown:") and "timed out" in shown.err
+    assert wire.run(CHECK) == 1 and posts(wire) == 1
+    shown = capsys.readouterr()
+    assert "Not sent again" in shown.err and "--repeat-lost" in shown.err and not shown.out
+    wire.add("OPTIONS", SIM)
+    wire.add("POST", SIM, 400, {"detail": "no"})
+    assert wire.run([*CHECK, "--repeat-lost"]) == 1 and posts(wire) == 2
+
+
+def test_a_check_without_a_result_names_what_it_used(
+    wire: Wire, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wire.login(capsys)
+    wire.add("OPTIONS", SIM)
+    wire.add("POST", SIM, 201, Location="/simulations/1")
+    wire.add("GET", SIM + "/1", 401)
+    wire.add("GET", SIM + "/1", 401)
+    assert wire.run(CHECK) == 1
+    shown = capsys.readouterr()
+    output = json.loads(shown.out)
+    assert output["locations"] == [f"{SIM}/1"] and output["unfinished"] is True
+    assert output["sim_slots_consumed"] == 1 and "Session expired" in shown.err
 
 
 # ------------------------------------------------------------------ 8: an expired session

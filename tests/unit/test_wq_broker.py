@@ -93,6 +93,8 @@ def test_the_argument_table_fits_the_cli():
     assert commands.keys() - b.ARGUMENTS.keys() == {"w05", "w1", "w2"}
     for name, allowed in b.ARGUMENTS.items():
         options = {action.dest for action in commands[name]._actions} - kept_back
+        if name == "check":  # only a person at the CLI may pay for a lost simulation again
+            options.remove("repeat_lost")
         assert {renamed.get(option, option) for option in options} == allowed, name
 
 
@@ -109,6 +111,7 @@ def test_the_argument_table_fits_the_cli():
         request("check", expression="--zones-config"),
         request("check", expression="x\nx"),
         request("check", expression="rank(close)", delay=True),
+        request("check", expression="rank(close)", repeat_lost=True),
         request("correlation", alpha_id="a/../b"),
         request("catalog", datasets=["pv,other"]),
         request("catalog", datasets="pv1"),
@@ -479,7 +482,9 @@ def broker_child(folder, body):
     cli = folder / "src/silos/worldquant/cli.py"
     cli.parent.mkdir(parents=True)
     cli.write_text(
-        "import json,sys,time\ndef main(argv):\n    open('started', 'w').close()\n" + body,
+        # Written a moment later, so that a stop finds the body already at work.
+        "import json,sys,time,threading\ndef main(argv):\n"
+        "    threading.Timer(0.3, lambda: open('started', 'w').close()).start()\n" + body,
         encoding="utf-8",
     )
     script = folder / "tools/wq_broker.py"
@@ -743,6 +748,19 @@ def test_a_stopped_run_names_every_simulation_in_flight(tmp_path):
     )
     reply = b.run_cli([*argv, "evolve"], tmp_path, (tmp_path / "started").exists)
     assert reply["unread_simulations"] == [f"/simulations/{name}" for name in "abc"]
+    assert reply["unknown_simulations"] == ["unknown:0a"]
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_lost_answer_is_a_field_of_the_reply(tmp_path, code):
+    """Also when the command went on, as evolve does."""
+    row = {"sim_slots_consumed": 1, "error_kind": "unknown", "locations": ["unknown:" + "0a" * 16]}
+    text = "PolicyViolationError: BRAIN request timed out. The answer was lost"
+    body = f"    print({json.dumps(json.dumps(row))})\n    print({text!r}, file=sys.stderr)\n"
+    argv = broker_child(tmp_path, body + f"    return {code}\n")
+    reply = b.run_cli([*argv, "check"], tmp_path, lambda: False)
+    assert reply["unknown_simulations"] == row["locations"] and reply["output"] == row
+    assert reply["error"] == ("BRAIN_UNREACHABLE" if code else None)
 
 
 def today(used, left=400):

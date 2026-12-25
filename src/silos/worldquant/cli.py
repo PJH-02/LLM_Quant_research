@@ -27,6 +27,7 @@ from adapters.genomic_wqb.headless_runner import (
     HeadlessGenomicRunner,
     WQCandidateSpec,
     WQSimOutcome,
+    each_outcome,
 )
 from adapters.genomic_wqb.live_session import BrainSession, authenticate
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade, make_nosubmit_client_class
@@ -149,6 +150,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--catalog-file",
         type=Path,
         help="Collected catalogue. Needed for another grid or setting than the default.",
+    )
+    check.add_argument(
+        "--repeat-lost",
+        action="store_true",
+        help=(
+            "Only for a person who has looked in BRAIN: send an expression again whose answer was "
+            "lost. It may cost a second simulation."
+        ),
     )
     correlation = subcommands.add_parser(
         "correlation",
@@ -660,20 +669,50 @@ def _parallel(args: argparse.Namespace) -> int | None:
 
 
 def _check_one(
-    runner: HeadlessGenomicRunner, candidate: WQCandidateSpec, campaign: str, account: str
+    runner: HeadlessGenomicRunner,
+    candidate: WQCandidateSpec,
+    campaign: str,
+    account: str,
+    *,
+    repeat_lost: bool = False,
 ) -> dict[str, Any]:
-    # The user names this one expression, so an answer that was lost before does not block it.
-    (outcome,) = runner.run_batch(
-        [candidate], campaign_id=campaign, check_account=account, send_lost_again=True
+    """Simulate and judge one candidate.
+
+    An error after a simulation was sent is returned as ``run_error``, with what was used.
+    """
+    outcomes: list[WQSimOutcome] = []
+    error: str | None = None
+    batch = runner.iter_batch(
+        [candidate], campaign_id=campaign, check_account=account, send_lost_again=repeat_lost
     )
-    result = outcome.tier2_result
-    if result is None:
-        detail = outcome.tier1_metrics
-        raise PolicyViolationError(str(detail.get("error") or detail.get("lint_issues")))
-    return {
-        **_verdict_output(result, outcome.tier1_metrics),
-        "sim_slots_consumed": outcome.sim_slots_consumed,
+    try:
+        each_outcome(batch, outcomes.append)
+    except (Exception, KeyboardInterrupt) as exc:
+        if not outcomes or not outcomes[0].sim_slots_consumed:
+            raise
+        notes = " ".join(
+            filter(None, [str(exc), *getattr(exc, "__notes__", [])])
+        )  # they name the location
+        error = f"{type(exc).__name__}: {notes}"
+    (outcome,) = outcomes
+    detail, result = outcome.tier1_metrics, outcome.tier2_result
+    output: dict[str, Any] = {
+        "expression": candidate.expression,
+        "lifecycle_state": outcome.tier1_state.value,
     }
+    try:
+        if result is None:
+            raise PolicyViolationError(str(detail.get("error") or detail.get("lint_issues")))
+        output = _verdict_output(result, detail)
+    except PolicyViolationError as exc:
+        if not outcome.sim_slots_consumed:
+            raise
+        error = error or str(exc)
+    output["sim_slots_consumed"] = outcome.sim_slots_consumed
+    if "answer_lost" in detail:
+        output["error_kind"] = "unknown"  # charged, but BRAIN may not have taken it
+    output |= {key: detail[key] for key in ("locations", "unfinished") if key in detail}
+    return output | ({"run_error": error} if error else {})
 
 
 def _verdict_output(result: WQEvaluationResult, tier1: dict[str, Any]) -> dict[str, Any]:
@@ -729,7 +768,7 @@ def _check(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     )
     runner = _runner(args, zone)
     return {
-        **_check_one(runner, candidate, "wq_smoke", args.account),
+        **_check_one(runner, candidate, "wq_smoke", args.account, repeat_lost=args.repeat_lost),
         "ledger_db": str(zone.ledger_db),
     }
 
@@ -1105,15 +1144,17 @@ def _w1(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    checked = {}
+    checked: dict[str, Any] = {}
     if args.check_account is not None:
         if not candidates:
             raise PolicyViolationError(
                 "WQ_TEMPLATE returned no valid proposals. No simulation run."
             )
-        checked["check"] = _check_one(
+        checked["check"] = check = _check_one(
             _runner(args, zone, (ledger, budget)), candidates[0], campaign, args.check_account
         )
+        if "run_error" in check:
+            checked["run_error"] = check["run_error"]
     return {
         **checked,
         "mode": "live" if args.live else "offline",
