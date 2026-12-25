@@ -7,6 +7,7 @@ Zone C folder, which the snapshot's zone policy is changed to. The real Zone C i
 
 from __future__ import annotations
 
+import ast
 import json
 import shutil
 import sqlite3
@@ -69,8 +70,10 @@ class Session:
     def ask(self, command: str, code: int = 0, **args: Any) -> dict[str, Any]:
         file = self.home / "args.json"
         file.write_text(json.dumps(args), encoding="utf-8")
-        done = wq_request.main([command, "--args-file", str(file), "--timeout", "240"])
-        reply = json.loads(self.capsys.readouterr().out.split("\n{", 1)[-1].join(["{", ""]))
+        done = wq_request.main([command, "--args-file", str(file), "--timeout", "120"])
+        assert done != 3, "no answer"
+        shown = "\n" + self.capsys.readouterr().out  # the broker's window writes here as well
+        reply, _ = json.JSONDecoder().raw_decode(shown, shown.index("\n{\n") + 1)
         assert done == code, reply
         return dict(reply)
 
@@ -82,6 +85,22 @@ class Session:
     def used(self) -> int:
         with closing(sqlite3.connect(self.home / "requests.sqlite")) as db:
             return int(db.execute("SELECT coalesce(sum(cost),0) FROM requests").fetchone()[0])
+
+
+def copy_client(server: Path) -> None:
+    """The allowed modules and what they import from their own folder, never a forbidden one."""
+    server.mkdir(parents=True)
+    names, seen = [*module_guard.PURE_ALLOWED_MODULES], set(module_guard.FORBIDDEN_MODULES)
+    while names:
+        name = names.pop()
+        source = module_guard.default_wqb_root() / f"server/{name}.py"
+        if name in seen or not source.is_file():
+            continue
+        seen.add(name)
+        shutil.copyfile(source, server / source.name)
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom) and node.level == 1:
+                names += [node.module] if node.module else [item.name for item in node.names]
 
 
 @pytest.fixture
@@ -102,12 +121,7 @@ def session(
     assert "QuantResearchOS" not in text
     policy.write_text(text, encoding="utf-8")
 
-    server = tmp_path / "release/GenomicWQB/server"
-    server.mkdir(parents=True)
-    for name in module_guard.PURE_ALLOWED_MODULES:  # not the whole client: no submitting module
-        source = module_guard.default_wqb_root() / f"server/{name}.py"
-        if source.is_file():
-            shutil.copyfile(source, server / source.name)
+    copy_client(tmp_path / "release/GenomicWQB/server")
 
     override = ["--override-root", str(zones)]
     assert vault.main(["init-key", *override]) == 0
@@ -165,7 +179,8 @@ def test_a_whole_session(session: Session) -> None:
     assert status["simulations_today"][b.ACCOUNT] == {"limit": 380, "used": 0, "left": 380}
 
     refused = session.ask("check", code=1, expression="rank(close)")
-    assert refused["error"] == "LOGIN_REQUIRED" and session.used() == 0
+    assert refused["error"] == "LOGIN_REQUIRED", refused
+    assert session.used() == 0
 
     assert session.ask("login")["output"]["status"] == "authenticated"  # the final answer
     collected = session.ask("catalog")["output"]
@@ -178,7 +193,7 @@ def test_a_whole_session(session: Session) -> None:
         "check", expression="rank(ts_mean(close, 20))", catalog=name, settings=settings, **grid
     )["output"]
     sent = {"pasteurization": "ON", "unitHandling": "VERIFY"} | settings | grid
-    assert checked["settings"] == sent and "omitted" not in checked | {"omitted_": checked}
+    assert checked["settings"] == sent and checked["omitted"] == ["ledger_db"]
     (posted,) = session.posted()
     assert posted["settings"].items() >= sent.items()
     assert (checked["sim_slots_consumed"], session.used()) == (1, 1)
@@ -192,25 +207,28 @@ def test_a_whole_session(session: Session) -> None:
     assert most_at_once(session.world / "wire.jsonl") == 3
 
     before = len(session.posted())
+    places = [f"/simulations/S{before + n}" for n in (1, 2, 3)]
     (session.world / "hold").touch()
-    stopper = threading.Thread(
-        target=lambda: (until(lambda: len(session.posted()) == before + 3), session.stop())
-    )
+
+    def in_flight() -> bool:  # all three accepted, and read so often that they could be done
+        log = (session.world / "wire.jsonl").read_text(encoding="utf-8")
+        return all(log.count(f'"{place}"') >= 3 for place in places)
+
+    stopper = threading.Thread(target=lambda: (until(in_flight), session.stop()))
     stopper.start()
     began = time.monotonic()
     stopped = session.ask(
-        "evolve", code=1, catalog=name, campaign_id="second", sims=6, parallel=3, seed=7
+        "evolve", code=1, catalog=name, campaign_id="second", sims=9, parallel=3, seed=7
     )
     stopper.join(150)
     assert stopped["error"] == "INTERRUPTED" and time.monotonic() - began < b.GRACE_SEC
-    places = [f"/simulations/S{before + n}" for n in (1, 2, 3)]
     assert stopped["unread_simulations"] == sorted(places)
-    assert session.used() == before + 6  # a stopped request keeps its whole reservation
+    assert session.used() == before + 9  # a stopped request keeps its whole reservation
 
     (session.world / "hold").unlink()
-    session.start(per_request=9, daily=before + 6)
+    session.start(per_request=9, daily=before + 9)
     recovered = session.ask("recover")["output"]
-    assert "omitted" not in recovered or recovered["omitted"] == ["ledger_db"]
+    assert recovered["omitted"] == ["ledger_db"]
     assert sorted(row["location"] for row in recovered["simulations"]) == sorted(places)
     assert {row["status"] for row in recovered["simulations"]} == {"JUDGED"}
     assert session.ask("recover")["output"]["open_simulations"] == 0
