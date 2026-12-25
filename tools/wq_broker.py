@@ -583,7 +583,10 @@ HIDDEN = "[hidden: may hold a link or private data, see the broker window]"
 ERRORS = (
     ("QUOTA_USED", r"used its daily simulations|BudgetExceededError|BUDGET: "),
     ("RATE_LIMITED", r"HTTP 429|BrainBusyError"),
-    ("LOGIN_REQUIRED", r"Not logged in|[Ss]ession expired|Persona (pending|expired)|HTTP 401"),
+    (
+        "LOGIN_REQUIRED",
+        r"Not logged in|[Ss]ession expired|Persona (pending|expired|link unavailable)|HTTP 401",
+    ),
     ("ACCESS_DENIED", r"HTTP 403"),
     ("LOGIN_FAILED", r"BRAIN login failed"),
     ("BRAIN_UNREACHABLE", r"BRAIN request timed out|BRAIN connection failed"),
@@ -701,7 +704,7 @@ def run_cli(
         cwd=cwd,
         stdin=None if waiting else subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=None if waiting else subprocess.PIPE,
+        stderr=subprocess.PIPE,
         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
     )
     readers = [
@@ -740,6 +743,8 @@ def run_cli(
     if waiting and challenged.is_set() and not told:
         waiting()
     reply = answer(child.returncode, b"".join(output), errors[-1] if errors else "")
+    if waiting and reply["error"] == "LOGIN_REQUIRED" and "Persona" not in errors[-1]:
+        reply["error"] = "LOGIN_FAILED"  # HTTP 401 for the login itself: another one is no help
     if kill_at is not None and child.returncode:
         how = f"It did not finish within {grace:.0f} s and was ended. " if killed else ""
         reply |= {
@@ -949,8 +954,11 @@ def child(project: Path, argv: list[str]) -> int:
             return self.console.readline()
 
     if argv[0] == "login":
-        require(sys.stdin.isatty() and sys.stderr.isatty())
+        require(sys.stdin.isatty())
         sys.stdin = LoginInput()
+        # A pipe, so that the broker can name the error. It shows every line in its own window,
+        # which start() has checked, and the reply gets only the last line, cleaned.
+        vars(sys.stderr)["isatty"] = lambda: True
     try:
         if argv[0] != "login":
             threading.Thread(target=interrupt_on_eof, daemon=True).start()

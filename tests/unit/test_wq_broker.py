@@ -355,6 +355,80 @@ def test_face_check_waits_for_the_user(tmp_path, monkeypatch, capsys):
     assert reply == b.result(0, None, {"status": "OK"})
 
 
+PERSONA = "https://withpersona.com/verify?inquiry-id=inq_private"
+
+
+@pytest.mark.parametrize(
+    ("error", "persona", "code", "text"),
+    [
+        (None, False, "LOGIN_FAILED", "BRAIN login failed. Check credentials."),
+        ("BRAIN HTTP 401. Check permissions", False, "LOGIN_FAILED", "HTTP 401"),
+        ("BRAIN rate limit (HTTP 429). Retry later.", False, "RATE_LIMITED", "HTTP 429"),
+        ("BRAIN connection failed", False, "BRAIN_UNREACHABLE", "BRAIN connection failed"),
+        (None, True, "LOGIN_REQUIRED", "Persona pending"),
+    ],
+)
+def test_failed_login_says_why(tmp_path, capfd, error, persona, code, text):
+    """The real authenticate() in a real child. Only BRAIN and the keyboard are replaced."""
+    root = Path(b.__file__).parents[1]
+    program = f"""
+import io, sys, types
+from pathlib import Path
+sys.path.insert(0, {str(root / "tools")!r})
+import wq_broker
+
+class Keyboard(io.StringIO):
+    def isatty(self):
+        return True
+
+class Client:
+    session = types.SimpleNamespace(error={error!r})
+    persona_required = {persona!r}
+    persona_url = "https://api.worldquantbrain.com/authentication/persona"
+    def authenticate(self):
+        return False
+    def pending_persona(self, resolve):
+        return {{"persona_url": {PERSONA!r}, "inquiry": "inq_private"}}
+
+def main(argv):
+    from adapters.genomic_wqb.live_session import authenticate
+    try:
+        authenticate(Client(), "wq_rc_main", login=True)
+    except Exception as exc:
+        sys.stderr.buffer.write(f"{{type(exc).__name__}}: {{exc}}\\n".encode())
+        sys.stderr.flush()
+        return 1
+
+sys.modules["silos.worldquant.cli"] = types.SimpleNamespace(main=main)
+sys.stdin = Keyboard("q\\n")
+raise SystemExit(wq_broker.child(Path({str(root)!r}), ["login"]))
+"""
+    told = []
+    argv = [sys.executable, "-I", "-c", program]
+    reply = b.run_cli(argv, tmp_path, lambda: False, lambda: told.append(1))
+    window = capfd.readouterr().out
+    assert (PERSONA in window) == persona == bool(told)
+    assert reply["error"] == code and text in reply["error_text"]
+    assert "withpersona" not in json.dumps(reply) and "inq_" not in json.dumps(reply)
+
+
+def test_a_login_ended_at_the_link_does_not_leak_it(tmp_path, capfd):
+    code = f"import sys,time;print({PERSONA!r},file=sys.stderr,flush=True);time.sleep(60)"
+    argv = [sys.executable, "-I", "-c", code]
+    seen = []
+
+    def stop():
+        seen.append(capfd.readouterr().out)
+        return PERSONA in "".join(seen)
+
+    until = time.monotonic() + 20
+    reply = b.run_cli(
+        argv, tmp_path, lambda: stop() or time.monotonic() > until, lambda: None, grace=0.1
+    )
+    assert PERSONA in "".join(seen)
+    assert reply["error"] == "INTERRUPTED" and "withpersona" not in json.dumps(reply)
+
+
 def test_stop_lets_the_cli_save(tmp_path):
     argv = broker_child(
         tmp_path,

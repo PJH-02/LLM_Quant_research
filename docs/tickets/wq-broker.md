@@ -33,7 +33,8 @@ found inside the output, for example a 429 in one trial of a run that went on.
 | --- | --- |
 | LOGIN_REQUIRED | send a login request |
 | WAITING_FOR_USER | the user must finish the face check in the window; later requests wait |
-| LOGIN_FAILED, LOGIN_LIMIT | wrong credentials; too many logins in the last hour |
+| LOGIN_FAILED | BRAIN refused the login itself, for example wrong credentials; do not repeat it |
+| LOGIN_LIMIT | too many logins in the last hour |
 | RATE_LIMITED | HTTP 429, try later |
 | QUOTA_USED | the CLI's own daily or campaign budget is used up |
 | LIMIT_EXCEEDED | more than the user allowed at the start |
