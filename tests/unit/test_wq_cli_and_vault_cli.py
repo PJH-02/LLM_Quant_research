@@ -381,7 +381,9 @@ def baseline_args(tmp_path: Path, wqb_root: Path) -> list[str]:
                 "progress:std": {"status": "COMPLETE", "alpha": {"id": "alphastd"}},
                 "progress:rc": {"status": "COMPLETE", "alpha": {"id": "alpharc"}},
             },
-            "harvests": {"alphastd": responses["tier1_passing"]["harvest"]},
+            "harvests": dict.fromkeys(
+                ("alphastd", "alpharc"), responses["tier1_passing"]["harvest"]
+            ),
             "checks": {"alpharc": responses["submittable"]},
             "self_correlations": {"alpharc": 0.24},
             "prod_correlations": {"alpharc": 0.35},

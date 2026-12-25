@@ -68,12 +68,13 @@ class WQEvaluationResult:
 
 
 class RequiredChecks(BaseModel):
-    """What the official checks of one region/delay mean (policies/wq_required_checks.yaml)."""
+    """What the official checks of one grid mean (policies/wq_required_checks.yaml)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
 
     region: str = Field(min_length=1)
     delay: int = Field(ge=0)
+    universes: list[str] = Field(min_length=1)
     evidence_date: str = Field(min_length=1)
     evidence_source: str = Field(min_length=1)
     correlation_limit: float = Field(gt=0, le=1)
@@ -105,7 +106,7 @@ def _read_policy(path: Path) -> _RequiredChecksPolicy:
 
 
 def load_required_checks(
-    region: object, delay: object, path: Path = _REQUIRED_CHECKS_PATH
+    region: object, delay: object, path: Path = _REQUIRED_CHECKS_PATH, *, universe: object = None
 ) -> RequiredChecks | None:
     """The rules for one grid, or None when no real response has been seen for it."""
     policy = _read_policy(path)
@@ -114,7 +115,9 @@ def load_required_checks(
     grids = [grid for grid in policy.grids if (grid.region, grid.delay) == (region, delay)]
     if len(grids) > 1:
         raise ValueError(f"{path.name} lists {region}/delay {delay} more than once")
-    return grids[0] if grids else None
+    if not grids or (universe is not None and universe not in grids[0].universes):
+        return None
+    return grids[0]
 
 
 def evaluate_tier1_metrics(
@@ -241,7 +244,8 @@ def _decide(
     unconfirmed = [n for n in response.named("WARNING") if n not in blocking | informational]
     notes = [f"Contradiction: {text}" for text in contradictions]
     if policy is None:
-        grid = f"{response.grid.get('region')}/delay {response.grid.get('delay')}"
+        names = [str(v) for k, v in response.grid.items() if k != "delay"]
+        grid = "/".join([*names, f"delay {response.grid.get('delay')}"])
         notes.append(
             f"No required checks are known for {grid} (policies/wq_required_checks.yaml), "
             "so it can never be SUBMITTABLE"
@@ -328,7 +332,11 @@ def evaluate_tier2_submission_checks(
 
     checked_at_utc = utc_now_iso()
     response = read_check_response(check_response, alpha_id, requested)
-    policy = load_required_checks(response.grid.get("region"), response.grid.get("delay"))
+    policy = load_required_checks(
+        response.grid.get("region"),
+        response.grid.get("delay"),
+        universe=response.grid.get("universe"),
+    )
     fallback = response.fallback or is_summary_fallback not in (None, False)
 
     errors = list(verification_errors)

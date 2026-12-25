@@ -201,10 +201,11 @@ def test_catalogue_then_evolve_then_correlation(brain: Any, wire: Wire, clock: C
     assert again["reason"] == open_one["reason"] and again["expression"] == sent[2]
 
     writes = [(r.method, r.path_url) for r in wire.sent if r.method != "GET"]
-    # OPTIONS /simulations is how the pinned client asks whether the session is still valid.
+    # OPTIONS /simulations is how the pinned client asks whether the session is still valid. The
+    # catalogue also reads the allowed settings with it.
     assert writes == [
         ("POST", "/authentication"),
-        *[("OPTIONS", SIM)] * 2,
+        *[("OPTIONS", SIM)] * 3,
         *[("POST", SIM)] * 3,
         ("OPTIONS", SIM),
     ]
@@ -277,12 +278,12 @@ def test_the_same_catalogue_file_works_for_w1(brain: Any, monkeypatch: pytest.Mo
 
 
 CATALOG_KEYS = """status path collected_at_utc operators fields datasets failed_datasets
-    missing_dataset_count fields_in_two_datasets requests elapsed_seconds"""
+    missing_dataset_count settings_error fields_in_two_datasets requests elapsed_seconds"""
 EVOLVE_KEYS = """mode campaign_id random_seed submittable unconfirmed report_path ledger_db
     stop_reason sims_requested attempts sims_for_search sims_for_robustness sim_slots_consumed
     distinct_hypotheses distinct_niches by_kind rounds trials skipped_before_simulation reported
     prior_checks prior_checks_outside_grammar rejected_w1_seeds excluded_operators excluded_fields
-    unusable_templates categories_without_template"""
+    settings_search fixed_settings unusable_templates categories_without_template"""
 CORRELATION_KEYS = """alpha_id account_alias lifecycle_state source is_summary_fallback reason
     self_corr prod_corr correlation_limits failed_names warnings corr_blocked_ids check_details
     expression most_correlated metrics settings sim_slots_consumed ledger_db"""

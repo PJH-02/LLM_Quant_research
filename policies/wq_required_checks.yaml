@@ -1,7 +1,8 @@
 # Official checks that decide a WorldQuant verdict (read by silos.worldquant.judge).
 #
 # Only grids whose real /alphas/{id}/check response has been seen are listed. Any other
-# region/delay has no required set, so the judge never reports SUBMITTABLE for it.
+# region, universe or delay has no required set, so the judge never reports SUBMITTABLE for it,
+# and evolve does not search there.
 # A required_checks list in a response is added to `required`, it never replaces it.
 #
 # FAIL blocks whatever the name. The groups decide the other results:
@@ -11,11 +12,24 @@
 # A name in no group is unverified unless it is PASS. POOL_ORTHOGONAL,
 # POWER_POOL_DESCRIPTION_LENGTH and POWER_POOL_DESCRIPTION_FORMAT are left out on purpose: no
 # source says that their WARNING does not block. Add them once BRAIN has confirmed it.
+#
+# Evidence that is missing before another grid can be listed. No limit is guessed here.
+#   USA/delay 0, every universe: a real /check response. It must show the names and limits of the
+#     delay 0 checks (which Sharpe, fitness and ladder checks exist), and what replaces
+#     LOW_2Y_SHARPE.
+#   USA/delay 1, TOP2000, TOP1000, TOP500, TOP200, TOPSP500: one real /check response each. It
+#     must show whether LOW_SUB_UNIVERSE_SHARPE exists in the smaller universes and against which
+#     universe, and whether the CONCENTRATED_WEIGHT limit is the same.
+#   Another region: the same, and whether region-specific checks (such as a robust universe or a
+#     single-country limit) exist.
+#   How to get one: collect a catalogue with catalog --universe ... --delay ..., simulate one
+#     expression with check --catalog-file, and keep the response as a fixture.
 schema_version: 1
 version: "2026-12-25"
 grids:
   - region: "USA"
     delay: 1
+    universes: ["TOP3000"]
     evidence_date: "2026-12-25"
     evidence_source: >-
       Two real /check responses on USA/TOP3000/delay 1 (rank(-returns) and

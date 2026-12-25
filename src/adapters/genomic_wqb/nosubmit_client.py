@@ -53,6 +53,7 @@ SAFE_FACADE_METHODS: tuple[str, ...] = (
     "reload_session",
     "cancel",
     "harvest_alpha",
+    "simulation_options",
     "check_alpha",
     "read_self_correlation",
     "read_prod_correlation",
@@ -422,7 +423,22 @@ class SafeWqbSessionFacade:
         return self._client.cancel(*args, **kwargs)
 
     def harvest_alpha(self, *args: Any, **kwargs: Any) -> Any:
-        return self._client.harvest_alpha(*args, **kwargs)
+        """The pinned parser drops the settings that BRAIN reports, so they are added here."""
+        harvest = self._client.harvest_alpha(*args, **kwargs)
+        session = self._client.session
+        if isinstance(session, BrainSession) and isinstance(harvest, dict):
+            harvest = {**harvest, "settings": session.alpha_settings}
+        return harvest
+
+    def simulation_options(self) -> Any:
+        """OPTIONS /simulations: what this account may simulate. None without a JSON answer."""
+        response = self._client.session.options(
+            "https://api.worldquantbrain.com/simulations", timeout=45
+        )
+        try:
+            return response.json() if response.ok else None
+        except ValueError:
+            return None
 
     def check_alpha(self, *args: Any, **kwargs: Any) -> Any:
         return self._client.check_alpha(*args, **kwargs)

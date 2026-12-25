@@ -21,6 +21,7 @@ from core.contracts import CliProvider, ZoneId
 from registry.ledger import AppendOnlyLedger
 from silos.worldquant import cli
 from silos.worldquant.ledger_mirror import WQZoneCLedgerMirror
+from silos.worldquant.sim_settings import DEFAULT_SETTINGS
 from tests.wq_official import correlation_body, with_required_checks
 
 RC = "wq_rc_main"
@@ -105,7 +106,8 @@ class Wire:
         self.add("POST", SIM, 201, Location="/simulations/1")
         self.add("GET", SIM + "/1", body={"progress": 0.5}, **{"Retry-After": "1"})
         self.add("GET", SIM + "/1", body={"status": "WARNING", "alpha": "A1"})
-        self.add("GET", ALPHA, body={"is": {**METRICS, "checks": [harvest]}})
+        settings = dict(DEFAULT_SETTINGS)
+        self.add("GET", ALPHA, body={"settings": settings, "is": {**METRICS, "checks": [harvest]}})
         self.correlations(own, prod)
         self.add("GET", ALPHA + "/check", 429)
         self.add("GET", ALPHA + "/check", body=check)
@@ -487,7 +489,8 @@ def test_a_simulation_waits_for_a_slot_and_then_runs(
     wire.add("POST", SIM, 429, **{"Retry-After": "90"})
     wire.add("POST", SIM, 201, Location="/simulations/1")
     wire.add("GET", SIM + "/1", body={"status": "COMPLETE", "alpha": "A1"})
-    wire.add("GET", ALPHA, body={"is": {**METRICS, "checks": [PASS]}})
+    done = {**METRICS, "checks": [PASS]}
+    wire.add("GET", ALPHA, body={"settings": dict(DEFAULT_SETTINGS), "is": done})
     wire.correlations()
     wire.add("GET", ALPHA + "/check", body=_pending())
     assert wire.run(CHECK) == 0
@@ -580,7 +583,7 @@ SETTINGS = {"region": "USA", "universe": "TOP3000", "delay": 1}
 EXISTING = {
     "id": "A1",
     "type": "REGULAR",
-    "settings": SETTINGS,
+    "settings": dict(DEFAULT_SETTINGS),
     "regular": {"code": "rank(-returns)"},
     "is": {**METRICS, "checks": [PASS]},
 }
@@ -624,8 +627,8 @@ def test_correlation_judges_an_existing_alpha_without_simulating(
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"settings": {**SETTINGS, "region": "GLB"}}, "another region than 'USA'"),
-        ({"settings": {**SETTINGS, "delay": 0}}, "another delay than 1"),
+        ({"settings": {**SETTINGS, "region": "GLB"}}, "reports region 'GLB'"),
+        ({"settings": {**SETTINGS, "delay": 0}}, "reports delay '0'"),
         ({"type": "SUPER"}, "Only REGULAR"),
         ({"id": "Z9"}, "no settings"),
     ],

@@ -1,11 +1,27 @@
 # Every number of the evolve search (src/silos/worldquant/evolve.py), each with its reason.
-# None of them was fitted to BRAIN results; change one only with a written reason.
+# None of them was fitted to the results of this search; change one only with a written reason.
 schema_version: 1
 
-settings:                       # The same for every candidate: settings are not searched, so they cannot be tuned.
+settings:                       # Where every hypothesis starts, unless a rule below or its own entry says more.
   neutralization: INDUSTRY      # Client default, also what the w05 control arm uses when nothing is chosen.
-  decay: 0                      # Client default; smoothing belongs in the expression, where it is visible.
+  decay: 0                      # Client default.
   truncation: 0.08              # Client default limit on a single stock.
+
+# Settings vary only when the catalogue holds BRAIN's list of allowed values.
+settings_by_horizon:            # Chosen from the idea before any result.
+  short:
+    values: {decay: 4}
+    reason: >-
+      A signal of days changes its positions almost every day. GenomicWQB measured a turnover of
+      100% at decay 0 and 62% at decay 4, and BRAIN's limit is 70%.
+settings_search:                # Ordered. A settings mutation and the test of a pass move one step.
+  decay: [0, 2, 4, 8, 16]       # Each step about doubles; a finer step would only fit noise.
+  neutralization: [MARKET, SECTOR, INDUSTRY, SUBINDUSTRY]  # From the widest group to the narrowest.
+  # truncation is not here: GenomicWQB measured the same result from 0.05 to 0.15. The risk
+  # neutralizations are not here: they have no order, and GenomicWQB saw them wipe out reversals.
+  # Both can be proposed in a W1 seed or given with --setting.
+max_settings_variants: 2        # Per hypothesis, earlier runs included: enough to correct one poor start, too few to tune.
+settings_share: 0.15            # Of the children. Mostly the idea should change, not its packaging.
 
 complexity:
   max_depth: 6                  # One crossover: add > reverse > normaliser > measure > ratio > vector reduction.

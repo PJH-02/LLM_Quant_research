@@ -552,7 +552,7 @@ def test_final_check_compares_a_candidate_with_its_hypothesis(
     expression: str, broken: bool
 ) -> None:
     e = engine(w1_seeds=[seed_spec("-rank(ts_mean(returns, 5))")])
-    candidate = e._new([e._w1[0][0]], (), (), 0)
+    candidate = e._new([e._w1[0][0]], ())
     assert not e._broken(candidate)
     assert e._broken(rebuilt(e, candidate, expression)) is broken
 
@@ -678,6 +678,8 @@ def test_every_simulation_is_recorded_with_how_it_was_made() -> None:
     calls = e._runner.calls  # type: ignore[attr-defined]
     assert [t["expression"] for t in recorded] == [c.expression for c in calls]
     assert [t["kind"] for t in recorded] == [c.genome["origin"] for c in calls]
+    # This catalogue lists no allowed settings, so none are tried.
+    assert result["by_kind"].pop("settings")["trials"] == 0
     assert set(result["by_kind"]) == {"seed", "mutation", "crossover", "robustness"}
     for kind, row in result["by_kind"].items():
         mine = [t for t in recorded if t["kind"] == kind]
@@ -952,7 +954,8 @@ def test_invalid_neighbour_costs_nothing_and_blocks_the_report(bad: str) -> None
     real = e._neighbours
     e._neighbours = lambda tree: [real(tree)[0], tree if bad == "center" else same]  # type: ignore[method-assign]
     result = e.run(3)
-    assert result["trials"][0]["robustness"] == {"verdict": "UNVERIFIED", "neighbours": []}
+    check = result["trials"][0]["robustness"]
+    assert (check["verdict"], check["neighbours"]) == ("UNVERIFIED", [])
     assert result["sims_for_robustness"] == 0 and not e.reports
 
 
@@ -1047,7 +1050,7 @@ def test_command_reports_and_remembers(
     assert [t["kind"] for t in trials] == ["seed", "robustness", "robustness"] * 2
     assert all(t["sharpe"] == 1.8 and t["passed"] for t in trials)
     kinds = {kind: row["trials"] for kind, row in first["by_kind"].items()}
-    assert kinds == {"seed": 1, "mutation": 0, "crossover": 0, "robustness": 2}
+    assert kinds == {"seed": 1, "mutation": 0, "crossover": 0, "settings": 0, "robustness": 2}
     report = Path(first["report_path"])
     assert report.is_relative_to(load_zone_config(
         REPO_ROOT / "policies" / "zones.yaml", override_root=tmp_path / "zones"

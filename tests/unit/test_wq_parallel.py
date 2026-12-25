@@ -119,7 +119,8 @@ class FakeBrain:
             self.log.append(("checked", number, self.clock.now))
             return 200, {"is": with_required_checks({"checks": [result]})}, {}
         metrics = {"sharpe": sharpe, "fitness": 1.0, "returns": 0.1, "drawdown": 0.1}
-        return 200, {"is": {**metrics, "turnover": 0.3, "checks": []}}, {}
+        body = {"settings": sim["settings"], "is": {**metrics, "turnover": 0.3, "checks": []}}
+        return 200, body, {}
 
     def times(self, kind: str) -> list[float]:
         return [at for what, _, at in self.log if what == kind]

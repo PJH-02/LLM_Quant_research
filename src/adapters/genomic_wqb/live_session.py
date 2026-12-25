@@ -35,6 +35,7 @@ class BrainSession(requests.Session):
         self.error: str | None = None
         self.status: int | None = None
         self.retry_after: str | None = None
+        self.alpha_settings: object = None  # of the alpha that the last request read
 
     def explain(self, value: object) -> str:
         auth = self.auth
@@ -48,7 +49,7 @@ class BrainSession(requests.Session):
             raise PolicyViolationError("Refused non-BRAIN request")
         if request.method == "POST" and target.path == "/authentication" and not self.login:
             raise PolicyViolationError("Session expired. Run login first.")
-        self.error = self.status = self.retry_after = None
+        self.error = self.status = self.retry_after = self.alpha_settings = None
         try:
             response = super().send(request, **kwargs)
         except requests.Timeout:
@@ -92,6 +93,8 @@ class BrainSession(requests.Session):
                     or isinstance(data.get("max"), bool)
                 ):
                     self.error = "Unverified BRAIN response"
+                elif target.path.count("/") == 2:
+                    self.alpha_settings = data.get("settings")
         return response
 
 

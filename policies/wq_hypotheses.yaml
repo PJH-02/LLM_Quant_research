@@ -3,6 +3,8 @@
 # against "<id> <description>" (regular expressions, case ignored). `against` is the second field:
 # the denominator, or the partner of a comovement. Measures: level, change, own_history,
 # dispersion, comovement. Fields that grow with company size only get own_history or a ratio.
+# `settings` is optional: where the idea starts, and why. It wins over the rule for its horizon in
+# wq_evolve.yaml and is used only when the catalogue lists it as allowed.
 # These are textbook ideas, many of them crowded. They are starting points, not evidence.
 schema_version: 1
 hypotheses:
@@ -37,6 +39,9 @@ hypotheses:
     field: 'net income|operating income|operating cash flow|cash flow from operations'
     against: {category: 'price|\bpv', field: 'market cap'}
     measures: [level, own_history]
+    settings:
+      values: {neutralization: SUBINDUSTRY}
+      reason: Accounting and usual multiples differ between businesses, so only close peers compare.
   - id: asset_growth
     idea: Managers over-invest after good times, so firms with unusually fast asset growth disappoint.
     direction: -1
@@ -51,6 +56,11 @@ hypotheses:
     category: 'price|\bpv'
     field: '\breturns?\b'
     measures: [level, own_history]
+    settings:
+      values: {neutralization: SUBINDUSTRY, decay: 4}
+      reason: >-
+        A move that close peers share is news, and the rest is trading pressure. Decay 4 because a
+        signal of days would otherwise change its positions almost every day.
   - id: price_momentum
     idea: News spreads slowly, so stocks that rose over the past year keep rising.
     direction: 1
@@ -58,6 +68,9 @@ hypotheses:
     category: 'price|\bpv'
     field: '\breturns?\b'
     measures: [level]
+    settings:
+      values: {neutralization: MARKET}
+      reason: Part of momentum is in whole industries, and industry neutralization would remove it.
   - id: low_volatility
     idea: Investors who cannot borrow buy volatile stocks instead and overpay for them.
     direction: -1

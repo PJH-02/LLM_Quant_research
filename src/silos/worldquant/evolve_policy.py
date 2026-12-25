@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from core.paths import REPO_ROOT
 from silos.worldquant.grammar import ROLE_SHAPES
+from silos.worldquant.sim_settings import DEFAULT_SETTINGS, GRID_NAMES, complete_settings
 
 __all__ = ["EvolvePolicy", "HypothesisTemplate", "load_policy", "load_templates"]
 
@@ -33,9 +34,32 @@ class _Complexity(_Strict):
     max_constants: Annotated[int, Field(ge=0)]
 
 
+SettingValues = dict[str, str | int | float]
+
+
+def _check_names(values: SettingValues) -> None:
+    if bad := sorted(values.keys() - (DEFAULT_SETTINGS.keys() - set(GRID_NAMES))):
+        raise ValueError(f"{', '.join(bad)} cannot be set here: the catalogue fixes the grid")
+    complete_settings(values)
+
+
+class _SettingsRule(_Strict):
+    values: SettingValues = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _known(self) -> _SettingsRule:
+        _check_names(self.values)
+        return self
+
+
 class EvolvePolicy(_Strict):
     schema_version: Literal[1]
-    settings: dict[str, str | int | float]
+    settings: SettingValues
+    settings_by_horizon: dict[Horizon, _SettingsRule]
+    settings_search: dict[str, tuple[str | int, ...]]
+    max_settings_variants: Annotated[int, Field(ge=0)]
+    settings_share: Share
     complexity: _Complexity
     horizons: dict[Horizon, tuple[Positive, ...]]
     outer_windows: tuple[Positive, Positive]
@@ -66,6 +90,12 @@ class EvolvePolicy(_Strict):
             raise ValueError("horizons must hold distinct, increasing look-backs")
         if not self.outer_windows[0] < self.windows[0] <= self.windows[-1] < self.outer_windows[1]:
             raise ValueError("outer_windows must lie outside the look-backs of the horizons")
+        _check_names(self.settings)
+        for name, ladder in self.settings_search.items():
+            for value in ladder:
+                _check_names({name: value})
+            if len(set(ladder)) != len(ladder) or len(ladder) < 2:
+                raise ValueError(f"settings_search: {name} needs at least two different values")
         if "Sharpe" not in self.objectives:
             raise ValueError("objectives must include Sharpe")
         return self
@@ -91,6 +121,7 @@ class HypothesisTemplate(_Strict):
     exclude: str | None = None
     against: _FieldQuery | None = None
     measures: tuple[Measure, ...] = Field(min_length=1)
+    settings: _SettingsRule | None = None  # where this idea starts instead of the general rule
 
     @model_validator(mode="after")
     def _partner(self) -> HypothesisTemplate:

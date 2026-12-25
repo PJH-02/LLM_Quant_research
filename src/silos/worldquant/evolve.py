@@ -13,8 +13,8 @@ import math
 import random
 import re
 from collections import Counter, deque
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from statistics import median
 from typing import Any, Final
 
@@ -30,6 +30,7 @@ from core.exceptions import BudgetExceededError
 from silos.worldquant.catalog import CatalogField, WQCatalog
 from silos.worldquant.evolve_policy import EvolvePolicy, HypothesisTemplate
 from silos.worldquant.grammar import ROLE_SHAPES, Grammar, GrammarError, Node, replace, walk
+from silos.worldquant.sim_settings import GRID_NAMES, SettingsError, complete_settings, refusal
 
 __all__ = ["EvolveEngine", "report_lines"]
 
@@ -40,6 +41,7 @@ _MEASURED: Final = frozenset(
 )
 _TRIAL_KEYS: Final = (
     "expression",
+    "settings",
     "alpha_id",
     "state",
     "measured",
@@ -49,8 +51,8 @@ _TRIAL_KEYS: Final = (
 )
 _MEASURES: Final = ("level", "change", "own_history", "dispersion", "comovement")
 _NORMALISERS: Final = frozenset({"cross_section", "group_norm"})
-_NEIGHBOURS: Final = 2  # simulations that test one pass: every look-back shorter, and longer
-_KINDS: Final = ("seed", "mutation", "crossover", "robustness")  # how a tree was made
+_NEIGHBOURS: Final = 2  # of a pass: every look-back shorter, and longer. The same for settings.
+_KINDS: Final = ("seed", "mutation", "crossover", "settings", "robustness")  # how it was made
 _SWAPPABLE: Final = _NORMALISERS | {*_MEASURES, "vector_reduce", "ratio"}
 
 
@@ -66,6 +68,8 @@ class Hypothesis:
     source: str
     measures: tuple[str, ...]
     pools: tuple[frozenset[str], ...]
+    settings: Mapping[str, Any]  # where it starts
+    reasons: Mapping[str, str]  # by setting, for each one that the idea chose
 
     @classmethod
     def create(
@@ -78,12 +82,23 @@ class Hypothesis:
         source: str,
         measures: tuple[str, ...],
         pools: Iterable[frozenset[str]],
+        settings: Mapping[str, Any],
+        reasons: Mapping[str, str],
     ) -> Hypothesis:
         """The id covers what is claimed, so one source can state several hypotheses."""
         claim = json.dumps([idea, direction, niche.categories, niche.horizon])
         name = f"{label}#{hashlib.sha256(claim.encode()).hexdigest()[:8]}"
         return cls(
-            name, idea, direction, niche.horizon, niche.categories, source, measures, tuple(pools)
+            id=name,
+            idea=idea,
+            direction=direction,
+            horizon=niche.horizon,
+            categories=niche.categories,
+            source=source,
+            measures=measures,
+            pools=tuple(pools),
+            settings=settings,
+            reasons=reasons,
         )
 
     def record(self) -> dict[str, Any]:
@@ -94,6 +109,7 @@ class Hypothesis:
             "horizon": self.horizon,
             "field_categories": list(self.categories),
             "source": self.source,
+            "settings_reasons": dict(self.reasons),
         }
 
 
@@ -113,9 +129,14 @@ class Candidate:
     parents: tuple[str, ...] = ()
     changes: tuple[str, ...] = ()
     depth: int = 0
+    settings: Mapping[str, Any] = field(default_factory=dict)
+    reasons: Mapping[str, str] = field(default_factory=dict)
+    variant: bool = False  # the parent's expression with one other setting
 
     @property
     def kind(self) -> str:
+        if self.variant:
+            return "settings"
         return ("seed", "mutation", "crossover")[len(self.parents)]
 
 
@@ -153,7 +174,8 @@ class _SeedOption:
 
 
 # Asks for one simulation after the other and gets each result back.
-type _Evaluation = Generator[tuple[Node, str], tuple[WQSimOutcome, Measurement | None], None]
+type _Request = tuple[Node, Mapping[str, Any], str]
+type _Evaluation = Generator[_Request, tuple[WQSimOutcome, Measurement | None], None]
 
 
 @dataclass(eq=False)
@@ -162,6 +184,7 @@ class _Job:
 
     candidate: Candidate
     tree: Node
+    settings: Mapping[str, Any]
     kind: str
     evaluation: _Evaluation
     number: int = 0  # order of proposal
@@ -191,6 +214,8 @@ class EvolveEngine:
         templates: Sequence[HypothesisTemplate],
         w1_seeds: Sequence[WQCandidateSpec] = (),
         prior_expressions: Iterable[str] = (),
+        fixed_settings: Mapping[str, Any] | None = None,
+        prior_variants: Mapping[str, int] | None = None,
     ) -> None:
         self._runner = runner
         self._catalog = catalog
@@ -211,6 +236,17 @@ class EvolveEngine:
             for name in policy.group_fields
             if name in self.grammar.fields and self.grammar.fields[name].type == "GROUP"
         )
+
+        self._fixed = dict(fixed_settings or {})  # given by the user, so never varied
+        self._grid = {name: getattr(catalog, name) for name in GRID_NAMES}
+        self._base = complete_settings({**policy.settings, **self._fixed, **self._grid})
+        if (problem := refusal(self._base, catalog.allowed_settings, grid=self._grid)) is not None:
+            raise SettingsError(problem)
+        self._ladders = self._allowed_ladders()
+        self._per_pass = 2 * _NEIGHBOURS if self._ladders else _NEIGHBOURS
+        self._variants = Counter(prior_variants or {})  # settings tried, by hypothesis
+        self._sent: set[str] = set()
+        self._known: dict[str, tuple[WQSimOutcome, Measurement]] = {}
 
         self._shapes: set[str] = set()
         self._tried: list[_Profile] = []
@@ -250,6 +286,97 @@ class EvolveEngine:
         self.reports: list[dict[str, Any]] = []
         # For the user to look up in BRAIN: never successes, and only in the output.
         self.unconfirmed: list[dict[str, Any]] = []
+
+    # ------------------------------------------------------------------ settings
+
+    def _allowed_ladders(self) -> dict[str, tuple[str | int, ...]]:
+        """The values that settings may move through. Empty when nothing may vary."""
+        allowed = self._catalog.allowed_settings
+        if allowed is None:
+            return {}
+        ladders = {
+            name: tuple(v for v in ladder if allowed.problem({name: v}) is None)
+            for name, ladder in self._policy.settings_search.items()
+            if name not in self._fixed
+        }
+        return {name: ladder for name, ladder in ladders.items() if len(ladder) > 1}
+
+    def _start(
+        self, horizon: str, own: Mapping[str, Any] | None = None, reason: str = ""
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """The settings that follow from an idea, and why. Nothing here has seen a result."""
+        allowed = self._catalog.allowed_settings
+        if allowed is None:
+            return dict(self._base), {}
+        rule = {h: r for h, r in self._policy.settings_by_horizon.items() if h == horizon}
+        layers = [(r.values, r.reason) for r in rule.values()]
+        settings, reasons = dict(self._base), {}
+        for values, why in [*layers, *([(own, reason)] if own else [])]:
+            for name, value in values.items():
+                if name in self._fixed:
+                    continue
+                if (problem := allowed.problem({name: value})) is not None:
+                    reasons[name] = f"{settings[name]} stays, because {problem}"
+                    continue
+                settings[name], reasons[name] = value, why
+        return settings, reasons
+
+    def _step(self, name: str, value: Any, step: int) -> Any:
+        """The next value of a setting, or None at the end of its list."""
+        ladder = self._ladders[name]
+        if value in ladder:
+            index = ladder.index(value) + step
+            return ladder[index] if 0 <= index < len(ladder) else None
+        if isinstance(value, str):  # a value without a place in the order
+            return self._base[name] if step < 0 and self._base[name] in ladder else None
+        numbers = [n for n in ladder if isinstance(n, int) and (n - value) * step > 0]
+        return min(numbers, key=lambda n: abs(n - value), default=None)
+
+    def _settings_neighbours(self, settings: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Every searched setting one step down, and every one a step up."""
+        found = []
+        for step in (-1, 1):
+            moved = {
+                n: v for n in self._ladders if (v := self._step(n, settings[n], step)) is not None
+            }
+            if moved:
+                found.append({**settings, **moved})
+        return found
+
+    def _key(self, tree: Node, settings: Mapping[str, Any]) -> str:
+        return json.dumps([self.grammar.render(tree), dict(settings)], sort_keys=True)
+
+    def _settings_child(self, parent: Candidate) -> Candidate | None:
+        """The same expression with one setting one step away. A trial, but not a new idea."""
+        ids = [part.hypothesis.id for part in parent.parts]
+        if any(self._variants[i] >= self._policy.max_settings_variants for i in ids):
+            return None
+        options = [
+            (name, value)
+            for name in self._ladders
+            for step in (-1, 1)
+            if (value := self._step(name, parent.settings[name], step)) is not None
+        ]
+        options = [
+            (name, value)
+            for name, value in options
+            if self._key(parent.tree, {**parent.settings, name: value}) not in self._sent
+        ]
+        if not options:
+            return None
+        name, value = self._rng.choice(options)
+        change = f"{name} {parent.settings[name]} -> {value}"
+        return Candidate(
+            f"c{len(self._candidates) + 1}",
+            parent.parts,
+            parent.tree,
+            (parent.id,),
+            (change,),
+            parent.depth + 1,
+            {**parent.settings, name: value},
+            {**parent.reasons, name: f"one step from {parent.id}, tried after its result"},
+            variant=True,
+        )
 
     # ------------------------------------------------------------------ descriptions of a tree
 
@@ -411,6 +538,10 @@ class EvolveEngine:
         pools = [frozenset(option.fields)]
         if option.against:
             pools.append(frozenset(option.against))
+        rule = template.settings
+        settings, reasons = self._start(
+            template.horizon, rule.values if rule else None, rule.reason if rule else ""
+        )
         hypothesis = Hypothesis.create(
             template.id,
             template.idea,
@@ -419,6 +550,8 @@ class EvolveEngine:
             source="policies/wq_hypotheses.yaml",
             measures=template.measures,
             pools=pools,
+            settings=settings,
+            reasons=reasons,
         )
         return Part(hypothesis, tree)
 
@@ -429,10 +562,8 @@ class EvolveEngine:
             self.rejected_seeds.append({"expression": spec.expression, "reason": str(exc)})
 
     def _w1_seed(self, spec: WQCandidateSpec) -> tuple[Part, tuple[str, ...]]:
-        grid = {k: getattr(self._catalog, k) for k in ("region", "universe", "delay")}
-        if spec.settings != grid:
-            raise GrammarError(f"settings must be exactly the catalogue grid {grid}")
         genome = spec.genome or {}
+        own, why = self._own_settings(spec, genome.get("settings_reason"))
         atoms, idea = genome.get("source_atom_ids"), genome.get("economic_idea")
         if not isinstance(idea, str) or not idea.strip():
             raise GrammarError("a seed needs an economic idea")
@@ -461,6 +592,7 @@ class EvolveEngine:
         fields = [self.grammar.fields[name] for name in names]
         roles = {self.grammar.role_of.get(n.value) for _, n in walk(tree) if n.kind == "op"}
         source = "+".join(sorted({atom.strip() for atom in atoms}))
+        settings, reasons = self._start(niche.horizon, own, why)
         hypothesis = Hypothesis.create(
             f"w1:{spec.family}:{source}",
             idea.strip(),
@@ -470,8 +602,31 @@ class EvolveEngine:
             # A change may become scale-free, never the other way round.
             measures=("own_history",) if "change" in roles else (),
             pools=[self._related(f) for f in fields if f.type != "GROUP"],
+            settings=settings,
+            reasons=reasons,
         )
         return Part(hypothesis, tree), tuple(changes)
+
+    def _own_settings(self, spec: WQCandidateSpec, reason: object) -> tuple[dict[str, Any], str]:
+        """What a seed sets beyond the grid. It needs a reason and allowed values."""
+        own = {name: value for name, value in spec.settings.items() if name not in GRID_NAMES}
+        if {name: spec.settings.get(name) for name in GRID_NAMES} != self._grid:
+            raise GrammarError(f"settings must be for the catalogue grid {self._grid}")
+        try:
+            complete = complete_settings({**self._base, **own})
+        except SettingsError as exc:
+            raise GrammarError(str(exc)) from exc
+        if (
+            problem := refusal(complete, self._catalog.allowed_settings, grid=self._grid)
+        ) is not None:
+            raise GrammarError(problem)
+        if other := sorted(n for n in own if n in self._fixed and complete[n] != self._fixed[n]):
+            raise GrammarError(f"{', '.join(other)}: the command line fixed another value")
+        if not own:
+            return {}, ""
+        if not isinstance(reason, str) or not reason.strip():
+            raise GrammarError("settings need a reason")
+        return {name: complete[name] for name in own}, reason.strip()
 
     def _related(self, field: CatalogField) -> frozenset[str]:
         related = {
@@ -556,6 +711,8 @@ class EvolveEngine:
         if picked is None:
             return None
         niche, parent = picked
+        if self._ladders and self._rng.random() < self._policy.settings_share:
+            return self._settings_child(parent)
         if self.grammar.by_role["combine"] and self._rng.random() < self._policy.crossover_share:
             other = self._pick_parent(exclude=niche)
             if other is not None:
@@ -565,7 +722,7 @@ class EvolveEngine:
         if (edited := self._edit(parts[index])) is None:
             return None
         parts[index], change = edited
-        return self._new(parts, (parent.id,), (change,), parent.depth + 1)
+        return self._new(parts, (change,), parent)
 
     def _crossover(self, left: Candidate, right: Candidate) -> Candidate | None:
         parts = [self._rng.choice(left.parts), self._rng.choice(right.parts)]
@@ -577,16 +734,29 @@ class EvolveEngine:
         if ids[0] == ids[1]:
             return None
         change = f"joined hypotheses {ids[0]} and {ids[1]}"
-        return self._new(parts, (left.id, right.id), (change,), max(left.depth, right.depth) + 1)
+        if left.settings != right.settings:
+            change += f", with the settings of {left.id}"
+        return self._new(parts, (change,), left, right)
 
     def _new(
-        self, parts: Sequence[Part], parents: tuple[str, ...], changes: tuple[str, ...], depth: int
+        self, parts: Sequence[Part], changes: tuple[str, ...], *parents: Candidate
     ) -> Candidate:
+        """A seed starts with the settings of its hypothesis, a child with its first parent's."""
+        origin = parents[0] if parents else parts[0].hypothesis
         name = f"c{len(self._candidates) + 1}"
         tree = parts[0].tree
         if len(parts) > 1:
             tree = Node("op", self.grammar.by_role["combine"][0], tuple(p.tree for p in parts))
-        return Candidate(name, tuple(parts), tree, parents, changes, depth)
+        return Candidate(
+            name,
+            tuple(parts),
+            tree,
+            tuple(parent.id for parent in parents),
+            changes,
+            1 + max(parent.depth for parent in parents) if parents else 0,
+            origin.settings,
+            origin.reasons,
+        )
 
     # ------------------------------------------------------------------ admission
 
@@ -631,6 +801,9 @@ class EvolveEngine:
             return "category_cap"
         if self._structure_trials[niche.structure] >= self._structure_cap:
             return "structure_cap"
+        if candidate.variant:  # its expression is its parent's, so only the settings must be new
+            sent = self._key(candidate.tree, candidate.settings) in self._sent
+            return "same_settings" if sent else None
         return "too_similar" if self._too_similar(candidate.tree) else None
 
     def _admit(self, candidate: Candidate | None) -> Candidate | None:
@@ -644,7 +817,11 @@ class EvolveEngine:
         niche = self.niche(candidate.tree)
         self._category_trials.update(niche.categories)
         self._structure_trials[niche.structure] += 1
-        self._remember(candidate.tree)
+        self._sent.add(self._key(candidate.tree, candidate.settings))
+        if candidate.variant:
+            self._variants.update({part.hypothesis.id for part in candidate.parts})
+        else:
+            self._remember(candidate.tree)
         return candidate
 
     def _set_caps(self) -> None:
@@ -675,7 +852,7 @@ class EvolveEngine:
                 if drawn is None:
                     return None
                 part, changes = drawn, ()
-            if (seed := self._admit(self._new([part], (), changes, 0))) is not None:
+            if (seed := self._admit(self._new([part], changes))) is not None:
                 return seed
         return None
 
@@ -732,7 +909,7 @@ class EvolveEngine:
         searching = any(job.kind != "robustness" for job in self._running.values())
         left = self._left()
         # A pass without its neighbours is not reported, so one that may still come keeps theirs.
-        if left < 1 or (searching and left <= _NEIGHBOURS):
+        if left < 1 or (searching and left <= self._per_pass):
             self._stop = "SIMS_USED"
             return None
         if (candidate := self._propose()) is None:
@@ -740,8 +917,7 @@ class EvolveEngine:
             return None
         self._stop = "SIMS_USED"
         evaluation = self._evaluate(candidate, self._slots + len(self._running))
-        tree, kind = next(evaluation)
-        return _Job(candidate, tree, kind, evaluation)
+        return _Job(candidate, *next(evaluation), evaluation)
 
     def _jobs(self) -> Iterator[WQCandidateSpec | None]:
         """What to simulate next. The runner asks whenever BRAIN has room for one more."""
@@ -758,15 +934,10 @@ class EvolveEngine:
             yield self._spec(job)
 
     def _spec(self, job: _Job) -> WQCandidateSpec:
-        c, candidate = self._catalog, job.candidate
+        candidate = job.candidate
         return WQCandidateSpec(
             expression=self.grammar.render(job.tree),
-            settings={
-                "region": c.region,
-                "universe": c.universe,
-                "delay": c.delay,
-                **self._policy.settings,
-            },
+            settings=dict(job.settings),
             genome={
                 "evolve_id": candidate.id,
                 "origin": job.kind,
@@ -788,10 +959,14 @@ class EvolveEngine:
             self._robustness_slots += outcome.sim_slots_consumed
             self._owed[job.candidate.id] -= 1
         m = self._measure(outcome)
+        if m is not None:
+            self._known[self._key(job.tree, job.settings)] = outcome, m
         row = self._result_row(outcome, m)
         trial = {
             "kind": job.kind,
             "evolve_id": job.candidate.id,
+            "hypotheses": [part.hypothesis.id for part in job.candidate.parts],
+            "changes": list(job.candidate.changes),
             **self._order(job),
             **{key: row[key] for key in _TRIAL_KEYS},
             "passed": m is not None and m.state is WQLifecycleState.SUBMITTABLE,
@@ -810,11 +985,11 @@ class EvolveEngine:
             interrupt = exc if isinstance(exc, KeyboardInterrupt) else None
         self._last_order = self._order(job)
         try:
-            tree, kind = job.evaluation.send((outcome, m))
+            request = job.evaluation.send((outcome, m))
         except StopIteration:
             pass
         else:
-            self._queue.append(_Job(job.candidate, tree, kind, job.evaluation))
+            self._queue.append(_Job(job.candidate, *request, job.evaluation))
         if interrupt is not None:
             raise interrupt
 
@@ -889,22 +1064,42 @@ class EvolveEngine:
 
     def _robustness(
         self, candidate: Candidate, center: Measurement, rows: list[dict[str, Any]]
-    ) -> Generator[tuple[Node, str], tuple[WQSimOutcome, Measurement | None], str]:
+    ) -> Generator[_Request, tuple[WQSimOutcome, Measurement | None], str]:
         """The verdict. ``rows`` gets every finished neighbour, also if a later one raises."""
+        own = candidate.settings
         neighbours = self._neighbours(candidate.tree)
         if any(tree == candidate.tree or self._invalid(tree) for tree in neighbours):
             return "UNVERIFIED"
-        if self._left() < len(neighbours):
+        cases = [("look-back", tree, own) for tree in neighbours]
+        cases += [("settings", candidate.tree, s) for s in self._settings_neighbours(own)]
+        if self._left() < len(cases):
             return "NOT_RUN_BUDGET"
         floor = self._policy.min_neighbour_sharpe_ratio * center.metrics["Sharpe"]
-        self._owed[candidate.id] = len(neighbours)
+        self._owed[candidate.id] = len(cases)
         try:
-            for tree in neighbours:  # one after the other, because the first may settle it
+            # One after the other, because the first may settle it.
+            for varied, tree, settings in cases:
                 if self._stop_error is not None:
                     return "NOT_FINISHED"
-                outcome, m = yield tree, "robustness"
+                key = self._key(tree, settings)
+                order: dict[str, Any] = {"reused": True}
+                m: Measurement | None
+                if key in self._known:  # a settings variant may already have measured it
+                    outcome, m = self._known[key]
+                    self._owed[candidate.id] -= 1
+                else:
+                    outcome, m = yield tree, settings, "robustness"
+                    if outcome.cache_hit and key in self._known:
+                        outcome, m = self._known[key]
+                    else:
+                        order = self._last_order
                 rows.append(
-                    {"kind": "robustness", **self._last_order, **self._result_row(outcome, m)}
+                    {
+                        "kind": "robustness",
+                        "varied": varied,
+                        **order,
+                        **self._result_row(outcome, m),
+                    }
                 )
                 if m is None:
                     stopped = self._stop_error is not None or "unfinished" in rows[-1]
@@ -933,6 +1128,7 @@ class EvolveEngine:
             "slots": slots,
             "error_kind": error_kind,
             "expression": outcome.candidate.expression,
+            "settings": outcome.candidate.settings,
             "alpha_id": outcome.tier1_alpha_id if result is None else result.alpha_id,
             "state": (outcome.tier1_state if result is None else result.lifecycle_state).value,
             "measured": m is not None,
@@ -964,6 +1160,7 @@ class EvolveEngine:
                 "expression": self.grammar.render(c.tree),
                 "parents": list(c.parents),
                 "changes": list(c.changes),
+                "settings": dict(c.settings),
             }
             for c in sorted(seen.values(), key=lambda c: int(c.id[1:]))
         ]
@@ -972,7 +1169,7 @@ class EvolveEngine:
         """``before`` counts the simulations of this run that were sent earlier."""
         niche = self.niche(candidate.tree)
         hypotheses = [part.hypothesis for part in candidate.parts]
-        outcome, m = yield candidate.tree, candidate.kind
+        outcome, m = yield candidate.tree, candidate.settings, candidate.kind
         if outcome.sim_slots_consumed:
             self._hypotheses.update(h.id for h in hypotheses)
         row = {
@@ -982,6 +1179,7 @@ class EvolveEngine:
             "hypotheses": [h.id for h in hypotheses],
             "parents": list(candidate.parents),
             "changes": list(candidate.changes),
+            "settings_reasons": dict(candidate.reasons),
             **self._last_order,
             **self._result_row(outcome, m),
         }
@@ -989,12 +1187,28 @@ class EvolveEngine:
         if m is None:
             return
         if m.state is WQLifecycleState.SUBMITTABLE and not self._correlated(m):
-            check = row["robustness"] = {"verdict": "NOT_FINISHED", "neighbours": []}
+            check = row["robustness"] = {
+                "verdict": "NOT_FINISHED",
+                "settings": self._settings_test(candidate.settings),
+                "neighbours": [],
+            }
             check["verdict"] = yield from self._robustness(candidate, m, check["neighbours"])
             if check["verdict"] != "PASSED":
                 return
             self._report(candidate, outcome, row, before)
         self._keep_as_parent(candidate, m)
+
+    def _settings_test(self, settings: Mapping[str, Any]) -> str:
+        if self._settings_neighbours(settings):
+            return f"one step around {', '.join(self._ladders)}"
+        return f"NOT TESTED: {self._settings_status()}"
+
+    def _settings_status(self) -> str:
+        if self._ladders:
+            return f"searched: {', '.join(self._ladders)}"
+        if self._catalog.allowed_settings is None:
+            return "the catalogue has no allowed settings, so only the defaults are used"
+        return "every searched setting is fixed or has only one allowed value"
 
     def _report(
         self, candidate: Candidate, outcome: WQSimOutcome, row: dict[str, Any], before: int
@@ -1008,6 +1222,7 @@ class EvolveEngine:
                     k: row[k] for k in ("alpha_id", "expression", "niche", "metrics", "correlation")
                 },
                 "settings": outcome.candidate.settings,
+                "settings_reasons": dict(candidate.reasons),
                 "account_alias": result.account_alias,
                 "checked_at_utc": result.checked_at_utc,
                 "hypotheses": [part.hypothesis.record() for part in candidate.parts],
@@ -1020,6 +1235,9 @@ class EvolveEngine:
                     "simulations_before_in_run": before,
                     "simulations_in_run_after_robustness": self._slots,
                     "distinct_hypotheses_tried_in_run": len(self._hypotheses),
+                    "settings_variants_of_its_hypotheses": sum(
+                        self._variants[i] for i in {p.hypothesis.id for p in candidate.parts}
+                    ),
                     "checks_in_ledger_before_run": self.prior_checks,
                 },
             }
@@ -1101,6 +1319,8 @@ class EvolveEngine:
         return {
             **({"run_error": error} if error else {}),
             "stop_reason": stop or self._stop,
+            "settings_search": self._settings_status(),
+            "fixed_settings": self._fixed,
             "sims_requested": sims,
             "attempts": self._attempts,
             "sims_for_search": self._slots - self._robustness_slots,
@@ -1129,6 +1349,11 @@ class EvolveEngine:
         }
 
 
+def _moved(neighbour: dict[str, Any], entry: dict[str, Any]) -> str:
+    changed = {k: v for k, v in neighbour["settings"].items() if v != entry["settings"].get(k)}
+    return "".join(f"{name} {value}, " for name, value in changed.items())
+
+
 def report_lines(number: int, e: dict[str, Any]) -> list[str]:
     selection = e["selection"]
     lines = [
@@ -1137,18 +1362,22 @@ def report_lines(number: int, e: dict[str, Any]) -> list[str]:
         f"- checked_at_utc: `{e['checked_at_utc']}`",
         f"- expression: `{e['expression']}`",
         f"- settings: `{json.dumps(e['settings'], sort_keys=True)}`",
+        *(f"- why this {name}: {why}" for name, why in e["settings_reasons"].items()),
         f"- metrics: `{json.dumps(e['metrics'], sort_keys=True)}`",
         f"- highest self/prod correlation: `{e['correlation']}`",
         f"- simulations sent before this one in the run: {selection['simulations_before_in_run']}",
         f"- hypotheses tried in the run: {selection['distinct_hypotheses_tried_in_run']}",
+        f"- settings variants of its idea: {selection['settings_variants_of_its_hypotheses']}",
         f"- checks in the ledger before the run: {selection['checks_in_ledger_before_run']}",
         f"- sub-universe check: {e['sub_universe_check']}",
     ]
     lines += [f"- hypothesis `{h['id']}` ({h['source']}): {h['idea']}" for h in e["hypotheses"]]
     lines += [
-        f"- robustness: `{n['expression']}` Sharpe {n['metrics']['Sharpe']}"
+        f"- robustness ({n['varied']}): `{n['expression']}` {_moved(n, e)}"
+        f"Sharpe {n['metrics']['Sharpe']}"
         for n in e["robustness"]["neighbours"]
     ]
+    lines.append(f"- robustness of the settings: {e['robustness']['settings']}")
     lines += [
         f"- lineage {c['id']} from {c['parents'] or 'seed'}: {c['changes']} `{c['expression']}`"
         for c in e["lineage"]

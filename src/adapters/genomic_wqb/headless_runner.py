@@ -10,6 +10,7 @@ submission endpoint (UD-04 / D-16 / R-28), and a Tier-2 result is never cached i
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import time
@@ -52,12 +53,12 @@ from silos.worldquant.judge import (
     evaluate_tier2_submission_checks,
 )
 from silos.worldquant.ledger_mirror import OpenSimulation, WQZoneCLedgerMirror
+from silos.worldquant.sim_settings import SettingsError, complete_settings, differences
 
 __all__ = ["HeadlessGenomicRunner", "WQCandidateSpec", "WQSimOutcome", "each_outcome"]
 
 _NO_ACCOUNT = "-"
 _END: Any = object()
-_DEFAULT_GRID: dict[str, Any] = {"region": "USA", "delay": 1}
 _ALPHA_ID = re.compile(r"[A-Za-z0-9]{1,32}", re.ASCII)
 _ALPHA_WAIT_SEC = 240.0  # every read of one alpha together
 _CORRELATION_WAIT_SEC = 120.0  # part of it that both correlations may take to calculate
@@ -289,9 +290,14 @@ class HeadlessGenomicRunner:
     def lint_and_canonicalize(self, spec: WQCandidateSpec) -> tuple[bool, list[str], str]:
         """Return (ok, lint issues, canonical_key); never consumes simulation quota."""
         issues = list(self._alpha_lint.validate_alpha(spec.expression))
-        delay = spec.settings.get("delay", 1)
-        canon = self._research_v2.canonicalize(spec.expression, spec.settings, delay)
-        return (not issues, issues, str(canon["canonical_key"]))
+        try:
+            settings = complete_settings(spec.settings)
+        except SettingsError as exc:
+            return False, [*issues, str(exc)], ""
+        canon = self._research_v2.canonicalize(spec.expression, settings, settings["delay"])
+        # Every setting is part of an alpha, whatever the pinned key covers.
+        key = json.dumps([str(canon["canonical_key"]), settings], sort_keys=True)
+        return not issues, issues, key
 
     def _slot_limit(self, alias: str) -> SlotLimit:
         if alias not in self._slots:
@@ -331,7 +337,7 @@ class HeadlessGenomicRunner:
     def _send(self, task: _Task, client: SafeWqbSessionFacade, slots: SlotLimit) -> Steps[str]:
         """HTTP 429 only means that no slot is free: the candidate waits and is sent again."""
         alias = client.account_alias
-        settings = _DEFAULT_GRID | task.spec.settings
+        settings = complete_settings(task.spec.settings)
         while True:
             while (wait := slots.wait(time.monotonic())) > 0:
                 task.waits_for_slot = True
@@ -430,9 +436,10 @@ class HeadlessGenomicRunner:
         raise _SimFailure(f"Simulation {status}: {detail or 'no usable alpha id'}", final=failed)
 
     def _tier1(self, task: _Task, account: str | None) -> Steps[PoliteReader | None]:
-        settings = task.spec.settings
-        region, delay = str(settings.get("region", "USA")), int(settings.get("delay", 1))
-        task.account = self._router.pick_tier1_sim_account(region, delay, account=account)
+        settings = complete_settings(task.spec.settings)
+        task.account = self._router.pick_tier1_sim_account(
+            settings["region"], settings["delay"], account=account
+        )
         client = self._client(task.account)
         try:
             task.alpha_id = yield from self._simulate(task, client)
@@ -441,13 +448,13 @@ class HeadlessGenomicRunner:
             task.session_lost = isinstance(exc, _SessionLost)
             return None
         reader = PoliteReader(client, wait_sec=_ALPHA_WAIT_SEC, shared=True)
-        task.state, task.metrics = yield from self._harvest(reader, task.alpha_id)
+        task.state, task.metrics = yield from self._harvest(reader, task.alpha_id, settings)
         task.session_lost = reader.session_lost
         return reader
 
     @staticmethod
     def _harvest(
-        reader: PoliteReader, alpha_id: str
+        reader: PoliteReader, alpha_id: str, requested: dict[str, Any]
     ) -> Steps[tuple[WQLifecycleState, dict[str, Any]]]:
         client = reader.client
         try:
@@ -457,14 +464,18 @@ class HeadlessGenomicRunner:
         if not isinstance(harvest, dict) or not isinstance(harvest.get("metrics"), dict):
             error = client.request_error or "harvest returned no metrics"
             return WQLifecycleState.SIMULATED, {"error": error}
+        # Another simulation than the one that was asked for proves nothing about this alpha.
+        wrong = differences(requested, harvest["settings"]) if "settings" in harvest else []
         errored = _bucket(harvest, "error")
         failed = _failed_check_names(harvest)
         payload: dict[str, Any] = _normalize_metrics(dict(harvest["metrics"]))
-        if failed or errored or has_fallback_marker(harvest) or client.request_error:
+        if failed or errored or wrong or has_fallback_marker(harvest) or client.request_error:
             payload["passed"] = False
         state, report = evaluate_tier1_metrics(alpha_id, client.account_alias, payload)
         if client.request_error:
             report["error"] = client.request_error
+        elif wrong:
+            report["error"] = client.explain("; ".join(wrong))
         elif errored:
             report["error"] = f"harvest is_status error checks: {_check_names(errored)}"
         report["failed_checks"] = failed
@@ -474,13 +485,14 @@ class HeadlessGenomicRunner:
 
     def _tier2(self, task: _Task, reader: PoliteReader) -> Steps[None]:
         spec, alpha_id = task.spec, task.alpha_id
-        region = str(spec.settings.get("region", "USA"))
-        rc_alias = self._router.pick_tier2_check_account(region)
+        settings = complete_settings(spec.settings)
+        rc_alias = self._router.pick_tier2_check_account(settings["region"])
         self._router.assert_tier2_allowed(rc_alias)
         client = self._client(rc_alias)
         if client.account_role != "research_consultant":
             raise PolicyViolationError(f"Tier-2 client {rc_alias!r} is not research_consultant")
         own_metrics = task.account == rc_alias
+        state, metrics = task.state, task.metrics
         if not own_metrics:
             try:
                 alpha_id = yield from self._simulate(task, client)
@@ -490,13 +502,14 @@ class HeadlessGenomicRunner:
                 task.tier2 = self._unverified(f"rc-unsimulated-{uuid.uuid4().hex[:8]}", rc_alias)
                 return
             reader = PoliteReader(client, wait_sec=_ALPHA_WAIT_SEC, shared=True)
+            state, metrics = yield from self._harvest(reader, alpha_id, settings)
         assert alpha_id is not None
         task.tier2 = yield from self._verdict(
             reader,
             alpha_id,
-            _DEFAULT_GRID | spec.settings,
-            task.state,
-            task.metrics,
+            settings,
+            state,
+            metrics,
             expression=spec.expression,
             own_metrics=own_metrics,
             sim_slots=1,
@@ -618,12 +631,11 @@ class HeadlessGenomicRunner:
             settings = {key: actual.get(key) for key in GRID_KEYS}
             self._assert_check_route(account, str(settings["region"]))
         # The policy depends on the grid, so a wrong option must not pick another grid's rules.
-        for key, wanted in settings.items():
-            if type(actual.get(key)) is not type(wanted) or actual[key] != wanted:
-                raise PolicyViolationError(f"Alpha {alpha_id} has another {key} than {wanted!r}")
+        if wrong := differences(settings, actual):
+            raise PolicyViolationError(client.explain(f"Alpha {alpha_id}: {'; '.join(wrong)}"))
         code = alpha.get("regular")
         code = code.get("code") if isinstance(code, dict) else code
-        state, report = run_steps(self._harvest(reader, alpha_id))
+        state, report = run_steps(self._harvest(reader, alpha_id, settings))
         result = run_steps(
             self._verdict(
                 reader,
