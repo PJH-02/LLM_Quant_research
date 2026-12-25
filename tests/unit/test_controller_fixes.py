@@ -423,6 +423,7 @@ def test_a_report_shows_attempts_without_a_run_outside_the_signed_trials(
             "execution_status": "VALID",
             "payload_json": {"is_attempt_id": "kept"},
         },
+        idempotency_key="other-run",
     )
     path = case.report(bundle)
     results = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))["sections"][

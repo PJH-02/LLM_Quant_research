@@ -797,6 +797,7 @@ def read_frozen(
         and stored.get("cohort_id") == cohort.cohort_id
         and row["actor"] == FREEZE_ACTOR
         and row["policy_version"] == FREEZE_POLICY_VERSION
+        and row["event_id"] == f"own_freeze:{card.card_id}:{card.version}"
         and row["idempotency_key"] == f"own_freeze:{card.card_id}:{card.version}"
         and row["node_id"] == card.card_id
         and row["campaign_id"] == card.campaign_id
@@ -907,6 +908,7 @@ def outcome_matches(
         row["event_type"] == OUTCOME_EVENT_TYPE
         and row["actor"] == FREEZE_ACTOR
         and row["policy_version"] == FREEZE_POLICY_VERSION
+        and row["event_id"] == outcome_key(card)
         and row["idempotency_key"] == outcome_key(card)
         and row["node_id"] == card.card_id
         and row["campaign_id"] == card.campaign_id
