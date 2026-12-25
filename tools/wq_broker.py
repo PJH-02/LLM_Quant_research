@@ -654,6 +654,8 @@ SECRET_TEXT = re.compile(
 # As silos.worldquant.cli names a collected catalogue. evolve asks for this name, and it is long
 # enough to look like a key. Only a "path" may hold it.
 COLLECTED = r"[A-Z]{3}_[A-Z][A-Z0-9_]{1,31}_D[01]_[0-9]{8}T[0-9]{12}Z\.json"
+PLACE = re.compile(r"/simulations/[A-Za-z0-9_-]{1,64}")
+RECOVER = "Send recover to read the simulations that BRAIN still has"
 HIDDEN = "[hidden: may hold a link or private data, see the broker window]"
 # Texts of this repository's CLI and transport. The first match names the error.
 ERRORS = (
@@ -720,6 +722,21 @@ def public(value: Any) -> Any:
 
 def codes(text: str) -> list[str]:
     return [code for code, pattern in ERRORS if re.search(pattern, text)]
+
+
+def unread(output: Any, text: str) -> list[str]:
+    """Simulations that BRAIN accepted and whose result this command did not read."""
+    found = PLACE.findall(text)
+    pending = [output]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending += item
+        elif isinstance(item, dict):
+            pending += item.values()
+            if item.get("unfinished") is True:
+                found += [p for p in item.get("locations", []) if matches(PLACE.pattern, p)]
+    return sorted(set(found))
 
 
 def result(code: int | None, error: str | None, output: Json | None = None, text: str = "") -> Json:
@@ -826,8 +843,12 @@ def run_cli(
         how = f"It did not finish within {grace:.0f} s and was ended. " if killed else ""
         reply |= {
             "error": "INTERRUPTED",
-            "error_text": f"Stopped by the user. {how}{reply['error_text'] or ''}".strip(),
+            "error_text": f"Stopped by the user. {how}{RECOVER}. {reply['error_text'] or ''}".strip(),
         }
+    if waiting is None and reply["error"]:
+        stopped = errors[-1] if errors and "KeyboardInterrupt" in errors[-1] else ""
+        if places := unread(reply["output"], stopped):
+            reply["unread_simulations"] = places
     return reply
 
 
@@ -888,7 +909,7 @@ def process(
     short = status is not None and (before is None or before["left"] < cost)
     reason = reserve(db, rid, day, 0 if short else cost, limit, daily)
     if reason == "INTERRUPTED":
-        text = "The broker ended during this request. Simulations may have run: check the ledger"
+        text = f"The broker ended during this request. Simulations may have run. {RECOVER}"
         return result(None, reason, None, text)
     if refusal:
         return result(None, "INVALID_REQUEST", None, refusal)

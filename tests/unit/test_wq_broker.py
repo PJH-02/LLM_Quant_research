@@ -713,6 +713,31 @@ def test_interrupt_names_the_accepted_simulation(tmp_path):
     )
     reply = b.run_cli([*argv, "check"], tmp_path, (tmp_path / "started").exists)
     assert reply["error"] == "INTERRUPTED" and "/simulations/abc" in reply["error_text"]
+    assert reply["unread_simulations"] == ["/simulations/abc"] and "recover" in reply["error_text"]
+
+
+def test_a_stopped_run_names_every_simulation_in_flight(tmp_path):
+    """Three at once, one of them inside the robustness test of a pass. The finished ones not."""
+    trials = [
+        {"locations": ["/simulations/a"], "unfinished": True},
+        {"locations": ["/simulations/failed"], "error": "Simulation FAIL"},
+        {"locations": ["unknown:0a"], "unfinished": True},
+        {
+            "alpha_id": "A1",
+            "robustness": {"neighbours": [{"locations": ["/simulations/b"], "unfinished": True}]},
+        },
+        {"locations": ["/simulations/c", "https://x/simulations/d"], "unfinished": True},
+    ]
+    argv = broker_child(
+        tmp_path,
+        "    try:\n"
+        "        time.sleep(60)\n"
+        "    except KeyboardInterrupt:\n"
+        f"        print(json.dumps({{'trials': json.loads({json.dumps(json.dumps(trials))})}}))\n"
+        "        return 1\n",
+    )
+    reply = b.run_cli([*argv, "evolve"], tmp_path, (tmp_path / "started").exists)
+    assert reply["unread_simulations"] == [f"/simulations/{name}" for name in "abc"]
 
 
 def today(used, left=400):
