@@ -35,6 +35,24 @@ def build(tmp_path, obj):
         ("check", {"expression": "rank(-returns)"}, 1),
         ("evolve", {"sims": 2, "catalog": "grid.json", "campaign_id": "test"}, 2),
         ("correlation", {"alpha_id": "abc123"}, 0),
+        ("recover", {}, 0),
+        ("catalog", {"add_settings_to": "grid.json"}, 0),
+        (
+            "check",
+            {
+                "expression": "rank(-returns)",
+                "catalog": "grid.json",
+                "settings": {"decay": 4, "neutralization": "SUBINDUSTRY", "truncation": 0.05}
+                | {"pasteurization": "OFF", "unitHandling": "VERIFY", "nanHandling": "ON"},
+            },
+            1,
+        ),
+        (
+            "evolve",
+            {"sims": 9, "catalog": "grid.json", "campaign_id": "test"}
+            | {"parallel": 3, "settings": {"decay": 0, "truncation": 1}},
+            9,
+        ),
     ],
 )
 def test_cli_contract(tmp_path, name, args, cost):
@@ -46,6 +64,36 @@ def test_cli_contract(tmp_path, name, args, cost):
     assert parsed.command == name and cost == actual
     if name not in ("login", "status"):
         assert parsed.live and parsed.account == "wq_rc_main"
+    if "settings" in args:  # the CLI reads back exactly the values of the request
+        from silos.worldquant.cli import _given_settings
+
+        assert _given_settings(parsed) == args["settings"]
+    assert getattr(parsed, "parallel", None) == args.get("parallel")
+    for key, option in (("catalog", "catalog_file"), ("add_settings_to", "add_settings_to")):
+        if key in args:
+            assert getattr(parsed, option) == tmp_path / args[key]
+
+
+def test_the_argument_table_fits_the_cli():
+    """No CLI command or option is forgotten, and the fixed numbers are those of the policy."""
+    from silos.worldquant.account_router import _parse_accounts
+    from silos.worldquant.cli import build_parser
+    from silos.worldquant.sim_settings import DEFAULT_SETTINGS
+
+    assert b.GRID | b.SETTINGS.keys() == DEFAULT_SETTINGS.keys()
+    accounts = _parse_accounts(Path(b.__file__).parents[1] / "policies/wq_accounts.yaml")
+    assert accounts[b.ACCOUNT].max_concurrent_sims == b.PARALLEL_MAX
+
+    renamed = {"setting": "settings", "catalog_file": "catalog", "seeds_file": "seeds"}
+    # Set by the broker or by nobody: paths and the offline mode are not for a request.
+    config = {"zones_config", "override_root", "accounts_config", "budget_defaults"}
+    config |= {"routing_config", "wqb_root", "ledger_db", "budget_db"}
+    kept_back = config | {"help", "live", "out", "offline_fixture"}
+    commands = build_parser()._subparsers._group_actions[0].choices
+    assert commands.keys() - b.ARGUMENTS.keys() == {"w05", "w1", "w2"}
+    for name, allowed in b.ARGUMENTS.items():
+        options = {action.dest for action in commands[name]._actions} - kept_back
+        assert {renamed.get(option, option) for option in options} == allowed, name
 
 
 @pytest.mark.parametrize(
@@ -74,11 +122,51 @@ def test_cli_contract(tmp_path, name, args, cost):
         request("evolve", campaign_id="x", catalog="C:grid.json", sims=1),
         request("evolve", campaign_id="x", catalog="grid.json", sims=1, seeds=["test"]),
         request("evolve", campaign_id="x", catalog="grid.json", sims=1, seeds_file="p"),
+        *(
+            request("evolve", campaign_id="x", catalog="grid.json", sims=1, parallel=value)
+            for value in (0, 4, True, "2", 1.0, None)
+        ),
+        *(
+            request("check", expression="rank(close)", settings=value)
+            for value in (
+                {"decay": -1},
+                {"decay": 513},
+                {"decay": 1.0},
+                {"decay": True},
+                {"decay": "4"},
+                {"truncation": 1.01},
+                {"truncation": float("nan")},
+                {"truncation": "0.1"},
+                {"neutralization": "industry"},
+                {"neutralization": "A --wqb-root C:/"},
+                {"neutralization": ["INDUSTRY"]},
+                {"pasteurization": "on"},
+                {"nanHandling": False},
+                {"unitHandling": ""},
+                {"nan_handling": "ON"},
+                {"region": "USA"},
+                {"language": "PYTHON"},
+                ["decay=4"],
+                None,
+            )
+        ),
+        request("check", expression="rank(close)", catalog="../grid.json"),
+        request("check", expression="rank(close)", catalog="C:/x/grid.json"),
+        request("check", expression="rank(close)", catalog="missing.json"),
+        request("check", expression="rank(close)", catalog="NUL.json"),
+        request("check", expression="rank(close)", catalog_file="grid.json"),
+        request("catalog", add_settings_to="..\\grid.json"),
+        request("catalog", add_settings_to="grid.json", datasets=["pv1"]),
+        request("catalog", add_settings_to="grid.json", region="USA"),
+        request("catalog", settings={"decay": 4}),
+        request("correlation", alpha_id="abc", settings={"decay": 4}),
+        request("recover", alpha_id="abc"),
+        request("recover", account="wq_std_worker_1"),
     ],
 )
 def test_reject(tmp_path, obj):
     (tmp_path / "grid.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, FileNotFoundError)):
         build(tmp_path, obj)
 
 
@@ -94,6 +182,23 @@ def test_inline_seeds(tmp_path):
     assert json.loads(Path(argv[-1]).read_text(encoding="utf-8")) == [row]
     row["genome"]["extra"] = "x"
     with pytest.raises(ValueError):
+        build(tmp_path, obj)
+    del row["genome"]["extra"]
+
+    row["settings"] |= {"decay": 4, "neutralization": "SECTOR"}
+    with pytest.raises(ValueError, match="settings_reason"):
+        build(tmp_path, obj)
+    row["genome"]["settings_reason"] = "a slow signal needs less smoothing"
+    (tmp_path / "seeds.json").unlink()
+    argv, _ = build(tmp_path, obj)
+    assert json.loads(Path(argv[-1]).read_text(encoding="utf-8")) == [row]
+    for change in ({"decay": "4"}, {"path": "C:/"}):
+        bad = request("evolve", campaign_id="c", catalog="grid.json", sims=1)
+        bad["args"]["seeds"] = [row | {"settings": row["settings"] | change}]
+        with pytest.raises(ValueError):
+            build(tmp_path, bad)
+    del row["settings"]["delay"]
+    with pytest.raises(ValueError, match="is missing"):
         build(tmp_path, obj)
 
 

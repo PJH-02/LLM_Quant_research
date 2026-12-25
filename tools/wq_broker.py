@@ -50,11 +50,27 @@ GRID = {"region", "universe", "delay"}
 ARGUMENTS = {
     "status": set(),
     "login": {"account"},
-    "check": GRID | {"account", "expression"},
+    "check": GRID | {"account", "expression", "catalog", "settings"},
     "correlation": GRID | {"account", "alpha_id"},
-    "catalog": GRID | {"account", "datasets"},
-    "evolve": {"account", "catalog", "campaign_id", "sims", "seed", "seeds"},
+    "recover": {"account"},
+    "catalog": GRID | {"account", "datasets", "add_settings_to"},
+    "evolve": {
+        *("account", "catalog", "campaign_id", "sims"),
+        *("seed", "seeds", "parallel", "settings"),
+    },
 }
+CHOICE = r"[A-Z][A-Z0-9_]{0,31}"
+# The other six simulation settings. A pattern, or the type and the range of a number. The CLI
+# then compares the value with what BRAIN allows, which the catalogue holds.
+SETTINGS: dict[str, str | tuple[type, int, int]] = {
+    "decay": (int, 0, 512),
+    "truncation": (float, 0, 1),
+    "neutralization": CHOICE,
+    "pasteurization": "ON|OFF",
+    "unitHandling": CHOICE,
+    "nanHandling": "ON|OFF",
+}
+PARALLEL_MAX = 3  # max_concurrent_sims of the account in policies/wq_accounts.yaml
 Json = dict[str, Any]
 
 
@@ -466,6 +482,38 @@ def grid(args: Json) -> None:
     integer(args.get("delay", 1), 0, 1, "delay")
 
 
+def settings(value: object, allowed: set[str], what: str) -> Json:
+    """Simulation settings by name, each with its JSON type. Text for a number is refused."""
+    if not isinstance(value, dict) or not value.keys() <= allowed:
+        raise ValueError(f"invalid {what}, it takes {sorted(allowed)}")
+    for name in value.keys() & SETTINGS.keys():
+        given, rule = value[name], SETTINGS[name]
+        if isinstance(rule, str):
+            require(matches(rule, given), name)
+            continue
+        kind, low, high = rule
+        number = type(given) is int or type(given) is kind
+        require(number and low <= given <= high, f"{name}, expected {low} to {high}")
+    return value
+
+
+def catalogue(name: object, folder: Path, what: str) -> str:
+    """The path of a file in Zone C's catalogue folder. A request gives only its name."""
+    if not isinstance(name, str) or not matches(CATALOG, name) or Path(name).is_reserved():
+        raise ValueError(f"invalid {what}, expected the file name of a catalogue")
+    for parent in (folder, *folder.parents):
+        require(not reparse(parent.lstat()) and not parent.is_symlink())
+    regular(folder / name)
+    return str(folder / name)
+
+
+def sentence(value: object, what: str) -> None:
+    require(
+        isinstance(value, str) and value.strip() and value.isprintable() and len(value) <= 500,
+        what,
+    )
+
+
 def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[str], int]:
     require(
         set(request) == {"id", "command", "args"} and request["id"] == rid, "id, command or args"
@@ -481,21 +529,17 @@ def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[
     if name == "login":
         return argv, 0
     argv.append("--live")
+    if name == "recover":
+        return argv, 0
+    for key, value in settings(args.get("settings", {}), set(SETTINGS), "settings").items():
+        argv.append(f"--setting={key}={value}")
     if name == "evolve":
         require(matches(NAME, args.get("campaign_id")), "campaign_id")
-        require(
-            matches(CATALOG, args.get("catalog")) and not Path(args["catalog"]).is_reserved(),
-            "catalog",
-        )
-        path = catalogs / args["catalog"]
-        for parent in (catalogs, *catalogs.parents):
-            require(not reparse(parent.lstat()) and not parent.is_symlink())
-        regular(path)
         cost = integer(args.get("sims"), 1, 2**31 - 1, "sims")
         seed = integer(args.get("seed", 0), 0, 2**32 - 1, "seed")
         argv += [
             "--catalog-file",
-            str(path),
+            catalogue(args.get("catalog"), catalogs, "catalog"),
             "--campaign-id",
             args["campaign_id"],
             "--sims",
@@ -503,6 +547,8 @@ def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[
             "--seed",
             str(seed),
         ]
+        if "parallel" in args:
+            argv += ["--parallel", str(integer(args["parallel"], 1, PARALLEL_MAX, "parallel"))]
         if "seeds" in args:
             rows = args["seeds"]
             require(isinstance(rows, list) and 1 <= len(rows) <= 128, "seeds")
@@ -512,15 +558,13 @@ def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[
                     "seed",
                 )
                 expression(row["expression"])
-                require(
-                    isinstance(row["settings"], dict) and row["settings"].keys() == GRID,
-                    "seed settings",
-                )
-                grid(row["settings"])
+                own = settings(row["settings"], GRID | SETTINGS.keys(), "seed settings")
+                require(own.keys() >= GRID, "seed settings, region, universe or delay is missing")
+                grid(own)
                 genome = row["genome"]
                 require(
                     isinstance(genome, dict)
-                    and set(genome) == {"source_atom_ids", "economic_idea"},
+                    and set(genome) - {"settings_reason"} == {"source_atom_ids", "economic_idea"},
                     "genome",
                 )
                 atoms = genome["source_atom_ids"]
@@ -528,22 +572,24 @@ def command(request: Json, rid: str, catalogs: Path, seeds: Path) -> tuple[list[
                     isinstance(atoms, list) and atoms and all(matches(NAME, a) for a in atoms),
                     "source_atom_ids",
                 )
-                idea = genome["economic_idea"]
-                require(
-                    isinstance(idea, str)
-                    and idea.strip()
-                    and idea.isprintable()
-                    and len(idea) <= 500,
-                    "economic_idea",
-                )
+                sentence(genome["economic_idea"], "economic_idea")
+                if "settings_reason" in genome or own.keys() != GRID:
+                    sentence(genome.get("settings_reason"), "settings_reason")
             with seeds.open("x", encoding="utf-8") as out:
                 json.dump(rows, out)
             argv += ["--seeds-file", str(seeds)]
         return argv, cost
+    if "add_settings_to" in args:
+        # That catalogue already has its grid, and no data field is read again.
+        require(args.keys() <= {"account", "add_settings_to"}, "add_settings_to, give it alone")
+        path = catalogue(args["add_settings_to"], catalogs, "add_settings_to")
+        return [*argv, "--add-settings-to", path], 0
     grid(args)
     for key in sorted(GRID & args.keys()):
         argv.append(f"--{key}={args[key]}")
     if name == "check":
+        if "catalog" in args:
+            argv += ["--catalog-file", catalogue(args["catalog"], catalogs, "catalog")]
         expression(args.get("expression"))
         argv.append("--expression=" + args["expression"])
         return argv, 1
