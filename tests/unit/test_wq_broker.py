@@ -245,6 +245,28 @@ def test_private_text_never_leaves(secret):
     assert secret not in json.dumps(reply) and reply["error_text"] == b.HIDDEN
 
 
+def test_catalogue_names_reach_the_agent(tmp_path):
+    """The name as silos.worldquant.cli writes it. evolve asks for it."""
+    stamp = datetime(2024, 12, 25, 13, 45, 12, 123456, tzinfo=UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    name = f"USA_TOP3000_D1_{stamp}.json"
+    folder = "C:\\QuantResearchOS\\zones\\zone_c\\catalogs\\"
+    output = {"path": folder + name, "catalogs": {"finished": [{"path": folder + name}]}}
+    assert b.answer(0, json.dumps(output).encode(), "")["output"] == output
+    (tmp_path / name).write_text("{}", encoding="utf-8")
+    build(tmp_path, request("evolve", campaign_id="c", catalog=name, sims=1))
+
+    token = ("Zk3" + "aB9" * 14)[: len(name)]
+    link = "https://withpersona.com/"
+    for secret in (token, token[:-5] + ".json", folder + token, link + name, token + "\\" + name):
+        assert b.public({"path": secret}) == {"path": b.HIDDEN}
+    # Only that field and only the exact pattern.
+    assert b.public({"reason": name, "metrics": {"path": name}}) == {
+        "reason": b.HIDDEN,
+        "metrics": {"path": b.HIDDEN},
+    }
+    assert b.public({"path": folder + name.lower() + token}) == {"path": b.HIDDEN}
+
+
 def test_output_keeps_what_the_next_step_needs():
     trial = {
         "expression": "group_rank(ts_mean(anl4_adjusted_netincome_ft_very_long_field_name,20),x)",

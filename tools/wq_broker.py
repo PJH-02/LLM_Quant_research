@@ -575,6 +575,9 @@ SECRET_TEXT = re.compile(
     # A long run of mixed letters and digits may be a key. Field names are lower case.
     r"|(?=[\w.+=-]*[A-Z])(?=[\w.+=-]*[a-z])(?=[\w.+=-]*[0-9])[\w.+=-]{40,}"
 )
+# As silos.worldquant.cli names a collected catalogue. evolve asks for this name, and it is long
+# enough to look like a key. Only a "path" may hold it.
+COLLECTED = r"[A-Z]{3}_[A-Z][A-Z0-9_]{1,31}_D[01]_[0-9]{8}T[0-9]{12}Z\.json"
 HIDDEN = "[hidden: may hold a link or private data, see the broker window]"
 # Texts of this repository's CLI and transport. The first match names the error.
 ERRORS = (
@@ -611,13 +614,21 @@ def plain(value: Any) -> Any:
     return value
 
 
+def location(value: Any) -> Any:
+    """A path. The folder is cleaned as usual, and the exact name of a catalogue is kept."""
+    if isinstance(value, str) and (found := re.fullmatch(rf"(.*[\\/])({COLLECTED})", value)):
+        folder = clean(found[1])
+        return HIDDEN if folder == HIDDEN else folder + found[2]
+    return public(value)
+
+
 def public(value: Any) -> Any:
     if isinstance(value, list):
         return [public(item) for item in value]
     if not isinstance(value, dict):
         return plain(value)
     shown = {
-        key: plain(item) if key in DATA else public(item)
+        key: plain(item) if key in DATA else location(item) if key == "path" else public(item)
         for key, item in value.items()
         if key in FIELDS | DATA
     }

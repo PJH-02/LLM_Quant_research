@@ -43,6 +43,9 @@ found inside the output, for example a 429 in one trial of a run that went on.
 | INTERRUPTED | STOP, Ctrl+C or a closed window; output holds what was saved |
 | CLI_FAILED, INVALID_OUTPUT | anything else, see error_text |
 
+`catalog` returns the new catalogue in `output.path`, and `status` lists all of them in
+`output.catalogs.finished[].path`. The last part of that path is the `catalog` argument of evolve.
+
 Texts that may hold a link, credential, cookie or token are replaced by a note. Fields that the
 broker does not know are left out and named in `omitted`. The full text is in the window only.
 
