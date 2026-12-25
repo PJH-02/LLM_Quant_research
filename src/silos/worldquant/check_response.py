@@ -12,6 +12,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from silos.worldquant.sim_settings import differences
+
 __all__ = [
     "CheckResponse",
     "finite_number",
@@ -180,6 +182,13 @@ def read_check_response(
     problems += [f"{name} appears in an unknown place" for name in sorted(misplaced)]
     envelopes = _dicts(body, skip=_METADATA | {"checks"})
     grid = _read_grid([dict(requested or {}), *envelopes], problems)
+    # Not every answer repeats the other settings, but one that does must repeat the same.
+    problems += [
+        f"{name} differs from the requested simulation"
+        for name, wanted in (requested or {}).items()
+        if name not in GRID_KEYS
+        and any(name in e and differences({name: wanted}, e) for e in envelopes)
+    ]
     submit_only = False
 
     def flag(owner: dict[str, Any], key: str, label: str) -> bool:

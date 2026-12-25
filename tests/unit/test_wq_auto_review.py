@@ -201,3 +201,25 @@ def test_an_earlier_verdict_closes_only_the_same_request(
         assert row["status"] == "NOT_READABLE" and places(passing) == [f"{SIM}/1"]
     else:
         assert row["status"] == "ALREADY_RECORDED" and places(passing) == []
+
+
+# ------------------------------------------------------------------ 4: settings in /check
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("name", list(DEFAULT_SETTINGS))
+def test_settings_in_the_official_answer_must_agree(
+    passing: World, name: str, nested: bool
+) -> None:
+    other = {**DEFAULT_SETTINGS, name: 12 if name == "decay" else "OTHER"}
+    checked(passing, **({"alpha": {"settings": other}} if nested else {"settings": other}))
+    (outcome,) = list(passing.outcomes(1))
+    assert outcome.tier2_result is not None
+    assert outcome.tier2_result.lifecycle_state is S.CHECK_UNVERIFIED
+
+
+def test_the_same_settings_in_the_official_answer_change_nothing(passing: World) -> None:
+    checked(passing, settings={**DEFAULT_SETTINGS, "truncation": 0.08, "language": "FASTEXPR"})
+    (outcome,) = list(passing.outcomes(1))
+    assert outcome.tier2_result is not None
+    assert outcome.tier2_result.lifecycle_state is S.SUBMITTABLE
