@@ -75,7 +75,9 @@ class EventFields(_Strict):
 
     category: Pattern
     types: tuple[Literal["MATRIX", "VECTOR"], ...] = Field(min_length=1)
-    fill: Positive
+    field: Pattern = ""  # how the description starts
+    exclude: Pattern | None = None
+    fill: Annotated[int, Field(ge=0)]  # days that the last value stays; 0: a missing day is zero
     mean: dict[Horizon, Positive] = Field(default_factory=dict)  # empty: not averaged
 
 

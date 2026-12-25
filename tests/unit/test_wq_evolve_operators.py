@@ -29,7 +29,8 @@ def test_every_real_operator_has_a_role_or_a_reason() -> None:
     assert e.grammar.signatures.keys() == e.grammar.role_of.keys()  # every role fits its text
     assert SEED_ONLY | GENERATED <= e.grammar.signatures.keys()
     assert e.grammar.excluded == {n: POLICY.exclusion_reasons[n] for n in e.grammar.excluded}
-    assert names == e.grammar.signatures.keys() | e.grammar.excluded.keys()
+    # zero_fill is no name of BRAIN: it stands for add(x, 0, filter=true).
+    assert names | {"zero_fill"} == e.grammar.signatures.keys() | e.grammar.excluded.keys()
     assert POLICY.exclusion_reasons.keys() <= names  # no reason for a name that does not exist
 
 
@@ -172,3 +173,71 @@ def test_reasons_are_sentences_for_a_person() -> None:
     for reason in set(POLICY.exclusion_reasons.values()):
         assert len(reason.split()) >= 6
         assert not re.search(r"MATRIX|VECTOR|infix|argument|signature", reason)
+
+
+Z = "add({}, 0, filter=true)"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rank(ts_mean(scale(2 * returns) - 2 * scale(returns), 21))",
+        "rank(ts_mean(scale(returns / 2) + scale(-3 * returns) * 2, 21))",
+        "rank(ts_mean(scale(2 * returns) / close, 21))",
+    ],
+)
+def test_the_size_of_the_input_of_scale_is_no_difference(text: str) -> None:
+    engine(catalog=REAL).grammar.parse(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rank(ts_mean(scale(2 * returns) - scale(returns), 21))",
+        "rank(ts_mean(scale(-2 * returns) + scale(returns), 21))",
+        "rank(ts_mean(scale(returns / 4) / scale(returns), 21))",
+        f"rank(ts_mean({Z.format(Z.format('returns'))} / {Z.format('returns')}, 21))",
+        f"rank(ts_mean(ts_std_dev({Z.format(Z.format('returns'))} - {Z.format('returns')}, 21), 21))",
+        f"rank(ts_mean({Z.format('-' + Z.format('returns'))} + {Z.format('returns')}, 21))",
+        f"rank({Z.format(Z.format('returns') + ' * 2')} - 2 * {Z.format('returns')})",
+        "rank(ts_mean(zscore(zscore(returns)) - zscore(returns), 21))",
+        "rank(ts_mean(vector_neut(vector_neut(returns, close), close) / vector_neut(returns, close), 21))",
+    ],
+)
+def test_the_same_values_in_another_dress_are_refused(text: str) -> None:
+    with pytest.raises(GrammarError, match="cancels its inputs|same input twice"):
+        engine(catalog=REAL).grammar.parse(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "short"),
+    [
+        *((f"{op}({op}(returns))", f"{op}(returns)") for op in ("rank", "zscore", "scale")),
+        *((f"{op}({op}(returns))", f"{op}(returns)") for op in ("quantile", "normalize")),
+        *(
+            (f"{op}({op}(returns, industry), industry)", f"{op}(returns, industry)")
+            for op in ("group_rank", "group_zscore", "group_neutralize")
+        ),
+        ("vector_neut(vector_neut(returns, close), close)", "vector_neut(returns, close)"),
+        (f"rank({Z.format(Z.format(Z.format('returns')))})", f"rank({Z.format('returns')})"),
+    ],
+)
+def test_a_repeated_operator_that_changes_nothing_is_left_out(text: str, short: str) -> None:
+    grammar = engine(catalog=REAL).grammar
+    tree, changes = grammar.read(text)
+    assert tree == grammar.parse(short) and changes and "the same" in changes[0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "rank(zscore(returns))",
+        "group_neutralize(group_neutralize(returns, industry), subindustry)",
+        "vector_neut(vector_neut(returns, close), volume)",
+        "rank(ts_mean(ts_mean(returns, 5), 5))",
+        f"rank({Z.format('returns / ' + Z.format('volume'))})",  # may divide by zero
+        f"rank({Z.format('returns + ' + Z.format('volume'))})",
+    ],
+)
+def test_a_second_operator_that_changes_something_stays(text: str) -> None:
+    assert engine(catalog=REAL).grammar.read(text)[1] == []

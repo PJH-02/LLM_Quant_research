@@ -161,7 +161,7 @@ uv run python -m silos.worldquant.cli w1 --live --campaign-id wq_first --catalog
 - [ ] **실연동으로 확인할 것**: 상관 조회 응답의 열 이름(`id`, `correlation`)과 prod의 `max`, 카탈로그 응답 형식, 실패한 시뮬레이션의 이유 문구. 이 항목들은 합성 응답으로만 테스트했다. 형식이 다르면 추정하지 않고 오류를 낸다.
 - [ ] **경고 세 개의 뜻 확인하기**: `POOL_ORTHOGONAL`, `POWER_POOL_DESCRIPTION_LENGTH`, `POWER_POOL_DESCRIPTION_FORMAT`의 `WARNING`이 제출을 막는지 근거가 없다. 그래서 이 경고가 있는 알파는 필수 검사를 모두 통과해도 `CHECK_UNVERIFIED`이고, `reason`에 경고 이름이 나온다. BRAIN 화면에서 확인한 뒤 막지 않는다면 `policies/wq_required_checks.yaml`의 `informational`에 추가한다. 그다음 6단계 명령으로 같은 알파를 다시 판정한다. 시뮬레이션 횟수를 쓰지 않는다. 실제 응답 두 개에 모두 `POOL_ORTHOGONAL` 경고가 있었다.
 - [ ] **필수 검사 목록 넓히기**: 여러 데이터셋을 쓰는 알파의 실제 응답을 확인해 `IS_LADDER_SHARPE`를 넣었다. `LOW_2Y_SHARPE`와 둘 중 정확히 하나가 `PASS`여야 한다. 다른 지역, universe, delay 0은 실제 응답이 없어 `CHECK_UNVERIFIED`로 남는다.
-- [ ] **뉴스·소셜 필드의 회전율 확인하기**: 이런 필드는 21일까지 채우고 평균해서 쓴다. 첫 실행의 회전율 158%·165%가 빈 날과 하루치 잡음 때문이라는 설명은 계산으로만 확인했다. 처리한 수식과 처리하지 않은 수식을 한 번씩 `check`해서 회전율과 `CONCENTRATED_WEIGHT`를 비교한다.
+- [ ] **뉴스·소셜 필드의 회전율 확인하기**: 뉴스 건수는 값이 없는 날을 0으로 보고, 다른 뉴스·소셜 필드는 21일까지 채운 뒤 평균해서 쓴다. 첫 실행의 회전율 158%·165%가 빈 날과 하루치 잡음 때문이라는 설명은 계산으로만 확인했다. 처리한 수식과 처리하지 않은 수식을 한 번씩 `check`해서 회전율과 `CONCENTRATED_WEIGHT`를 비교한다.
 - [ ] **WQ 브로커 실제 점검**: 설정, 동시 실행 3개, `recover`까지 브로커에 연결했고, 가짜 BRAIN으로 로그인부터 중지와 복구까지 이어서 시험했다. 교차 계열 리뷰, 관리자 창 점검, 실제 얼굴 확인이 남았다. 순서는 [티켓](tickets/wq-broker.md)의 "Checks by hand"에 있고, 설치와 사용법은 [협업 문서](04_TEAM_COLLABORATION.md) 6절에 있다. 제출은 계속 수동이다.
 
 ### 3. [PARTIALLY RESOLVED] Own Crypto Full EVRL + Zone B 통합 실행 CLI & 지식 자동 시딩 (`12f88da`, `aa2853b`)

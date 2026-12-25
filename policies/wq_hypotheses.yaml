@@ -123,6 +123,7 @@ hypotheses:
     category: 'news|sentiment|social'
     field: '(total |raw |per-stock-day |relative |normalized |sum of )*((number|count) of (news\b|(pr |usa |djnews |mapped |ravenpack |web )*headlines|views)|(sentiment|tweet|news) volume|buzz\b|story counts?\b|news (article |headline )?count)'
     exclude: 'negative|positive|insider|earnings|imbalance|without|keyword|words|per story'
+    # A day without a value is no proof of a day without news. See event_fields in wq_evolve.yaml.
     measures: [own_history]
   - id: option_fear
     idea: Informed traders buy options first, so unusually high implied volatility comes before losses.
