@@ -12,10 +12,12 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from contextlib import closing
@@ -42,7 +44,10 @@ def matches(pattern: str, text: object) -> bool:
 
 
 def walk_objects(
-    project: bool, fetch: Callable[[str, str], bytes], destination: Path | None
+    project: bool,
+    fetch: Callable[[str, str], bytes],
+    destination: Path | None,
+    expected: str | None = None,
 ) -> str:
     def read(kind: str, oid: str) -> bytes:
         data = fetch(kind, oid)
@@ -88,8 +93,7 @@ def walk_objects(
     revision = hashlib.sha1(f"commit {len(commit)}\0".encode() + commit).hexdigest()
     if destination:
         require(project or revision.startswith("2f57dd2"))
-        print("Project" if project else "GenomicWQB", revision, flush=True)
-        require(input("Enter independently verified full commit ID: ") == revision)
+        require(expected == revision)
         destination.mkdir()
     root = commit.split(b"\n", 1)[0].decode("ascii")
     require(matches("tree [0-9a-f]{40}", root))
@@ -129,7 +133,7 @@ def export(repo: Path, revision: str, output: Path, project: bool) -> None:
         require(git.wait() == 0)
 
 
-def restore(source: BinaryIO, destination: Path, project: bool) -> None:
+def restore(source: BinaryIO, destination: Path, project: bool, expected: str) -> None:
     def fetch(kind: str, oid: str) -> bytes:
         prefix = source.read(4)
         size = int.from_bytes(prefix)
@@ -138,19 +142,117 @@ def restore(source: BinaryIO, destination: Path, project: bool) -> None:
         require(len(data) == size)
         return data
 
-    walk_objects(project, fetch, destination)
+    walk_objects(project, fetch, destination, expected)
     require(not source.read(1))
 
 
-def prepare(home: Path, run: Path) -> Path:
-    project = run / "project"
-    genomic = run / "GenomicWQB"
+UV_URL = (
+    "https://files.pythonhosted.org/packages/f6/a3/"
+    "c88fa454a7c07785ce63e96b6c1c7b24b5abcb3a6afbc6ad8b29b9bc1a1d/"
+    "uv-0.11.2-py3-none-win_amd64.whl"
+)
+UV_SHA256 = "d4dbcecf6daca8605f46fba232f49e9b49d06ebe3b9cba5e59e608c5be03890e"
+
+
+def stage() -> None:
+    """Produce untrusted input for the elevated setup. Never invoke this elevated."""
+    from urllib.request import urlopen
+
+    require(sys.platform == "win32" and not ctypes.windll.shell32.IsUserAnAdmin())
+    root = Path(__file__).resolve().parents[1]
+    genomic = Path.home() / "Desktop/GenomicWQB"
+    scratch = Path(tempfile.mkdtemp(prefix="wq-stage-"))
+
+    def git(repo: Path, *args: str) -> bytes:
+        return subprocess.check_output(
+            ["git", "--no-replace-objects", "-C", str(repo), *args],
+            env={**os.environ, "PYTHONUTF8": "1", "GIT_OPTIONAL_LOCKS": "0"},
+        )
+
+    project_id = git(root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    genomic_id = git(genomic, "rev-parse", "--verify", "2f57dd2^{commit}").decode().strip()
+    require(genomic_id.startswith("2f57dd2"))
+    export(root, project_id, scratch / "project.objects", True)
+    export(genomic, genomic_id, scratch / "genomic.objects", False)
+    broker = git(root, "cat-file", "blob", project_id + ":tools/wq_broker.py")
+    (scratch / "wq_broker.py").write_bytes(broker)
+    with urlopen(UV_URL, timeout=60) as response, (scratch / "uv.whl").open("xb") as out:
+        shutil.copyfileobj(response, out)
+    require(digest(scratch / "uv.whl") == UV_SHA256)
+    print("Check the setup script and IDs independently. In an elevated console run:")
+    setup = str(root / "scripts/wq_broker_setup.ps1").replace("'", "''")
+    directory = str(scratch).replace("'", "''")
+    print(
+        r"& 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile "
+        f"-File '{setup}' -Source '{directory}' -Project {project_id} -Genomic {genomic_id}"
+    )
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def snapshots(home: Path, run: Path, ids: Json) -> tuple[Path, Path]:
+    project, genomic = run / "project", run / "GenomicWQB"
     for name, target in (("project", project), ("genomic", genomic)):
+        expected = ids[name]
+        require(matches("[0-9a-f]{40}", expected))
         with (home / (name + ".objects")).open("rb") as stream:
-            restore(stream, target, target == project)
-    for relative in ("tools/wq_broker.py", "scripts/wq_broker.ps1"):
-        bootstrap = (home / Path(relative).name).read_text(encoding="utf-8")
-        require(bootstrap == (project / relative).read_text(encoding="utf-8"))
+            restore(stream, target, target == project, expected)
+    require((home / "wq_broker.py").read_bytes() == (project / "tools/wq_broker.py").read_bytes())
+    require((genomic / "server/wqb_api.py").is_file())
+    return project, genomic
+
+
+def extract_uv(staging: Path) -> None:
+    from zipfile import ZipFile
+
+    wheel = staging / "uv.whl"
+    require(digest(wheel) == UV_SHA256)
+    with (
+        ZipFile(wheel) as package,
+        package.open("uv-0.11.2.data/scripts/uv.exe") as src,
+        (staging / "uv.exe").open("xb") as dst,
+    ):
+        shutil.copyfileobj(src, dst)
+    wheel.unlink()
+
+
+def publish(staging: Path, home: Path, project_id: str, genomic_id: str) -> None:
+    """Verify the protected copies before replacing any active files."""
+    ids = {"project": project_id, "genomic": genomic_id}
+    with tempfile.TemporaryDirectory(dir=staging) as temp:
+        project, _ = snapshots(staging, Path(temp), ids)
+        shutil.copyfile(project / "scripts/wq_broker.ps1", staging / "wq_broker.ps1")
+    extract_uv(staging)
+    ids["uv"] = digest(staging / "uv.exe")
+    (staging / "approved.json").write_text(json.dumps(ids), encoding="utf-8")
+    activate(staging, home)
+
+
+def activate(staging: Path, home: Path) -> None:
+    # Setup holds the broker lock. Commit the receipt last so interrupted
+    # updates fail the next startup's verification rather than mixing releases.
+    for name in (
+        "project.objects",
+        "genomic.objects",
+        "uv.exe",
+        "wq_broker.py",
+        "wq_broker.ps1",
+        "approved.json",
+    ):
+        (staging / name).replace(home / name)
+
+
+def prepare(home: Path, run: Path) -> Path:
+    ids = parse((home / "approved.json").read_bytes())
+    project, genomic = snapshots(home, run, ids)
+    require(
+        (home / "wq_broker.ps1").read_bytes() == (project / "scripts/wq_broker.ps1").read_bytes()
+    )
+    require(digest(home / "uv.exe") == ids["uv"])
+    print("Approved commits", ids["project"], ids["genomic"], flush=True)
     # w1_seeder may call load_pure_module without the explicit CLI root.
     policy = project / "policies/wq_accounts.yaml"
     text, count = re.subn(
@@ -705,6 +807,11 @@ if __name__ == "__main__":
         export(Path(repo), rev, Path(target), kind == "project")
     elif mode == "start":
         start(Path(args[0]))
+    elif mode == "stage":
+        stage()
+    elif mode == "publish":
+        folder = Path(__file__).parent
+        publish(folder, folder.parent, *args)
     elif mode in ("cli", "resume"):
         raise SystemExit(child(Path(__file__).parents[1], args, mode == "resume"))
     else:

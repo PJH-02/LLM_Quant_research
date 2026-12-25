@@ -54,7 +54,7 @@ function Assert-BrokerProtection([string]$Path) {
     }
 }
 foreach ($path in @('C:\Program Files', $base, "$base\wq_broker.ps1", "$base\wq_broker.py",
-                     "$base\uv.exe", "$base\project.objects", "$base\genomic.objects",
+                     "$base\uv.exe", "$base\project.objects", "$base\genomic.objects", "$base\approved.json",
                      'C:\Program Files\Python312', $python)) {
     Assert-BrokerProtection $path
 }

@@ -144,17 +144,16 @@ def test_junction(tmp_path):
         build(link, request("evolve", campaign_id="c", catalog="grid.json", sims=1))
 
 
-def test_export_round_trip(tmp_path, monkeypatch):
+def test_export_round_trip(tmp_path):
     root = Path(b.__file__).parents[1]
     revision = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=root, encoding="utf-8"
     ).strip()
     pack = tmp_path / "objects"
     b.export(root, revision, pack, True)
-    monkeypatch.setattr("builtins.input", lambda _: revision)
     dest = tmp_path / "verified"
     with pack.open("rb") as stream:
-        b.restore(stream, dest, True)
+        b.restore(stream, dest, True, revision)
     assert (dest / "src/silos/worldquant/cli.py").is_file()
     assert (dest / "uv.lock").is_file()
     assert not (dest / ".git").exists()
@@ -261,7 +260,7 @@ def test_queue_and_persistent_limits(tmp_path):
         assert not (outbox / path.name).exists()
 
 
-def test_confirm_and_verify_snapshot(tmp_path, monkeypatch):
+def test_confirm_and_verify_snapshot(tmp_path):
     def oid(kind, data):
         return hashlib.sha1(f"{kind} {len(data)}\0".encode() + data).digest()
 
@@ -270,14 +269,49 @@ def test_confirm_and_verify_snapshot(tmp_path, monkeypatch):
     commit = b"tree " + oid("tree", tree).hex().encode() + b"\n"
     pack = b"".join(len(d).to_bytes(4) + d for d in (commit, tree, blob))
     revision = oid("commit", commit).hex()
-    monkeypatch.setattr("builtins.input", lambda _: revision)
     dest = tmp_path / "ok"
-    b.restore(io.BytesIO(pack), dest, True)
+    b.restore(io.BytesIO(pack), dest, True, revision)
     assert (dest / "uv.lock").read_bytes() == blob
     with pytest.raises(ValueError):
-        b.restore(io.BytesIO(pack[:-1] + b"x"), tmp_path / "bad", True)
+        b.restore(io.BytesIO(pack[:-1] + b"x"), tmp_path / "bad", True, revision)
     with pytest.raises(ValueError):
-        b.restore(io.BytesIO(pack), tmp_path / "untrusted", False)
-    monkeypatch.setattr("builtins.input", lambda _: "wrong")
+        b.restore(io.BytesIO(pack), tmp_path / "untrusted", False, revision)
     with pytest.raises(ValueError):
-        b.restore(io.BytesIO(pack), tmp_path / "wrong", True)
+        b.restore(io.BytesIO(pack), tmp_path / "wrong", True, "0" * 40)
+
+
+def test_setup_pin_and_wheel(tmp_path):
+    module = Path(b.__file__)
+    setup = module.parents[1] / "scripts/wq_broker_setup.ps1"
+    raw = setup.read_text(encoding="utf-8-sig")
+    sha = hashlib.sha256(module.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    assert f"$brokerSha256 = '{sha}'" in raw
+    (tmp_path / "uv.whl").write_bytes(b"tampered")
+    with pytest.raises(ValueError):
+        b.extract_uv(tmp_path)
+    assert not (tmp_path / "uv.exe").exists()
+
+
+def test_repeat_activation(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "requests.sqlite").write_bytes(b"preserve")
+    old = tmp_path / "run-history"
+    old.mkdir()
+    for version in (b"initial", b"update"):
+        folder = tmp_path / version.decode()
+        folder.mkdir()
+        for name in (
+            "project.objects",
+            "genomic.objects",
+            "uv.exe",
+            "wq_broker.py",
+            "wq_broker.ps1",
+            "approved.json",
+        ):
+            (folder / name).write_bytes(version)
+        b.activate(folder, tmp_path)
+        assert (tmp_path / "approved.json").read_bytes() == version
+        assert (tmp_path / "wq_broker.ps1").read_bytes() == version
+        assert (state / "requests.sqlite").read_bytes() == b"preserve"
+        assert old.is_dir()

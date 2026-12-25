@@ -1,5 +1,15 @@
 # WQ broker · task_a9f0a648f184
 
+## Follow-up task_6b278b986a28
+
+At e78509d the setup script was absent and serve stopped at every date change.
+First commit adds scripts/wq_broker_setup.ps1 and non-elevated staging, replacing
+manual copying with one confirmation and verification before activation.
+Second commit permits 12-hour default sessions up to seven days, caps admission
+using the verified account policy and resets reservations by UTC date. Keep the
+existing file scope plus the new script. Run the commands below and parse both
+scripts. No elevation, live services, real protected files or external checkouts.
+
 Baseline a416042b has no tracked broker and Test-Path scripts/wq_broker.ps1 returned False.
 Implement a user-started Windows PS 5.1 broker in scripts/wq_broker.ps1 and tools/wq_broker.py.
 Limit other changes to this ticket, tests/unit/test_wq_broker.py and docs/04_TEAM_COLLABORATION.md.
@@ -24,7 +34,57 @@ if ($errors) { throw $errors }
 git diff --check
 ```
 
-## Review record
+## Setup and update acceptance (task_6b278b986a28)
+
+**Trust the checkout setup script before launching it elevated.** The script
+cannot authenticate itself. Check the printed command, its script and both
+full Git IDs against a trusted review. An independently checked copy on
+protected media is safer if the checkout can change between review and launch.
+The subject and date identify the commit, not its trustworthiness. Use a
+private, clean, 64-bit Windows PowerShell 5.1 console without transcription.
+The user's Windows session, OS, system Python tree and DLLs, approved code,
+dependencies, Zone C and existing broker state must be trusted.
+
+1. Run the non-admin stage command from docs/04. It exports HEAD and the
+   pinned external server Python files and downloads the [uv 0.11.2 Windows
+   x64 wheel](https://pypi.org/project/uv/0.11.2/#files). Verify SHA-256
+   `d4dbcecf6daca8605f46fba232f49e9b49d06ebe3b9cba5e59e608c5be03890e`.
+   The installer only prints instructions for the [official x64 Python installer](https://www.python.org/downloads/release/python-31210/)
+   when missing. Verify the PSF signature, [all-user options](https://docs.python.org/3.12/using/windows.html)
+   and local patch policy. Confirm no software is installed automatically.
+2. Compare displayed subjects, dates and full IDs. Cancel and verify no
+   new files. Change a staged object, module or wheel in a disposable copy
+   and expect rejection before activation. A project commit changing
+   tools/wq_broker.py must update the setup script's brokerSha256 to the raw
+   LF Git blob's SHA-256 in the same commit. The unit test enforces this.
+3. Confirm Administrators ownership and no standard-user writes to the
+   bootstrap, Python tree, state, session root, snapshot, venv or outbox.
+   Check both NTFS effective rights and ordinary access. Standard user
+   access should allow inbox files and outbox reads only. Try the setup
+   again during a run and expect a lock error. After stopping, repeat setup
+   and check previous usage, IDs and old run folders. Existing ACLs must
+   remain unchanged. Activation replaces files individually with the receipt
+   last. Retry setup after interruption. Failed staging folders, temporary
+   exports and previous snapshots may remain for manual cleanup.
+4. Start with zero limits. Rename a complete UTF-8 (no BOM) temporary
+   inbox file to test-1.json containing
+   `{"id":"test-1","command":"status","args":{}}`. Check outbox privacy,
+   link rejection including file symlinks, duplicate IDs after restart,
+   interrupted work and no orphan after stop, expiry or console close.
+   Ensure both explicit and default GenomicWQB roots use the protected
+   snapshot. Test live login only under separate approval. Confirm that
+   Persona links never enter outbox and a new login ID resumes the check.
+5. Request schema and limits:
+   IDs start with a lowercase ASCII letter or digit, then lowercase letters,
+   digits, hyphens or underscores, at most 48 characters. UTF-8 files up to
+   64 KiB. Only wq_rc_main. status and login take empty args. check requires
+   expression, correlation requires alpha_id and catalog accepts datasets.
+   All three accept region, universe and delay. evolve requires catalog
+   (Zone C catalogs filename), campaign_id and sims. Optional seed and seeds
+   array. Each seed has expression, settings (region, universe, delay) and
+   genome (source_atom_ids and economic_idea).
+
+## Original review record (e78509d, before guided setup)
 
 Confirmed missing on the clean baseline. Orca assigned direct single-worker
 implementation. No additional worker or provider was used.
