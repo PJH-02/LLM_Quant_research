@@ -309,6 +309,78 @@ def test_offload_manifest_keeps_distinct_paths_and_repairs_missing_newline(tmp_p
     assert len(ledger.query_events(filters={"event_type": "VAULT_PARTITION_OFFLOADED"})) == 2
 
 
+@pytest.mark.parametrize("with_ledger", [False, True])
+def test_offload_manifest_keeps_same_path_with_different_sha256(
+    tmp_path: Path, with_ledger: bool
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    part = vault / "part.parquet"
+    manifest = vault / "offload_manifest.jsonl"
+
+    class Client:
+        zone = ZoneId.ZONE_B
+
+        def upload_immutable_snapshot(
+            self, local_file: Path, remote_rel_path: str, *, expected_sha256: str
+        ) -> dict[str, Any]:
+            return {
+                "sha256": expected_sha256,
+                "bytes": local_file.stat().st_size,
+                "complete": True,
+                "remote_path": remote_rel_path,
+            }
+
+    ledger = (
+        AppendOnlyLedger(tmp_path / "same_path.sqlite3", ZoneId.ZONE_B) if with_ledger else None
+    )
+    kwargs: dict[str, Any] = {}
+    if ledger is not None:
+        ledger.initialize()
+        kwargs = {
+            "ledger": ledger,
+            "timestamp": "2026-12-22T00:00:00Z",
+            "actor": "a",
+            "node_id": "n",
+            "campaign_id": "c",
+            "silo": SiloId.CR,
+            "policy_version": "1",
+            "visibility": "LOCAL",
+        }
+
+    first_bytes, second_bytes = b"version-1", b"version-2"
+    first_sha = hashlib.sha256(first_bytes).hexdigest()
+    second_sha = hashlib.sha256(second_bytes).hexdigest()
+
+    part.write_bytes(first_bytes)
+    _old(part)
+    offload_old_vault_partitions(vault, Client(), **kwargs)
+
+    # Same relative path with a different SHA-256 must NOT be deduplicated.
+    part.write_bytes(second_bytes)
+    _old(part)
+    offload_old_vault_partitions(vault, Client(), **kwargs)
+
+    records = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()]
+    assert [(r["path"], r["sha256"]) for r in records] == [
+        ("part.parquet", first_sha),
+        ("part.parquet", second_sha),
+    ]
+    assert not part.exists()
+    if ledger is not None:
+        assert len(ledger.query_events(filters={"event_type": "VAULT_PARTITION_OFFLOADED"})) == 2
+
+    # Re-offloading the same path with an already-recorded SHA-256 still deduplicates.
+    part.write_bytes(second_bytes)
+    _old(part)
+    offload_old_vault_partitions(vault, Client(), **kwargs)
+
+    records_after = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()]
+    assert len(records_after) == 2
+    if ledger is not None:
+        assert len(ledger.query_events(filters={"event_type": "VAULT_PARTITION_OFFLOADED"})) == 2
+
+
 def _ok(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     if args[1] == "sha256sum":
         return subprocess.CompletedProcess(

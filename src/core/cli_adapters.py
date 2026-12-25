@@ -109,20 +109,92 @@ class CliRunner(Protocol):
     ) -> CliInvocationResult: ...
 
 
-def extract_json_text(stdout: str) -> str | None:
-    """Return the JSON *object* text in stdout (plain or fenced), or None if there is none."""
+def _balanced_json_end(text: str, start: int = 0) -> int | None:
+    """Return index past the first balanced JSON object/array at ``start``, or None."""
+    n = len(text)
+    i = start
+    while i < n and text[i].isspace():
+        i += 1
+    if i >= n or text[i] not in "{[":
+        return None
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    for idx in range(i, n):
+        ch = text[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in "}]":
+            if not stack or stack[-1] != ch:
+                return None
+            stack.pop()
+            if not stack:
+                return idx + 1
+    return None
+
+
+def _extract_json_or_residual(stdout: str) -> tuple[str | None, str]:
+    """Return ``(json_text, scannable_stdout)`` omitting only balanced too-deep JSON payloads."""
     stripped = stdout.strip()
-    candidates = [stripped, *(match.strip() for match in _FENCE.findall(stdout))]
-    for candidate in candidates:
+    deep_spans: list[tuple[int, int]] = []
+    fence_start = 0
+    if stripped:
+        try:
+            parsed = json.loads(stripped)
+        except RecursionError:
+            end = _balanced_json_end(stdout)
+            if end is not None:
+                deep_spans.append((0, end))
+                fence_start = end
+        except ValueError:
+            pass
+        else:
+            if isinstance(parsed, dict):
+                return stripped, ""
+    for match in _FENCE.finditer(stdout, fence_start):
+        body = match.group(1)
+        candidate = body.strip()
         if not candidate:
             continue
         try:
             parsed = json.loads(candidate)
+        except RecursionError:
+            rel_end = _balanced_json_end(body)
+            if rel_end is not None:
+                body_start = match.start(1)
+                deep_spans.append((body_start, body_start + rel_end))
+            continue
         except ValueError:
             continue
         if isinstance(parsed, dict):
-            return candidate
-    return None
+            return candidate, ""
+    if not deep_spans:
+        return None, stdout
+    parts: list[str] = []
+    cursor = 0
+    for start, end in deep_spans:
+        parts.append(stdout[cursor:start])
+        cursor = end
+    parts.append(stdout[cursor:])
+    return None, "\n".join(parts)
+
+
+def extract_json_text(stdout: str) -> str | None:
+    """Return the JSON *object* text in stdout (plain or fenced), or None if there is none."""
+    text, _ = _extract_json_or_residual(stdout)
+    return text
 
 
 def _pattern_regex(pattern: str) -> re.Pattern[str]:
@@ -134,9 +206,13 @@ def detect_quota_exhaustion(
     stdout: str, stderr: str, exit_code: int, patterns: Sequence[str]
 ) -> bool:
     """Detect quota errors without flagging a healthy structured JSON answer."""
-    if exit_code == 0 and extract_json_text(stdout) is not None:
-        return False
-    haystack = f"{stderr}\n{stdout}"
+    if exit_code == 0:
+        extracted, residual_stdout = _extract_json_or_residual(stdout)
+        if extracted is not None:
+            return False
+        haystack = f"{stderr}\n{residual_stdout}"
+    else:
+        haystack = f"{stderr}\n{stdout}"
     return any(_pattern_regex(pattern).search(haystack) for pattern in patterns)
 
 
