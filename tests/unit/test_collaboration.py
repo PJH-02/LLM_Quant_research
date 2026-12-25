@@ -3629,3 +3629,165 @@ def test_commit_checks_original_authorization_before_path_preparation(
         _commit(env, "peer_ext", "challenge", hashes)
     assert _root_bytes(env) == before
     _no_side_effects(env)
+
+
+@pytest.mark.parametrize(
+    ("sample", "expected"),
+    [
+        pytest.param("x%252541", [], id="url_3_rounds_under_limit"),
+        pytest.param(
+            "x%25252541",
+            ["RESTRICTED:encoding_obfuscation"],
+            id="url_4_rounds_hits_limit",
+        ),
+        pytest.param("x&amp;amp;#65;", [], id="html_3_rounds_under_limit"),
+        pytest.param(
+            "x&amp;amp;amp;#65;",
+            ["RESTRICTED:encoding_obfuscation"],
+            id="html_4_rounds_hits_limit",
+        ),
+    ],
+)
+def test_scan_content_decode_round_exact_boundary(sample: str, expected: list[str]) -> None:
+    assert wire._MAX_DECODE_ROUNDS == 4
+    assert wire.scan_content(sample) == expected
+
+
+def test_import_quarantines_at_exact_decode_round_limit(env: Env) -> None:
+    data = _record_data()
+    data["hypothesis"]["mechanism"] = "x%25252541"
+    raw = _envelope_bytes(data)
+    path = _place(env.own, "node_b", "run_001_v1.json", raw)
+    imported, result = env.import_(path)
+    assert imported is False
+    _assert_quarantined(env, path, raw, result, "RESTRICTED_CONTENT")
+    assert "RESTRICTED:encoding_obfuscation" in result["detail"]
+
+
+@pytest.mark.parametrize(
+    ("payload", "should_pass"),
+    [
+        pytest.param(b"[" * 64 + b"]" * 64, True, id="list_depth_64_allowed"),
+        pytest.param(b"[" * 65 + b"]" * 65, False, id="list_depth_65_rejected"),
+        pytest.param(b'{"a":' * 63 + b"{}" + b"}" * 63, True, id="dict_depth_64_allowed"),
+        pytest.param(b'{"a":' * 64 + b"{}" + b"}" * 64, False, id="dict_depth_65_rejected"),
+        pytest.param(b"[" * 200_000 + b"]" * 200_000, False, id="parser_recursion_rejected"),
+    ],
+)
+def test_loads_strict_json_depth_exact_boundary(payload: bytes, should_pass: bool) -> None:
+    assert wire._MAX_JSON_DEPTH == 64
+    if should_pass:
+        assert wire.loads_strict(payload) is not None
+    else:
+        with pytest.raises(wire.StrictJSONError) as exc_info:
+            wire.loads_strict(payload)
+        assert exc_info.value.reason == "NESTING_TOO_DEEP"
+
+
+def _legacy_entry(
+    *,
+    researcher: str,
+    run: str,
+    version: int,
+    trials: int | str = 10,
+    unknown_declared: bool = False,
+    referenced: list[str] | None = None,
+    supersedes: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "namespace": "OWN_DEV",
+        "researcher_id": researcher,
+        "run_id": run,
+        "version": version,
+        "supersedes": supersedes,
+        "record_key": f"OWN_DEV:{researcher}:{run}:v{version}",
+        "search_trials_total": trials,
+        "network_unknown_declared": unknown_declared,
+        "peer_records_referenced": list(referenced or ()),
+    }
+
+
+def test_network_trials_legacy_row_branch_follows_references_and_supersedes() -> None:
+    v1_known = _legacy_entry(researcher="node_a", run="r1", version=1, trials=5)
+    v2_known = _legacy_entry(
+        researcher="node_a",
+        run="r1",
+        version=2,
+        trials=12,
+        supersedes=v1_known["record_key"],
+    )
+    child = _legacy_entry(
+        researcher="node_b",
+        run="r2",
+        version=1,
+        trials=8,
+        referenced=[v2_known["record_key"]],
+    )
+    assert "parent_record_keys" not in child
+    assert PeerImporter._network_trials([v1_known, v2_known, child]) == (20, False)
+
+    # Missing peer_records_referenced marks network trials unknown.
+    missing_ref = _legacy_entry(
+        researcher="node_b",
+        run="r3",
+        version=1,
+        trials=7,
+        referenced=["OWN_DEV:node_a:missing:v1"],
+    )
+    assert PeerImporter._network_trials([missing_ref]) == (7, True)
+
+    # Legacy supersedes chain propagates unknown from an older version.
+    v1_unknown = _legacy_entry(
+        researcher="node_a", run="r4", version=1, trials="UNKNOWN", unknown_declared=True
+    )
+    v2_clean = _legacy_entry(
+        researcher="node_a",
+        run="r4",
+        version=2,
+        trials=15,
+        supersedes=v1_unknown["record_key"],
+    )
+    assert PeerImporter._network_trials([v1_unknown, v2_clean]) == (15, True)
+
+    # Missing superseded predecessor also marks network trials unknown.
+    assert PeerImporter._network_trials([v2_clean]) == (15, True)
+
+
+def test_import_with_preexisting_legacy_exposure_row_uses_legacy_references(env: Env) -> None:
+    legacy_meta = _legacy_entry(
+        researcher="node_a",
+        run="legacy_run",
+        version=1,
+        trials=11,
+        referenced=["OWN_DEV:node_a:unimported:v1"],
+    )
+    env.ledger.insert_record(
+        "exposures",
+        {
+            "exposure_id": f"peer_import:{legacy_meta['record_key']}",
+            "evidence_scope_json": {
+                "markets": ["binance-perp"],
+                "instruments": ["ETHUSDT"],
+                "start_utc": "2021-01-01",
+                "end_utc": "2021-12-31",
+                "namespace": "OWN_DEV",
+                "data_accessed": True,
+            },
+            "actor": "node_a",
+            "source": "PEER_CONTEXT",
+            "exposed_at_utc": "2026-01-01T00:00:00Z",
+            "payload_json": {
+                "artifact_refs": [legacy_meta["record_key"]],
+                "parent_exposure_ids": [],
+                "evidence_warnings": [],
+                "peer_import": legacy_meta,
+            },
+        },
+        idempotency_key=legacy_meta["record_key"],
+    )
+    imported, result = env.import_(env.export(_record(researcher="node_b", run="run_new")))
+    assert imported is True
+    assert result["network_trials_sum"] == 41
+    assert result["has_unknown_peers"] is True
+    assert result["network_trial_count"] == "UNKNOWN"
+    assert "UNKNOWN_NETWORK_TRIAL_COUNT" in result["evidence_warnings"]
