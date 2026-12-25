@@ -15,6 +15,7 @@ from types import ModuleType
 
 import pytest
 
+from tests.unit.test_wq_auto_review_2 import killed
 from tools import wq_broker as b
 
 
@@ -1009,7 +1010,8 @@ def test_queue_and_persistent_limits(tmp_path):
         assert b.reserve(db, "job-1", day, 0, 1, 1) == "INTERRUPTED"
         assert b.reserve(db, "job-2", day, 1, 1, 1) == "LIMIT_EXCEEDED"
         assert b.reserve(db, "job-3", day, 2, 1, 10) == "LIMIT_EXCEEDED"
-        assert b.reserve(db, "job-4", "next", 1, 1, 1) is None
+        tomorrow = (now + timedelta(days=1)).date().isoformat()
+        assert b.reserve(db, "job-4", tomorrow, 1, 1, 1) is None
         with pytest.raises(sqlite3.IntegrityError):
             db.execute("DELETE FROM requests")
         (inbox / "STOP").unlink()
@@ -1306,7 +1308,9 @@ def test_continues_across_midnight(tmp_path, monkeypatch):
     with closing(sqlite3.connect(":memory:")) as db:
         serve(tmp_path, db, 1, 2, end, launch)
         assert days == ["2024-12-31", "2025-01-01"]
-        assert db.execute("SELECT id,day,cost FROM requests ORDER BY rowid").fetchall() == [
+        assert db.execute(
+            "SELECT id,day,cost FROM requests WHERE cost ORDER BY rowid"
+        ).fetchall() == [
             ("before", "2024-12-31", 1),
             ("before@2025-01-01", "2025-01-01", 1),
             ("after", "2025-01-01", 1),
@@ -1340,9 +1344,51 @@ def test_an_uncertain_end_keeps_the_reservation_on_every_day(
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("CREATE TABLE requests(id TEXT PRIMARY KEY, day TEXT, cost INTEGER)")
         b.process(asked, "job-1", db, tmp_path, tmp_path / "s", 4, 4, launch, lambda: today(0))
-        found = db.execute("SELECT day, cost FROM requests ORDER BY day").fetchall()
+        found = db.execute("SELECT day, cost FROM requests WHERE cost ORDER BY day").fetchall()
     later = [("2024-12-31", carried), ("2025-01-01", carried)][:days]
     assert found == [("2024-12-30", 4), *later]
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_a_crash_leaves_its_reservation_on_every_day_until_the_next_start(tmp_path, finished):
+    """A real broker process is killed during the request, or after it."""
+    (tmp_path / "grid.json").write_text("{}", encoding="utf-8")
+    db_path = tmp_path / "r.sqlite"
+    now = datetime.now(UTC)
+    for box in ("inbox", "outbox"):
+        (tmp_path / box).mkdir()
+    with closing(sqlite3.connect(db_path)) as db:  # creates the tables
+        serve(tmp_path, db, 9, 9, now - timedelta(seconds=1), None)
+    script = f"""
+import sqlite3, sys, time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tools import wq_broker as b
+folder = Path(sys.argv[1])
+start = datetime.now(UTC) - timedelta(days=2)
+b.datetime = type("Clock", (), {{"now": staticmethod(lambda zone: start)}})
+def hang():
+    (folder / "sent").touch()
+    time.sleep(120)
+def launch(argv):
+    {"pass" if finished else "hang()"}
+    return b.result(1, "CLI_FAILED")
+status = b.result(0, None, {{"simulations_today": {{b.ACCOUNT: {{"limit": 380, "used": 0, "left": 380}}}}}})
+request = {{"id": "job-1", "command": "evolve",
+           "args": {{"campaign_id": "c", "catalog": "grid.json", "sims": 4}}}}
+db = sqlite3.connect(folder / "r.sqlite")
+b.process(request, "job-1", db, folder, folder / "s", 9, 9, launch, lambda: status)
+hang()
+"""
+    killed(script, tmp_path)
+    days = [(now - timedelta(days=n)).date().isoformat() for n in (2, 1, 0)]
+    for _ in range(2):  # a second start adds nothing
+        with closing(sqlite3.connect(db_path)) as db:
+            serve(tmp_path, db, 9, 9, now - timedelta(seconds=1), None)
+            found = db.execute(
+                "SELECT day, sum(cost) FROM requests GROUP BY day HAVING sum(cost) ORDER BY day"
+            ).fetchall()
+        assert found == [(day, 4) for day in (days[:1] if finished else days)]
 
 
 def test_end_time():

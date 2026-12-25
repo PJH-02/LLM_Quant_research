@@ -62,7 +62,7 @@ BRAIN had accepted, after STOP, Ctrl+C or a lost session. It lists their locatio
 
 `check` refuses a region, universe or delay that policies/wq_required_checks.yaml does not list.
 With `"collect_evidence": true` it simulates there, only to see the official checks: the result
-can never be SUBMITTABLE.
+can never be SUBMITTABLE. On a grid that the policy lists, the argument is refused.
 
 `unknown_simulations` lists simulations whose answer was lost. Each is charged, and BRAIN may or
 may not run it. No request sends such an expression again: a `check` or `evolve` leaves it out,
@@ -143,9 +143,10 @@ setup script, which a unit test compares too, and run setup again.
   Zone C are trusted. At start the owner and write permissions of C:\QuantResearchOS, zones and
   zone_c are checked, not each file below.
 - Closing the window or a crash ends the CLI at once. The request is answered INTERRUPTED at
-  the next start, without its results. The ledger has the accepted simulations and `recover`
-  reads them. The share of
-  such a request that ran after midnight is not counted for the new day.
+  the next start, without its results. That start also charges the full amount to every day from
+  the request until then, because nobody knows when it stopped. The ledger has the accepted
+  simulations and `recover` reads them. It also has the intention to send, written before each
+  POST, so one that was cut off there is charged, shown once as UNKNOWN and not sent again.
 - An interrupt that arrives while the CLI writes its report or its last line can still lose
   that output, as in the CLI itself.
 
