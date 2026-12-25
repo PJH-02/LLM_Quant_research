@@ -114,13 +114,22 @@ class BrainSession(requests.Session):
         return response
 
 
+def _finished_before(client: Any) -> bool:
+    """Complete a face check whose login ended before the user could say so. No new link."""
+    pending = client.pending_persona(resolve=False) or {}
+    # A marker of the silent refresh was never shown as a link, so nobody can have finished it.
+    if not pending.get("inquiry") or pending.get("source") == "refresh":
+        return False
+    return bool(client.complete_persona(inquiry=pending["inquiry"]))
+
+
 def authenticate(client: Any, alias: str, *, login: bool) -> None:
     """Only an explicit login may mint or resolve a challenge. Never poll the link."""
     session: BrainSession = client.session
     hint = f"Run login --account {alias}"
     if not login and client.pending_persona(resolve=False):
         raise PolicyViolationError(f"Persona pending. {hint}")
-    if not client.authenticate():
+    if not (login and _finished_before(client)) and not client.authenticate():
         if not login:
             raise PolicyViolationError(f"Not logged in or session expired. {hint}")
         if not client.persona_required:

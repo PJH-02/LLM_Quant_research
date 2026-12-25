@@ -185,6 +185,7 @@ def test_persona_reuses_pending_and_completes_once(
     assert "Persona pending" in capsys.readouterr().err
     assert wire.run(CHECK) == 1
     assert "Persona pending" in capsys.readouterr().err
+    wire.add("POST", PERSONA, 403)  # not finished yet, so the link is shown as before
     wire.add("GET", PERSONA + INQUIRY, 302, Location=LINK)
     wire.add("POST", PERSONA, 403)
     wire.add("POST", PERSONA, 201, **{"Set-Cookie": "t=synthetic; Path=/"})
@@ -202,6 +203,58 @@ def test_persona_reuses_pending_and_completes_once(
     wire.add("OPTIONS", SIM)
     assert wire.run(LOGIN) == 0
     assert "t=synthetic" in wire.sent[-1].headers["Cookie"]
+
+
+def _challenge(wire: Wire) -> None:
+    """A login that ended at the link, as when the broker window is closed."""
+    headers = {
+        "WWW-Authenticate": "Persona",
+        "Location": "persona" + INQUIRY,
+        "Set-Cookie": "challenge=synthetic; Path=/",
+    }
+    wire.add("POST", AUTH, 401, **headers)
+    assert wire.run(LOGIN) == 1
+    assert list(wire.zone.rglob("*.pending"))
+
+
+def test_a_face_check_finished_after_the_login_ended_is_kept(
+    wire: Wire, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: False)  # no link can be shown
+    _challenge(wire)
+    wire.add("POST", PERSONA, 201, **{"Set-Cookie": "t=synthetic; Path=/"})
+    wire.add("GET", AUTH, body={"token": {"expiry": 3600}})
+    capsys.readouterr()
+    assert wire.run(LOGIN) == 0  # no new challenge and no link
+    output = capsys.readouterr()
+    assert "inq_example" not in output.out + output.err and "authenticated" in output.out
+    assert json.loads(wire.sent[1].body) == {"inquiry": "inq_example"}
+    assert "challenge=synthetic" in wire.sent[1].headers["Cookie"]
+    assert not list(wire.zone.rglob("*.pending"))
+    wire.add("OPTIONS", SIM)
+    assert wire.run(LOGIN) == 0
+    assert "t=synthetic" in wire.sent[-1].headers["Cookie"]
+
+
+def test_an_expired_face_check_gets_a_new_challenge(
+    wire: Wire, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: False)
+    _challenge(wire)
+    wire.add("POST", PERSONA, 410)
+    wire.add("OPTIONS", SIM, 401)  # and the session is not valid either
+    wire.add("POST", AUTH, 201, {"token": {"expiry": 3600}}, **{"Set-Cookie": "t=new; Path=/"})
+    assert wire.run(LOGIN) == 0
+    assert "authenticated" in capsys.readouterr().out
+
+
+def test_only_a_login_completes_a_pending_face_check(
+    wire: Wire, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: False)
+    _challenge(wire)
+    assert wire.run(CHECK) == 1  # an unexpected request would fail in the wire
+    assert "Persona pending" in capsys.readouterr().err
 
 
 def test_expired_or_missing_session_never_mints(

@@ -552,6 +552,8 @@ class Client:
         return False
     def pending_persona(self, resolve):
         return {{"persona_url": {PERSONA!r}, "inquiry": "inq_private"}}
+    def complete_persona(self, inquiry):
+        return False
 
 def main(argv):
     from adapters.genomic_wqb.live_session import authenticate
@@ -600,6 +602,9 @@ def test_an_unanswered_face_check_lets_later_requests_run(tmp_path, monkeypatch,
 
         def pending_persona(self, resolve):
             return {"persona_url": PERSONA, "inquiry": "inq_private"}
+
+        def complete_persona(self, inquiry):
+            return False
 
     def main(argv):
         try:
