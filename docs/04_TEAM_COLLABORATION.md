@@ -201,7 +201,7 @@ uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-ro
 
 **중지**
 
-브로커 창에서 Ctrl+C를 누르거나 inbox에 빈 `STOP` 파일을 만든다. 실행 중인 작업이 결과를 저장하도록 최대 2분 기다린다. 실행 중이던 시뮬레이션은 답의 `unread_simulations`에 나오고, 다음에 `recover`를 요청하면 횟수를 쓰지 않고 결과를 읽는다. 창을 바로 닫으면 저장할 시간이 없다. 종료 시각이 되면 새 요청만 받지 않고 실행 중인 요청은 끝까지 마친다.
+브로커 창에서 Ctrl+C를 누르거나 inbox에 빈 `STOP` 파일을 만든다. 실행 중인 작업이 결과를 저장하도록 최대 2분 기다린다. 실행 중이던 시뮬레이션은 답의 `unread_simulations`에 나오고, 다음에 `recover`를 요청하면 횟수를 쓰지 않고 결과를 읽는다. 창을 바로 닫으면 저장할 시간이 없다. 창을 강제로 닫았거나 PC가 꺼졌다면 10분 뒤에 `recover`를 요청한다(자세한 내용은 `docs/tickets/wq-broker.md`). 종료 시각이 되면 새 요청만 받지 않고 실행 중인 요청은 끝까지 마친다.
 
 **에이전트가 요청하는 방법**
 
