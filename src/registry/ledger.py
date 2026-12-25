@@ -650,13 +650,6 @@ class AppendOnlyLedger:
                     f"{self.zone.value} ledger"
                 )
         record_hash = canonical_json_hash(row)
-        if "created_at_utc" in table_columns and row.get("created_at_utc") is None:
-            row["created_at_utc"] = _utc_now()
-        columns = list(row)
-        sql = (
-            f"INSERT INTO {_quote(table)} ({', '.join(_quote(c) for c in columns)}) "
-            f"VALUES ({', '.join('?' for _ in columns)})"
-        )
         with self._writer() as conn:
             if idempotency_key is not None:
                 existing = conn.execute(
@@ -671,6 +664,15 @@ class AppendOnlyLedger:
                             f"{table} row (seq_id={existing['row_seq_id']})"
                         )
                     return int(existing["row_seq_id"])
+            # One reading, taken while holding the write lock: times follow the commit order.
+            now = _utc_now()
+            if "created_at_utc" in table_columns and row.get("created_at_utc") is None:
+                row["created_at_utc"] = now
+            columns = list(row)
+            sql = (
+                f"INSERT INTO {_quote(table)} ({', '.join(_quote(c) for c in columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})"
+            )
             cursor = conn.execute(sql, [row[c] for c in columns])
             seq_id = cursor.lastrowid
             if seq_id is None:
@@ -680,7 +682,7 @@ class AppendOnlyLedger:
                     "INSERT INTO record_idempotency "
                     "(table_name, idempotency_key, row_seq_id, record_hash, created_at_utc) "
                     "VALUES (?, ?, ?, ?, ?)",
-                    (table, idempotency_key, seq_id, record_hash, _utc_now()),
+                    (table, idempotency_key, seq_id, record_hash, now),
                 )
             return int(seq_id)
 

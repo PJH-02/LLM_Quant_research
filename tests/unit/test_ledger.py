@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -1342,3 +1342,32 @@ def test_lexical_rejection_happens_before_path_resolution(
     monkeypatch.setattr(Path, "resolve", no_resolve)
     with pytest.raises((PolicyViolationError, ZoneAccessDeniedError)):
         AppendOnlyLedger(Path(raw_path), ZoneId.ZONE_A)
+
+
+def test_insert_record_reads_the_clock_once_and_inside_the_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = AppendOnlyLedger(tmp_path / "clock.sqlite", ZoneId.ZONE_A)
+    ledger.initialize()
+    times = iter(f"2026-01-01T00:00:0{n}Z" for n in range(9))
+    writer = ledger._writer
+    inside: list[bool] = []
+
+    @contextmanager
+    def tracked() -> Iterator[sqlite3.Connection]:
+        with writer() as conn:
+            inside.append(True)
+            yield conn
+            inside.pop()
+
+    def clock() -> str:
+        assert inside  # so that the times follow the order of the commits
+        return next(times)
+
+    monkeypatch.setattr(ledger, "_writer", tracked)
+    monkeypatch.setattr(ledger_module, "_utc_now", clock)
+    seq_id = ledger.insert_record("cohorts", MINIMAL_RECORDS["cohorts"], idempotency_key="c")
+    with closing(_raw(ledger.db_path)) as conn:
+        [row] = conn.execute("SELECT created_at_utc FROM cohorts WHERE seq_id = ?", (seq_id,))
+        [key] = conn.execute("SELECT created_at_utc FROM record_idempotency")
+    assert row[0] == key[0] == "2026-01-01T00:00:00Z"
