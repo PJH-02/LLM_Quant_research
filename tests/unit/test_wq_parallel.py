@@ -119,8 +119,17 @@ class FakeBrain:
             self.log.append(("checked", number, self.clock.now))
             return 200, {"is": with_required_checks({"checks": [result]})}, {}
         metrics = {"sharpe": sharpe, "fitness": 1.0, "returns": 0.1, "drawdown": 0.1}
-        body = {"settings": sim["settings"], "is": {**metrics, "turnover": 0.3, "checks": []}}
-        return 200, body, {}
+        return (
+            200,
+            {
+                "id": parts[1],
+                "type": "REGULAR",
+                "settings": sim["settings"],
+                "regular": {"code": sim["regular"]},
+                "is": {**metrics, "turnover": 0.3, "checks": []},
+            },
+            {},
+        )
 
     def times(self, kind: str) -> list[float]:
         return [at for what, _, at in self.log if what == kind]
@@ -133,9 +142,14 @@ def client_type() -> type:
         def __init__(self, email: str, password: str, session: Any, session_file: Any) -> None:
             self.session = session
 
-        def submit_simulation(self, code: str, settings: Any, _retry_net: bool = False) -> Any:
+        def submit_simulation(
+            self, code: str, settings: Any, _retry_auth: bool = False, _retry_net: bool = False
+        ) -> Any:
             body = {"type": "REGULAR", "settings": settings, "regular": code}
-            response = self.session.post(f"https://api.worldquantbrain.com{SIM}", json=body)
+            try:
+                response = self.session.post(f"https://api.worldquantbrain.com{SIM}", json=body)
+            except Exception:  # noqa: BLE001  as the pinned client
+                return None
             if response.status_code == 429:
                 return "RATE_LIMITED"
             return response.headers.get("Location")

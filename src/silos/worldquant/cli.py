@@ -206,7 +206,10 @@ def build_parser() -> argparse.ArgumentParser:
         parallel.add_argument(
             "--parallel",
             type=int,
-            help="Most simulations at once. It can only lower max_concurrent_sims of the policy.",
+            help=(
+                "Most simulations at once for each account. It can only lower max_concurrent_sims "
+                "of the policy."
+            ),
         )
 
     recover = subcommands.add_parser(
@@ -627,7 +630,10 @@ def _parallel(args: argparse.Namespace) -> int | None:
 def _check_one(
     runner: HeadlessGenomicRunner, candidate: WQCandidateSpec, campaign: str, account: str
 ) -> dict[str, Any]:
-    (outcome,) = runner.run_batch([candidate], campaign_id=campaign, check_account=account)
+    # The user names this one expression, so an answer that was lost before does not block it.
+    (outcome,) = runner.run_batch(
+        [candidate], campaign_id=campaign, check_account=account, send_lost_again=True
+    )
     result = outcome.tier2_result
     if result is None:
         detail = outcome.tier1_metrics
@@ -838,14 +844,21 @@ def _tried_variants(ledger: AppendOnlyLedger, catalog: WQCatalog) -> Counter[str
 
 
 def _tried_expressions(ledger: AppendOnlyLedger, catalog: WQCatalog) -> list[str]:
-    """Every expression already checked on this grid, by any command and campaign."""
+    """Every expression already sent or checked on this grid, by any command and campaign."""
     limit = 100_000
     grid = _catalog_grid(catalog)
     rows = ledger.query_events(table="wq_checks", filters=grid, limit=limit)
     if len(rows) == limit:
         raise ValueError(f"more than {limit} recorded checks: the tried list would be incomplete")
     summaries = [json.loads(row["payload_json"]).get("report_summary", {}) for row in rows]
-    return [s["expression"] for s in summaries if isinstance(s.get("expression"), str)]
+    found = [s["expression"] for s in summaries if isinstance(s.get("expression"), str)]
+    # Also those without a result yet, and those whose answer was lost: never sent again.
+    found += [
+        sim.expression
+        for sim in WQZoneCLedgerMirror(ledger).simulations()
+        if sim.expression and sim.settings and grid.items() <= sim.settings.items()
+    ]
+    return list(dict.fromkeys(found))
 
 
 def _evolve(args: argparse.Namespace, zone: _ZoneC) -> dict[str, Any]:

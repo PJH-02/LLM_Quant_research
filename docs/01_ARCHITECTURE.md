@@ -189,12 +189,12 @@ uv run python -m silos.worldquant.cli catalog --live --account wq_rc_main --add-
 
 `catalog`는 허용되는 설정값도 함께 읽는다. 읽지 못하면 이유를 `settings_error`에 적고, 그 카탈로그로는 기본 설정만 쓸 수 있다. 전에 만든 카탈로그에는 `--add-settings-to`로 설정값만 더한 새 파일을 만든다(요청 한 번).
 
-`recover`는 BRAIN이 받아들였지만 원장에 결과가 없는 시뮬레이션을 모두 읽고, 끝난 것은 판정해 기록한다. 새 시뮬레이션은 하지 않는다. `status`가 `RUNNING`(아직 계산 중), `INCOMPLETE`(판정 자료를 다 읽지 못함), `NOT_READ`, `NOT_READABLE`(위치를 읽을 수 없음)이면 목록에 남아 다음에 다시 읽는다. `check`, `evolve`, `w05`가 실행 중일 때는 쓰지 않는다. 그 실행이 아직 기다리는 시뮬레이션도 결과가 없는 것으로 보이기 때문이다.
+`recover`는 BRAIN이 받아들였지만 원장에 최종 결과가 없는 시뮬레이션을 모두 읽고, 끝난 것은 판정해 기록한다. 새 시뮬레이션은 하지 않는다. BRAIN의 수식과 모든 설정이 보낸 것과 같아야 판정한다. 보낸 수식이나 설정이 다 기록되지 않은 예전 행은 읽어서 보여 주지만 `SUBMITTABLE`이 되지 않는다. `UNKNOWN`은 답을 받지 못한 요청이다. 주소가 없어 읽을 수 없으므로 한 번만 보여 준다. `status`가 `RUNNING`(아직 계산 중), `PENDING`(검사가 끝나지 않음), `INCOMPLETE`(판정 자료를 다 읽지 못함), `NOT_READ`, `NOT_READABLE`(위치를 읽을 수 없음)이면 목록에 남아 다음에 다시 읽는다. `check`, `evolve`, `w05`가 실행 중일 때는 쓰지 않는다. 그 실행이 아직 기다리는 시뮬레이션도 결과가 없는 것으로 보이기 때문이다.
 
 | 판정 | 뜻 |
 |---|---|
 | `SUBMITTABLE` | 필수 검사가 모두 공식 `PASS`다. |
 | `CHECKS_FAIL` | 공식 `FAIL`이 있다. 다른 검사가 계산 중이어도 바뀌지 않는다. `failed_names`에 이름이 모두 나온다. |
 | `CORR_BLOCKED` | 상관 검사가 `FAIL`이다. 또는 `/check`는 아직 계산 중인데 상관 조회값이 기준 이상이다. 어느 쪽인지 `reason`에 나온다. |
-| `CHECKS_PENDING` | `FAIL`은 없지만 BRAIN이 계산을 끝내지 않았다. 나중에 `correlation`으로 다시 확인한다. |
+| `CHECKS_PENDING` | `FAIL`은 없지만 BRAIN이 계산을 끝내지 않았다. 나중에 `recover`나 `correlation`으로 다시 확인한다. |
 | `CHECK_UNVERIFIED` | 필수 검사가 빠졌거나, 응답의 지역·유니버스·delay가 요청과 다르거나, 값의 형식이 이상하거나, 응답끼리 모순된다. 필수 검사는 모두 통과했지만 뜻이 확인되지 않은 경고가 남은 경우도 여기에 속한다. 이유는 `reason`에 나온다. |

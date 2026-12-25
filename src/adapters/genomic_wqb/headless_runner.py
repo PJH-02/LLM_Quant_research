@@ -34,11 +34,11 @@ from adapters.genomic_wqb.brain_reads import (
     run_steps,
 )
 from adapters.genomic_wqb.nosubmit_client import SafeWqbSessionFacade
-from adapters.genomic_wqb.sim_slots import SlotLimit
+from adapters.genomic_wqb.sim_slots import BrainBusyError, SlotLimit
 from core.budget import BudgetManager
 from core.clock import utc_now_iso
 from core.contracts import WQLifecycleState
-from core.exceptions import PolicyViolationError
+from core.exceptions import BudgetExceededError, PolicyViolationError
 from core.schemas import BudgetDelta, BudgetRequest
 from silos.worldquant.account_router import WQAccountRouter
 from silos.worldquant.check_response import (
@@ -53,7 +53,12 @@ from silos.worldquant.judge import (
     evaluate_tier2_submission_checks,
 )
 from silos.worldquant.ledger_mirror import OpenSimulation, WQZoneCLedgerMirror
-from silos.worldquant.sim_settings import SettingsError, complete_settings, differences
+from silos.worldquant.sim_settings import (
+    DEFAULT_SETTINGS,
+    SettingsError,
+    complete_settings,
+    differences,
+)
 
 __all__ = ["HeadlessGenomicRunner", "WQCandidateSpec", "WQSimOutcome", "each_outcome"]
 
@@ -71,6 +76,15 @@ _POLL_DEADLINE_SEC = 3600.0
 _POLL_STALL_SEC = 900.0
 _POLL_INTERVAL_SEC = 5.0
 _POLL_ERROR_INTERVAL_SEC = 20.0
+_POLL_MISSING_MAX = 5  # 404 in a row. One may come right after the POST, 80 seconds of them not.
+_UNKNOWN = (
+    "The answer was lost, so it is unknown whether BRAIN runs this simulation. It counts as one "
+    "used and is not sent again automatically. Look for the expression in BRAIN"
+)
+_NOT_WRITTEN_DOWN = (
+    "the ledger does not hold the expression and every setting that was sent, so this alpha can "
+    "never be SUBMITTABLE here"
+)
 
 
 @dataclass(frozen=True)
@@ -120,6 +134,7 @@ class _Task:
     steps: Steps[None] = field(init=False)
     waits_for_slot: bool = False
     account: str = _NO_ACCOUNT
+    also_needs: str | None = None  # the account of a second simulation
     alpha_id: str | None = None
     state: WQLifecycleState = WQLifecycleState.SYNTAX_VALID
     metrics: dict[str, Any] = field(default_factory=dict)
@@ -127,12 +142,15 @@ class _Task:
     cache_hit: bool = False
     accepted: list[tuple[str, str]] = field(default_factory=list)  # account and location
     closed: set[str] = field(default_factory=set)  # locations with nothing left to read
+    noted: set[str] = field(default_factory=set)  # those of them that are in the ledger
+    alphas: dict[str, str] = field(default_factory=dict)  # by location
     session_lost: bool = False
 
     def note(self) -> str:
         used = len(self.accepted)
         places = ", ".join(location for _, location in self.accepted)
-        return f"(accepted by BRAIN as {places}, {used} slot{'s' * (used > 1)} used)"
+        kind = "counted" if self.metrics.get("answer_lost") else "accepted by BRAIN"
+        return f"({kind} as {places}, {used} slot{'s' * (used > 1)} used)"
 
     def outcome(self) -> WQSimOutcome:
         if "error" in self.metrics and self.accepted:
@@ -184,6 +202,29 @@ def _assert_guarded(client: object) -> SafeWqbSessionFacade:
             f"WQ client {type(client).__name__} is not a no-submit guarded facade (UD-04)"
         )
     return client
+
+
+def _failure_text(task: _Task, exc: _SimFailure) -> str:
+    return f"{exc} {task.note()}" if task.metrics.get("answer_lost") else str(exc)
+
+
+def _is_final(result: WQEvaluationResult) -> bool:
+    pending = result.lifecycle_state is WQLifecycleState.CHECKS_PENDING
+    return not pending and "not_read" not in result.report_summary
+
+
+def _plain(code: object) -> str | None:
+    """An expression without spaces, which mean nothing in it."""
+    return "".join(code.split()) if isinstance(code, str) else None
+
+
+def _with_types(settings: dict[str, Any] | None) -> dict[str, Any]:
+    """Recorded settings as they were sent. Older rows hold only some, and numbers as text."""
+    given = settings or {}
+    try:
+        return {name: complete_settings(given)[name] for name in given}
+    except (SettingsError, KeyError):
+        return given  # compared as it is, so it can only be refused
 
 
 def _alpha_id_of(poll_result: object) -> str | None:
@@ -271,6 +312,7 @@ class HeadlessGenomicRunner:
         self._slots: dict[str, SlotLimit] = {}
         self._tasks: list[_Task] = []
         self._active_keys: set[str] = set()
+        self._lost_keys: set[str] = set()  # sent before, answer lost: never sent again
         self._stopping = False
         self._clients: dict[str, SafeWqbSessionFacade] = {}
 
@@ -324,6 +366,7 @@ class HeadlessGenomicRunner:
         progress_url = yield from self._send(task, client, slots)
         try:
             alpha_id: str = yield from self._wait_for_alpha(client, progress_url)
+            task.alphas[task.accepted[-1][1]] = alpha_id
             return alpha_id
         except _SimFailure as exc:
             if exc.final:
@@ -345,8 +388,9 @@ class HeadlessGenomicRunner:
             task.waits_for_slot = False
             if self._stopping:
                 raise _SimFailure("Not sent, because the run stops after an error")
-            if self._router.remaining_sim_quota(alias) <= 0:
-                raise _SimFailure(f"Account {alias} has used its daily simulations")
+            for name in (alias, task.also_needs or alias):
+                if self._router.remaining_sim_quota(name) <= 0:
+                    raise BudgetExceededError(f"Account {name} has used its daily simulations")
             reservation = self._budget.reserve(
                 BudgetRequest(request_id=f"wqsim-{uuid.uuid4().hex}", wq_sim_slots=1),
                 campaign_id=task.campaign_id,
@@ -357,13 +401,17 @@ class HeadlessGenomicRunner:
                 if progress_url != "RATE_LIMITED":
                     if not isinstance(progress_url, str) or not progress_url.strip():
                         text = client.request_error or "BRAIN returned no simulation Location"
+                        if client.answer_lost:
+                            raise _SimFailure(f"{text}. {_UNKNOWN}")
                         if client.http_status == 401:
                             raise _SessionLost(f"Session expired. Run login again. {text}")
                         raise _SimFailure(text)
                     accepted = True
                     slots.accepted()
             finally:
-                if not accepted:
+                if not accepted and client.answer_lost:
+                    self._note_lost(task, alias, settings, reservation.reservation_id)
+                elif not accepted:
                     self._budget.settle(reservation.reservation_id, BudgetDelta(), "CANCELLED")
             if accepted:
                 break
@@ -388,11 +436,33 @@ class HeadlessGenomicRunner:
             raise
         return str(progress_url)
 
+    def _note_lost(
+        self, task: _Task, alias: str, settings: dict[str, Any], reservation_id: str
+    ) -> None:
+        """BRAIN may have taken this simulation, so it counts as one and is not sent again."""
+        place = f"unknown:{reservation_id}"
+        task.accepted.append((alias, place))
+        task.metrics["answer_lost"] = True
+        self._lost_keys.add(self.lint_and_canonicalize(task.spec)[2])
+        try:
+            self._mirror.record_simulation(
+                alias,
+                place,
+                accepted_at_utc=utc_now_iso(),
+                reservation_id=reservation_id,
+                campaign_id=task.campaign_id,
+                expression=task.spec.expression,
+                settings=settings,
+                answer_lost=True,
+            )
+        finally:
+            self._budget.settle(reservation_id, BudgetDelta(wq_sim_slots=1))
+
     @staticmethod
     def _wait_for_alpha(client: SafeWqbSessionFacade, progress_url: str) -> Steps[str]:
         started = changed = time.monotonic()
         seen: object = None
-        refused = 0
+        refused = missing = 0
         while True:
             yield 0.0  # others get a turn before each request
             poll, ended = client.poll_once(progress_url)
@@ -410,6 +480,12 @@ class HeadlessGenomicRunner:
                 if client.http_status is None or client.http_status >= 300:
                     wait = _POLL_ERROR_INTERVAL_SEC
                 wait = max(wait, retry_after_seconds(client.retry_after) or 0.0)
+            missing = missing + 1 if client.http_status in (404, 410) else 0
+            if missing == _POLL_MISSING_MAX:  # nothing to cancel, and recover may look once more
+                raise _SimFailure(
+                    f"BRAIN does not know this simulation (HTTP {client.http_status}, "
+                    f"{missing} times)"
+                )
             # No status is the queue, not a stall. Only the deadline ends that.
             mark = (poll.get("status"), poll.get("progress")) if poll else (None, None)
             if mark[0] is None or mark != seen:
@@ -444,7 +520,7 @@ class HeadlessGenomicRunner:
         try:
             task.alpha_id = yield from self._simulate(task, client)
         except _SimFailure as exc:
-            task.metrics["error"] = str(exc)
+            task.metrics["error"] = _failure_text(task, exc)
             task.session_lost = isinstance(exc, _SessionLost)
             return None
         reader = PoliteReader(client, wait_sec=_ALPHA_WAIT_SEC, shared=True)
@@ -494,10 +570,12 @@ class HeadlessGenomicRunner:
         own_metrics = task.account == rc_alias
         state, metrics = task.state, task.metrics
         if not own_metrics:
+            # The first account's result is read, whatever happens on the second one.
+            task.closed.update(location for _, location in task.accepted)
             try:
                 alpha_id = yield from self._simulate(task, client)
             except _SimFailure as exc:
-                task.metrics["error"] = str(exc)
+                task.metrics["error"] = _failure_text(task, exc)
                 task.session_lost = isinstance(exc, _SessionLost)
                 task.tier2 = self._unverified(f"rc-unsimulated-{uuid.uuid4().hex[:8]}", rc_alias)
                 return
@@ -529,11 +607,17 @@ class HeadlessGenomicRunner:
         own_metrics: bool,
         sim_slots: int,
         campaign_id: str,
+        doubt: str | None = None,
     ) -> Steps[WQEvaluationResult]:
-        """Read the correlations and the official checks, judge them and record one new row."""
-        errors: list[str] = []
-        if state is not WQLifecycleState.METRIC_CHECKED:
-            errors.append(report.get("error") or f"Tier-1: {state.value}")
+        """Read the correlations and the official checks, judge them and record one new row.
+
+        ``doubt`` is a reason why this alpha can never be SUBMITTABLE. ``not_read`` in the summary
+        lists what another try may still read.
+        """
+        errors: list[str] = [report["error"]] if report.get("error") else []
+        known = [doubt] if doubt else []
+        if not errors and state is not WQLifecycleState.METRIC_CHECKED:
+            known.append(f"Tier-1: {state.value}")
         # Correlations come first: asking for them starts the calculation that /check reports.
         client = reader.client
         correlations: dict[str, Correlation] = {}
@@ -571,8 +655,10 @@ class HeadlessGenomicRunner:
             self_corr=own.value if own else None,
             prod_corr=prod.value if prod else None,
             self_peers=own.peers if own else (),
-            verification_errors=tuple(errors),
+            verification_errors=(*known, *errors),
         )
+        if errors:
+            result.report_summary["not_read"] = errors
         result.report_summary["expression"] = expression
         result.report_summary["most_correlated"] = [
             {"alpha_id": peer, "correlation": value}
@@ -608,16 +694,25 @@ class HeadlessGenomicRunner:
         return check
 
     def check_existing(
-        self, alpha_id: str, *, account: str, settings: dict[str, Any] | None, campaign_id: str
+        self,
+        alpha_id: str,
+        *,
+        account: str,
+        settings: dict[str, Any] | None,
+        campaign_id: str,
+        expression: str | None = None,
+        doubt: str | None = None,
     ) -> tuple[WQEvaluationResult, dict[str, Any]]:
         """Judge an alpha that is already on BRAIN. Uses no simulation slot.
 
-        Without ``settings`` (nobody wrote down what was requested) its own grid is used.
+        ``settings`` and ``expression`` are what was requested, and BRAIN must report the same. The
+        grid that ``settings`` does not name is the alpha's own. ``doubt`` rules out SUBMITTABLE.
         """
         if not _ALPHA_ID.fullmatch(alpha_id):
             raise PolicyViolationError("alpha id must be 1 to 32 ASCII letters or digits")
         self._router.assert_tier2_allowed(account)
-        if settings is not None:
+        settings = settings or {}
+        if "region" in settings:
             self._assert_check_route(account, str(settings["region"]))
         client = self._client(account)
         reader = PoliteReader(client, wait_sec=_ALPHA_WAIT_SEC, shared=True)
@@ -627,14 +722,15 @@ class HeadlessGenomicRunner:
             raise PolicyViolationError(f"BRAIN returned no settings for alpha {alpha_id}")
         if alpha.get("type") != "REGULAR":
             raise PolicyViolationError("Only REGULAR alphas are judged, and this is another type")
-        if settings is None:
-            settings = {key: actual.get(key) for key in GRID_KEYS}
-            self._assert_check_route(account, str(settings["region"]))
+        settings = {key: actual.get(key) for key in GRID_KEYS} | settings
+        self._assert_check_route(account, str(settings["region"]))
         # The policy depends on the grid, so a wrong option must not pick another grid's rules.
         if wrong := differences(settings, actual):
             raise PolicyViolationError(client.explain(f"Alpha {alpha_id}: {'; '.join(wrong)}"))
         code = alpha.get("regular")
         code = code.get("code") if isinstance(code, dict) else code
+        if expression is not None and _plain(code) != _plain(expression):
+            raise PolicyViolationError(f"Alpha {alpha_id} has another expression than was sent")
         state, report = run_steps(self._harvest(reader, alpha_id, settings))
         result = run_steps(
             self._verdict(
@@ -647,6 +743,7 @@ class HeadlessGenomicRunner:
                 own_metrics=True,
                 sim_slots=0,
                 campaign_id=campaign_id,
+                doubt=doubt,
             )
         )
         return result, report
@@ -669,10 +766,16 @@ class HeadlessGenomicRunner:
         *,
         campaign_id: str,
         check_account: str | None = None,
+        send_lost_again: bool = False,
     ) -> list[WQSimOutcome]:
         """All outcomes in the order of the candidates."""
         outcomes = list(
-            self.iter_batch(candidates, campaign_id=campaign_id, check_account=check_account)
+            self.iter_batch(
+                candidates,
+                campaign_id=campaign_id,
+                check_account=check_account,
+                send_lost_again=send_lost_again,
+            )
         )
         order = {id(spec): number for number, spec in enumerate(candidates)}
         return sorted(outcomes, key=lambda outcome: order[id(outcome.candidate)])
@@ -693,14 +796,22 @@ class HeadlessGenomicRunner:
             task.state, task.metrics = cached.tier1_state, dict(cached.tier1_metrics)
             task.cache_hit = True  # without a verdict: SUBMITTABLE never comes from the cache
             return
+        if key in self._lost_keys:
+            task.metrics["error"] = f"Not sent again. {_UNKNOWN}"
+            return
+        if account is None:  # without a second simulation the first one leads to nothing
+            region = spec.settings.get("region", "USA")
+            task.also_needs = self._router.pick_tier2_check_account(region)
         self._active_keys.add(key)
         try:
             reader = yield from self._tier1(task, account)
             # Diagnostic checks on a consultant's own simulation also show failed metrics.
             judged = task.state is WQLifecycleState.METRIC_CHECKED or account is not None
-            if reader is not None and judged:
+            if reader is not None and judged and not task.session_lost:
                 yield from self._tier2(task, reader)
-            self._close_locations(task)
+            if self._complete(task):
+                task.closed.update(location for _, location in task.accepted)
+            self._note_closed(task)
             if "error" not in task.metrics:
                 self._cache[key] = replace(
                     task.outcome(),
@@ -712,23 +823,29 @@ class HeadlessGenomicRunner:
             self._active_keys.discard(key)
             self._wake_waiting()
 
-    def _close_locations(self, task: _Task) -> None:
+    @staticmethod
+    def _complete(task: _Task) -> bool:
+        """Whether BRAIN has nothing more to say. PENDING is no final result."""
+        if "error" in task.metrics:
+            return False
+        return task.tier2 is None or _is_final(task.tier2)
+
+    def _note_closed(self, task: _Task) -> None:
         """Record which simulations need no second look. The others stay open for recover."""
-        unread = task.tier2 is not None and "verification_errors" in task.tier2.report_summary
-        complete = "error" not in task.metrics and not unread
         result = task.tier2
-        state = task.state if result is None else result.lifecycle_state
         for alias, location in task.accepted:
+            if location not in task.closed or location in task.noted:
+                continue
             own = result is not None and result.account_alias == alias
-            if complete or location in task.closed:
-                task.closed.add(location)
-                self._mirror.record_simulation_finished(
-                    alias,
-                    location,
-                    alpha_id=result.alpha_id if own and result and complete else task.alpha_id,
-                    state=state.value,
-                    campaign_id=task.campaign_id,
-                )
+            state = result.lifecycle_state if own and result else task.state
+            self._mirror.record_simulation_finished(
+                alias,
+                location,
+                alpha_id=task.alphas.get(location),
+                state=state.value,
+                campaign_id=task.campaign_id,
+            )
+            task.noted.add(location)
 
     def _room(self, account: str | None) -> float:
         """Seconds until the next candidate may be asked for. Late, so that it can use results."""
@@ -771,12 +888,14 @@ class HeadlessGenomicRunner:
             self._tasks.remove(task)
             if not task.accepted:
                 return self._halt(batch, exc)
+            self._note_closed(task)
             text = self._client(task.accepted[-1][0]).explain(str(exc))
             own = self._unfinished(task, f"{type(exc).__name__}: {text}")
             if isinstance(exc, KeyboardInterrupt):
                 exc.add_note(task.note())
                 return [own, *self._halt(batch, exc)]
-            error = PolicyViolationError(own.tier1_metrics["error"])
+            kept = isinstance(exc, (BudgetExceededError, BrainBusyError))
+            error = (type(exc) if kept else PolicyViolationError)(own.tier1_metrics["error"])
             error.__cause__ = exc
             return [own, *self._halt(batch, error)]
         if not task.session_lost:
@@ -829,18 +948,21 @@ class HeadlessGenomicRunner:
         *,
         campaign_id: str,
         check_account: str | None = None,
+        send_lost_again: bool = False,
     ) -> Generator[WQSimOutcome, None, None]:
         """Outcomes in the order in which they finish, with several simulations at once.
 
         A candidate is asked for only when it can be sent. None means that there is none before
         the next outcome. After an error nothing new starts, the running simulations finish, and
         then the error is raised. After an interrupt or a lost session every running simulation
-        is returned at once with ``error`` and its location.
+        is returned at once with ``error`` and its location. ``send_lost_again`` is only for a
+        person who has looked in BRAIN: it allows an alpha whose answer was lost before.
         """
         if self._tasks:
             raise PolicyViolationError("This runner is already working on another batch")
         batch = _Batch(iter(candidates), campaign_id, check_account)
         self._stopping = False
+        self._lost_keys = set() if send_lost_again else self._lost_before()
         try:
             while batch.open or self._tasks:
                 try:
@@ -860,10 +982,23 @@ class HeadlessGenomicRunner:
                 task.steps.close()
             self._tasks.clear()
 
+    def _lost_before(self) -> set[str]:
+        """Alphas of any run and account whose answer was lost."""
+        return {
+            self.lint_and_canonicalize(
+                WQCandidateSpec(sim.expression, sim.settings, None, "", "ledger")
+            )[2]
+            for sim in self._mirror.simulations()
+            if sim.answer_lost and sim.expression is not None and sim.settings is not None
+        }
+
     # ------------------------------------------------------------------ recovery
 
     def recover(self, account: str) -> list[dict[str, Any]]:
-        """Read every accepted simulation without a recorded result. Uses no simulation."""
+        """Read every accepted simulation without a final result. Uses no simulation.
+
+        One whose answer was lost has no address on BRAIN, so it is only shown, and only once.
+        """
         self._router.assert_tier2_allowed(account)
         client = self._client(account)
         rows: list[dict[str, Any]] = []
@@ -890,6 +1025,15 @@ class HeadlessGenomicRunner:
 
     def _recover_one(self, client: SafeWqbSessionFacade, sim: OpenSimulation) -> dict[str, Any]:
         alias = client.account_alias
+
+        def close(alpha_id: str | None, state: str) -> None:
+            self._mirror.record_simulation_finished(
+                alias, sim.location, alpha_id=alpha_id, state=state, campaign_id=sim.campaign_id
+            )
+
+        if sim.answer_lost:
+            close(None, "UNKNOWN")
+            return {"status": "UNKNOWN", "reason": _UNKNOWN}
         reader = PoliteReader(client, wait_sec=_RECOVER_WAIT_SEC)
         try:
             body = reader.get(sim.location, pending_until=time.monotonic())
@@ -901,20 +1045,24 @@ class HeadlessGenomicRunner:
             raise
         status = body.get("status") if isinstance(body, dict) else None
         if status in ("FAIL", "ERROR"):
-            self._mirror.record_simulation_finished(
-                alias, sim.location, alpha_id=None, state=status, campaign_id=sim.campaign_id
-            )
+            close(None, status)
             reason = client.explain(body.get("message")) or client.simulation_details(sim.location)
             return {"status": "FAILED", "reason": reason}
         alpha_id = _alpha_id_of(body)
         if alpha_id is None:
             return {"status": "RUNNING" if status is None else "NOT_READABLE"}
-        known = self._mirror.has_official_check(alpha_id, alias)
         found: dict[str, Any] = {"status": "ALREADY_RECORDED", "alpha_id": alpha_id}
         state = "RECORDED"
-        if not known:
+        if not self._mirror.has_final_check(alpha_id, alias):
+            settings = _with_types(sim.settings)
+            proven = sim.expression is not None and settings.keys() == DEFAULT_SETTINGS.keys()
             result, report = self.check_existing(
-                alpha_id, account=alias, settings=sim.settings, campaign_id=sim.campaign_id
+                alpha_id,
+                account=alias,
+                settings=settings,
+                campaign_id=sim.campaign_id,
+                expression=sim.expression,
+                doubt=None if proven else _NOT_WRITTEN_DOWN,
             )
             summary, state = result.report_summary, result.lifecycle_state.value
             found |= {
@@ -924,9 +1072,7 @@ class HeadlessGenomicRunner:
                 "reason": summary["reason"],
                 "metrics": report.get("metrics", {}),
             }
-            if "verification_errors" in summary:
-                return found | {"status": "INCOMPLETE"}  # stays open for another try
-        self._mirror.record_simulation_finished(
-            alias, sim.location, alpha_id=alpha_id, state=state, campaign_id=sim.campaign_id
-        )
+            if not _is_final(result):  # stays open for another try
+                return found | {"status": "INCOMPLETE" if "not_read" in summary else "PENDING"}
+        close(alpha_id, state)
         return found

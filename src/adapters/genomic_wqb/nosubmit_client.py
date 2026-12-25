@@ -339,6 +339,12 @@ class SafeWqbSessionFacade:
         session = self._client.session
         return session.retry_after if isinstance(session, BrainSession) else None
 
+    @property
+    def answer_lost(self) -> bool:
+        """The last simulation was sent and BRAIN may have taken it, but its answer is missing."""
+        session = self._client.session
+        return isinstance(session, BrainSession) and session.unanswered_post
+
     def explain(self, value: object) -> str:
         """BRAIN text through the secret filter. The only way it may reach a message."""
         session = self._client.session
@@ -365,8 +371,14 @@ class SafeWqbSessionFacade:
     def submit_simulation(self, *args: Any, **kwargs: Any) -> Any:
         if not isinstance(self._client.session, BrainSession):
             return self._client.submit_simulation(*args, **kwargs)
-        # Do not replay an ambiguous POST on a network timeout.
-        location = self._client.submit_simulation(*args, **kwargs, _retry_net=True)
+        # The pinned client must never send a POST again by itself: after a 401 it would forget
+        # that a timeout may hide an accepted job. Only a certain 401 or 403 is repeated, here.
+        session = self._client.session
+        session.status, session.unanswered_post = None, False
+        once = {"_retry_auth": True, "_retry_net": True}
+        location = self._client.submit_simulation(*args, **kwargs, **once)
+        if location is None and session.status in (401, 403) and self.reload_session():
+            location = self._client.submit_simulation(*args, **kwargs, **once)
         if not location or location == "RATE_LIMITED":
             return location
         url = urljoin("https://api.worldquantbrain.com/", location)
@@ -376,6 +388,7 @@ class SafeWqbSessionFacade:
             or target.netloc != "api.worldquantbrain.com"
             or not target.path.startswith("/simulations/")
         ):
+            session.unanswered_post = True  # it exists, but nobody can read it
             raise PolicyViolationError("Invalid BRAIN simulation Location")
         assert_not_submit_url(url)
         return url

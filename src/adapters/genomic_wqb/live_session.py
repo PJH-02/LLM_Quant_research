@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import requests
+from urllib3.exceptions import NewConnectionError
 
 from core.exceptions import PolicyViolationError
 from silos.worldquant.check_response import has_fallback_marker
@@ -26,6 +27,14 @@ def safe_text(value: object, secrets: tuple[object, ...] = ()) -> str:
     return " ".join(value.split())[:400]
 
 
+def _never_connected(exc: requests.RequestException) -> bool:
+    """Whether the request cannot have left this computer."""
+    if isinstance(exc, requests.ConnectTimeout):
+        return True
+    reason = getattr(exc.args[0], "reason", None) if exc.args else None
+    return isinstance(reason, NewConnectionError)
+
+
 class BrainSession(requests.Session):
     """Preserve useful diagnostics when the pinned client returns None on HTTP errors."""
 
@@ -36,6 +45,8 @@ class BrainSession(requests.Session):
         self.status: int | None = None
         self.retry_after: str | None = None
         self.alpha_settings: object = None  # of the alpha that the last request read
+        # A simulation was sent, and nothing proves that BRAIN refused it.
+        self.unanswered_post = False
 
     def explain(self, value: object) -> str:
         auth = self.auth
@@ -50,15 +61,20 @@ class BrainSession(requests.Session):
         if request.method == "POST" and target.path == "/authentication" and not self.login:
             raise PolicyViolationError("Session expired. Run login first.")
         self.error = self.status = self.retry_after = self.alpha_settings = None
+        simulation = request.method == "POST" and target.path == "/simulations"
+        self.unanswered_post = simulation
         try:
             response = super().send(request, **kwargs)
-        except requests.Timeout:
-            self.error = "BRAIN request timed out"
-            raise
-        except requests.RequestException:
-            self.error = "BRAIN connection failed"
+        except requests.RequestException as exc:
+            timeout = isinstance(exc, requests.Timeout)
+            self.error = "BRAIN request timed out" if timeout else "BRAIN connection failed"
+            if _never_connected(exc):
+                self.unanswered_post = False
             raise
         self.status = response.status_code
+        # An error of the server or of a gateway says nothing about the job behind it.
+        taken = response.ok and response.headers.get("Location")
+        self.unanswered_post = simulation and not taken and not 300 <= self.status < 500
         self.retry_after = response.headers.get("Retry-After")
         if response.status_code == 429:
             self.error = "BRAIN concurrency or rate limit (HTTP 429). Retry later."

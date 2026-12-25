@@ -175,7 +175,9 @@ class _SeedOption:
 
 # Asks for one simulation after the other and gets each result back.
 type _Request = tuple[Node, Mapping[str, Any], str]
-type _Evaluation = Generator[_Request, tuple[WQSimOutcome, Measurement | None], None]
+# None asks for nothing: it waits until the budget of another test may be free again.
+type _Reply = tuple[WQSimOutcome, Measurement | None]
+type _Evaluation = Generator[_Request | None, _Reply | None, None]
 
 
 @dataclass(eq=False)
@@ -274,6 +276,7 @@ class EvolveEngine:
         self._hypotheses: set[str] = set()
         self._limit = self._attempts = self._slots = self._robustness_slots = 0
         self._queue: deque[_Job] = deque()  # neighbours of a pass, before any new proposal
+        self._waiting: list[_Job] = []  # passes whose test has no budget yet
         self._running: dict[int, _Job] = {}
         self._owed: dict[str, int] = {}  # neighbours of a pass that have no result yet
         self._proposals = self._completions = 0
@@ -904,12 +907,25 @@ class EvolveEngine:
         searching = sum(job.kind != "robustness" for job in self._running.values())
         return self._limit - self._attempts - searching - sum(self._owed.values())
 
+    def _reachable(self) -> int:
+        """What may be left when the tests of earlier passes end at their next simulation."""
+        testing = sum(job.kind == "robustness" for job in self._running.values())
+        return self._left() + sum(self._owed.values()) - testing
+
+    def _reserved(self) -> bool:
+        """Whether one more proposal would take the test away from a pass that may still come.
+
+        A pass without its test is not reported. When too little is left for a test in any case,
+        waiting protects nothing, so the last simulations run together.
+        """
+        after, needed = self._left() - 1, self._per_pass
+        searching = any(job.kind != "robustness" for job in self._running.values())
+        # Without one that runs, only the proposal itself could need the test.
+        return after < needed <= self._reachable() - (not searching)
+
     def _search_job(self) -> _Job | None:
         """The next proposal, or None when there is no budget or no idea for one."""
-        searching = any(job.kind != "robustness" for job in self._running.values())
-        left = self._left()
-        # A pass without its neighbours is not reported, so one that may still come keeps theirs.
-        if left < 1 or (searching and left <= self._per_pass):
+        if self._left() < 1 or self._waiting or self._reserved():
             self._stop = "SIMS_USED"
             return None
         if (candidate := self._propose()) is None:
@@ -917,7 +933,9 @@ class EvolveEngine:
             return None
         self._stop = "SIMS_USED"
         evaluation = self._evaluate(candidate, self._slots + len(self._running))
-        return _Job(candidate, *next(evaluation), evaluation)
+        request = next(evaluation)
+        assert request is not None  # the first request is the candidate itself
+        return _Job(candidate, *request, evaluation)
 
     def _jobs(self) -> Iterator[WQCandidateSpec | None]:
         """What to simulate next. The runner asks whenever BRAIN has room for one more."""
@@ -984,14 +1002,22 @@ class EvolveEngine:
             self._stop_error = f"{self._stop_error}; {error}" if self._stop_error else error
             interrupt = exc if isinstance(exc, KeyboardInterrupt) else None
         self._last_order = self._order(job)
-        try:
-            request = job.evaluation.send((outcome, m))
-        except StopIteration:
-            pass
-        else:
-            self._queue.append(_Job(job.candidate, *request, job.evaluation))
+        self._resume(job, (outcome, m))
+        waiting, self._waiting = self._waiting, []
+        for other in waiting:
+            self._resume(other, None)
         if interrupt is not None:
             raise interrupt
+
+    def _resume(self, job: _Job, reply: _Reply | None) -> None:
+        try:
+            request = job.evaluation.send(reply)
+        except StopIteration:
+            return
+        if request is None:
+            self._waiting.append(job)
+        else:
+            self._queue.append(_Job(job.candidate, *request, job.evaluation))
 
     def _order(self, job: _Job) -> dict[str, int]:
         return {
@@ -1064,7 +1090,7 @@ class EvolveEngine:
 
     def _robustness(
         self, candidate: Candidate, center: Measurement, rows: list[dict[str, Any]]
-    ) -> Generator[_Request, tuple[WQSimOutcome, Measurement | None], str]:
+    ) -> Generator[_Request | None, _Reply | None, str]:
         """The verdict. ``rows`` gets every finished neighbour, also if a later one raises."""
         own = candidate.settings
         neighbours = self._neighbours(candidate.tree)
@@ -1072,11 +1098,19 @@ class EvolveEngine:
             return "UNVERIFIED"
         cases = [("look-back", tree, own) for tree in neighbours]
         cases += [("settings", candidate.tree, s) for s in self._settings_neighbours(own)]
-        if self._left() < len(cases):
-            return "NOT_RUN_BUDGET"
         floor = self._policy.min_neighbour_sharpe_ratio * center.metrics["Sharpe"]
-        self._owed[candidate.id] = len(cases)
         try:
+            while True:
+                # A settings variant may already have measured some of them.
+                new = {self._key(tree, settings) for _, tree, settings in cases} - set(self._known)
+                if self._stop_error is not None:
+                    return "NOT_FINISHED"
+                if len(new) <= self._left():
+                    break
+                if len(new) > self._reachable():
+                    return "NOT_RUN_BUDGET"
+                yield None  # the test of another pass may end early
+            self._owed[candidate.id] = len(new)
             # One after the other, because the first may settle it.
             for varied, tree, settings in cases:
                 if self._stop_error is not None:
@@ -1084,11 +1118,13 @@ class EvolveEngine:
                 key = self._key(tree, settings)
                 order: dict[str, Any] = {"reused": True}
                 m: Measurement | None
-                if key in self._known:  # a settings variant may already have measured it
+                if key in self._known:
                     outcome, m = self._known[key]
-                    self._owed[candidate.id] -= 1
+                    self._owed[candidate.id] -= key in new  # measured by another one since then
                 else:
-                    outcome, m = yield tree, settings, "robustness"
+                    reply = yield tree, settings, "robustness"
+                    assert reply is not None
+                    outcome, m = reply
                     if outcome.cache_hit and key in self._known:
                         outcome, m = self._known[key]
                     else:
@@ -1110,7 +1146,7 @@ class EvolveEngine:
         except BudgetExceededError:
             return "NOT_RUN_BUDGET"
         finally:
-            del self._owed[candidate.id]
+            self._owed.pop(candidate.id, None)
 
     @staticmethod
     def _result_row(outcome: WQSimOutcome, m: Measurement | None) -> dict[str, Any]:
@@ -1123,8 +1159,10 @@ class EvolveEngine:
             error_kind = "lint"
         elif "error" in report:
             error_kind = "lost" if slots else "refused"
+            if "answer_lost" in report:
+                error_kind = "unknown"  # sent and counted, but BRAIN may not have taken it
         row: dict[str, Any] = {
-            "accepted": slots > 0,  # BRAIN took the job: only this is a simulation
+            "accepted": slots > 0,  # counts as a simulation
             "slots": slots,
             "error_kind": error_kind,
             "expression": outcome.candidate.expression,
@@ -1169,7 +1207,9 @@ class EvolveEngine:
         """``before`` counts the simulations of this run that were sent earlier."""
         niche = self.niche(candidate.tree)
         hypotheses = [part.hypothesis for part in candidate.parts]
-        outcome, m = yield candidate.tree, candidate.settings, candidate.kind
+        reply = yield candidate.tree, candidate.settings, candidate.kind
+        assert reply is not None
+        outcome, m = reply
         if outcome.sim_slots_consumed:
             self._hypotheses.update(h.id for h in hypotheses)
         row = {
@@ -1304,6 +1344,8 @@ class EvolveEngine:
             for job in [*self._queue, *self._running.values()]:
                 if job.kind == "robustness":
                     self._end_check(job, exc)
+            for job in self._waiting:
+                self._end_check(job, exc)
         except (Exception, KeyboardInterrupt) as exc:
             if not self.trials:
                 raise
