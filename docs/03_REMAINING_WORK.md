@@ -48,7 +48,7 @@ $env:PYTHONUTF8 = "1"
    ```powershell
    uv run python -m research.cycle.cli zone-b-eval --register-only --zone-root C:/QuantResearchOS/zones --ledger-path local/own.sqlite --card-id <CARD_ID> --cohort-json local/cohort.json --strategy local/strategy.py --approved-by human:<id>
    ```
-9. **평가** (**관리자**, `evaluation_at` 이후). 전략은 한 번만 실행됩니다. `RELEASE_PENDING`이 나오면 `release_at` 이후 같은 명령을 다시 실행합니다. 이미 끝난 평가는 반복하지 않습니다. PC가 전략 프로세스를 시작하지 못하면 `HOST_START_FAILED`로 끝나며, 전략에 대한 판정은 아니지만 평가 기회는 쓴 것으로 남으니 다른 무거운 작업을 끄고 실행합니다. 봉 간격 `--bar-interval-ms`의 기본값은 1분봉(`60000`)이고 Campaign 1은 1분봉만 쓰므로 적지 않아도 됩니다. 실제 봉 간격은 보호된 봉 파일을 열어야 알 수 있고 그 파일은 평가 기회를 쓴 뒤에만 열리므로, 간격이 틀려도 미리 막지 못하고 한 번뿐인 평가를 잃습니다. 1분봉이 아닌 파일은 쓰지 마십시오.
+9. **평가** (**관리자**, `evaluation_at` 이후). 전략은 한 번만 실행됩니다. `RELEASE_PENDING`이 나오면 `release_at` 이후 같은 명령을 다시 실행합니다. 이미 끝난 평가는 반복하지 않습니다. PC가 전략 프로세스를 시작하지 못하면 `INVALID`로 끝납니다. 전략에 대한 판정은 아니지만 평가 기회는 쓴 것으로 남으니 다른 무거운 작업을 끄고 실행합니다. 첫 실행은 끝나고 그 뒤의 재실행 검사에서 시작하지 못한 경우도 같습니다. 이유인 `HOST_START_FAILED`는 Zone B 내부 기록에만 남고, 서명된 결과의 `reason_codes`에는 나오지 않습니다. 봉 간격 `--bar-interval-ms`의 기본값은 1분봉(`60000`)이고 Campaign 1은 1분봉만 쓰므로 적지 않아도 됩니다. 실제 봉 간격은 보호된 봉 파일을 열어야 알 수 있고 그 파일은 평가 기회를 쓴 뒤에만 열리므로, 간격이 틀려도 미리 막지 못하고 한 번뿐인 평가를 잃습니다. 1분봉이 아닌 파일은 쓰지 마십시오.
    ```powershell
    uv run python -m research.cycle.cli zone-b-eval --zone-root C:/QuantResearchOS/zones --ledger-path local/own.sqlite --card-id <CARD_ID> --cohort-json local/cohort.json --strategy local/strategy.py --approved-by human:<id> --bars-parquet C:/QuantResearchOS/zones/zone_b/sealed_vault/<봉>.parquet --funding-parquet C:/QuantResearchOS/zones/zone_b/sealed_vault/<펀딩>.parquet --handoff-out local/handoff.json
    ```

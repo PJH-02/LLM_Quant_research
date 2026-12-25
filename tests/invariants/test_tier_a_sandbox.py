@@ -1172,6 +1172,21 @@ def test_only_a_docker_cli_that_never_ran_is_a_host_start_failure(
     assert result.status == "RUNTIME_ERROR" and result.host_start_failed is on_host
 
 
+def test_a_host_error_after_the_docker_cli_started_is_not_a_start_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Unwaitable(_FakeProc):
+        def wait(self, timeout: float | None = None) -> int:
+            raise OSError("the handle is invalid")
+
+    proc = Unwaitable(0, b"", hang=False)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_, **__: proc)
+    runner = DockerTierARunner(zone_map=_isolated_zone_map(tmp_path))
+    result = runner.run_strategy(**_sandbox_inputs(tmp_path))
+    assert result.status == "RUNTIME_ERROR" and "the handle is invalid" in result.stderr_snippet
+    assert proc.killed and result.host_start_failed is False
+
+
 @pytest.mark.parametrize(
     ("mode", "status"),
     [
