@@ -647,6 +647,7 @@ GUARD_TESTS: dict[str, str] = {
     "R_CARD_IDENTITY": "test_report_rejects_card_version_change",
     "R_CLOCK": "test_report_refuses_a_clock_before_the_outcome",
     "R_NEXT_RESEARCH": "test_resume_refuses_a_forged_next_research_event",
+    "R_ATTEMPTS_MOVED": "test_report_is_not_recorded_with_counts_that_moved_meanwhile",
     "R_OUTCOME": "test_report_rejects_forged_ready_event_with_authentic_release",
     "R_OUTCOME_COUNT": "test_report_refuses_two_outcomes_even_if_first_is_authentic",
     "R_OUTCOME_NOT_READY": "test_report_rejects_actual_rejected_outcome",

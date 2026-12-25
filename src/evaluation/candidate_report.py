@@ -7,6 +7,8 @@ import json
 import math
 import os
 import re
+import sqlite3
+import sys
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
@@ -95,7 +97,7 @@ SURVIVOR_LIMITATION: Final = (
     "throughout. Delisted or later listed instruments are left out, which can flatter the results."
 )
 IS_ATTEMPT_EVENT: Final = "IS_ATTEMPT"
-_ATTEMPT_LIMIT: Final = 100_000
+RUNS_SEEN: Final = "runs_seen_seq_id"  # in REPORTED: the last run that the report counted
 REPORT_ACTOR: Final = "own.candidate_report"
 
 GUARD_CODES: Final[frozenset[str]] = frozenset(
@@ -110,6 +112,7 @@ GUARD_CODES: Final[frozenset[str]] = frozenset(
         "R_RENDER",
         "R_PATH_EXISTS",
         "R_PATH_SUFFIX",
+        "R_ATTEMPTS_MOVED",  # another process recorded an attempt or a run meanwhile: retry
         "R_REPORTED_EVENT",  # the REPORTED event is not one this module wrote
         "R_PUBLISHED_TAMPERED",  # the files differ from the digests in the event
         "R_PUBLISHED_CONTENT",  # the files match the event but not the ledger's evidence
@@ -275,7 +278,9 @@ class _Tables(_Strict):
     stress_episodes: dict[str, Metric]
 
 
+# Sections name the entries that repeat what the operator said. Nothing in the ledger confirms them.
 class _Exposure(_Strict):
+    unverified_operator_input: list[str] = ["factor_betas", "notes"]
     gross: NonnegativeMetric
     net: Metric
     factor_betas: dict[str, FiniteFloat] | Literal["UNKNOWN"]
@@ -283,6 +288,7 @@ class _Exposure(_Strict):
 
 
 class _Constraints(_Strict):
+    unverified_operator_input: list[str] = ["items"]
     items: list[ConstraintItem]
 
 
@@ -299,6 +305,7 @@ class _Manifest(_Hashes):
 
 
 class _Reproduction(_Strict):
+    unverified_operator_input: list[str] = ["parity"]
     manifest: _Manifest
     reproduction_command: str
     reproduction_method: str
@@ -306,6 +313,7 @@ class _Reproduction(_Strict):
 
 
 class _Limitations(_Strict):
+    unverified_operator_input: list[str] = ["items, except the last"]
     items: Annotated[list[Text], Field(min_length=1, max_length=51)]  # the annotations and one
 
 
@@ -375,24 +383,52 @@ def _performance_metric(
     return first
 
 
-def _attempts_without_run(ledger: AppendOnlyLedger, card: HypothesisCard) -> dict[str, Any]:
-    campaign = {"campaign_id": card.campaign_id}
-    events = ledger.query_events(
-        filters={**campaign, "event_type": IS_ATTEMPT_EVENT}, limit=_ATTEMPT_LIMIT
-    )
-    runs = ledger.query_events(table="runs", filters=campaign, limit=_ATTEMPT_LIMIT)
-    if _ATTEMPT_LIMIT in (len(events), len(runs)):
-        raise SchemaValidationError(code="R_SCHEMA", field="attempts_without_run")
-    named = [(row, json.loads(row["payload_json"] or "{}").get("is_attempt_id")) for row in runs]
+def _count_attempts(
+    conn: sqlite3.Connection, card: HypothesisCard, reported: Mapping[str, Any] | None = None
+) -> tuple[dict[str, Any], int]:
+    """Attempts without a run, and the last run of the campaign that was taken into account.
+
+    With ``reported``, a recorded REPORTED event, the counts are those of that moment. Events have
+    one order. Runs have their own, so the event names the last run it saw, and the times that the
+    ledger gave to both rows leave a forger no other choice (``ValueError``).
+    """
+    campaign = str(card.campaign_id)
+    runs = conn.execute(
+        "SELECT seq_id, execution_status, payload_json, created_at_utc FROM runs "
+        "WHERE campaign_id = ? ORDER BY seq_id",
+        (campaign,),
+    ).fetchall()
+    seen = runs[-1]["seq_id"] if runs else 0
+    before = None
+    if reported is not None:
+        before, seen = reported["seq_id"], ledger_payload(reported)[RUNS_SEEN]
+        if type(seen) is not int or seen not in {0, *(row["seq_id"] for row in runs)}:
+            raise ValueError(RUNS_SEEN)
+        at = utc_time(reported["created_at_utc"])
+        for row in runs:
+            created = utc_time(row["created_at_utc"])
+            if created > at if row["seq_id"] <= seen else created < at:
+                raise ValueError(RUNS_SEEN)
+        runs = [row for row in runs if row["seq_id"] <= seen]
+    named = [(row, json.loads(row["payload_json"]).get("is_attempt_id")) for row in runs]
     kept = {attempt for _, attempt in named}
-    lost = [attempt for attempt in map(ledger_payload, events) if attempt["attempt_id"] not in kept]
+    events = conn.execute(
+        "SELECT payload_json FROM events WHERE campaign_id = ? AND event_type = ? "
+        "AND (? IS NULL OR seq_id < ?)",
+        (campaign, IS_ATTEMPT_EVENT, before, before),
+    )
+    lost = [
+        attempt
+        for attempt in (json.loads(row["payload_json"]) for row in events)
+        if attempt["attempt_id"] not in kept
+    ]
     return {
         "family": sum(attempt["root_id"] == card.root_id for attempt in lost),
         "campaign": len(lost),
         "complete": all(
             attempt is not None for row, attempt in named if row["execution_status"] == "VALID"
         ),
-    }
+    }, seen
 
 
 def _document(
@@ -694,20 +730,23 @@ def _published(
     """Accept an earlier publication only if this ledger's evidence yields the same files.
 
     An event and two files with matching digests prove nothing about who wrote them, so the
-    report is rendered again. Only what the ledger cannot supply is read from the published
-    sidecar: the operator's annotations, the parity note and the attempt counts, which may
-    have moved since.
+    report is rendered again, with the attempts counted as of the event. Only what the ledger
+    cannot supply is read from the published sidecar: the operator's annotations and the parity
+    note, which the report labels as unverified.
     """
     try:
         if len(prior) != 1:
             raise ValueError("Expected one REPORTED event")
         stored = ledger_payload(prior[0])
         files = {
-            name: stored[name] for name in ("md_path", "json_path", "md_sha256", "json_sha256")
+            name: stored[name]
+            for name in ("md_path", "json_path", "md_sha256", "json_sha256", RUNS_SEEN)
         }
         reported_at = _require_own_event(
             prior[0], card, "REPORTED", {**common, **files}, since=since, until=until
         )
+        with ledger.snapshot() as conn:
+            attempts, _ = _count_attempts(conn, card, prior[0])
         result, sidecar = Path(files["md_path"]), Path(files["json_path"])
         if (
             not result.is_absolute()
@@ -739,7 +778,7 @@ def _published(
                 factor_betas=exposure.factor_betas,
             ),
             parity if isinstance(parity, ParityReport) else None,
-            sections.is_and_oos_results_with_evidence_class.attempts_without_run.model_dump(),
+            attempts,
         )
         if tuple(text.encode("utf-8") for text in rebuilt) != raw:
             raise ValueError("Published report is not what the ledger supports")
@@ -748,11 +787,27 @@ def _published(
     return result, reported_at
 
 
+def _is_file_with(path: Path, content: bytes) -> bool:
+    return path.is_file() and not path.is_symlink() and path.read_bytes() == content
+
+
+def _place(staged: Path, path: Path) -> None:
+    """Give a complete file its final name in one step, or fail if that name is taken."""
+    try:
+        if sys.platform == "win32":
+            os.rename(staged, path)  # never replaces on Windows
+        else:
+            os.link(staged, path)
+    except FileExistsError:
+        raise SchemaValidationError(code="R_PATH_EXISTS") from None
+
+
 def _publication(
     ledger: AppendOnlyLedger,
     card: HypothesisCard,
     md_path: Path,
     rendered: tuple[str, str],
+    counted: tuple[dict[str, Any], int],
     render: Renderer,
     outcome_id: str,
     outcome_at: datetime,
@@ -786,28 +841,30 @@ def _publication(
         try:
             if result.suffix.lower() != ".md":
                 raise SchemaValidationError(code="R_PATH_SUFFIX")
-            if any(os.path.lexists(path) for path in files):
-                raise SchemaValidationError(code="R_PATH_EXISTS")
-            digests = []
-            for path, content in zip(files, rendered, strict=True):
+            contents = [text.encode("utf-8") for text in rendered]
+            # A process that died before REPORTED leaves its files. Exactly those are kept.
+            absent = []
+            for path, content in zip(files, contents, strict=True):
+                if not os.path.lexists(path):
+                    absent.append((path, content))
+                elif not _is_file_with(path, content):
+                    raise SchemaValidationError(code="R_PATH_EXISTS")
+            for path, content in absent:
                 with NamedTemporaryFile(
                     dir=path.parent, prefix=".own-report-", delete=False
                 ) as stream:
                     temporary.append(Path(stream.name))
-                    raw = content.encode("utf-8")
-                    stream.write(raw)
+                    stream.write(content)
                     stream.flush()
                     os.fsync(stream.fileno())
-                    digests.append(hashlib.sha256(raw).hexdigest())
-            for path in files:
-                try:
-                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                except FileExistsError:
-                    raise SchemaValidationError(code="R_PATH_EXISTS") from None
+            for staged, (path, _) in zip(temporary, absent, strict=True):
+                _place(staged, path)
                 owned.append(path)
-                os.close(fd)
-            for staged, path in zip(temporary, files, strict=True):
-                os.replace(staged, path)
+
+            def unmoved(conn: sqlite3.Connection) -> None:
+                if _count_attempts(conn, card) != counted:
+                    raise SchemaValidationError(code="R_ATTEMPTS_MOVED")
+
             append_card_event(
                 ledger,
                 card,
@@ -819,9 +876,11 @@ def _publication(
                     **common,
                     "md_path": str(result),
                     "json_path": str(sidecar),
-                    "md_sha256": digests[0],
-                    "json_sha256": digests[1],
+                    "md_sha256": hashlib.sha256(contents[0]).hexdigest(),
+                    "json_sha256": hashlib.sha256(contents[1]).hexdigest(),
+                    RUNS_SEEN: counted[1],
                 },
+                guard=unmoved,
             )
         except BaseException:
             for path in owned:
@@ -876,11 +935,14 @@ def build_candidate_report(
                 )
             )
 
+        with zone_a_ledger.snapshot() as conn:
+            counted = _count_attempts(conn, frozen.card)
         return _publication(
             zone_a_ledger,
             frozen.card,
             out_md_path,
-            render(report_inputs, parity_report, _attempts_without_run(zone_a_ledger, frozen.card)),
+            render(report_inputs, parity_report, counted[0]),
+            counted,
             render,
             outcome_id,
             outcome_at,

@@ -409,9 +409,11 @@ class _CycleLedger(AppendOnlyLedger):
         )
         return seq_id
 
-    def append_event(self, event: LedgerEvent) -> str:
-        event_id = super().append_event(event)
-        self._journal.append(lambda ledger: ledger.append_event(event))
+    def append_event(
+        self, event: LedgerEvent, *, guard: Callable[[sqlite3.Connection], None] | None = None
+    ) -> str:
+        event_id = super().append_event(event, guard=guard)
+        self._journal.append(lambda ledger: ledger.append_event(event, guard=guard))
         return event_id
 
     def publish(self, target: AppendOnlyLedger) -> None:

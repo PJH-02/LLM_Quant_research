@@ -8,8 +8,9 @@ import json
 import math
 import os
 import secrets
+import sqlite3
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from datetime import datetime
 from getpass import getpass
@@ -326,6 +327,7 @@ def append_card_event(
     at: str,
     payload: dict[str, Any],
     actor: str = FREEZE_ACTOR,
+    guard: Callable[[sqlite3.Connection], None] | None = None,
 ) -> str:
     return ledger.append_event(
         LedgerEvent(
@@ -341,7 +343,8 @@ def append_card_event(
             policy_version=FREEZE_POLICY_VERSION,
             idempotency_key=key,
             payload=payload,
-        )
+        ),
+        guard=guard,
     )
 
 

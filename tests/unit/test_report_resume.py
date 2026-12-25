@@ -6,14 +6,16 @@ import hashlib
 import json
 import shutil
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import evaluation.candidate_report as reporting
 from evaluation.candidate_report import (
     IS_ATTEMPT_EVENT,
     REPORT_ACTOR,
@@ -39,6 +41,7 @@ from evaluation.freeze_trust import (
     sign_freeze_authorization,
     utc_time,
 )
+from research.cycle import cli
 from tests.unit.test_freeze_and_report import (
     APPROVED,
     APPROVER,
@@ -217,11 +220,28 @@ def test_resume_refuses_two_reported_events(case: Case) -> None:
     assert case.state() == before
 
 
-def _forge_reported(case: Case, markdown: bytes, sidecar: bytes) -> None:
+def _copy(source: Path, target: Path) -> None:
+    with closing(sqlite3.connect(source)) as old, closing(sqlite3.connect(target)) as new:
+        old.backup(new)
+
+
+def _unrecorded(case: Case, bundle: FrozenBundle13) -> tuple[bytes, bytes, dict[str, Any]]:
+    """Publish, then take the ledger back to just before: the files stay, REPORTED is gone."""
+    saved = case.root / "before.sqlite"
+    _copy(case.a.db_path, saved)
+    path = case.report(bundle)
+    payload = _payload(case, "REPORTED")
+    _copy(saved, case.a.db_path)
+    assert not case.a.query_events(filters={"event_type": "REPORTED"})
+    return path.read_bytes(), path.with_suffix(".json").read_bytes(), payload
+
+
+def _forge_reported(
+    case: Case, payload: dict[str, Any], markdown: bytes, sidecar: bytes, **changes: Any
+) -> None:
     """An event identical in every field to the one ``build_candidate_report`` writes."""
-    path = case.root / "forged.md"
-    path.write_bytes(markdown)
-    path.with_suffix(".json").write_bytes(sidecar)
+    Path(payload["md_path"]).write_bytes(markdown)
+    Path(payload["json_path"]).write_bytes(sidecar)
     append_card_event(
         case.a,
         case.card,
@@ -230,38 +250,293 @@ def _forge_reported(case: Case, markdown: bytes, sidecar: bytes) -> None:
         actor=REPORT_ACTOR,
         at=REPORTED,
         payload={
-            "card_id": CARD_ID,
-            "card_version": 1,
-            "outcome_event_id": outcome_key(case.card),
-            "md_path": str(path),
-            "json_path": str(path.with_suffix(".json")),
+            **payload,
             "md_sha256": hashlib.sha256(markdown).hexdigest(),
             "json_sha256": hashlib.sha256(sidecar).hexdigest(),
+            **changes,
         },
     )
 
 
-@pytest.mark.parametrize("content", ["arbitrary", "better_sharpe", "markdown_only"])
+@pytest.mark.parametrize("content", ["honest", "arbitrary", "better_sharpe", "markdown_only"])
 def test_resume_refuses_a_fabricated_report_behind_a_perfect_event(
-    case: Case, published: tuple[Case, FrozenBundle13], content: str
+    case: Case, content: str
 ) -> None:
-    honest = published[0].root / "report.md"
-    markdown = honest.read_bytes()
-    sidecar = honest.with_suffix(".json").read_bytes()
+    bundle = case.ready()
+    markdown, sidecar, payload = _unrecorded(case, bundle)
     if content == "arbitrary":
         markdown, sidecar = b"Sharpe 99\n", b"{}\n"
-    else:
+    elif content != "honest":
         assert b'"sharpe": 1.3' in markdown and b'"sharpe": 1.3' in sidecar
         markdown = markdown.replace(b'"sharpe": 1.3', b'"sharpe": 9.9')
         if content == "better_sharpe":
             sidecar = sidecar.replace(b'"sharpe": 1.3', b'"sharpe": 9.9')
-    bundle = case.ready()
-    _forge_reported(case, markdown, sidecar)
+    _forge_reported(case, payload, markdown, sidecar)
+    if content == "honest":  # the control: only the content is what the others are refused for
+        assert case.report(bundle) == case.root / "report.md"
+        return
     before = case.state()
     with pytest.raises(SchemaValidationError) as exc:
         case.report(bundle)
     assert exc.value.code == "R_PUBLISHED_CONTENT"
     assert case.state() == before  # above all, no NEXT_RESEARCH
+
+
+# --------------------------------------------------------------------------- attempt counts
+RESULTS = "is_and_oos_results_with_evidence_class"
+
+
+def _attempt(case: Case, name: str) -> None:
+    append_card_event(
+        case.a,
+        case.card,
+        event_type=IS_ATTEMPT_EVENT,
+        key=name,
+        at=REPORTED,
+        payload={"attempt_id": name, "root_id": case.card.root_id},
+    )
+
+
+def _run(case: Case, name: str, attempt: str | None) -> None:
+    [run] = case.a.query_events(table="runs", filters={"card_id": CARD_ID})
+    case.a.insert_record(
+        "runs",
+        {
+            **{key: run[key] for key in ("policy_version", "spec_hash", "code_hash", "stage")},
+            "run_id": name,
+            "attempt": 1,
+            "card_id": "other",
+            "card_version": 1,
+            "root_id": case.card.root_id,
+            "campaign_id": run["campaign_id"],
+            "execution_status": "VALID",
+            "payload_json": {} if attempt is None else {"is_attempt_id": attempt},
+        },
+    )
+
+
+def _with_attempts(
+    markdown: bytes, sidecar: bytes, attempts: dict[str, Any]
+) -> tuple[bytes, bytes]:
+    def text(value: Any) -> bytes:
+        return json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8")
+
+    data = json.loads(sidecar)
+    old = text(data["sections"][RESULTS])
+    assert text(data) + b"\n" == sidecar and markdown.count(old) == 1
+    data["sections"][RESULTS]["attempts_without_run"] = attempts
+    return markdown.replace(old, text(data["sections"][RESULTS])), text(data) + b"\n"
+
+
+TRUE_COUNTS = {"family": 5, "campaign": 5, "complete": False}
+
+
+@pytest.mark.parametrize(
+    "attempts",
+    [
+        TRUE_COUNTS,
+        {"family": -100, "campaign": -5, "complete": True},
+        {"family": 0, "campaign": 0, "complete": True},
+        {**TRUE_COUNTS, "family": 4},
+        {**TRUE_COUNTS, "campaign": 6},
+        {**TRUE_COUNTS, "complete": True},
+    ],
+    ids=["true", "negative", "hidden", "one-less", "one-more", "complete"],
+)
+def test_resume_recounts_the_attempts_behind_a_perfect_event(
+    case: Case, attempts: dict[str, Any]
+) -> None:
+    bundle = case.ready()
+    for number in range(5):
+        _attempt(case, f"lost-{number}")
+    markdown, sidecar, payload = _unrecorded(case, bundle)
+    assert json.loads(sidecar)["sections"][RESULTS]["attempts_without_run"] == TRUE_COUNTS
+    _forge_reported(case, payload, *_with_attempts(markdown, sidecar, attempts))
+    if attempts == TRUE_COUNTS:
+        case.report(bundle)
+        return
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_PUBLISHED_CONTENT"
+    assert case.state() == before
+
+
+@pytest.mark.parametrize("seen", [0, 99, -1, True, "1", None])
+def test_resume_refuses_a_forged_count_of_the_runs_seen(case: Case, seen: Any) -> None:
+    """Leaving out the old run would turn ``complete`` into True."""
+    bundle = case.ready()
+    markdown, sidecar, payload = _unrecorded(case, bundle)
+    forged = _with_attempts(markdown, sidecar, {"family": 0, "campaign": 0, "complete": True})
+    _forge_reported(case, payload, *forged, runs_seen_seq_id=seen)
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_REPORTED_EVENT"
+    assert case.state() == before
+
+
+def test_resume_counts_the_attempts_as_of_the_report(case: Case) -> None:
+    bundle = case.ready()
+    _attempt(case, "lost")
+    path = case.report(bundle)
+    results = json.loads(path.with_suffix(".json").read_bytes())["sections"][RESULTS]
+    assert results["attempts_without_run"] == {"family": 1, "campaign": 1, "complete": False}
+    _attempt(case, "later")
+    _run(case, "late-run", "lost")  # would lower today's count
+    _run(case, "unlogged-run", None)
+    before = case.state()
+    assert case.report(bundle) == path
+    assert case.state() == before
+
+
+@pytest.mark.parametrize("moved", ["attempt", "run"])
+def test_report_is_not_recorded_with_counts_that_moved_meanwhile(
+    case: Case, monkeypatch: pytest.MonkeyPatch, moved: str
+) -> None:
+    bundle = case.ready()
+    append = reporting.append_card_event
+
+    def late(*args: Any, **kwargs: Any) -> str:
+        if kwargs["event_type"] == "REPORTED":
+            _attempt(case, "late") if moved == "attempt" else _run(case, "late", None)
+        return append(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reporting, "append_card_event", late)
+        with pytest.raises(SchemaValidationError) as exc:
+            case.report(bundle)
+    assert exc.value.code == "R_ATTEMPTS_MOVED"
+    assert not case.a.query_events(filters={"event_type": "REPORTED"})
+    assert not list(case.root.glob("report.*"))
+    case.report(bundle)  # a plain retry counts again
+
+
+def test_report_labels_what_the_ledger_cannot_check(
+    published: tuple[Case, FrozenBundle13],
+) -> None:
+    sections = json.loads((published[0].root / "report.json").read_bytes())["sections"]
+    labels = {
+        name: section["unverified_operator_input"]
+        for name, section in sections.items()
+        if "unverified_operator_input" in section
+    }
+    assert labels == {
+        "exposures_and_factor_betas": ["factor_betas", "notes"],
+        "hedge_leg_margin_constraints": ["items"],
+        "reproduction_and_parity": ["parity"],
+        "known_limitations": ["items, except the last"],
+    }
+    markdown = (published[0].root / "report.md").read_text(encoding="utf-8")
+    assert markdown.count('"unverified_operator_input"') == len(labels)
+
+
+# --------------------------------------------------------------------------- crash before REPORTED
+@pytest.mark.parametrize("left", [("md", "json"), ("md",), ("json",)], ids="-".join)
+def test_retry_accepts_its_own_files_of_a_crashed_publication(
+    case: Case, left: tuple[str, ...]
+) -> None:
+    bundle = case.ready()
+    markdown, sidecar, payload = _unrecorded(case, bundle)
+    for suffix in {"md", "json"} - set(left):
+        (case.root / f"report.{suffix}").unlink()
+    assert case.report(bundle) == case.root / "report.md"
+    assert (case.root / "report.md").read_bytes() == markdown
+    assert (case.root / "report.json").read_bytes() == sidecar
+    assert _payload(case, "REPORTED") == payload
+    assert len(case.a.query_events(filters={"event_type": "NEXT_RESEARCH"})) == 1
+
+
+@pytest.mark.parametrize("name", ["report.md", "report.json"])
+@pytest.mark.parametrize(
+    "change", [lambda raw: raw + b"\n", lambda _raw: b""], ids=["more", "empty"]
+)
+def test_retry_refuses_and_keeps_a_file_that_differs(
+    case: Case, name: str, change: Callable[[bytes], bytes]
+) -> None:
+    bundle = case.ready()
+    _unrecorded(case, bundle)
+    target = case.root / name
+    target.write_bytes(change(target.read_bytes()))
+    before = case.state()
+    with pytest.raises(SchemaValidationError) as exc:
+        case.report(bundle)
+    assert exc.value.code == "R_PATH_EXISTS"
+    assert case.state() == before
+
+
+def test_a_failed_retry_keeps_the_files_it_found(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = case.ready()
+    _unrecorded(case, bundle)
+    (case.root / "report.json").unlink()
+
+    def fail(*_args: Any, **_kwargs: Any) -> str:
+        raise OSError("disk full")
+
+    before = case.state()
+    with monkeypatch.context() as patch:
+        patch.setattr(reporting, "append_card_event", fail)
+        with pytest.raises(OSError, match="disk full"):
+            case.report(bundle)
+    assert case.state() == before  # report.md was there, report.json was not
+
+
+@pytest.mark.parametrize("stopped", ["before-REPORTED", "before-NEXT_RESEARCH"])
+def test_cli_finishes_a_stopped_publication_at_the_same_path(
+    case: Case, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stopped: str
+) -> None:
+    bundle = case.approve()
+    bundle_json, handoff_json = case.root / "bundle.json", case.root / "handoff.json"
+    bundle_json.write_text(json.dumps(bundle_plain(bundle)), encoding="utf-8")
+    handoff_json.write_text(json.dumps(case.handoff()), encoding="utf-8")
+    now = lambda: utc_time(REPORTED)
+    monkeypatch.setattr(cli, "FreezeWorkflow", partial(cli.FreezeWorkflow, clock=now))
+    monkeypatch.setattr(
+        cli, "build_candidate_report", partial(cli.build_candidate_report, clock=now)
+    )
+    target = case.root / "out.md"
+    command = ["finalize-report", "--ledger-path", str(case.a.db_path), "--bundle-json"]
+    command += [str(bundle_json), "--handoff-json", str(handoff_json), "--trust-anchors"]
+    command += [str(case.anchors), "--report-out", str(target)]
+
+    # Before the outcome exists no file can be ours, and nothing may be recorded.
+    target.write_text("old", encoding="utf-8")
+    before = case.state()
+    assert cli.main(command) == 2 and "refusing to overwrite" in capsys.readouterr().err
+    assert case.state() == before
+    target.unlink()
+
+    append = reporting.append_card_event
+    last = stopped.removeprefix("before-")
+
+    def crash(*args: Any, **kwargs: Any) -> str:
+        if kwargs["event_type"] == last:
+            _copy(case.a.db_path, case.root / "crash.sqlite")
+            for path in (target, target.with_suffix(".json")):
+                shutil.copyfile(path, path.with_name("kept-" + path.name))
+        return append(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reporting, "append_card_event", crash)
+        assert cli.main(command) == 0
+    _copy(case.root / "crash.sqlite", case.a.db_path)
+    kept = (case.root / "kept-out.md").read_bytes()
+    assert not case.a.query_events(filters={"event_type": "NEXT_RESEARCH"})
+
+    target.write_bytes(kept + b"\n")  # a changed file is still refused
+    before = case.state()
+    assert cli.main(command) == 2
+    refusal = "R_PATH_EXISTS" if last == "REPORTED" else "R_PUBLISHED_TAMPERED"
+    assert refusal in capsys.readouterr().err
+    assert case.state() == before
+    target.write_bytes(kept)
+
+    assert cli.main(command) == 0
+    assert target.read_bytes() == kept
+    for event_type in ("REPORTED", "NEXT_RESEARCH"):
+        assert len(case.a.query_events(filters={"event_type": event_type})) == 1
 
 
 @pytest.mark.parametrize("name", ["report.md", "report.json"])

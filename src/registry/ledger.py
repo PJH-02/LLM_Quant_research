@@ -546,8 +546,14 @@ class AppendOnlyLedger:
         return column
 
     # ------------------------------------------------------------------ writes
-    def append_event(self, event: LedgerEvent) -> str:
-        """Append ``event``; a repeated ``idempotency_key`` returns the stored event_id."""
+    def append_event(
+        self, event: LedgerEvent, *, guard: Callable[[sqlite3.Connection], None] | None = None
+    ) -> str:
+        """Append ``event``; a repeated ``idempotency_key`` returns the stored event_id.
+
+        ``guard`` runs in the same write transaction just before a new event is inserted, and
+        prevents it by raising. It must only read.
+        """
         if not isinstance(event, LedgerEvent):
             raise TypeError(f"event must be a LedgerEvent, got {type(event).__name__}")
         # Re-validate: model_construct() can build an instance that skipped validation.
@@ -584,6 +590,8 @@ class AppendOnlyLedger:
                 is None
             ):
                 raise ValueError(f"supersedes_event_id {supersedes!r} does not exist")
+            if guard is not None:
+                guard(conn)
             conn.execute(
                 "INSERT INTO events (event_id, seq_id, idempotency_key, zone, event_type, "
                 "event_timestamp_utc, actor, node_id, campaign_id, silo, spec_hash, "

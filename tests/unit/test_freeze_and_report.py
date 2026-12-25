@@ -1271,10 +1271,10 @@ def test_resume_after_next_research_failure(case: Case, monkeypatch: pytest.Monk
     bundle = case.ready()
     original = AppendOnlyLedger.append_event
 
-    def fail_next(ledger: AppendOnlyLedger, event: LedgerEvent) -> str:
+    def fail_next(ledger: AppendOnlyLedger, event: LedgerEvent, **kwargs: Any) -> str:
         if event.event_type == "NEXT_RESEARCH":
             raise OSError("interrupted")
-        return original(ledger, event)
+        return original(ledger, event, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(AppendOnlyLedger, "append_event", fail_next)
@@ -1466,20 +1466,18 @@ def test_sign_cli_refuses_malformed_request(case: Case, monkeypatch: pytest.Monk
 def test_report_refuses_file_created_after_initial_check(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import os
-
     bundle = case.ready()
     target = case.root / "report.json"
-    original = os.open
+    original = reporting._place
 
-    def concurrent_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+    def concurrent_place(staged: Path, path: Path) -> None:
         if path == target:
             target.write_text("concurrent file", encoding="utf-8")
-        return original(path, flags, *args, **kwargs)
+        original(staged, path)
 
     before = case.a.query_events(), case.b.query_events()
     with monkeypatch.context() as patch:
-        patch.setattr(os, "open", concurrent_open)
+        patch.setattr(reporting, "_place", concurrent_place)
         with pytest.raises(SchemaValidationError) as exc:
             case.report(bundle)
     assert exc.value.code == "R_PATH_EXISTS"
