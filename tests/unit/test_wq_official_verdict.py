@@ -280,7 +280,7 @@ REQUESTED = {"region": "USA", "universe": "TOP3000", "delay": 1}
         {"universe": "TOP500"},
         {"delay": 0},
         {"delay": True},
-        {"delay": 1.0},
+        {"delay": 1.5},
         {"delay": "1"},
         {"region": None},
     ],

@@ -25,7 +25,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -630,7 +630,7 @@ FIELDS = frozenset(
     distinct_hypotheses_tried_in_run checks_in_ledger_before_run
     slots proposal results_known_at_proposal completion varied reused settings_search
     settings_variants_of_its_hypotheses not_read settings_error
-    open_simulations simulations location accepted_at_utc
+    open_simulations simulations location accepted_at_utc identity_problems
     """,
     )
 )
@@ -893,6 +893,34 @@ def today_of(status: Json) -> Json | None:
 Launch = Callable[[list[str], Callable[[], bool], Callable[[], None]], Json]
 
 
+def charge_crash(db: sqlite3.Connection) -> None:
+    """A request that lost its broker may have run on any day until now: charge each in full.
+
+    Requests run one after the other, so only the newest can be open. A finished one has more rows.
+    """
+    newest = db.execute(
+        "SELECT id, day, cost FROM requests WHERE cost > 0 AND instr(id, '@') = 0 "
+        "ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    if newest is None:
+        return
+    rid, day, cost = newest
+    if not db.execute("SELECT 1 FROM requests WHERE instr(id, ?) = 1", (f"{rid}@",)).fetchone():
+        finish(db, rid, day, later_days(rid, day, cost, datetime.now(UTC).date()))
+
+
+def later_days(rid: str, day: str, cost: int, last: date) -> list[tuple[str, str, int]]:
+    first = date.fromisoformat(day)
+    days = [(first + timedelta(days=n)).isoformat() for n in range(1, (last - first).days + 1)]
+    return [(f"{rid}@{later}", later, cost) for later in days]
+
+
+def finish(db: sqlite3.Connection, rid: str, day: str, rows: list[tuple[str, str, int]]) -> None:
+    """Write what a request used besides its reservation, and that nothing more will come."""
+    with db:  # no request id contains @
+        db.executemany("INSERT INTO requests VALUES(?,?,?)", [*rows, (f"{rid}@done", day, 0)])
+
+
 def process(
     request: Json | Exception,
     rid: str,
@@ -936,6 +964,7 @@ def process(
     print("Running", rid, json.dumps(request, ensure_ascii=True), flush=True)
     reply = launch(argv)
     last = datetime.now(UTC).date()
+    rows: list[tuple[str, str, int]] = []
     if cost and last != first:
         # Which part ran after midnight is unknown here, so all of it counts for each later day as
         # well. Only a request that ended without an error proves that it used less than asked.
@@ -943,19 +972,15 @@ def process(
         carried = cost
         if reply["error"] is None and type(used) is int and used >= 0:
             carried = min(cost, used)
-        with db:  # no request id contains @
-            for number in range(1, (last - first).days + 1):
-                later = (first + timedelta(days=number)).isoformat()
-                db.execute("INSERT INTO requests VALUES(?,?,?)", (f"{rid}@{later}", later, carried))
+        rows = later_days(rid, day, carried, last)
     elif before and reply["error"] in UNDERSTOOD and (after := today_of(usage())):
         # The CLI writes every simulation down before it waits for it, a lost answer included.
         used = (reply["output"] or {}).get("sim_slots_consumed")
         used = max(after["used"] - before["used"], used if type(used) is int else 0)
         if 0 <= used < cost and datetime.now(UTC).date().isoformat() == day:
-            with db:
-                db.execute(
-                    "INSERT INTO requests VALUES(?,?,?)", (f"{rid}@unused", day, used - cost)
-                )
+            rows = [(f"{rid}@unused", day, used - cost)]
+    if cost:
+        finish(db, rid, day, rows)
     return reply
 
 
@@ -1005,6 +1030,7 @@ def serve(
         CREATE TRIGGER IF NOT EXISTS waiting_permanent BEFORE DELETE ON waiting
           BEGIN SELECT RAISE(ABORT,'immutable'); END;
     """)
+    charge_crash(db)
     (inbox / "STOP").unlink(missing_ok=True)  # the folder is the same for every start
 
     def stopped() -> bool:

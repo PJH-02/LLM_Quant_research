@@ -25,11 +25,14 @@ __all__ = [
     "SettingsError",
     "brain_names",
     "complete_settings",
+    "contradictions",
     "differences",
+    "folded",
     "parse_options",
     "parse_setting",
     "refusal",
     "settings_key",
+    "stated",
 ]
 
 GRID_NAMES: Final = ("region", "universe", "delay")
@@ -72,7 +75,11 @@ def complete_settings(raw: Mapping[str, Any]) -> dict[str, Any]:
     if wrong := sorted(name for name, value in named.items() if isinstance(value, bool)):
         raise SettingsError(f"setting {wrong[0]}: true and false are not values")
     try:
-        return _Settings.model_validate(named).model_dump()
+        full = _Settings.model_validate(named).model_dump()
+        # -0.0 equals 0.0 but is written otherwise, so it would make a second alpha of one.
+        return {
+            name: value + 0.0 if type(value) is float else value for name, value in full.items()
+        }
     except ValidationError as exc:
         first = exc.errors()[0]
         raise SettingsError(f"setting {first['loc'][0]}: {first['msg']}") from exc
@@ -97,17 +104,46 @@ def _same(left: object, right: object) -> bool:
     return left == right and (all(numbers) or type(left) is type(right))
 
 
+def folded(name: object) -> str:
+    """A key without the differences between ``nanHandling``, ``nan_handling`` and ``NanHandling``."""
+    return str(name).replace("_", "").lower()
+
+
+# The pinned client always sends these two with the settings above.
+_ALWAYS_SENT: Final = {"instrumentType": "EQUITY", "language": "FASTEXPR"}
+_BY_FOLDED: Final = {folded(name): name for name in (*DEFAULT_SETTINGS, *_ALWAYS_SENT)}
+
+
+def stated(reported: Mapping[Any, Any]) -> list[tuple[str, Any]]:
+    """Every setting in an answer by its right name, in whatever spelling and as often as given."""
+    return [
+        (_BY_FOLDED[folded(key)], value)
+        for key, value in reported.items()
+        if folded(key) in _BY_FOLDED
+    ]
+
+
+def contradictions(requested: Mapping[str, Any], reported: Mapping[Any, Any]) -> list[str]:
+    """What BRAIN says it simulated otherwise. What it does not say is no contradiction."""
+    wanted = _ALWAYS_SENT | dict(requested)
+    return [
+        f"BRAIN reports {name} {str(value)[:40]!r}, requested was {wanted[name]!r}"
+        for name, value in stated(reported)
+        if name in wanted and not _same(value, wanted[name])
+    ]
+
+
 def differences(requested: Mapping[str, Any], reported: object) -> list[str]:
-    """What BRAIN says it simulated otherwise. A setting that it does not report counts too."""
+    """As ``contradictions``, but a requested setting that BRAIN does not report counts too."""
     if not isinstance(reported, dict):
         return ["BRAIN reports no settings for this alpha"]
-    return [
-        f"BRAIN reports {name} {str(reported[name])[:40]!r}, requested was {wanted!r}"
-        if name in reported
-        else f"BRAIN does not report {name}, requested was {wanted!r}"
+    names = {name for name, _ in stated(reported)}
+    missing = [
+        f"BRAIN does not report {name}, requested was {wanted!r}"
         for name, wanted in requested.items()
-        if name not in reported or not _same(reported[name], wanted)
+        if name not in names
     ]
+    return contradictions(requested, reported) + missing
 
 
 class AllowedSettings(BaseModel):

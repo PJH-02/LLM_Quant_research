@@ -20,6 +20,7 @@ import uuid
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -50,10 +51,17 @@ from silos.worldquant.check_response import (
     identifier,
     read_check_response,
 )
+from silos.worldquant.identity import (
+    IDENTITY_CHECK,
+    canonical_expression,
+    conflicts,
+    same_expression,
+)
 from silos.worldquant.judge import (
     WQEvaluationResult,
     evaluate_tier1_metrics,
     evaluate_tier2_submission_checks,
+    is_final,
 )
 from silos.worldquant.ledger_mirror import OpenSimulation, WQZoneCLedgerMirror
 from silos.worldquant.sim_settings import (
@@ -61,6 +69,8 @@ from silos.worldquant.sim_settings import (
     SettingsError,
     complete_settings,
     differences,
+    folded,
+    stated,
 )
 
 __all__ = ["HeadlessGenomicRunner", "WQCandidateSpec", "WQSimOutcome", "each_outcome"]
@@ -80,6 +90,8 @@ _POLL_STALL_SEC = 900.0
 _POLL_INTERVAL_SEC = 5.0
 _POLL_ERROR_INTERVAL_SEC = 20.0
 _POLL_MISSING_MAX = 5  # 404 in a row. One may come right after the POST, 80 seconds of them not.
+# After this time no process can still wait for the answer to a POST, which has short timeouts.
+_SENDING_MAX_SEC = 600.0
 _UNKNOWN = (
     "The answer was lost, so it is unknown whether BRAIN runs this simulation. It counts as one "
     "used and is not sent again automatically. Look for the expression in BRAIN"
@@ -231,13 +243,7 @@ def _failure_text(task: _Task, exc: _SimFailure) -> str:
 
 
 def _is_final(result: WQEvaluationResult) -> bool:
-    pending = result.lifecycle_state is WQLifecycleState.CHECKS_PENDING
-    return not pending and not {"not_read", "identity_problems"} & result.report_summary.keys()
-
-
-def _plain(code: object) -> str | None:
-    """An expression without spaces, which mean nothing in it."""
-    return "".join(code.split()) if isinstance(code, str) else None
+    return is_final(result.lifecycle_state, result.report_summary)
 
 
 def _code_of(alpha: dict[str, Any]) -> str | None:
@@ -255,14 +261,11 @@ def _identity_problems(
     """
     if not alpha:
         return ["BRAIN did not describe this alpha"]
-    problems = [] if alpha.get("id") == alpha_id else ["BRAIN described an alpha with another ID"]
-    if alpha.get("type") != "REGULAR":
-        problems.append("BRAIN does not say that this alpha is REGULAR")
-    code = _code_of(alpha)
-    if code is None:
+    said = {folded(name) for name in alpha}
+    problems = [f"BRAIN reports no {name}" for name in ("id", "type") if name not in said]
+    if _code_of(alpha) is None or expression is None:
         problems.append("BRAIN reports no expression")
-    elif _plain(code) != _plain(expression):
-        problems.append("BRAIN reports another expression than was sent")
+    problems += [f"BRAIN's description: {text}" for text in conflicts(alpha, alpha_id, expression)]
     if unknown := [name for name in DEFAULT_SETTINGS if name not in settings]:
         problems.append(f"unknown settings: {', '.join(unknown)}")
     try:
@@ -398,7 +401,9 @@ class HeadlessGenomicRunner:
             settings = complete_settings(spec.settings)
         except SettingsError as exc:
             return False, [*issues, str(exc)], ""
-        canon = self._research_v2.canonicalize(spec.expression, settings, settings["delay"])
+        # Another way to write the same alpha must not pay for it again.
+        code = canonical_expression(spec.expression) or spec.expression
+        canon = self._research_v2.canonicalize(code, settings, settings["delay"])
         # Every setting is part of an alpha, whatever the pinned key covers.
         key = json.dumps([str(canon["canonical_key"]), settings], sort_keys=True)
         return not issues, issues, key
@@ -465,13 +470,25 @@ class HeadlessGenomicRunner:
     ) -> str | None:
         """Send once and write down what became of it. None after a 429.
 
-        The reservation is only given back when BRAIN certainly refused.
+        The ledger has the intention before the POST, so a process that is killed leaves a
+        simulation that counts. The reservation is only given back when BRAIN certainly refused.
         """
         alias = client.account_alias
         reservation = self._budget.reserve(
             BudgetRequest(request_id=f"wqsim-{uuid.uuid4().hex}", wq_sim_slots=1),
             campaign_id=task.campaign_id,
         ).reservation_id
+        try:
+            self._mirror.record_sending(
+                alias,
+                reservation_id=reservation,
+                campaign_id=task.campaign_id,
+                expression=task.spec.expression,
+                settings=settings,
+            )
+        except BaseException:  # nothing was sent
+            self._budget.settle(reservation, BudgetDelta(), "CANCELLED")
+            raise
         url: Any = None
         try:
             url = client.submit_simulation(task.spec.expression, settings)
@@ -484,6 +501,9 @@ class HeadlessGenomicRunner:
                 self._lost_keys.add(self.lint_and_canonicalize(task.spec)[2])
                 self._note_sent(task, alias, f"unknown:{reservation}", settings, reservation)
             else:
+                self._mirror.record_refused(
+                    alias, reservation_id=reservation, campaign_id=task.campaign_id
+                )
                 self._budget.settle(reservation, BudgetDelta(), "CANCELLED")
         if url == "RATE_LIMITED":
             return None
@@ -605,7 +625,9 @@ class HeadlessGenomicRunner:
             else _identity_problems(described, alpha_id, expression, requested)
         )
         wrong = [client.explain(text) for text in wrong]
-        identity = {"identity_problems": wrong} if wrong else {}
+        identity: dict[str, Any] = {"identity_problems": wrong} if wrong else {}
+        if described is not None and not wrong:
+            identity["identity_check"] = IDENTITY_CHECK
         if not isinstance(harvest, dict) or not isinstance(harvest.get("metrics"), dict):
             error = stopped or client.request_error or "harvest returned no metrics"
             return WQLifecycleState.SIMULATED, {"error": error, **identity}
@@ -703,7 +725,7 @@ class HeadlessGenomicRunner:
                     raise
                 except BrainReadError as exc:
                     errors.append(f"{kind} correlation: {exc}")
-            check = yield from self._read_checks(reader, alpha_id, settings, errors)
+            check = yield from self._read_checks(reader, alpha_id, settings, expression, errors)
         except BrainStopError as exc:
             errors.append(f"Stopped reading: {exc}")
         except BrainReadError as exc:
@@ -720,6 +742,7 @@ class HeadlessGenomicRunner:
             "research_consultant",
             check,
             requested=settings,
+            expression=expression,
             metrics=metrics,
             self_corr=own.value if own else None,
             prod_corr=prod.value if prod else None,
@@ -729,6 +752,8 @@ class HeadlessGenomicRunner:
         )
         if errors:
             result.report_summary["not_read"] = errors
+        if not identity and "identity_check" in report:
+            result.report_summary["identity_check"] = report["identity_check"]
         result.report_summary["expression"] = expression
         result.report_summary["most_correlated"] = [
             {"alpha_id": peer, "correlation": value}
@@ -746,13 +771,17 @@ class HeadlessGenomicRunner:
 
     @staticmethod
     def _read_checks(
-        reader: PoliteReader, alpha_id: str, settings: dict[str, Any], errors: list[str]
+        reader: PoliteReader,
+        alpha_id: str,
+        settings: dict[str, Any],
+        expression: str | None,
+        errors: list[str],
     ) -> Steps[Any]:
         """/check, read again within the time of this alpha while only a correlation is open."""
         path = f"/alphas/{alpha_id}/check"
         check = yield from reader.get_steps(path)
         while (
-            read_check_response(check, alpha_id, settings).waits_for_correlation
+            read_check_response(check, alpha_id, settings, expression).waits_for_correlation
             and reader.remaining() > _RECHECK_INTERVAL_SEC
         ):
             yield _RECHECK_INTERVAL_SEC
@@ -793,14 +822,14 @@ class HeadlessGenomicRunner:
             raise PolicyViolationError(f"BRAIN returned no settings for alpha {alpha_id}")
         if alpha.get("type") != "REGULAR":
             raise PolicyViolationError("Only REGULAR alphas are judged, and this is another type")
-        own = {name: actual[name] for name in DEFAULT_SETTINGS if name in actual}
+        own = _with_types({k: v for k, v in stated(actual) if k in DEFAULT_SETTINGS})
         settings = {key: actual.get(key) for key in GRID_KEYS} | own | settings
         self._assert_check_route(account, str(settings["region"]))
         # The policy depends on the grid, so a wrong option must not pick another grid's rules.
         if wrong := differences(settings, actual):
             raise PolicyViolationError(client.explain(f"Alpha {alpha_id}: {'; '.join(wrong)}"))
         code = _code_of(alpha)
-        if expression is not None and _plain(code) != _plain(expression):
+        if expression is not None and not same_expression(code, expression):
             raise PolicyViolationError(f"Alpha {alpha_id} has another expression than was sent")
         state, report = run_steps(self._harvest(reader, alpha_id, settings, expression or code))
         result = run_steps(
@@ -1099,6 +1128,20 @@ class HeadlessGenomicRunner:
             row |= {"status": "NOT_READ", "reason": stopped}
         return rows
 
+    def _settled(self, sim: OpenSimulation) -> bool:
+        """Charge a simulation whose process ended before it could. False while one may still run.
+
+        An open reservation would count again on every later day.
+        """
+        reservation = sim.reservation_id
+        if reservation is None or self._budget.reservation_status(reservation) != "RESERVED":
+            return True
+        age = datetime.now(UTC) - datetime.fromisoformat(sim.accepted_at_utc)
+        if age.total_seconds() < _SENDING_MAX_SEC:
+            return False
+        self._budget.settle(reservation, BudgetDelta(wq_sim_slots=1))
+        return True
+
     def _recover_one(self, client: SafeWqbSessionFacade, sim: OpenSimulation) -> dict[str, Any]:
         alias = client.account_alias
 
@@ -1107,8 +1150,9 @@ class HeadlessGenomicRunner:
                 alias, sim.location, alpha_id=alpha_id, state=state, campaign_id=sim.campaign_id
             )
 
-        if sim.answer_lost:
+        if self._settled(sim) and sim.answer_lost:
             close(None, "UNKNOWN")
+        if sim.answer_lost:
             return {"status": "UNKNOWN", "reason": _UNKNOWN}
         reader = PoliteReader(client, wait_sec=_RECOVER_WAIT_SEC)
         try:

@@ -12,7 +12,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from silos.worldquant.sim_settings import differences
+from silos.worldquant.identity import conflicts
+from silos.worldquant.sim_settings import contradictions, stated
 
 __all__ = [
     "CheckResponse",
@@ -169,9 +170,12 @@ def _check_list(body: dict[str, Any], problems: list[str]) -> list[Any]:
 
 
 def read_check_response(
-    body: object, alpha_id: str, requested: Mapping[str, Any] | None = None
+    body: object,
+    alpha_id: str,
+    requested: Mapping[str, Any] | None = None,
+    expression: str | None = None,
 ) -> CheckResponse:
-    """Validate one /check body against the alpha and the simulation settings it belongs to."""
+    """Validate one /check body against the alpha and the simulation that it belongs to."""
     if not isinstance(body, dict):
         return CheckResponse(
             grid=_read_grid([dict(requested or {})], []), problems=("there is no check response",)
@@ -183,12 +187,9 @@ def read_check_response(
     envelopes = _dicts(body, skip=_METADATA | {"checks"})
     grid = _read_grid([dict(requested or {}), *envelopes], problems)
     # Not every answer repeats the other settings, but one that does must repeat the same.
-    problems += [
-        f"{name} differs from the requested simulation"
-        for name, wanted in (requested or {}).items()
-        if name not in GRID_KEYS
-        and any(name in e and differences({name: wanted}, e) for e in envelopes)
-    ]
+    others = {k: v for k, v in (requested or {}).items() if k not in GRID_KEYS}
+    problems += [text for envelope in envelopes for text in contradictions(others, envelope)]
+    problems += conflicts(body, alpha_id, expression)
     submit_only = False
 
     def flag(owner: dict[str, Any], key: str, label: str) -> bool:
@@ -208,10 +209,6 @@ def read_check_response(
                 problems.append(f"{key} is not a list of names")
             else:
                 into += names
-    nested = body.get("is")
-    for owner in (body, nested if isinstance(nested, dict) else {}):
-        if any(owner.get(key, alpha_id) != alpha_id for key in ("id", "alpha_id")):
-            problems.append("it belongs to another alpha")
 
     checks: dict[str, str] = {}
     details: list[dict[str, Any]] = []
@@ -288,10 +285,11 @@ def _read_grid(sources: list[dict[str, Any]], problems: list[str]) -> dict[str, 
     """The grid that every source agrees on. The first source is the requested simulation."""
     grid: dict[str, Any] = {}
     for source in sources:
-        for key in GRID_KEYS:
-            if key not in source:
+        for key, value in stated(source):
+            if key not in GRID_KEYS:
                 continue
-            value = source[key]
+            if key == "delay" and type(value) is float and value.is_integer():
+                value = int(value)
             valid = type(value) is int and value >= 0 if key == "delay" else identifier(value)
             if not valid:
                 problems.append(f"{key} is an unusable {type(value).__name__}")
