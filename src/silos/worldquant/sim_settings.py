@@ -22,6 +22,7 @@ __all__ = [
     "GRID_NAMES",
     "AllowedSettings",
     "SettingsError",
+    "brain_names",
     "complete_settings",
     "differences",
     "parse_options",
@@ -55,11 +56,17 @@ class _Settings(BaseModel):
 DEFAULT_SETTINGS: Final[dict[str, Any]] = _Settings().model_dump()  # type: ignore[call-arg]
 
 
-def complete_settings(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Every setting with its right type, defaults filled in. Says nothing about allowed values."""
+def brain_names(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """The same settings under BRAIN's own spelling."""
     named = {_ALIASES.get(name, name): value for name, value in raw.items()}
     if len(named) != len(raw):
         raise SettingsError("a setting is given twice under two spellings")
+    return named
+
+
+def complete_settings(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Every setting with its right type, defaults filled in. Says nothing about allowed values."""
+    named = brain_names(raw)
     if wrong := sorted(name for name, value in named.items() if isinstance(value, bool)):
         raise SettingsError(f"setting {wrong[0]}: true and false are not values")
     try:

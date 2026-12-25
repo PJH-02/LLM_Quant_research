@@ -32,6 +32,7 @@ from silos.worldquant.sim_settings import (
     GRID_NAMES,
     AllowedSettings,
     SettingsError,
+    brain_names,
     complete_settings,
     refusal,
 )
@@ -487,12 +488,13 @@ def _draft_settings(
         return {}
     if not draft.settings or draft.settings_reason is None:
         raise SettingsError("settings and settings_reason belong together")
-    if taken := sorted(draft.settings.keys() & (grid.keys() | set(GRID_NAMES))):
+    own = brain_names(draft.settings)
+    if taken := sorted(own.keys() & (grid.keys() | set(GRID_NAMES))):
         raise SettingsError(f"{', '.join(taken)} is fixed by the caller")
-    complete = complete_settings({**grid, **draft.settings})
+    complete = complete_settings({**grid, **own})
     if (problem := refusal(complete, allowed, grid=grid)) is not None:
         raise SettingsError(problem)
-    return {name: complete[name] for name in draft.settings}
+    return {name: complete[name] for name in own}
 
 
 def draft_to_candidates(

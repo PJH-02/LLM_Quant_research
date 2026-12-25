@@ -31,7 +31,13 @@ from core.exceptions import BudgetExceededError
 from silos.worldquant.catalog import CatalogField, WQCatalog
 from silos.worldquant.evolve_policy import EventFields, EvolvePolicy, HypothesisTemplate
 from silos.worldquant.grammar import ROLE_SHAPES, Grammar, GrammarError, Node, replace, walk
-from silos.worldquant.sim_settings import GRID_NAMES, SettingsError, complete_settings, refusal
+from silos.worldquant.sim_settings import (
+    GRID_NAMES,
+    SettingsError,
+    brain_names,
+    complete_settings,
+    refusal,
+)
 
 __all__ = ["EvolveEngine", "report_lines"]
 
@@ -760,11 +766,12 @@ class EvolveEngine:
         return Part(hypothesis, tree), tuple(changes)
 
     def _own_settings(self, spec: WQCandidateSpec, reason: object) -> tuple[dict[str, Any], str]:
-        """What a seed sets beyond the grid. It needs a reason and allowed values."""
-        own = {name: value for name, value in spec.settings.items() if name not in GRID_NAMES}
+        """What a seed itself chose beyond the grid. It needs a reason and allowed values."""
         if {name: spec.settings.get(name) for name in GRID_NAMES} != self._grid:
             raise GrammarError(f"settings must be for the catalogue grid {self._grid}")
         try:
+            given = brain_names(spec.settings)
+            own = {name: value for name, value in given.items() if name not in GRID_NAMES}
             complete = complete_settings({**self._base, **own})
         except SettingsError as exc:
             raise GrammarError(str(exc)) from exc
@@ -774,6 +781,8 @@ class EvolveEngine:
             raise GrammarError(problem)
         if other := sorted(n for n in own if n in self._fixed and complete[n] != self._fixed[n]):
             raise GrammarError(f"{', '.join(other)}: the command line fixed another value")
+        # w1 writes the settings that the user fixed into every seed. Those are no choice of it.
+        own = {name: value for name, value in own.items() if name not in self._fixed}
         if not own:
             return {}, ""
         if not isinstance(reason, str) or not reason.strip():

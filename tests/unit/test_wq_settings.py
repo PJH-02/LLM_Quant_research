@@ -7,6 +7,7 @@ import json
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict
+from dataclasses import replace as dc_replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -483,6 +484,9 @@ def test_policy_refuses_impossible_settings() -> None:
 # ------------------------------------------------------------------ w1
 
 
+UNITS = {"unitHandling": "VERIFY"}
+
+
 def _draft(**extra: Any) -> WQTemplateDraft:
     return WQTemplateDraft(
         economic_idea="Volume shows pressure.",
@@ -497,12 +501,14 @@ def _draft(**extra: Any) -> WQTemplateDraft:
     )
 
 
-def _candidates(allowed: Any = ALLOWED, **extra: Any) -> list[WQCandidateSpec]:
+def _candidates(
+    allowed: Any = ALLOWED, fixed: dict[str, Any] | None = None, **extra: Any
+) -> list[WQCandidateSpec]:
     return draft_to_candidates(
         _draft(**extra),
         allowed_fields={"volume"},
         allowed_ops={"rank", "ts_mean"},
-        settings=dict(GRID),
+        settings=GRID | (fixed or {}),
         source_atom_ids={"A"},
         allowed_settings=allowed,
     )
@@ -516,9 +522,33 @@ def test_w1_draft_may_propose_allowed_settings() -> None:
     assert (chosen.genome or {})["settings_reason"] == "It is fast."
 
 
+def test_w1_settings_can_be_read_back_by_evolve() -> None:
+    fixed = {"decay": 4}
+    (plain,) = _candidates(fixed=fixed)
+    (chosen,) = _candidates(
+        fixed=fixed, settings={"unit_handling": "VERIFY"}, settings_reason="Mixed units."
+    )
+    assert chosen.settings == {**GRID, "decay": 4, "unitHandling": "VERIFY"}
+    unexplained = dc_replace(chosen, genome=plain.genome)
+    e = search(w1_seeds=[plain, chosen, unexplained], fixed_settings=fixed)
+    assert [p.hypothesis.reasons for p, _ in e._w1] == [{}, {"unitHandling": "Mixed units."}]
+    # The user fixed the decay. The other one was chosen, and nobody says why.
+    assert [r["reason"] for r in e.rejected_seeds] == ["settings need a reason"]
+    # Nothing tells this run that a user had fixed the decay.
+    assert search(w1_seeds=[plain]).rejected_seeds
+
+
+def test_a_seed_may_use_the_other_spelling() -> None:
+    genome = {**(seed_spec("x").genome or {}), "settings_reason": "gaps"}
+    settings = {**GRID, "nan_handling": "ON"}
+    e = search(w1_seeds=[seed_spec("rank(ts_delta(close, 5))", settings=settings, genome=genome)])
+    assert e._w1[0][0].hypothesis.settings["nanHandling"] == "ON"
+
+
 @pytest.mark.parametrize(
     "extra",
     [
+        {"settings": {"unit_handling": "VERIFY"}, "settings_reason": "w", "fixed": UNITS},
         {"settings": {"decay": 4}},
         {"settings_reason": "why"},
         {"settings": {"decay": 900}, "settings_reason": "why"},
