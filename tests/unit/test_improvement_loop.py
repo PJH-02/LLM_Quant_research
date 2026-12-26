@@ -354,6 +354,24 @@ def test_defective_code_makes_no_later_card_a_copy(
     assert not controller.ledger.query_events(filters={"event_type": BEHAVIORAL_OVERLAP})
 
 
+def test_a_card_withdrawn_later_makes_no_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    _audited(monkeypatch)
+    _cards_cycle(controller, monkeypatch, [["A1"]])
+    controller._event(
+        controller.ledger, "CARD_SUSPECT", "card-0:v1", {"hypothesis_version": "card-0:v1"}
+    )
+    result = _cards_cycle(controller, monkeypatch, [["A1"]], cycle=2)
+    assert result["registered"] == 1 and result["behavioral_overlaps"] == {}
+
+
+def test_a_time_scale_beyond_a_float_can_be_compared() -> None:
+    huge = Idea("REVERSAL", "CROSS_SECTION", 60, 10**400)
+    assert huge.near(huge) and not huge.near(Idea("REVERSAL", "CROSS_SECTION", 60, 60))
+
+
 def test_the_same_card_judged_as_a_comparison_is_another_spec() -> None:
     card = make_card("a")
     cells = [{**(card.map_cell or {}), "compare": name} for name in ("PER_SYMBOL", "CROSS_SECTION")]

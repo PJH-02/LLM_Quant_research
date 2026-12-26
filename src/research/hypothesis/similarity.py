@@ -20,7 +20,7 @@ SIGNALS: Final = ("CONTINUATION", "REVERSAL", "OTHER")
 COMPARISONS: Final = ("PER_SYMBOL", "CROSS_SECTION")
 UNRESOLVED: Final = "UNRESOLVED"
 # Time scales within this factor are one idea. 7 and 14 days are, 1 and 7 days are not.
-_SCALE_FACTOR: Final = 2.0
+_SCALE_FACTOR: Final = 2  # an integer: a declared scale may be too large for a float
 _FAMILIES: Final = Path(__file__).resolve().parents[3] / "policies" / "mechanism_families.yaml"
 
 

@@ -2808,6 +2808,14 @@ class CycleController:
         card = assessment.implementation.card
         version = f"{card.card_id}:v{card.version}"
         mine = assessment.daily_net
+        withdrawn = {
+            row["hypothesis_version"]
+            for row in staged.query_events(table="scope_verdicts", limit=100_000)
+            if _payload(row).get("status") == "SUSPECT"
+        } | {
+            _payload(row)["hypothesis_version"]
+            for row in staged.query_events(filters={"event_type": "CARD_SUSPECT"}, limit=100_000)
+        }
         repeated = []
         for row in staged.query_events(
             filters={"event_type": _IS_DAILY_NET, "campaign_id": self.mandate.campaign_id},
@@ -2815,7 +2823,11 @@ class CycleController:
         ):
             other = _payload(row)
             days = [day for day in mine if day in other["net"]]
-            if other["root_id"] == card.root_id or len(days) < _OVERLAP_DAYS:
+            if (
+                other["root_id"] == card.root_id
+                or other["hypothesis_version"] in withdrawn
+                or len(days) < _OVERLAP_DAYS
+            ):
                 continue
             overlap = compute_behavioral_overlap(
                 [mine[day] for day in days], [other["net"][day] for day in days]

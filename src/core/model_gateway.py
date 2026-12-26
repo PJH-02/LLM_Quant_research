@@ -163,7 +163,8 @@ class ModelGateway:
         Over-budget or limit errors from reserve() propagate (fail closed).
         """
         first = leases[0]
-        if not first.used and first.provider is route.provider:
+        open_for_use = not first.used and first.reservation_id is not None
+        if open_for_use and first.provider is route.provider:
             first.used = True
             # A killed CLI is measured past its limit. That overrun is not an exhausted budget.
             first.reserved_wall = timeout

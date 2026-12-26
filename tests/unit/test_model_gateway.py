@@ -816,6 +816,37 @@ def test_a_repair_reserves_its_time_after_the_first_call_gave_its_own_back(tmp_p
     assert [row[1:] for row in settle_rows(db)] == [("SETTLED", "claude", 1, 1.5)] * 2
 
 
+def test_a_returned_reservation_is_never_used_again(tmp_path: Path) -> None:
+    """The first CLI comes back into the routes after the job had moved on from it."""
+    db = tmp_path / "budget.sqlite"
+    manager = BudgetManager(db, DEFAULTS)
+    reservation = manager.reserve(
+        BudgetRequest(request_id="r", cli_provider=CliProvider.AGY, calls=1, session_wall_sec=60)
+    )
+
+    def script(provider: CliProvider, prompt: str) -> CliInvocationResult:
+        if provider is CliProvider.CLAUDE:
+            return reply(provider, prompt, stderr=QUOTA_STDERR, code=1)
+        return reply(provider, prompt, stdout=OK_BODY)
+
+    subject = gateway(tmp_path, FakeRunner(script), manager)
+    eligible = subject._eligible
+    reads: list[int] = []
+
+    def changing(*args: Any) -> Any:
+        reads.append(1)
+        routes = eligible(*args)  # claude, then agy
+        return [r for r in routes if r.provider is CliProvider.AGY] if len(reads) == 1 else routes
+
+    subject._eligible = changing  # type: ignore[method-assign]
+    result = subject.execute_job(
+        make_job(reservation.reservation_id), "p", SCHEMA, work_dir=tmp_path
+    )
+    assert result.status is JobStatus.OK
+    billed = [row[1:4] for row in settle_rows(db) if row[1] == "SETTLED"]
+    assert billed == [("SETTLED", "agy", 1)]
+
+
 def test_the_unfinished_text_of_a_model_is_no_quota_message(tmp_path: Path) -> None:
     text = "the exchange has a rate limit"
     runner = FakeRunner(
