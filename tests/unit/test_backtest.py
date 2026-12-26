@@ -1,0 +1,177 @@
+"""research.backtest: what is added around the shared simulator and leakage audit."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+
+import numpy as np
+import polars as pl
+import pytest
+
+from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge, SealedAccessError
+from research import backtest as b
+
+START = datetime(2022, 1, 1, tzinfo=UTC)
+HOUR = timedelta(hours=1)
+TICKS = {"AAA": 1.0, "BBB": 2.0, "CCC": 4.0}
+
+
+def panel(hours: int = 72, gone: int = 48) -> pl.DataFrame:
+    """Random walks. CCC leaves the market after ``gone`` hours, its price stays."""
+    rng = np.random.default_rng(3)
+    parts = []
+    for symbol in TICKS:
+        close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, hours)))
+        live = np.arange(hours) < (gone if symbol == "CCC" else hours)
+        close = np.where(live, close, close[gone - 1])
+        parts.append(
+            pl.DataFrame(
+                {
+                    "ts": [START + n * HOUR for n in range(hours)],
+                    "symbol": symbol,
+                    **dict.fromkeys(("open", "high", "low", "close"), close),
+                    "volume": live * 1.0,
+                    "quote_volume": live * close,
+                    "funding_rate": 0.0,
+                    "funding_sum": 0.0,
+                    "eligible": live,
+                }
+            )
+        )
+    return pl.concat(parts).with_columns(pl.col("ts").cast(pl.Datetime("ms", "UTC")))
+
+
+def portfolio(at: int, **targets: float) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "ts": [START + at * HOUR] * len(targets),
+            "symbol": list(targets),
+            "target_position": list(targets.values()),
+        }
+    ).with_columns(pl.col("ts").cast(pl.Datetime("ms", "UTC")))
+
+
+def test_an_hour_is_labelled_by_its_close_and_does_not_depend_on_row_order():
+    stamps = [START + timedelta(minutes=n) for n in range(90)]
+    price = [float(n + 1) for n in range(90)]
+    minutes = pl.DataFrame(
+        {"symbol": "AAA", "ts": stamps, "volume": 1.0, "quote_volume": price}
+        | dict.fromkeys(("open", "high", "low", "close"), price)
+    )
+    found = b.hourly(minutes.sample(fraction=1, shuffle=True, seed=1).lazy()).collect().sort("ts")
+    assert found["ts"].to_list() == [START + HOUR, START + 2 * HOUR]
+    assert found.select("open", "high", "low", "close", "volume").rows() == [
+        (1.0, 60.0, 1.0, 60.0, 60.0),
+        (61.0, 90.0, 61.0, 90.0, 30.0),
+    ]
+
+
+def test_eligibility_uses_only_the_days_before_the_month():
+    days = [START + timedelta(days=n) for n in range(62)]
+    early, late = [100.0] * 62, [1.0] * 31 + [1e9] * 31  # BBB is traded a lot from February on
+    bars = pl.DataFrame(
+        {
+            "ts": [day + HOUR for day in days] * 2,
+            "symbol": ["AAA"] * 62 + ["BBB"] * 62,
+            "quote_volume": early + late,
+        }
+    )
+    found = {row[0]: row[1] for row in b.eligible(bars, 1).select("month", "symbol").iter_rows()}
+    assert found == {
+        datetime(2022, 2, 1, tzinfo=UTC): "AAA",
+        datetime(2022, 3, 1, tzinfo=UTC): "BBB",
+    }
+
+
+def test_a_returned_time_is_the_whole_portfolio():
+    bars = panel()
+    given = pl.concat([portfolio(2, AAA=0.5, CCC=-0.5), portfolio(30, BBB=1.0)])
+    full = b.on_grid(bars, given, START + 5 * HOUR)
+    held = {
+        symbol: np.round(rows["target_position"].to_numpy(), 6).tolist()
+        for (symbol,), rows in full.partition_by("symbol", as_dict=True).items()
+    }
+    assert held["AAA"] == [0.0] * 5 + [0.5] * 25 + [0.0] * 42
+    assert held["BBB"] == [0.0] * 30 + [1.0] * 42
+    assert held["CCC"] == [0.0] * 5 + [-0.5] * 25 + [0.0] * 42
+    still = b.on_grid(bars, portfolio(2, CCC=1.0), START)
+    left = still.filter(pl.col("symbol") == "CCC", pl.col("target_position") != 0)
+    assert left["ts"].max() == START + 47 * HOUR  # not listed any more afterwards
+
+
+@pytest.mark.parametrize(
+    ("given", "text"),
+    [
+        (portfolio(1, AAA=0.7, BBB=-0.7), "at most 1"),
+        (portfolio(1, AAA=float("nan")), "not a number"),
+        (portfolio(1, AAA=0.1, ZZZ=0.1), "without a bar"),
+        (pl.concat([portfolio(1, AAA=0.1)] * 2), "two targets"),
+        (portfolio(1, AAA=0.1).with_columns(target_position=pl.lit(None)), "empty value"),
+    ],
+)
+def test_a_wrong_forecast_is_refused(given, text):
+    with pytest.raises(ValueError, match=text):
+        b.on_grid(panel(), given, START)
+
+
+def test_simulation_equals_a_calculation_by_hand():
+    bars = panel()
+    given = pl.concat([portfolio(0, AAA=0.6, CCC=-0.4), portfolio(24, AAA=-0.5, BBB=0.5)])
+    funding = pl.concat([portfolio(16, AAA=0.001), portfolio(40, BBB=-0.002)]).rename(
+        {"target_position": "funding_rate"}
+    )
+    result = b.simulate(bars, b.on_grid(bars, given, START), funding, TICKS)
+    nav, held = 1.0, dict.fromkeys(TICKS, 0.0)
+    price = {s: bars.filter(pl.col("symbol") == s)["close"].to_list() for s in TICKS}
+    for t in range(71):  # decided at t, filled at the close of t + 1
+        gained = sum(held[s] * (price[s][t + 1] / price[s][t] - 1) for s in TICKS)
+        gained -= {15: held["AAA"] * 0.001, 39: held["BBB"] * -0.002}.get(t, 0.0)
+        wanted = {0: {"AAA": 0.6, "CCC": -0.4}, 24: {"AAA": -0.5, "BBB": 0.5}}.get(t)
+        if wanted is not None:
+            new = {s: wanted.get(s, 0.0) for s in TICKS}
+            gained -= sum(abs(new[s] - held[s]) * (5 + TICKS[s]) / 10_000 for s in TICKS)
+            held = new
+        nav *= 1 + gained
+    assert result.nav[-1] == pytest.approx(nav, rel=1e-7)
+
+
+def test_a_strategy_that_looks_ahead_gets_no_result(tmp_path, monkeypatch, capsys):
+    bars = panel().with_columns(live=pl.col("eligible"))
+    monkeypatch.setattr(b, "_STORE", tmp_path)
+    monkeypatch.setattr(b, "load_panel", lambda *_: (bars, None))
+    monkeypatch.setattr(b, "WINDOWS", {"is": (START, START + 72 * HOUR)})
+    monkeypatch.setattr(b, "simulate", lambda *_: pytest.fail("a result"))
+    file = tmp_path / "peek.py"
+    file.write_text(
+        "import polars as pl\n"
+        "def compute_forecast(bars):\n"
+        "    sign = (pl.col('close').shift(-1) / pl.col('close') - 1).sign().over('symbol')\n"
+        "    return bars.select('ts', 'symbol', target_position=(sign / 3).fill_null(0.0))\n",
+        encoding="utf-8",
+    )
+
+    class Bridge:
+        def load_tick_bp_table(self):
+            return TICKS
+
+    b.run([file], ["is"], 3, Bridge())
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["leakage"] != "passed" and "net_sharpe" not in printed
+    assert printed["tried_so_far"] == 1  # it counts as a try all the same
+    assert len((tmp_path / "trials.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_luck_grows_with_the_number_of_tries():
+    assert b.luck(1, 3) == 0.0
+    # The exact mean of the highest of 10 standard normal values is 1.5388.
+    assert b.luck(10, 1) == pytest.approx(1.54, abs=0.05)
+    assert b.luck(10, 4) == pytest.approx(b.luck(10, 1) / 2)
+
+
+def test_the_unread_scan_keeps_the_cutoff(tmp_path):
+    bridge = CryptoLegacyDataBridge(tmp_path, data_root=tmp_path)
+    with pytest.raises(SealedAccessError):
+        bridge.scan_window(
+            "bars_1m", "perp", start_utc="2024-12-01", end_utc="2025-01-01T00:00:00+00:00"
+        )

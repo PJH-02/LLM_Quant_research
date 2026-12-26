@@ -202,6 +202,16 @@ class CryptoLegacyDataBridge:
             pl.col("ts").is_between(pl.lit(start_ms).cast(_UTC_MS), pl.lit(end_ms).cast(_UTC_MS))
         )
 
+    def scan_window(
+        self, dataset: str, venue: str, *, start_utc: str, end_utc: str
+    ) -> pl.LazyFrame:
+        """The approved partitions of a period, unread, for a query that shrinks them."""
+        start_ms, end_ms = _to_ms(start_utc), _to_ms(end_utc)
+        self._validate_request(dataset, venue, start_ms, end_ms)
+        if start_ms < _DISCOVERY_START_MS:
+            raise ValueError("start_utc precedes Campaign 1")
+        return self._scan(dataset, venue, start_ms, end_ms)
+
     def load_bars_window(
         self,
         dataset: str,

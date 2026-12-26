@@ -121,6 +121,22 @@ uv run python -m research.cycle.cli run --memory-mode split --cycles 1 --data-ro
   ```
 - pytest와 실제 연구 실행을 동시에 돌리지 않습니다.
 
+### 2.2 전략 파일 하나로 빠르게 백테스트하기
+
+전략마다 백테스트 코드를 새로 쓰지 않습니다. `strategies/`에 파일 하나를 만들고 함수 하나만 씁니다.
+
+```powershell
+uv run python -m research.backtest prepare --data-root G:/ALPHA_DATA   # 처음 한 번, 약 1분
+uv run python -m research.backtest run strategies/trend.py --data-root G:/ALPHA_DATA
+```
+
+- `compute_forecast(bars)`는 시간봉을 받아 `ts`, `symbol`, `target_position`(NAV 대비 비중, 음수는 숏)을 돌려줍니다. 한 시각에 돌려준 행이 그때의 **전체 포트폴리오**이고, 다음에 돌려줄 때까지 유지됩니다. 열 설명은 `src/research/backtest.py` 맨 위에 있습니다.
+- 대상은 Binance USDT-M 무기한 선물이고, 매달 직전 30일 거래대금 상위 30종목(`--top`)만 거래합니다. 상장 폐지된 종목도 들어 있습니다.
+- 미래 정보 누수 검사, 다음 봉 종가 체결, 비관 비용(편도 5bp + 1틱), 펀딩, NAV 계산은 정식 연구와 같은 코드입니다. 누수 검사에서 떨어지면 성과를 계산하지 않습니다.
+- `--window`를 빼면 `discovery`(2020-03~2021)와 `is`(2022~2024)를 모두 돌립니다. 2025년 이후는 읽을 수 없습니다.
+- **정식 판정이 아닙니다.** 샌드박스 없이 실행하므로 읽어 본 전략 파일만 돌리고, 결과로 후보를 확정하지 않습니다. 시도는 모두 `local/backtest/trials.jsonl`에 남습니다. `best_by_luck`은 쓸모없는 전략을 그 횟수만큼 시험했을 때 우연히 나오는 최고 Sharpe입니다. 같은 아이디어를 정식 연구에 올릴 때는 이 시도 횟수를 함께 밝힙니다.
+- 남는 한계: 틱 비용은 종목마다 값 하나(2026-12-09 가격 기준, 폐지 종목은 2bp)를 전 기간에 씁니다. 비중을 유지하는 동안 가격이 움직여 생기는 재조정 거래의 비용은 빠집니다.
+
 ---
 
 ## 3. Git 공유 범위 vs 로컬 격리 범위 (`C:/QuantResearchOS`)

@@ -139,6 +139,7 @@ flowchart LR
 | `src/evaluation/` | `sandbox/` (Docker Tier A 이미지·러너·누수 점검), `simulator.py` (IS/OOS 통합 `A1`/`A3` + funding 시뮬레이터), `funding_coverage.py` (빠진 펀딩 정산 검사, 두 Zone 공용), `statistics/` (`mvs.py` `CheckStatus`, `walk_forward.py`, `sample_sufficiency.py`, `bootstrap.py`, `hac_ablation.py`, `cost_models.py` 1.5x/2.0x·`cost_margin`, `nav_accounting.py`, `same_spec_placebo.py`), `own_judge.py` (`required_checks` 게이팅), `cohort.py`, `exposure.py`, `freeze.py`, `freeze_trust.py` (`evidence_grade` H/P), `candidate_report.py`, `zone_b/` (CSPRNG 컷 무작위화·노출 원장 고정·`A1`/`A3` 실행), `synthetic/` |
 | `src/silos/` | `crypto/factsheet.yaml`, `worldquant/` (2계층 Judge·라우터·W0.5/W1/W2·수동 제출 CLI), `korea/` (PIT 감사·활성화 대기) |
 | `src/collaboration/` | `schema/` (Export/Import 스키마), `export/` (commit-reveal), `ingest/` (검증·격리·매처), `storage/` (Windows rclone Drive 클라이언트·SSD 캐시·Zone B 원격 백업 — 실연동 보류) |
+| `strategies/` | `research.backtest`로 돌리는 전략 파일. 파일 하나에 함수 `compute_forecast` 하나 |
 | `skills/` | 런타임 프롬프트 템플릿(20개 `.md`, `policies/skill_manifest.yaml`로 SHA-256 고정 — 위치 변경 금지) |
 | `policies/` | 런타임 정책 YAML (`model_routing.yaml`, `zones.yaml`, `doc_manifest.yaml`, `trust_anchors.yaml`, `wq_accounts.yaml`, `peer_acl.yaml`, `silo_backlog.yaml`, `drive_storage.yaml`, `mandates/*.yaml` 등) |
 | `knowledge/` | Pool A/B/C 지식 원자(`knowledge/atoms/*.yaml`) 및 코퍼스 매니페스트(`knowledge/corpus/`) |
@@ -153,6 +154,7 @@ flowchart LR
 | 모듈 | 실행 방식 | 용도 |
 |---|---|---|
 | `research.cycle.cli` | `uv run python -m research.cycle.cli {run --mode lite\|full --memory-mode split\|parallel, retrospective, reopen-audit, freeze-request, freeze-approve, zone-b-eval, finalize-report} [...]` | Own Zone A EVRL-Lite/Full 실행(시작 시 `knowledge/atoms/*.yaml` 자동 시딩, 메모리 모드는 실행 전 필수 선택 — `docs/04` 2.1절), 동결 요청/승인, Zone B 보호 평가(`exposure_ledger` 고정, 평가 시 `--bars-parquet`·`--funding-parquet`·`--handoff-out` 필수, `--bar-interval-ms` 기본값은 1분봉 `60000`, `release_at` 전에는 `RELEASE_PENDING`만 출력하므로 이후 같은 명령을 다시 실행), `Candidate Report`(`Evidence grade: H\|P`) 발행 |
+| `research.backtest` | `uv run python -m research.backtest {prepare, run <전략 파일>...} --data-root G:/ALPHA_DATA` | 전략 파일 하나만 바꿔 빠르게 돌려 보는 모의 백테스트. 사용법은 `docs/04` 2.2절 |
 | `evaluation.freeze` | `uv run python -m evaluation.freeze sign --request ... --key ... --out ...` | 인간 오프라인 Ed25519 동결 요청 서명(TTY + 암호화된 개인키 필수) |
 | `evaluation.trust_setup` | `uv run python -m evaluation.trust_setup --approver-id human:... --display-name ...` | Zone B 핸드오프 키와 암호화된 인간 승인자 키를 1회 생성하고 `policies/trust_anchors.yaml`에 등록(관리자 셸 + TTY 필수, 실패 시 롤백) |
 | `evaluation.sandbox.entrypoint` | Docker Tier A 컨테이너 `ENTRYPOINT` | 샌드박스 내부 전략 격리 실행 |
