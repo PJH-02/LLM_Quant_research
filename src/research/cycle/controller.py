@@ -220,7 +220,7 @@ _EDA_DEFINITION = {
     "statistic",
 }
 _MAX_GROSS_LEVERAGE = 1.0
-HYPOTHESIS_LIMIT = "HYPOTHESIS_LIMIT"  # the campaign has tested as many Cards as it may
+HYPOTHESIS_LIMIT = "HYPOTHESIS_LIMIT"  # the campaign has registered all it may
 HOST_CAPACITY = "HOST_CAPACITY"  # a Card this machine cannot backtest; not a verdict on it
 HOST_START_FAILED = "HOST_START_FAILED"  # the host could not start the sandbox; no verdict
 DATA_GAP = "DATA_GAP"  # the archive lacks bars the Card needs; not a verdict on it
@@ -2717,9 +2717,7 @@ class CycleController:
             campaign = {"campaign_id": self.mandate.campaign_id}
             cap = self._hypothesis_cap
             if len(staged.query_events(table="cards", filters=campaign, limit=cap)) >= cap:
-                reason = (
-                    f"The campaign has tested {cap} hypotheses on its IS window, the most allowed"
-                )
+                reason = f"The campaign has registered {cap} hypotheses, the most it may"
                 self._event(staged, HYPOTHESIS_LIMIT, card.card_id, {"reason": reason})
                 unregistered[card.card_id] = (HYPOTHESIS_LIMIT, reason)
                 continue

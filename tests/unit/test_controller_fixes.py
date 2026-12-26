@@ -168,10 +168,13 @@ def test_a_campaign_tests_no_more_hypotheses_than_allowed(
     controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
     assert controller._hypothesis_cap == 60  # default_campaign_hypotheses
     controller._hypothesis_cap = 2
-    result = _cards_cycle(controller, monkeypatch, [["A1"]] * 4)
+    first = _cards_cycle(controller, monkeypatch, [["A1"]])
+    assert first["registered"] == 1
+    jobs.clear()
+    result = _cards_cycle(controller, monkeypatch, [["A1"]] * 3, cycle=2)
     states = [outcome["state"] for outcome in result["card_outcomes"]]
     assert states.count("HYPOTHESIS_LIMIT") == 2
-    assert result["registered"] == 2 and jobs.count("implement_and_debug") == 2
+    assert result["registered"] == 1 and jobs.count("implement_and_debug") == 1
     assert len(controller.ledger.query_events(table="cards")) == 2
     stopped = controller.ledger.query_events(filters={"event_type": "HYPOTHESIS_LIMIT"})
     assert len(stopped) == 2
@@ -190,7 +193,10 @@ def test_the_model_is_told_which_profiles_cannot_be_evaluated(
 
 
 def _cards_cycle(
-    controller: CycleController, monkeypatch: pytest.MonkeyPatch, profiles: list[list[str]]
+    controller: CycleController,
+    monkeypatch: pytest.MonkeyPatch,
+    profiles: list[list[str]],
+    cycle: int = 1,
 ) -> dict[str, Any]:
     monkeypatch.setattr(controller, "_observe", list)
     monkeypatch.setattr(controller, "_explore", lambda *_: ([], "NOT_ASKED"))
@@ -199,8 +205,9 @@ def _cards_cycle(
         cards = []
         for number, names in enumerate(profiles):
             card = _hypothesis(SYMBOLS)
-            identity = f"card-{number}"
-            estimand = {**card.primary_estimand, "lookback_bars": 12 + number}
+            identity = f"card-{number}" if cycle == 1 else f"card-{cycle}-{number}"
+            lookback = 12 + number + 20 * (cycle - 1)
+            estimand = {**card.primary_estimand, "lookback_bars": lookback}
             cards.append(
                 card.model_copy(
                     update={
@@ -216,7 +223,7 @@ def _cards_cycle(
         return cards, []
 
     monkeypatch.setattr(controller, "_generate", generate)
-    return controller.run_cycle(1)
+    return controller.run_cycle(cycle)
 
 
 # --------------------------------------------------------------------------------------

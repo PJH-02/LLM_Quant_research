@@ -194,10 +194,10 @@ class BudgetManager:
                 "cohort_queries": defaults["evidence"]["default_cohort_queries"],
             }
         )
-        # The most hypotheses of one campaign that may be tested on its IS window.
+        # The most hypotheses that one campaign may register for a test on its IS window.
         self.campaign_hypotheses: int = defaults["search"]["default_campaign_hypotheses"]
-        if type(self.campaign_hypotheses) is not int or self.campaign_hypotheses < 1:
-            raise ValueError("default_campaign_hypotheses requires a positive integer")
+        if type(self.campaign_hypotheses) is not int or not 0 < self.campaign_hypotheses <= 100_000:
+            raise ValueError("default_campaign_hypotheses requires an integer from 1 to 100000")
         self._cli_limits = {
             provider: _validate_limits(
                 {
