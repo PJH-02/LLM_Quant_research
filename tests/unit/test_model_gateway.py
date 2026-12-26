@@ -879,7 +879,9 @@ def test_every_call_of_a_job_counts_against_its_campaign(tmp_path: Path, first: 
     manager.init_campaign_limits("C", {"calls": 2})
 
     def reserve(name: str, provider: CliProvider) -> str:
-        request = BudgetRequest(request_id=name, cli_provider=provider, calls=1)
+        request = BudgetRequest(
+            request_id=name, cli_provider=provider, calls=1, session_wall_sec=60
+        )
         return manager.reserve(request, campaign_id="C").reservation_id
 
     if first == "cooldown":  # Claude is reserved, then AGY has to take over
@@ -898,9 +900,11 @@ def test_every_call_of_a_job_counts_against_its_campaign(tmp_path: Path, first: 
         job = make_job(reserve("job", CliProvider.CLAUDE))
         allowed = 1
     runner = FakeRunner(lambda p, t: reply(p, t, stdout="{bad"))
-    with pytest.raises(BudgetExceededError):
+    with pytest.raises(BudgetExceededError, match="would exceed the limit for calls"):
         gateway(tmp_path, runner, manager).execute_job(job, "p", SCHEMA, work_dir=tmp_path)
     assert len(runner.calls) == allowed
+    billed = [row[1:4] for row in settle_rows(tmp_path / "budget.sqlite") if row[3]]
+    assert billed == [("SETTLED", "agy" if first == "cooldown" else "claude", 1)]
 
 
 def test_the_unfinished_text_of_a_model_is_no_quota_message(tmp_path: Path) -> None:
