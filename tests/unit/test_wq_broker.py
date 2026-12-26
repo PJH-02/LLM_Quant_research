@@ -1391,27 +1391,13 @@ hang()
         assert found == [(day, 4) for day in (days[:1] if finished else days)]
 
 
-def test_end_time():
-    now = datetime(2024, 2, 28, 18, tzinfo=UTC)
-    assert b.deadline("", now) == now + timedelta(hours=12)
-    assert b.deadline("168", now) == now + timedelta(days=7)
-    assert b.deadline("2024-02-29 02:00", now) == now + timedelta(hours=8)
-    assert b.deadline("2024-02-29T05:00+09:00", now) == now + timedelta(hours=2)
-    for value in ("0", "169", "-1", "2024-02-28 18:00", "2024-03-06 18:01"):
-        with pytest.raises(ValueError):
-            b.deadline(value, now)
-
-
-def test_the_start_question_offers_what_the_cli_allows():
+def test_the_allowance_is_what_the_cli_allows():
     """95 % of the 400 daily slots, where the CLI's own budget stops."""
-    asked = []
-    b.limits(Path(b.__file__).parents[1], lambda text: asked.append(text) or "")
-    assert "(0..380)" in asked[0] and "(0..380)" in asked[1]
-    assert "running request goes on" in asked[2]
+    assert b.allowance(Path(b.__file__).parents[1]) == 380
 
 
 @pytest.mark.parametrize("quota", [0, 7])
-def test_verified_policy_caps_both_limits(tmp_path, quota):
+def test_verified_policy_caps_the_allowance(tmp_path, quota):
     policies = tmp_path / "policies"
     policies.mkdir()
     account = {
@@ -1429,11 +1415,4 @@ def test_verified_policy_caps_both_limits(tmp_path, quota):
     path.write_text(json.dumps({"accounts": rows}), encoding="utf-8")
     budget = {"wq_sim": {"daily_sim_slots": 100}, "hard_stop_threshold_pct": 95.0}
     (policies / "budget_defaults.yaml").write_text(json.dumps(budget), encoding="utf-8")
-    answers = iter(["-1", "8", str(quota), "8", str(quota), "169", "168"])
-    before = datetime.now(UTC)
-    per_request, daily, end = b.limits(tmp_path, lambda _: next(answers))
-    assert per_request == daily == quota
-    assert before + timedelta(days=7) <= end <= datetime.now(UTC) + timedelta(days=7)
-    per_request, daily, end = b.limits(tmp_path, lambda _: "")
-    assert per_request == daily == min(1, quota)
-    assert before + timedelta(hours=12) <= end <= datetime.now(UTC) + timedelta(hours=12)
+    assert b.allowance(tmp_path) == quota

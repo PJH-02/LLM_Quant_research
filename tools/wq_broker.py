@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 ZONE = Path("C:/QuantResearchOS/zones/zone_c")
+OPEN_FOR = timedelta(days=7)  # then the user starts it again
 MAX_REQUEST = 64 * 1024
 # After STOP or Ctrl+C. The CLI returns with every accepted location once its current HTTP call
 # ends, and then writes its report. A login has nothing to save.
@@ -1198,20 +1199,8 @@ def contain_children() -> int:
     return int(handle)
 
 
-def deadline(value: str, now: datetime) -> datetime:
-    if not value:
-        return now + timedelta(hours=12)
-    if matches("[0-9]{1,3}", value):
-        return now + timedelta(hours=integer(int(value), 1, 168))
-    end = datetime.fromisoformat(value)
-    if end.tzinfo is None:
-        end = end.replace(tzinfo=UTC)
-    end = end.astimezone(UTC)
-    require(now < end <= now + timedelta(days=7))
-    return end
-
-
-def limits(project: Path, prompt: Callable[[str], str]) -> tuple[int, int, datetime]:
+def allowance(project: Path) -> int:
+    """Simulations per UTC day, the most that the approved policies let the CLI start."""
     import yaml
 
     from core.budget import usable_sim_slots
@@ -1219,27 +1208,7 @@ def limits(project: Path, prompt: Callable[[str], str]) -> tuple[int, int, datet
 
     accounts = _parse_accounts(project / "policies/wq_accounts.yaml")
     budget = (project / "policies/budget_defaults.yaml").read_text(encoding="utf-8")
-    quota = min(accounts[ACCOUNT].daily_sim_quota, usable_sim_slots(yaml.safe_load(budget)))
-
-    def choose(label: str) -> int:
-        default = min(1, quota)
-        while True:
-            value = prompt(f"Simulations per {label} (0..{quota}) [{default}]: ").strip()
-            try:
-                return integer(int(value or str(default)), 0, quota)
-            except ValueError:
-                print(f"Enter an integer between 0 and {quota}.")
-
-    limit, daily = choose("request"), choose("UTC day")
-    while True:
-        value = prompt(
-            "End time for new requests, a running request goes on and may still simulate. "
-            "UTC (YYYY-MM-DD HH:MM) or hours 1..168 [12]: "
-        ).strip()
-        try:
-            return limit, daily, deadline(value, datetime.now(UTC))
-        except (ValueError, OverflowError):
-            print("Choose a future time within seven days.")
+    return min(accounts[ACCOUNT].daily_sim_quota, usable_sim_slots(yaml.safe_load(budget)))
 
 
 def launcher(
@@ -1271,7 +1240,9 @@ def start(run: Path) -> None:
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         project = prepare(home)
         use_snapshot(project)
-        limit, daily, end = limits(project, input)
+        quota = allowance(project)
+        end = datetime.now(UTC) + OPEN_FOR
+        print(f"At most {quota} simulations per UTC day. No submission.", flush=True)
         catalogs = ZONE / "catalogs"
 
         launch, usage = launcher([str(project / "tools/wq_broker.py"), "cli"], project)
@@ -1279,7 +1250,7 @@ def start(run: Path) -> None:
         for number in (signal.SIGINT, signal.SIGBREAK):
             signal.signal(number, lambda *_: halt.set())
         with closing(sqlite3.connect(state / "requests.sqlite")) as db:
-            serve(home, run, db, catalogs, limit, daily, end, launch, halt, usage)
+            serve(home, run, db, catalogs, quota, quota, end, launch, halt, usage)
 
 
 if __name__ == "__main__":

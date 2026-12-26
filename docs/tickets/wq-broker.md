@@ -77,7 +77,7 @@ and only the user, who can look in BRAIN, may use the CLI's own `check --repeat-
 | LOGIN_LIMIT | too many logins in the last hour |
 | RATE_LIMITED | HTTP 429, try later |
 | QUOTA_USED | the CLI's own daily quota is used up, or has less left than the request asks for; error_text says how many are left |
-| LIMIT_EXCEEDED | more than the user allowed at the start |
+| LIMIT_EXCEEDED | more than the day's allowance, with what the broker already admitted counted |
 | ACCESS_DENIED | HTTP 403, a permission or the session |
 | BRAIN_UNREACHABLE | timeout or no connection |
 | INVALID_REQUEST | error_text says which part; use a new id |
@@ -114,10 +114,12 @@ setup script, which a unit test compares too, and run setup again.
   evolve that is `sims`, which includes the robustness runs. If it ends on another day, the
   simulations it reports count for every later day as well. After any error, or without such a
   number, its full amount does.
-- The CLI's quota: its budget stops at 95 % of 400 a day over all accounts, so the start question
-  offers 380. The broker reads what is left from `status` (`simulations_today`) before each
-  request that simulates, and refuses one that the CLI could not finish. That count includes
-  simulations started without the broker.
+- The CLI's quota: its budget stops at 95 % of 400 a day over all accounts, so the
+  allowance is 380, for one request and for the day. The user asked on 2026-12-26 to start
+  without questions. The window takes requests for seven days. The
+  broker reads what is left from `status` (`simulations_today`) before each request that
+  simulates, and refuses one that the CLI could not finish. That count includes simulations
+  started without the broker.
 - What a finished request did not use comes back. Used is the larger of the CLI's report and the
   growth of the ledger's count, in which a POST without an answer counts. After INTERRUPTED,
   CLI_FAILED or INVALID_OUTPUT the full amount stays used, because something may be missing there.
@@ -175,9 +177,9 @@ a live login shows how long BRAIN keeps a finished check.
    of a staged file in a copy and see it refused.
 2. As the normal user: the Start folder opens in Explorer, files can be added to inbox but not
    folders, outbox can be read but not written, release and state cannot be opened.
-3. The shortcut asks for elevation and shows the questions within seconds. Start it twice: the
+3. The shortcut asks for elevation and shows the inbox within seconds. Start it twice: the
    second window reports the lock.
-4. With limits 0: status, an unknown command, a reused id, a symbolic link in inbox.
+4. Without a simulation: status, an unknown command, a reused id, a symbolic link in inbox.
 5. STOP and Ctrl+C during a request, and closing the window. No python.exe is left.
 6. Live, after approval: a login with a face check. Only this shows whether BRAIN accepts the
    Enter, how long a link stays valid, and that no link reaches the outbox. Once, finish the face
