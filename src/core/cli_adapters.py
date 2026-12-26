@@ -20,6 +20,7 @@ from core.contracts import CliProvider
 from core.exceptions import PolicyViolationError
 
 __all__ = [
+    "CLI_TIMEOUT",
     "DEFAULT_QUOTA_PATTERNS",
     "CliInvocationResult",
     "CliRunner",
@@ -76,6 +77,7 @@ _FENCE = re.compile(
 _SAFE_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/+@-]*$")
 _CMD_UNSAFE = re.compile(r"[&|<>^%!\r\n\x00]")
 TIMEOUT_EXIT_CODE = 124
+CLI_TIMEOUT = "CLI_TIMEOUT"  # what stderr of a CLI killed at its limit says
 BINARY_NOT_FOUND_EXIT_CODE = 127
 
 
@@ -570,7 +572,7 @@ class SubprocessCliRunner:
             except subprocess.TimeoutExpired:
                 out, err = b"", b""
             stdout = _decode(out)
-            stderr = _decode(err) + f"\nCLI_TIMEOUT: exceeded {timeout_sec}s"
+            stderr = _decode(err) + f"\n{CLI_TIMEOUT}: exceeded {timeout_sec}s"
             code = TIMEOUT_EXIT_CODE
         wall = time.monotonic() - started
         return self._result(

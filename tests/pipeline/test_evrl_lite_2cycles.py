@@ -45,6 +45,7 @@ from registry.ledger import AppendOnlyLedger
 from research.cycle.controller import CycleController
 from research.cycle.slot_allocator import EVRL_LITE_DEFAULT_SLOTS
 from research.hypothesis.registration import load_mandate_policy, resolve_mandate_policy
+from research.hypothesis.similarity import approved_families
 from research.hypothesis.triage import DeterministicTriageEngine
 from research.knowledge.fts_store import FTSKnowledgeStore
 
@@ -237,7 +238,8 @@ def _build_synthetic_data_root(root: Path) -> Path:
 def _make_card_artifact(sample: int, cycle_idx: int, *, ready: bool) -> dict[str, Any]:
     grid = sample == _GRID_SLOT
     winner = sample == _WINNER_SLOT
-    family = "PROPOSED_NEW" if sample == _OPEN_SLOT else f"SYNTH_CLOCK_C{cycle_idx}_S{sample}"
+    families = approved_families()
+    family = "PROPOSED_NEW" if sample == _OPEN_SLOT else families[sample % len(families)]
     estimand: dict[str, Any] = {
         "horizon": "1h",
         "target": f"Synthetic 1h drift cycle {cycle_idx} slot {sample}",
@@ -264,9 +266,8 @@ def _make_card_artifact(sample: int, cycle_idx: int, *, ready: bool) -> dict[str
         "mechanism_claim": "UNRESOLVED",
         "map_cell": {
             "mechanism_family": family,
-            "data_category": "BARS",
-            "horizon_bucket": "INTRADAY",
-            "representation": "TargetPositionPolicy",
+            "signal": "OTHER",
+            "compare": "PER_SYMBOL",
         },
         "primary_estimand": estimand,
         "minimal_trade_representation": f"Trade BTCUSDT hourly decision slot {sample}",

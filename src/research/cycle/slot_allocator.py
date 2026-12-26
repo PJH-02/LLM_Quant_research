@@ -28,10 +28,14 @@ _FALLBACK = {
 _LESSON_TYPES = {
     "DEV_POSITIVE_PATTERN",
     "BOUNDARY_CONDITION",
+    "MECHANISM_EVIDENCE",
     "COMPETING_EVIDENCE",
     "CLOSED_SCOPE",
     "ECONOMIC_REJECT",
 }
+# These say what could not be tested, nothing about the market. They fill the places that the
+# types above leave free. IMPL_DEFECT is for the retrospective, which proposes a signed skill change.
+_GAP_TYPES = {"EVIDENCE_GAP", "DATA_GAP"}
 
 
 class SlotAllocatorProtocol(Protocol):
@@ -87,11 +91,16 @@ class FixedSlotAllocator:
             ],
             "OPEN_DISCOVERY": [*observation, *(cell for cell in cells if cell.get("pool") == "C")],
         }
+        gaps = sorted(
+            (lesson for lesson in lessons if lesson.get("type") in _GAP_TYPES),
+            key=canonical_json_hash,
+        )
         slots: list[dict[str, Any]] = []
         for route, count in EVRL_LITE_DEFAULT_SLOTS.items():
             pool = pools[route]
-            effective = route if pool else _FALLBACK.get(route, route)
-            if not pool:
+            has_input = bool(pool) or (route == "R06" and bool(gaps))
+            effective = route if has_input else _FALLBACK.get(route, route)
+            if not has_input:
                 pool = pools["R02_R03" if effective == "R03" else effective]
             for _ in range(count):
                 limit = min(len(pool), 1 if route == "RANDOM" else 3)
@@ -107,6 +116,8 @@ class FixedSlotAllocator:
                 context = required + rng.sample(
                     remaining, min(len(remaining), limit - len(required))
                 )
+                if effective == "R06" and len(context) < 3:
+                    context += rng.sample(gaps, min(len(gaps), 3 - len(context)))
                 slots.append(
                     {
                         "slot_idx": len(slots) + 1,

@@ -130,6 +130,11 @@ def _card(**changes: Any) -> dict[str, Any]:
             "metric": "net Sharpe",
             "symbols": ["SYNTH-A"],
         },
+        "map_cell": {
+            "mechanism_family": "UNRESOLVED",
+            "signal": "CONTINUATION",
+            "compare": "PER_SYMBOL",
+        },
         "minimal_trade_representation": "long after a one-day rise, else flat",
         "auxiliary_predictions": [
             {
@@ -540,7 +545,7 @@ def test_only_open_discovery_may_propose_a_new_family(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     controller = _controller(tmp_path)
-    card = _card(map_cell={"mechanism_family": "PROPOSED_NEW"})
+    card = _card(map_cell={**_card()["map_cell"], "mechanism_family": "PROPOSED_NEW"})
     prompts = _script(monkeypatch, {"hypothesis_card": card, "open_discovery": {"question": "q"}})
     cards, rejected = _generate(controller, _slot("OPEN_DISCOVERY", 1), _slot("R04", 2))
     assert [card.slot for card in cards] == ["OPEN_DISCOVERY"]
@@ -771,9 +776,9 @@ def test_cards_are_assessed_one_at_a_time_and_release_their_tables(
         assert impl.bars.columns == list(_BAR_COLUMNS) and impl.signals is not None
         return impl
 
-    def testing(impl: _Implementation, seed: int) -> Any:
+    def testing(impl: _Implementation, seed: int, trials: int) -> Any:
         order.append(f"test {impl.card.card_id}")
-        return test(impl, seed)
+        return test(impl, seed, trials)
 
     monkeypatch.setattr(controller, "_implement", implementing)
     monkeypatch.setattr(controller, "_test", testing)
@@ -800,7 +805,7 @@ def test_declined_implementation_is_an_invalid_run_with_its_reason(
 ) -> None:
     controller = _controller(tmp_path)
     impl, _ = _implementation(controller, monkeypatch, {"python_source": "x"}, "NEED_INPUT")
-    [verdict] = controller._test(impl, 1).verdicts
+    [verdict] = controller._test(impl, 1, 1).verdicts
     assert impl.code == "" and impl.metadata["code_hash"] is None
     assert verdict.execution_status is ExecutionStatus.INVALID
     assert "NEED_INPUT" in verdict.uncertainty["failure"]
@@ -904,7 +909,7 @@ def test_audit_prompt_gives_the_contract_and_the_effect_of_a_defect(
     prompts = _script(
         monkeypatch, {"falsification_audit": {"confirmed_defect": False, "finding": "none"}}
     )
-    assessment = controller._test(impl, 1)
+    assessment = controller._test(impl, 1, 1)
     assert assessment.verdicts[0].execution_status is ExecutionStatus.VALID
     assert "confirmed_defect true makes the run INVALID" in _rules(prompts[0])
     assert "executed by the host at the close of bar t+1" in prompts[0]
@@ -918,7 +923,7 @@ def test_run_without_a_usable_audit_is_not_judged(
         controller, monkeypatch, {"python_source": _OFFLINE_FORECAST_SOURCE}, "OK"
     )
     _script(monkeypatch, {"falsification_audit": {"finding": "unsure"}})
-    [verdict] = controller._test(impl, 1).verdicts
+    [verdict] = controller._test(impl, 1, 1).verdicts
     assert verdict.execution_status is ExecutionStatus.INVALID
     assert verdict.decision is None and verdict.failure_tags == ["AUDIT_REJECTED"]
     assert "confirmed_defect" in verdict.uncertainty["failure"]

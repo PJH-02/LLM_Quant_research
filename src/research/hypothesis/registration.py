@@ -101,11 +101,29 @@ class RefutationCriteria(_Strict):
     confidence_level: float = Field(gt=0, lt=1)
 
 
+class CrossSectionCriteria(_Strict):
+    """What a strategy that compares symbols must show besides its net result."""
+
+    min_symbols: int = Field(ge=2)
+    positive_months: int = Field(ge=1)
+    of_months: int = Field(ge=1)
+    min_days: int = Field(ge=1)
+    min_day_share: float = Field(gt=0, le=1)
+
+    @model_validator(mode="after")
+    def _months_fit(self) -> CrossSectionCriteria:
+        if self.positive_months > self.of_months:
+            raise ValueError("positive_months must not exceed of_months")
+        return self
+
+
 class MandateThresholds(_Strict):
     economic_rule: Literal["CALMAR_OR_SHARPE"]
     min_net_calmar: float = Field(gt=0)
     min_net_sharpe: float = Field(gt=0)
     max_drawdown_abs: float = Field(gt=0, le=1)
+    selection_confidence: float = Field(gt=0, lt=1)
+    cross_section: CrossSectionCriteria
     refutation: RefutationCriteria
 
 

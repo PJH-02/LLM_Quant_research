@@ -715,7 +715,7 @@ def test_heavy_daily_losses_are_judged_not_impl_defects(
         assert measured.metrics is not None and measured.metrics["max_drawdown"] < -1.0
     else:
         assert measured.nav_returns[0] > -1.0
-    assessment = controller._test(impl, e2e.SEED)
+    assessment = controller._test(impl, e2e.SEED, 1)
     first = assessment.verdicts[0]
     assert first.execution_status.value != "INVALID", first.failure_tags
     assert "IMPL_DEFECT" not in first.failure_tags

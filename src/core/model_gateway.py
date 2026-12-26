@@ -32,10 +32,12 @@ from core.contracts import (
 from core.exceptions import CliQuotaExhaustedError
 from core.schemas import BudgetDelta, BudgetRequest, JobResult, LedgerEvent, PromptJob
 
-__all__ = ["SCHEMA_REJECTED", "ModelGateway"]
+__all__ = ["DEADLINE_EXPIRED", "SCHEMA_REJECTED", "ModelGateway"]
 
 # Prefix of the limitation reported when the last allowed answer still broke the contract.
 SCHEMA_REJECTED = "schema repair exhausted"
+# The same for a job whose time was used up by its earlier answers.
+DEADLINE_EXPIRED = "job deadline expired"
 
 _FAMILY = {
     CliProvider.AGY: "google",
@@ -163,6 +165,8 @@ class ModelGateway:
         first = leases[0]
         if not first.used and first.provider is route.provider:
             first.used = True
+            # A killed CLI is measured past its limit. That overrun is not an exhausted budget.
+            first.reserved_wall = timeout
             return first
         reserve = getattr(self._budget, "reserve", None)
         reservation_id: str | None = None
@@ -370,7 +374,7 @@ class ModelGateway:
         while True:
             remaining = (deadline - datetime.now(UTC)).total_seconds()
             if remaining <= 0:
-                return self._failure("job deadline expired before CLI invocation")
+                return self._failure(f"{DEADLINE_EXPIRED} before CLI invocation")
             routes = [
                 route
                 for route in self._eligible(job.role, exclude_family)

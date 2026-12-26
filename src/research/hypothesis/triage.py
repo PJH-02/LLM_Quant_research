@@ -1,7 +1,7 @@
 """Deterministic P0-07 triage of Hypothesis Cards (09 §3.4; F03, F04, R-19, R-30, UD-01).
 
 Fixed order: (1) Card validation, (2) objective HARD_BLOCK, (3) soft type-aware cost
-diagnosis, (4) EXACT_DUPLICATE, (5) five-class classification by ordered rules, (6) READY /
+diagnosis, (4) EXACT_DUPLICATE and NEAR_DUPLICATE, (5) five-class classification by ordered rules, (6) READY /
 REPLICATION selection up to M, (7) one Random Audit and one Disagreement Audit.
 
 Classification is a cascade of explicit rules; no points are added up and no LLM
@@ -38,6 +38,7 @@ from research.hypothesis.registration import (
     compute_spec_hash,
     resolve_mandate_policy,
 )
+from research.hypothesis.similarity import Idea, idea_of
 from research.requirements import listed
 
 __all__ = ["CostDiagnosis", "DeterministicTriageEngine", "TriageDecision", "diagnose_cost"]
@@ -145,6 +146,8 @@ class _Assessment:
     family: str
     crowded: bool
     duplicate: bool = False
+    idea: Idea | None = None
+    near_copy: bool = False
     spec_hash: str | None = None
     diagnosis: CostDiagnosis | None = None
     selected: bool = False
@@ -335,6 +338,25 @@ class DeterministicTriageEngine:
                 specs.add(str(row["spec_hash"]))
         return specs
 
+    def tested_ideas(self, campaign_id: str) -> list[tuple[str, Idea]]:
+        """The root and the idea of every Card this campaign registered."""
+        rows = self._ledger.query_events(
+            table="cards", filters={"campaign_id": campaign_id}, limit=_QUERY_LIMIT
+        )
+        ideas = []
+        for row in rows:
+            card = _json_object(row.get("payload_json")).get("card")
+            idea = idea_of(card) if isinstance(card, Mapping) else None
+            if idea is not None:
+                ideas.append((str(row["root_id"]), idea))
+        return ideas
+
+    @staticmethod
+    def _defer_near_copy(item: _Assessment, source: str) -> None:
+        item.near_copy = True
+        item.triage_class, item.state = TriageClass.DEFERRED, OwnLifecycleState.DEFERRED
+        item.reasons = [f"NEAR_DUPLICATE of {source}: {item.idea}; recorded only"]
+
     def _crowded_cells(self, silo: str) -> set[tuple[str, str, str, str]]:
         rows = self._ledger.query_events(
             table="map_cells", filters={"silo": silo, "label": "CROWDED"}, limit=_QUERY_LIMIT
@@ -439,6 +461,7 @@ class DeterministicTriageEngine:
         registered: set[str],
         seen_specs: set[str],
         crowded_cells: set[tuple[str, str, str, str]],
+        tested: Sequence[tuple[str, Idea]],
     ) -> _Assessment:
         # 1. schema / Card validation (before any field is read for ordering)
         ok, invalid = validate_hypothesis_card(card)
@@ -518,6 +541,13 @@ class DeterministicTriageEngine:
             return item
         seen_specs.add(item.spec_hash)
 
+        # A refinement of its own root and a declared replication are near on purpose.
+        item.idea = None if replication else idea_of(card)
+        for root, idea in tested:
+            if item.idea is not None and root != card.root_id and item.idea.near(idea):
+                self._defer_near_copy(item, f"registered root {root}")
+                return item
+
         # 5. five-class rules (ordered; first match decides)
         probes: list[str] = []
         if not card.data_requirements:
@@ -581,6 +611,17 @@ class DeterministicTriageEngine:
             routes.add(best.route)
             families.add(best.family)
             chosen += 1
+            for other in list(remaining):
+                if (
+                    best.idea is not None
+                    and other.idea is not None
+                    and other.card.root_id != best.card.root_id
+                    and best.idea.near(other.idea)
+                ):
+                    remaining.remove(other)
+                    DeterministicTriageEngine._defer_near_copy(
+                        other, f"{best.card.card_id} in this batch"
+                    )
 
     @staticmethod
     def _audits(
@@ -591,7 +632,7 @@ class DeterministicTriageEngine:
         pool = [
             a
             for a in items
-            if a.triage_class in _AUDIT_ELIGIBLE and not a.selected and not a.duplicate
+            if a.triage_class in _AUDIT_ELIGIBLE and not (a.selected or a.duplicate or a.near_copy)
         ]
         random_audit: dict[str, Any] | None = None
         if pool:
@@ -609,7 +650,7 @@ class DeterministicTriageEngine:
             )
         disagreement: dict[str, Any] | None = None
         for a in items:
-            if a.triage_class is TriageClass.HARD_BLOCK or a.duplicate:
+            if a.triage_class is TriageClass.HARD_BLOCK or a.duplicate or a.near_copy:
                 continue
             comment = reviewer_comments.get(a.card.card_id)
             feasible = comment.get("feasible") if isinstance(comment, Mapping) else None
@@ -690,9 +731,10 @@ class DeterministicTriageEngine:
         eval_contract_hash = compute_eval_contract_hash(policy)
         registered = self._registered_specs(mandate.campaign_id, eval_contract_hash)
         crowded = self._crowded_cells(mandate.silo.value)
+        tested = self.tested_ideas(mandate.campaign_id)
         seen: set[str] = set()
         items = [
-            self._assess(card, index, policy, registered, seen, crowded)
+            self._assess(card, index, policy, registered, seen, crowded, tested)
             for index, card in enumerate(cards)
         ]
         self._select(items, m_limit)
@@ -708,6 +750,7 @@ class DeterministicTriageEngine:
                 "eval_contract_hash": eval_contract_hash,
                 "registered_specs": sorted(registered),
                 "crowded_cells": sorted("|".join(c) for c in crowded),
+                "tested_ideas": sorted(f"{root}|{idea}" for root, idea in tested),
                 "reviewer_feasible": {
                     card_id: comments[card_id].get("feasible")
                     if isinstance(comments.get(card_id), Mapping)

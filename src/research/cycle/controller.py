@@ -28,6 +28,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
+from fractions import Fraction
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
@@ -96,14 +97,17 @@ from evaluation.statistics.cost_models import (
 from evaluation.statistics.hac_ablation import HACResult, compute_hac_t_stat
 from evaluation.statistics.mvs import MVSBar, run_mvs_bundle
 from evaluation.statistics.nav_accounting import NAVMetrics, compute_nav_metrics
+from evaluation.statistics.rank_ic import RankICResult, evaluate_rank_ic, rank_correlation
 from evaluation.statistics.same_spec_placebo import PlaceboDiagnosticResult, run_same_spec_placebo
 from evaluation.statistics.sample_sufficiency import (
     SampleSufficiencyResult,
     evaluate_sample_sufficiency,
 )
+from evaluation.statistics.selection_bias import compute_deflated_sharpe
 from evaluation.statistics.walk_forward import WalkForwardResult, run_purged_walk_forward
 from registry.ledger import AppendOnlyLedger
 from research.diagnosis.procedural_handoff import derive_impl_defect_lessons
+from research.hypothesis.behavioral_overlap import compute_behavioral_overlap
 from research.hypothesis.card_validator import (
     INVALID_CARD,
     card_artifact_schema,
@@ -113,6 +117,15 @@ from research.hypothesis.registration import (
     RefinementLimitExceededError,
     register_and_lock_spec,
     resolve_mandate_policy,
+)
+from research.hypothesis.similarity import (
+    COMPARISONS,
+    SIGNALS,
+    UNRESOLVED,
+    approved_families,
+    idea_of,
+    located,
+    map_cell_schema,
 )
 from research.hypothesis.triage import DeterministicTriageEngine, duration_seconds
 from research.knowledge.fts_store import FTSKnowledgeStore
@@ -220,6 +233,12 @@ _EDA_DEFINITION = {
     "statistic",
 }
 _MAX_GROSS_LEVERAGE = 1.0
+BEHAVIORAL_OVERLAP = "BEHAVIORAL_OVERLAP"  # two Cards whose backtests moved together
+_IS_DAILY_NET = "IS_DAILY_NET"  # the daily returns that later Cards are compared with
+_OVERLAP_CORRELATION = 0.9
+_OVERLAP_DAYS = 60  # fewer common days say nothing about a correlation
+# This family needs settlements, which a strategy does not see.
+_FAMILIES_WITHOUT_BARS = {"funding_carry_dislocation"}
 HYPOTHESIS_LIMIT = "HYPOTHESIS_LIMIT"  # the campaign has registered all it may
 HOST_CAPACITY = "HOST_CAPACITY"  # a Card this machine cannot backtest; not a verdict on it
 HOST_START_FAILED = "HOST_START_FAILED"  # the host could not start the sandbox; no verdict
@@ -227,7 +246,9 @@ DATA_GAP = "DATA_GAP"  # the archive lacks bars the Card needs; not a verdict on
 SPLIT_MODE_STOP = "SPLIT_MODE_STOP"  # a strategy only split mode refuses; not a verdict either
 STATISTIC_NOT_IMPLEMENTED = "STATISTIC_NOT_IMPLEMENTED"  # nothing computes it yet; no verdict
 # Statistics that ``run_mvs_bundle`` requires of a profile and that no code computes.
-_MISSING_STATISTICS = {"A2": "half_life_and_cusum", "A3": "date_cluster_ic"}
+_MISSING_STATISTICS = {"A2": "half_life_and_cusum"}
+TOO_FEW_SYMBOLS = "TOO_FEW_SYMBOLS"  # a comparison of symbols nobody could judge; no verdict
+_CROSS_SECTION_PROFILE = "A3"
 _PROPOSED_NEW = "PROPOSED_NEW"
 # The bar columns a strategy may rely on.
 _BAR_VALUES = ("open", "high", "low", "close", "volume")
@@ -527,6 +548,7 @@ class _Assessment:
     placebo: PlaceboDiagnosticResult | None
     trade_summary: dict[str, Any]
     backtest_summary: dict[str, Any]
+    daily_net: dict[str, float] | None = None  # by date, for the comparison with other Cards
 
 
 @dataclass(frozen=True)
@@ -547,6 +569,7 @@ class _Measured:
     # Compounded daily NAV returns (one per ``daily`` row) for the statistics; ``None`` on the
     # legacy additive path, whose ``daily["net"]`` is then used as is.
     nav_returns: tuple[float, ...] | None = None
+    rank_ic: RankICResult | None = None  # only for a Card that compares symbols
 
 
 @dataclass(frozen=True)
@@ -557,6 +580,22 @@ class _Statistics:
     overlapping_horizon: bool
     hac: HACResult | None
     bootstrap: BootstrapSummary | None
+
+
+def _compares_symbols(card: HypothesisCard) -> bool:
+    """Whatever profile it claims: a model may call a comparison of symbols directional."""
+    compare = (card.map_cell or {}).get("compare")
+    return _CROSS_SECTION_PROFILE in card.profiles or compare == COMPARISONS[1]
+
+
+def _holding_minutes(card: HypothesisCard, bar_minutes: float) -> float:
+    """The declared horizon, or zero. Of two statements the longer one is the cautious reading."""
+    bars = card.primary_estimand.get("horizon_bars")
+    seconds = duration_seconds(card.primary_estimand.get("horizon"))
+    return max(
+        bars * bar_minutes if type(bars) is int and bars >= 1 else 0.0,
+        seconds / 60 if seconds is not None else 0.0,
+    )
 
 
 class _BarsRead:
@@ -762,12 +801,27 @@ class CycleController:
     def _orient(self, cycle_idx: int, seed: int) -> tuple[dict[str, Any], list[ContextItem]]:
         campaign = self.mandate.campaign_id
         cells = [
-            {**_payload(row), "label": row["label"], "mechanism_family": row["mechanism_family"]}
+            {
+                **_payload(row),
+                **{key: row[key] for key in ("label", "mechanism_family")},
+                **{key: row[key] for key in ("data_category", "horizon_bucket", "representation")},
+            }
             for row in self.ledger.query_events(
                 table="map_cells", filters={"silo": self.mandate.silo}
             )
         ]
         map_cells = list(cells)
+        explored = {cell["mechanism_family"] for cell in cells if cell["label"] != "UNEXPLORED"}
+        cells.extend(
+            {
+                "label": "UNEXPLORED",
+                "mechanism_family": family,
+                "data_category": "BARS",
+                "data_available": True,
+            }
+            for family in approved_families()
+            if family not in explored | _FAMILIES_WITHOUT_BARS
+        )
         notable: list[dict[str, Any]] = []
         if cycle_idx > 0:
             observations = self.ledger.query_events(
@@ -1027,15 +1081,21 @@ class CycleController:
         return results, "EDA_CAP_REACHED"
 
     def _evaluable_profiles(self) -> list[dict[str, str]]:
-        """The focus of the mandate without the profiles no Card can be judged on yet."""
+        """The focus of the mandate without the profiles no Card can be judged on here."""
+        closed = set(_MISSING_STATISTICS)
+        if self._memory.max_symbols < self._policy.thresholds.cross_section.min_symbols:
+            closed.add(_CROSS_SECTION_PROFILE)
         return [
             profile
             for profile in self._policy.focus.profiles
-            if profile.get("profile") not in _MISSING_STATISTICS
+            if profile.get("profile") not in closed
         ]
 
-    def _card_requirements(self, route: str) -> list[str]:
-        """Everything a Card must satisfy to be registered and then backtested in-sample."""
+    def _card_requirements(self, route: str, taken: Sequence[str] = ()) -> list[str]:
+        """Everything a Card must satisfy to be registered and then backtested in-sample.
+
+        ``taken`` names the ideas of this campaign without their results.
+        """
         window = self._window("is")
         family = (
             f"map_cell.mechanism_family may be {_PROPOSED_NEW}."
@@ -1079,6 +1139,7 @@ class CycleController:
                 "they require are not implemented yet, so such a Card is not run "
                 f"({STATISTIC_NOT_IMPLEMENTED})."
             ),
+            self._cross_section_requirement(),
             (
                 f"Only cost_feasibility.basis.order_type {listed(SUPPORTED_ORDER_TYPES)} can be "
                 "backtested: a Card with any other order type never gets a valid run."
@@ -1100,11 +1161,38 @@ class CycleController:
             ),
             family,
             (
+                f"map_cell.signal is one of {listed(SIGNALS)}: does the position follow the past "
+                "return it is based on (CONTINUATION), go against it (REVERSAL), or rest on "
+                f"something else (OTHER)? map_cell.compare is one of {listed(COMPARISONS)}: is a "
+                "symbol traded on its own data or on its rank among the symbols? The host fills in "
+                f"the other coordinates. Use {UNRESOLVED} when no listed family fits."
+            ),
+            (
+                "A Card with the same signal and compare as another root, and with lookback_bars "
+                "and horizon_bars both within a factor of two of it, is a near duplicate and is "
+                f"not run. Taken so far: {'; '.join(taken) if taken else 'none'}."
+            ),
+            (
                 "card_id, root_id, version, campaign_id, cycle_id, slot, sample_id and the "
                 "manifest fields are overwritten by the host: write any non-blank text for "
                 "card_id and root_id and leave the others out."
             ),
         ]
+
+    def _cross_section_requirement(self) -> str:
+        rule = self._policy.thresholds.cross_section
+        too_few = self._memory.max_symbols < rule.min_symbols
+        return (
+            f"A Card with profile {_CROSS_SECTION_PROFILE} or map_cell.compare {COMPARISONS[1]} "
+            f"names at least {rule.min_symbols} symbols, or it is not run ({TOO_FEW_SYMBOLS})"
+            + (", so this host can run none. " if too_few else ". ")
+            + "It is also judged on the daily rank correlation between the positions decided at "
+            "the 00:00 UTC bar and the returns over the declared horizon after execution: the "
+            "mean must be significantly above zero, "
+            f"{rule.positive_months} of {rule.of_months} months positive, and at least "
+            f"{rule.min_days} days and {rule.min_day_share:.0%} of all days must have positions "
+            "that differ between symbols."
+        )
 
     def _sandbox_limits(self) -> str:
         config = self._sandbox.config
@@ -1156,6 +1244,8 @@ class CycleController:
         cards: list[HypothesisCard] = []
         rejected: list[dict[str, Any]] = []
         cycle_id = plan["cycle_id"]
+        ideas = self._triage.tested_ideas(self.mandate.campaign_id)
+        taken = list(dict.fromkeys(str(idea) for _, idea in ideas))
         for slot in plan["slots"]:
             route = slot["route"]
             sampling = slot["effective_route"]
@@ -1205,12 +1295,9 @@ class CycleController:
                     continue
                 question["discovery_question"] = str(discovery.artifact["question"])
             schema = card_artifact_schema()
-            if route != "OPEN_DISCOVERY":
-                schema["properties"]["map_cell"]["not"] = {
-                    "type": "object",
-                    "required": ["mechanism_family"],
-                    "properties": {"mechanism_family": {"const": _PROPOSED_NEW}},
-                }
+            extra = (_PROPOSED_NEW,) if route == "OPEN_DISCOVERY" else ()
+            schema["properties"]["map_cell"] = map_cell_schema(*extra)
+            schema["required"] = [*schema["required"], "map_cell"]
             try:
                 result = self._skills.run(
                     skill="hypothesis_card",
@@ -1223,7 +1310,9 @@ class CycleController:
                         "evidence_refs": [item.item_id for item in evidence],
                     },
                     items=evidence,
-                    artifact_schema=with_requirements(schema, self._card_requirements(route)),
+                    artifact_schema=with_requirements(
+                        schema, self._card_requirements(route, taken)
+                    ),
                 )
             except ArtifactRejectedError as exc:
                 rejected.append(_rejected_slot(card_id, route, str(exc)))
@@ -1252,6 +1341,7 @@ class CycleController:
                 card = HypothesisCard.model_validate(
                     {
                         **raw,
+                        "map_cell": located(raw),
                         "card_id": card_id,
                         "root_id": root_id,
                         "parents": parents,
@@ -1276,6 +1366,8 @@ class CycleController:
             ) == _PROPOSED_NEW and route != "OPEN_DISCOVERY":
                 raise PolicyViolationError("PROPOSED_NEW requires an OPEN_DISCOVERY slot")
             cards.append(card)
+            if (idea := idea_of(card)) is not None and str(idea) not in taken:
+                taken.append(str(idea))
         return cards, rejected
 
     @staticmethod
@@ -1310,6 +1402,19 @@ class CycleController:
         if not missing:
             return None
         return f"required statistic not implemented: {', '.join(missing)}; not run"
+
+    def _too_few_symbols(self, card: HypothesisCard) -> str | None:
+        """Why a Card that compares symbols names too few of them, else ``None``."""
+        if not _compares_symbols(card):
+            return None
+        try:
+            size = len(self._universe(card))
+        except _ExecutionError:
+            return None  # its run records that failure
+        least = self._policy.thresholds.cross_section.min_symbols
+        if size >= least:
+            return None
+        return f"a comparison of symbols needs at least {least} of them, not {size}; not run"
 
     def _above_capacity(self, card: HypothesisCard) -> str | None:
         """Why this host cannot backtest an otherwise runnable Card, else ``None``."""
@@ -1930,10 +2035,18 @@ class CycleController:
         return lookback
 
     def _assess(
-        self, card: HypothesisCard, spec_hash: str, lock_id: str, *, seed: int, use_sandbox: bool
+        self,
+        card: HypothesisCard,
+        spec_hash: str,
+        lock_id: str,
+        *,
+        seed: int,
+        use_sandbox: bool,
+        trials: int,
     ) -> _Assessment:
         """Implement and test one Card, then release its bars and signals (GBs per Card).
 
+        ``trials`` counts the Cards of the campaign so far, this one included.
         An assessment without a verdict is a stop that says nothing about the Card.
         """
         with process_work_dir("evrl-bars-") as store:
@@ -1942,7 +2055,7 @@ class CycleController:
             )
             if "not_run" in impl.metadata:
                 return _Assessment(impl, [], None, {}, {})
-            assessment = self._test(impl, seed)
+            assessment = self._test(impl, seed, trials)
         tested = replace(assessment.implementation, bars=pl.DataFrame(), signals=None, pieces=())
         return replace(assessment, implementation=tested)
 
@@ -2311,6 +2424,68 @@ class CycleController:
             calendar=(first, last),
             metrics=dict(simulation.metrics),
             nav_returns=nav_returns,
+            rank_ic=(
+                self._rank_ic(impl.card, all_bars, simulation, bar_minutes, (first, last))
+                if _compares_symbols(impl.card)
+                else None
+            ),
+        )
+
+    def _rank_ic(
+        self,
+        card: HypothesisCard,
+        bars: pl.LazyFrame,
+        simulation: SimulationResult,
+        bar_minutes: float,
+        calendar: tuple[date, date],
+    ) -> RankICResult | None:
+        """Rank the positions decided at the first bar of each day against what they earned.
+
+        The return runs over the declared horizon from the execution at the next close. Without a
+        declared horizon there is nothing to compare with, and the check stays unmet.
+        """
+        holding = _holding_minutes(card, bar_minutes)
+        if holding <= 0:
+            return None
+        stamps = simulation.bar_timestamps_ms
+        days = stamps // round(_DAY_MINUTES * _MINUTE_MS)
+        # Decided at the first bar of a day, a position is held from the close of the bar after it.
+        entry = np.unique(days, return_index=True)[1] + 1
+        entry = entry[entry < stamps.size]
+        leave = np.searchsorted(stamps, stamps[entry] + round(holding * _MINUTE_MS))
+        entry, leave = entry[leave < stamps.size], leave[leave < stamps.size]
+        symbols = sorted(simulation.positions_by_symbol)
+        needed = np.union1d(stamps[entry], stamps[leave])
+        ts = pl.col("ts").dt.epoch("ms")
+        closes = (
+            bars.select(ts.alias("ts"), "symbol", pl.col("close").cast(pl.Float64))
+            .filter(pl.col("ts").is_in(needed.tolist()))
+            .collect()
+            .pivot(on="symbol", index="ts", values="close")
+            .sort("ts")
+        )
+        table = closes.select(symbols).to_numpy()
+        at = closes["ts"].to_numpy()
+        gains = (
+            table[np.searchsorted(at, stamps[leave])] / table[np.searchsorted(at, stamps[entry])]
+            - 1
+        )
+        held = np.column_stack([simulation.positions_by_symbol[name][entry] for name in symbols])
+        daily: dict[date, float] = {}
+        for day, positions, returns in zip(days[entry - 1].tolist(), held, gains, strict=True):
+            value = rank_correlation(positions, returns)
+            if value is not None:
+                daily[date(1970, 1, 1) + timedelta(days=day)] = value
+        rule = self._policy.thresholds.cross_section
+        return evaluate_rank_ic(
+            daily,
+            first=calendar[0],
+            last=calendar[1],
+            symbols=len(symbols),
+            holding_days=holding / _DAY_MINUTES,
+            positive_month_share=Fraction(rule.positive_months, rule.of_months),
+            min_days=rule.min_days,
+            min_day_share=rule.min_day_share,
         )
 
     def _forecast_placebo(
@@ -2409,13 +2584,7 @@ class CycleController:
             symbols=measured.fill_symbols,
         )
         estimand = card.primary_estimand
-        # The Card may state its horizon twice; the longer one is the cautious reading.
-        bars = estimand.get("horizon_bars")
-        seconds = duration_seconds(estimand.get("horizon"))
-        holding = max(
-            bars * measured.bar_minutes if type(bars) is int and bars >= 1 else 0.0,
-            seconds / 60 if seconds is not None else 0.0,
-        )
+        holding = _holding_minutes(card, measured.bar_minutes)
         declared = estimand.get("overlapping_horizon")
         # A card may declare overlap; it can never declare a multi-day holding away.
         overlapping = declared is True or holding > _DAY_MINUTES
@@ -2440,7 +2609,7 @@ class CycleController:
             )
         return _Statistics(folds, walk_forward, sufficiency, overlapping, hac, bootstrap)
 
-    def _test(self, impl: _Implementation, seed: int) -> _Assessment:
+    def _test(self, impl: _Implementation, seed: int, trials: int) -> _Assessment:
         card = impl.card
         if not impl.leakage_passed:
             return self._failed(
@@ -2513,6 +2682,12 @@ class CycleController:
             ).iter_rows()
         ]
         sufficiency = stats.sufficiency
+        net = daily["net"].to_list() if measured.nav_returns is None else list(measured.nav_returns)
+        selection = compute_deflated_sharpe(
+            np.asarray(net, dtype=np.float64),
+            trials=trials,
+            confidence_level=self._policy.thresholds.selection_confidence,
+        )
         verifications: list[VerdictRecord] = []
         for stage in (0, 1, 2, 3):
             mvs = run_mvs_bundle(
@@ -2526,7 +2701,10 @@ class CycleController:
                 factsheet=self._factsheet,
                 folds=stats.folds,
                 a2_regime="A2" in card.profiles,
-                a3_panel="A3" in card.profiles,
+                a3_panel=_compares_symbols(card),
+                date_cluster_ic_result=(
+                    None if measured.rank_ic is None else asdict(measured.rank_ic)
+                ),
                 overlapping_horizon=stats.overlapping_horizon,
                 walk_forward_result=stats.walk_forward,
                 sample_sufficiency_result=sufficiency,
@@ -2535,6 +2713,13 @@ class CycleController:
                 require_walk_forward=stage == 3,
             )
             mvs.update(run_id=self._run_id(impl, stage), nav_cost_model=cost.method)
+            if stage == 3:
+                # Every Card tested on the same years raises the best Sharpe that luck gives.
+                mvs["checks"]["selection_bias"] = {
+                    "status": "PASS" if selection.passed else "INCONCLUSIVE",
+                    **asdict(selection),
+                }
+                mvs["required_checks"]["selection_bias"] = mvs["checks"]["selection_bias"]["status"]
             if stage >= 2:
                 mvs["evidence"] = {
                     "sufficient": sufficiency.sufficient,
@@ -2592,7 +2777,52 @@ class CycleController:
                 .to_dicts(),
             },
             backtest_summary,
+            dict(zip(daily["date"].cast(pl.String).to_list(), net, strict=True)),
         )
+
+    def _record_overlap(self, staged: AppendOnlyLedger, assessment: _Assessment) -> list[str]:
+        """Store the daily returns of a Card and name the earlier Cards that it repeats.
+
+        The market sees what the wording hides. It changes no verdict: the Card is already
+        tested and counted. The research map reads the event and marks the place as crowded.
+        """
+        if assessment.daily_net is None:
+            return []
+        card = assessment.implementation.card
+        version = f"{card.card_id}:v{card.version}"
+        mine = assessment.daily_net
+        repeated = []
+        for row in staged.query_events(
+            filters={"event_type": _IS_DAILY_NET, "campaign_id": self.mandate.campaign_id},
+            limit=100_000,
+        ):
+            other = _payload(row)
+            days = [day for day in mine if day in other["net"]]
+            if other["root_id"] == card.root_id or len(days) < _OVERLAP_DAYS:
+                continue
+            overlap = compute_behavioral_overlap(
+                [mine[day] for day in days], [other["net"][day] for day in days]
+            )
+            if overlap.net_pnl_corr is None or overlap.net_pnl_corr < _OVERLAP_CORRELATION:
+                continue
+            repeated.append(other["hypothesis_version"])
+            self._event(
+                staged,
+                BEHAVIORAL_OVERLAP,
+                f"{version}|{other['hypothesis_version']}",
+                {
+                    "hypothesis_version": version,
+                    "other_version": other["hypothesis_version"],
+                    **asdict(overlap),
+                },
+            )
+        self._event(
+            staged,
+            _IS_DAILY_NET,
+            version,
+            {"hypothesis_version": version, "root_id": card.root_id, "net": mine},
+        )
+        return repeated
 
     def _record_assessments(
         self,
@@ -2682,16 +2912,19 @@ class CycleController:
         # Before triage, so that these Cards take no execution place from the others.
         cards, refused = [], []
         for card in generated:
+            state = STATISTIC_NOT_IMPLEMENTED
             reason = self._missing_statistic(card)
+            if reason is None:
+                state, reason = TOO_FEW_SYMBOLS, self._too_few_symbols(card)
             if reason is None:
                 cards.append(card)
                 continue
-            self._event(staged, STATISTIC_NOT_IMPLEMENTED, card.card_id, {"reason": reason})
+            self._event(staged, state, card.card_id, {"reason": reason})
             refused.append(
                 {
                     "card_id": card.card_id,
                     "slot": card.slot,
-                    "state": STATISTIC_NOT_IMPLEMENTED,
+                    "state": state,
                     "reason": reason,
                 }
             )
@@ -2702,6 +2935,7 @@ class CycleController:
             seed=seed,
         )
         assessments: list[_Assessment] = []
+        overlaps: dict[str, list[str]] = {}
         unregistered: dict[str, tuple[str, str]] = {}
         for card, decision in zip(cards, decisions, strict=True):
             if decision.next_lifecycle_state is not OwnLifecycleState.TRIAGED:
@@ -2716,7 +2950,8 @@ class CycleController:
             # over all cycles of the campaign. Refinements count as well.
             campaign = {"campaign_id": self.mandate.campaign_id}
             cap = self._hypothesis_cap
-            if len(staged.query_events(table="cards", filters=campaign, limit=cap)) >= cap:
+            earlier = len(staged.query_events(table="cards", filters=campaign, limit=cap))
+            if earlier >= cap:
                 reason = f"The campaign has registered {cap} hypotheses, the most it may"
                 self._event(staged, HYPOTHESIS_LIMIT, card.card_id, {"reason": reason})
                 unregistered[card.card_id] = (HYPOTHESIS_LIMIT, reason)
@@ -2732,7 +2967,14 @@ class CycleController:
                 self._event(staged, "REFINEMENT_LIMIT", card.card_id, {"reason": str(exc)})
                 unregistered[card.card_id] = ("REFINEMENT_LIMIT", str(exc))
                 continue
-            assessment = self._assess(card, spec_hash, lock_id, seed=seed, use_sandbox=use_sandbox)
+            assessment = self._assess(
+                card,
+                spec_hash,
+                lock_id,
+                seed=seed,
+                use_sandbox=use_sandbox,
+                trials=earlier + 1,
+            )
             if assessment.verdicts:
                 staged.release()
                 assessments.append(assessment)
@@ -2755,6 +2997,9 @@ class CycleController:
             )
             unregistered[card.card_id] = (state, reason)
         freeze = self._record_assessments(staged, assessments, cycle_id)
+        for assessment in assessments:
+            if repeated := self._record_overlap(staged, assessment):
+                overlaps[assessment.implementation.card.card_id] = repeated
         final = [assessment.verdicts[-1] for assessment in assessments]
         run_ids = {a.implementation.card.card_id: a.verdicts[-1].run_id for a in assessments}
         for card, decision in zip(cards, decisions, strict=True):
@@ -2901,6 +3146,7 @@ class CycleController:
             "placebo_comparisons": len(qualified),
             "placebo_indistinguishable": diagnostic,
             "freeze_pending": freeze,
+            "behavioral_overlaps": overlaps,
             "lessons": len(lessons),
             "procedural_lessons": procedural,
             "evrl_mode": self.evrl_mode,

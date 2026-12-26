@@ -85,6 +85,7 @@ from research.diagnosis.retrospective import ProceduralRetrospectiveEngine
 from research.hypothesis.registration import MandatePolicy, load_mandate_policy
 from research.hypothesis.triage import DeterministicTriageEngine
 from research.knowledge.fts_store import FTSKnowledgeStore
+from research.map import DeterministicResearchMap
 
 from .controller import _OFFLINE_SOURCE, CycleController, _on_settlement_minutes
 from .reopen_audit import ReopenAuditor
@@ -231,7 +232,7 @@ def _fixture_card(sample: int, proposed_new: bool) -> dict[str, Any]:
     decision_minute = sample % 59
     listed = (sample - 1) % 12 + 1 in {1, 6, 12}
     prediction = f"Synthetic clock pattern at minute {sample} vs randomized alignment"
-    family = "PROPOSED_NEW" if proposed_new else "SEASONALITY"
+    family = "PROPOSED_NEW" if proposed_new else "session_clock_transition"
     return {
         "card_id": "draft",
         "root_id": "draft",
@@ -243,6 +244,8 @@ def _fixture_card(sample: int, proposed_new: bool) -> dict[str, Any]:
         "mechanism_claim": "UNRESOLVED",
         "map_cell": {
             "mechanism_family": family,
+            "signal": "OTHER",
+            "compare": "PER_SYMBOL",
             "data_category": "BARS",
             "horizon_bucket": "INTRADAY",
             "representation": "TargetPositionPolicy",
@@ -533,6 +536,7 @@ def build_controller(
         ),
         knowledge_store=parts.store,
         triage_engine=DeterministicTriageEngine(factsheet, parts.ledger),
+        map_updater=DeterministicResearchMap(parts.ledger),
         own_judge=OwnStage0To3Judge(),
         sandbox_runner=DockerTierARunner(),
         memory=memory,

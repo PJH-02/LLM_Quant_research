@@ -1,9 +1,8 @@
 """Maintain scope verdicts and the current projection of their map cells.
 
-Similarity is a Triage input contract. The T1B_07 Triage producer should persist
-its similarity-link decision as a boolean in ``cards.payload_json.similar_link``.
-The existing producer records exact duplicates only. Until similarity evidence is
-recorded, a missing flag contributes no link and cannot trigger CROWDED by itself.
+Two Cards are linked as similar when their backtests moved together: the controller records
+that as a BEHAVIORAL_OVERLAP event. A boolean ``similar_link`` in ``cards.payload_json`` counts
+as well. Without either a Card contributes no link and cannot trigger CROWDED by itself.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ from core.contracts import (
 from core.exceptions import AppendOnlyViolationError, ZoneAccessDeniedError
 from core.schemas import LedgerEvent, LessonRecord, MapCellRecord, VerdictRecord
 from registry.ledger import AppendOnlyLedger
-from research.cycle.controller import _CycleLedger
+from research.cycle.controller import BEHAVIORAL_OVERLAP, _CycleLedger
 
 _COORDINATES = ("silo", "mechanism_family", "data_category", "horizon_bucket", "representation")
 _OUTCOMES = {
@@ -275,6 +274,12 @@ class DeterministicResearchMap:
             if event["event_type"] == "CARD_SUSPECT"
         )
 
+        linked = {
+            _payload(event)["hypothesis_version"]
+            for event in _rows(ledger, "events")
+            if event["event_type"] == BEHAVIORAL_OVERLAP
+        }
+
         changed = []
         for key in sorted(set(cards) | set(by_cell) | set(suspect)):
             old = previous.get(key)
@@ -288,7 +293,7 @@ class DeterministicResearchMap:
                 payload.update(status="SUSPECT", suspect_run_ids=runs)
             members = cards[key]
             usable = by_cell[key]
-            label = self._label(members, usable, payload, flagged_versions)
+            label = self._label(members, usable, payload, flagged_versions, linked)
             coords = dict(zip(_COORDINATES, key, strict=True))
             refs = sorted({row["verdict_id"] for row in usable})
             # A preexisting cell may refer to a peer or legacy scope without a current Card.
@@ -336,6 +341,7 @@ class DeterministicResearchMap:
         scopes: list[_Row],
         payload: _Row,
         flagged_versions: set[str],
+        linked: set[str],
     ) -> str:
         states = {row["lifecycle_state"] for row in cards}
         if payload.get("data_available") is False or (states and states <= _BLOCKED and not scopes):
@@ -362,7 +368,12 @@ class DeterministicResearchMap:
         )
         if (
             sample
-            and sum(_payload(row).get("similar_link") is True for row in sample) / len(sample)
+            and sum(
+                _payload(row).get("similar_link") is True
+                or _version(row["card_id"], row["version"]) in linked
+                for row in sample
+            )
+            / len(sample)
             > self._threshold
         ):
             return "CROWDED"

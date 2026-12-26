@@ -92,7 +92,12 @@ flowchart LR
   - `OOS`: `2025-01-01 ~` (Zone B 격리; Zone A 경로 및 `crypto_research/data/sealed` 접근 차단)
   - Stage 3 기본 비관 비용: `perp:stress/robust_1` (왕복 수수료 10bp + 2틱 슬리피지). `0% fee`는 참고 열로만 병기.
 - **Full EVRL (`--mode full`)이 지금 하는 일**: Full 프롬프트를 쓰고 절차 교훈(`IMPL_DEFECT`)을 동기화합니다. 나머지는 `lite`와 같습니다.
-  - **부품만 있고 연결되지 않은 것**: 적응형 슬롯(`cycle/adaptive_slots.py`), 결정론 Research Map(`map/research_map.py`), 재개방 감사(`cycle/reopen_audit.py`). 사이클은 고정 슬롯과 기본 Map 갱신기를 씁니다.
+  - **부품만 있고 연결되지 않은 것**: 적응형 슬롯(`cycle/adaptive_slots.py`), 재개방 감사(`cycle/reopen_audit.py`), 프로세스 통계(`cycle/process_stats.py`). 사이클은 고정 슬롯을 씁니다.
+- **한 사이클이 다음 사이클에 넘기는 것** (`lite`·`full` 공통, 같은 원장을 계속 쓸 때):
+  - **교훈**: `R06` 슬롯이 최대 3개를 받습니다. 시장에 대한 교훈이 먼저이고, 남는 자리에 `EVIDENCE_GAP`·`DATA_GAP`이 들어갑니다. `IMPL_DEFECT`는 여기가 아니라 서명이 필요한 스킬 개선(절차 회고)으로 갑니다.
+  - **연구 지도**: 사이클이 끝나면 `map/research_map.py`가 판정을 지도에 씁니다. 한 번도 시도하지 않은 승인 계열은 `UNEXPLORED`로 `RANDOM` 슬롯에 들어갑니다. 봉으로 시험할 수 없는 펀딩 캐리는 제외합니다.
+  - **비슷한 가설 거르기**: 신호 방향(`map_cell.signal`)과 비교 방식(`map_cell.compare`)이 같고 `lookback_bars`·`horizon_bars`가 모두 2배 이내인 카드는 `NEAR_DUPLICATE`로 실행하지 않습니다(`hypothesis/similarity.py`). 같은 뿌리의 개선판과 재현 선언은 예외입니다. 글로는 달라 보여도 IS 일간 순수익의 상관이 0.9 이상이면 `BEHAVIORAL_OVERLAP`으로 기록되어 지도에 `CROWDED`로 반영됩니다.
+  - **시도 횟수**: 3단계 판정은 그때까지 등록된 카드 수만큼의 행운을 뺀 Sharpe(Deflated Sharpe, `statistics/selection_bias.py`)를 요구합니다. 확률이 `selection_confidence`(0.80)에 못 미치면 통과하지 못합니다.
   - `reopen-audit`은 지금 항상 대상이 없습니다. `REFUTED` 판정에는 사전 등록된 반증 한계가 필요한데 이를 계산하는 코드가 없기 때문입니다. 명령 출력의 `reason`이 이유를 알려 줍니다.
 - **진단·동결·평가 모듈**:
   - `src/research/diagnosis/`: OOS 격리 절차 회고(`retrospective.py`), `IMPL_DEFECT` 핸드오프(`procedural_handoff.py`), 단일 파일 무-퍼즈 패치(`skill_patch.py`), Ed25519 서명 기반 스킬 승인/롤백 및 원장 마이그레이션(`skill_authorization.py`, `skill_lifecycle.py`, `002_skill_proposals_append_only.sql`).

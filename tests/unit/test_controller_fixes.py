@@ -130,7 +130,7 @@ def test_a_complete_feed_of_zero_rates_is_no_gap(
 
 @pytest.mark.parametrize(
     ("profiles", "statistic"),
-    [(["A3"], "date_cluster_ic"), (["A1", "A2"], "half_life_and_cusum")],
+    [(["A2"], "half_life_and_cusum"), (["A1", "A2"], "half_life_and_cusum")],
 )
 def test_a_card_whose_statistic_does_not_exist_never_reaches_the_engineer(
     tmp_path: Path,
@@ -155,7 +155,7 @@ def test_refused_cards_take_no_place_from_runnable_ones(
 ) -> None:
     controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
     limit = controller._policy.budgets.ready_execute_m
-    result = _cards_cycle(controller, monkeypatch, [["A3"]] * limit + [["A1"]])
+    result = _cards_cycle(controller, monkeypatch, [["A2"]] * limit + [["A1"]])
     states = [outcome["state"] for outcome in result["card_outcomes"]]
     assert states.count("STATISTIC_NOT_IMPLEMENTED") == limit
     assert result["registered"] == 1 and jobs.count("implement_and_debug") == 1
@@ -185,11 +185,15 @@ def test_the_model_is_told_which_profiles_cannot_be_evaluated(
 ) -> None:
     controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
     rules = " ".join(controller._card_requirements("R01"))
-    assert "profiles must not contain A2 or A3" in rules
+    assert "profiles must not contain A2:" in rules
     _, base = controller._orient(1, 42)
     [focus] = [item for item in base if item.item_id == "factsheet"]
     offered = [profile["profile"] for profile in focus.content["profiles"]]
-    assert offered == ["A1"]  # the mandate itself still names A3 and A2
+    assert offered == ["A1"]  # the mandate also names A2, and A3 needs more symbols than fit here
+    assert "names at least 5 symbols" in rules and "this host can run none" in rules
+    controller._memory = plan_memory("split", 16.0)
+    assert [row["profile"] for row in controller._evaluable_profiles()] == ["A1", "A3"]
+    assert "this host can run none" not in " ".join(controller._card_requirements("R01"))
 
 
 def _cards_cycle(
@@ -567,9 +571,9 @@ def test_a_repair_beyond_the_daily_calls_pauses_and_keeps_the_attempt(
     controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
     test = controller._test
 
-    def one_call_left(impl: Any, seed: int) -> Any:
+    def one_call_left(impl: Any, seed: int, trials: int) -> Any:
         _use_calls(controller, controller._gateway.reviewer_provider(), 189)
-        return test(impl, seed)
+        return test(impl, seed, trials)
 
     monkeypatch.setattr(controller, "_test", one_call_left)
     result = _one_card_cycle(controller, monkeypatch)

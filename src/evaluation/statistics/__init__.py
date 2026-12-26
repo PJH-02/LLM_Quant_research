@@ -37,10 +37,12 @@ def _integer_at_least(value: object, name: str, minimum: int) -> int:
 from .bootstrap import BootstrapSummary, run_block_bootstrap
 from .hac_ablation import HACResult, compute_hac_t_stat
 from .mvs import CheckStatus
+from .rank_ic import RankICResult, evaluate_rank_ic, rank_correlation
 from .sample_sufficiency import (
     SampleSufficiencyResult,
     evaluate_sample_sufficiency,
 )
+from .selection_bias import SelectionBiasResult, compute_deflated_sharpe
 from .walk_forward import (
     WalkForwardFoldResult,
     WalkForwardResult,
@@ -51,11 +53,16 @@ __all__ = [
     "BootstrapSummary",
     "CheckStatus",
     "HACResult",
+    "RankICResult",
     "SampleSufficiencyResult",
+    "SelectionBiasResult",
     "WalkForwardFoldResult",
     "WalkForwardResult",
+    "compute_deflated_sharpe",
     "compute_hac_t_stat",
+    "evaluate_rank_ic",
     "evaluate_sample_sufficiency",
+    "rank_correlation",
     "run_block_bootstrap",
     "run_purged_walk_forward",
 ]

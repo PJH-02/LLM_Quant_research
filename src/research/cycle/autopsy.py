@@ -12,6 +12,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 
 from core.budget import BudgetManager
+from core.cli_adapters import CLI_TIMEOUT
 from core.clock import utc_iso
 from core.context_compiler import ContextCompiler, ContextItem, ContextMode
 from core.contracts import (
@@ -30,7 +31,7 @@ from core.exceptions import (
     PolicyViolationError,
     SchemaValidationError,
 )
-from core.model_gateway import SCHEMA_REJECTED, ModelGateway
+from core.model_gateway import DEADLINE_EXPIRED, SCHEMA_REJECTED, ModelGateway
 from core.prompt_compiler import PromptCompiler
 from core.schemas import (
     BudgetRequest,
@@ -51,7 +52,10 @@ _FAMILY = {CliProvider.CODEX: "openai", CliProvider.CLAUDE: "anthropic", CliProv
 
 
 # The host reports a failed CLI call as TECHNICAL_FAILURE; a model may not claim one.
-_CALL_TIMEOUT_SEC = 180
+# One job with its schema repairs has this long. Writing a strategy takes the longest: a real one
+# took 123 s, and the next was cut off at 180 s.
+_CALL_TIMEOUT_SEC = 300
+_ENGINEER_TIMEOUT_SEC = 600
 _MODEL_STATUSES = tuple(s for s in JobStatus if s is not JobStatus.TECHNICAL_FAILURE)
 _STATUS_RULE = (
     f"{JobStatus.OK.value} means that the artifact is complete. With any other status the host "
@@ -65,9 +69,9 @@ AUDIT_REJECTED = "AUDIT_REJECTED"  # failure tag of a run whose audit gave no us
 
 
 class ArtifactRejectedError(SchemaValidationError):
-    """The model answered, but declined the job or never met its output contract.
+    """The model declined the job, never met its output contract or ran out of time.
 
-    A CLI failure (exit code, timeout) is a plain ``SchemaValidationError`` instead.
+    Any other CLI failure (exit code) is a plain ``SchemaValidationError`` instead.
     """
 
 
@@ -188,7 +192,7 @@ class SkillRunner:
         # The exclusion holds when the other families are out of quota: the caller stops instead.
         provider, model, _ = self.gateway.select_route(role, exclude_family=exclude_family)
         job_id = f"{skill}_{uuid4().hex}"
-        timeout = _CALL_TIMEOUT_SEC
+        timeout = _ENGINEER_TIMEOUT_SEC if role == "ENGINEER" else _CALL_TIMEOUT_SEC
         with _call_limit_as_quota(provider):
             reservation = self.budget.reserve(
                 BudgetRequest(
@@ -266,8 +270,10 @@ class SkillRunner:
             # handoff (or an injected gateway) can leave the initial reservation open.
             self.budget.cancel_if_open(reservation.reservation_id)
         if result.status is not JobStatus.OK or not isinstance(result.artifact, dict):
+            # A job that ran out of time costs its own Card, not the work of the whole cycle.
             answered = result.status is not JobStatus.TECHNICAL_FAILURE or any(
-                text.startswith(SCHEMA_REJECTED) for text in result.limitations
+                text.startswith((SCHEMA_REJECTED, DEADLINE_EXPIRED)) or CLI_TIMEOUT in text
+                for text in result.limitations
             )
             reason = f"{skill} returned {result.status.value}: {result.limitations}"
             if answered:
