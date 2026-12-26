@@ -356,11 +356,17 @@ def simulate(
     pieces = panel.sort("symbol", "ts").partition_by("year", maintain_order=True)
     pieces.sort(key=lambda piece: str(piece["year"][0]))
     first = panel["ts"].min()
+    # The feed can go on after the last trade of a symbol. Nothing is held there.
+    ends = bars.filter("traded").group_by("symbol").agg(pl.col("ts").max().alias("end"))
+    settled = on_the_hour(funding).join(ends, on="symbol", how="inner")
+    settled = settled.filter(
+        pl.col("symbol").is_in(used), pl.col("ts") >= first, pl.col("ts") <= pl.col("end")
+    )
     return simulate_chunks(
         ((p.select("ts", "symbol", "close"), p.drop("close", "year")) for p in pieces),
         factsheet=yaml.safe_load(_FACTSHEET.read_text(encoding="utf-8")),
         tick_bp_by_symbol={symbol: ticks[symbol] for symbol in used},
-        funding=on_the_hour(funding).filter(pl.col("symbol").is_in(used), pl.col("ts") >= first),
+        funding=settled.drop("end"),
     )
 
 

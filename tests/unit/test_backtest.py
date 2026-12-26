@@ -164,6 +164,22 @@ def test_a_position_that_ends_in_a_missing_settlement_is_refused():
         b.simulate(bars, targets, hourly.with_columns(funding_interval_hours=1), TICKS)
 
 
+def test_a_settlement_after_the_last_trade_costs_nothing():
+    """CCC trades last at hour 47. Its feed still names a settlement at hour 48."""
+    bars = panel()
+    targets = b.on_grid(bars, portfolio(20, CCC=1.0), START)
+    results = [
+        b.simulate(
+            bars,
+            targets,
+            settlements([portfolio(n, CCC=rate if n == 48 else 0.0) for n in range(0, 72, 8)]),
+            TICKS,
+        )
+        for rate in (0.0, 0.001)
+    ]
+    assert results[0].nav[-1] == results[1].nav[-1]
+
+
 def test_a_target_for_a_symbol_that_is_not_eligible_yet_is_dropped():
     bars = panel().with_columns(
         eligible=(pl.col("symbol") != "BBB") | (pl.col("ts") > START + 24 * HOUR)

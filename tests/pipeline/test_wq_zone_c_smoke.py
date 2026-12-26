@@ -354,6 +354,7 @@ _SCOPE_ROOTS = (
     "policies",
     "knowledge",
     "scripts",
+    "strategies",
     "tools",
 )
 _REQUIRED_PY_ROOTS = frozenset(
@@ -367,6 +368,7 @@ _REQUIRED_PY_ROOTS = frozenset(
         "src/registry",
         "src/collaboration",
         "knowledge",
+        "strategies",
         "tools",
     }
 )
