@@ -11,7 +11,7 @@ import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -1394,6 +1394,36 @@ hang()
 def test_the_allowance_is_what_the_cli_allows():
     """95 % of the 400 daily slots, where the CLI's own budget stops."""
     assert b.allowance(Path(b.__file__).parents[1]) == 380
+
+
+def test_start_asks_nothing_and_serves_the_allowance_for_seven_days(tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    run.mkdir()
+    (tmp_path / "state").mkdir()
+    monkeypatch.chdir(run)
+    monkeypatch.setattr(b, "__file__", str(tmp_path / "wq_broker.py"))
+    console = SimpleNamespace(isatty=lambda: True)
+    flags = SimpleNamespace(isolated=1, no_site=1)
+    fake = SimpleNamespace(
+        platform="win32", flags=flags, stdin=console, stdout=console, stderr=console
+    )
+    monkeypatch.setattr(b, "sys", fake)
+    admin = SimpleNamespace(shell32=SimpleNamespace(IsUserAnAdmin=lambda: 1))
+    monkeypatch.setattr(b.ctypes, "windll", admin)
+    monkeypatch.setattr(b.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(b, "contain_children", lambda: 0)
+    monkeypatch.setattr(b, "prepare", lambda home: home)
+    monkeypatch.setattr(b, "use_snapshot", lambda project: None)
+    monkeypatch.setattr(b, "allowance", lambda project: 7)
+    monkeypatch.setattr(b, "launcher", lambda script, project: (None, None))
+    monkeypatch.setattr("builtins.input", lambda *_: pytest.fail("a question"))
+    served = []
+    monkeypatch.setattr(b, "serve", lambda *args: served.append(args))
+    before = datetime.now(UTC)
+    b.start(run)
+    limit, daily, end = served[0][4:7]
+    assert (limit, daily) == (7, 7)
+    assert before + timedelta(days=7) <= end <= datetime.now(UTC) + timedelta(days=7)
 
 
 @pytest.mark.parametrize("quota", [0, 7])
