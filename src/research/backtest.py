@@ -141,9 +141,10 @@ def without_funding(bars: pl.DataFrame, funding: pl.DataFrame) -> pl.DataFrame:
             b -= timedelta(hours=1)
             for number in range(a.year * 12 + a.month - 1, b.year * 12 + b.month):
                 month = datetime(number // 12, number % 12 + 1, 1, tzinfo=UTC)
-                found.append({"symbol": symbol, "month": month})
-    columns = [("symbol", pl.String), ("month", pl.Datetime("ms", "UTC"))]
-    return pl.DataFrame(found, schema=columns).unique().sort("symbol", "month")
+                found.append((symbol, month))
+    months = pl.Series("month", [month for _, month in found], pl.Datetime("ms", "UTC"))
+    names = pl.Series("symbol", [symbol for symbol, _ in found], pl.String)
+    return pl.DataFrame([names, months]).unique().sort("symbol", "month")
 
 
 def load_panel(
