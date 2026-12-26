@@ -24,6 +24,7 @@ from core.paths import REPO_ROOT
 from core.schemas import HypothesisCard, LedgerEvent, ResearchMandate
 from registry.ledger import AppendOnlyLedger
 from research.hypothesis.card_validator import validate_hypothesis_card
+from research.hypothesis.similarity import COMPARISONS
 
 __all__ = [
     "DEFAULT_MANDATE_DIR",
@@ -230,6 +231,8 @@ def compute_spec_hash(card: HypothesisCard) -> str:
     spec: dict[str, Any] = {field: dump[field] for field in _SPEC_FIELDS}
     spec["minimal_trade_representation"] = _normalize_text(card.minimal_trade_representation)
     spec["cost_basis"] = dump["cost_feasibility"]["basis"]
+    if (card.map_cell or {}).get("compare") == COMPARISONS[1]:
+        spec["compare"] = COMPARISONS[1]  # it adds the rank test to the judgement
     return canonical_json_hash(spec)
 
 

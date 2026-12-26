@@ -585,6 +585,23 @@ class DeterministicTriageEngine:
             item.reasons = [f"READY: data ready, {diagnosis.note}"]
         return item
 
+    @staticmethod
+    def _defer_neighbours(items: Sequence[_Assessment], chosen: _Assessment) -> None:
+        """Keep every near copy of a Card that will run from running as well, audits included."""
+        for other in items:
+            if (
+                other is not chosen
+                and not (other.selected or other.random_audit or other.duplicate or other.near_copy)
+                and other.triage_class is not TriageClass.HARD_BLOCK
+                and chosen.idea is not None
+                and other.idea is not None
+                and other.card.root_id != chosen.card.root_id
+                and chosen.idea.near(other.idea)
+            ):
+                DeterministicTriageEngine._defer_near_copy(
+                    other, f"{chosen.card.card_id} in this batch"
+                )
+
     # ------------------------------------------------------------------ steps 6-7
     @staticmethod
     def _select(items: Sequence[_Assessment], m_limit: int) -> None:
@@ -611,17 +628,8 @@ class DeterministicTriageEngine:
             routes.add(best.route)
             families.add(best.family)
             chosen += 1
-            for other in list(remaining):
-                if (
-                    best.idea is not None
-                    and other.idea is not None
-                    and other.card.root_id != best.card.root_id
-                    and best.idea.near(other.idea)
-                ):
-                    remaining.remove(other)
-                    DeterministicTriageEngine._defer_near_copy(
-                        other, f"{best.card.card_id} in this batch"
-                    )
+            DeterministicTriageEngine._defer_neighbours(items, best)
+            remaining = [a for a in remaining if not a.near_copy]
 
     @staticmethod
     def _audits(
@@ -638,6 +646,7 @@ class DeterministicTriageEngine:
         if pool:
             pick = pool[random.Random(seed).randrange(len(pool))]
             pick.random_audit = True
+            DeterministicTriageEngine._defer_neighbours(items, pick)
             probability = 1.0 / len(pool)
             random_audit = {
                 "pool": [a.card.card_id for a in pool],

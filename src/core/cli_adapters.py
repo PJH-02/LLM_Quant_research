@@ -213,6 +213,8 @@ def detect_quota_exhaustion(
         if extracted is not None:
             return False
         haystack = f"{stderr}\n{residual_stdout}"
+    elif exit_code == TIMEOUT_EXIT_CODE:
+        haystack = stderr  # stdout is the unfinished text of the model, which may name anything
     else:
         haystack = f"{stderr}\n{stdout}"
     return any(_pattern_regex(pattern).search(haystack) for pattern in patterns)

@@ -28,6 +28,7 @@ from core.cli_adapters import (
     sha256_hex,
     unwrap_agy_stream_json,
 )
+from core.clock import utc_iso
 from core.contracts import CliProvider, JobStatus, ZoneId
 from core.exceptions import BudgetExceededError, CliQuotaExhaustedError, PolicyViolationError
 from core.model_gateway import ModelGateway
@@ -794,6 +795,40 @@ def test_real_budget_quota_fallback_reserves_and_bills_fallback_provider(tmp_pat
     assert len(rows) == 2
 
 
+def test_a_repair_reserves_its_time_after_the_first_call_gave_its_own_back(tmp_path: Path) -> None:
+    db = tmp_path / "budget.sqlite"
+    manager = BudgetManager(db, DEFAULTS)
+
+    def reserve(name: str, seconds: float) -> str:
+        request = BudgetRequest(
+            request_id=name, cli_provider=CliProvider.CLAUDE, calls=1, session_wall_sec=seconds
+        )
+        return manager.reserve(request).reservation_id
+
+    reserve("earlier", 13_000)  # of the 13,680 seconds a day allows
+    outputs = iter(["{bad", OK_BODY])
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout=next(outputs)))
+    job = make_job(reserve("job", 600)).model_copy(
+        update={"deadline": utc_iso(datetime.now(UTC) + timedelta(seconds=600))}
+    )
+    result = gateway(tmp_path, runner, manager).execute_job(job, "p", SCHEMA, work_dir=tmp_path)
+    assert result.status is JobStatus.OK
+    assert [row[1:] for row in settle_rows(db)] == [("SETTLED", "claude", 1, 1.5)] * 2
+
+
+def test_the_unfinished_text_of_a_model_is_no_quota_message(tmp_path: Path) -> None:
+    text = "the exchange has a rate limit"
+    runner = FakeRunner(
+        lambda p, t: reply(p, t, stdout=text, stderr="CLI_TIMEOUT: exceeded 5s", code=124)
+    )
+    budget = MockBudget()
+    result = gateway(tmp_path, runner, budget).execute_job(
+        make_job(), "p", SCHEMA, work_dir=tmp_path
+    )
+    assert result.status is JobStatus.TECHNICAL_FAILURE and not budget.exhausted
+    assert detect_quota_exhaustion("", "429 rate limit\nCLI_TIMEOUT: x", 124, ["rate limit"])
+
+
 def test_real_budget_schema_repair_bills_two_calls(tmp_path: Path) -> None:
     db = tmp_path / "budget.sqlite"
     manager = BudgetManager(db, DEFAULTS)
@@ -830,7 +865,7 @@ def test_real_budget_exhaustion_after_first_attempt_keeps_consumed_call(tmp_path
             make_job(reservation_id), "p", SCHEMA, work_dir=tmp_path
         )
     rows = settle_rows(db)
-    assert rows[0] == (reservation_id, "ABORTED_LIMIT", "claude", 1, 1.5)
+    assert rows[0] == (reservation_id, "SETTLED", "claude", 1, 1.5)
     assert [r[1] for r in rows[1:]] == ["CANCELLED"] * (len(rows) - 1)
     assert len(rows) == 3
     assert manager.all_clis_exhausted() or not manager.is_cli_available(CliProvider.CLAUDE)
@@ -853,7 +888,8 @@ def test_incremental_reserve_over_budget_fails_closed_and_settles_first(tmp_path
     with pytest.raises(BudgetExceededError):
         gateway(tmp_path, runner, budget).execute_job(make_job(), "p", SCHEMA, work_dir=tmp_path)
     assert len(runner.calls) == 1
-    assert budget.settled == [("res-1", 1, "ABORTED_LIMIT")]
+    # The first call was complete and is billed before the next reservation is refused.
+    assert budget.settled == [("res-1", 1, "SETTLED")]
 
 
 def test_quota_detection_never_flags_healthy_json() -> None:

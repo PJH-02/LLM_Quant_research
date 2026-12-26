@@ -16,6 +16,7 @@ import pytest
 
 from core.schemas import HypothesisCard
 from evaluation.simulator import simulate_target_positions
+from evaluation.statistics.hac_ablation import compute_hac_t_stat
 from evaluation.statistics.rank_ic import RankICResult, evaluate_rank_ic, rank_correlation
 
 from . import test_split_mode as market
@@ -215,3 +216,83 @@ def test_four_symbols_are_too_few_and_leave_no_verdict(
     assert not heights
     for table in ("cards", "runs", "verdicts", "lessons"):
         assert controller.ledger.query_events(table=table) == [], table
+
+
+# ----------------------------------------------------------- findings of the first review
+def test_missing_days_do_not_shorten_the_distance_between_the_others() -> None:
+    """548 alternate days that swing with the calendar are no evidence of anything."""
+    daily = {
+        FIRST + timedelta(days=2 * i): (0.6 if i % 12 == 0 else (0.5 if i % 2 == 0 else -0.5))
+        for i in range(548)
+    }
+    result = _judge(daily, holding_days=5.0)
+    dense = {**{FIRST + timedelta(days=i): 0.0 for i in range(1096)}}
+    centred = {day: value - result.mean_ic for day, value in daily.items() if result.mean_ic}
+    series = np.array([centred.get(day, 0.0) for day in dense])
+    lag = result.lag_days
+    assert lag is not None
+    long_run = sum(
+        (1 - abs(k) / (lag + 1)) * float(np.dot(series[abs(k) :], series[: series.size - abs(k)]))
+        for k in range(-lag, lag + 1)
+    )
+    assert result.t_stat == pytest.approx(sum(daily.values()) / math.sqrt(long_run))
+
+
+def test_without_gaps_the_statistic_is_the_newey_west_one() -> None:
+    values = np.random.default_rng(6).normal(0.05, 0.4, 1096)
+    result = _judge(_daily(lambda _, i: float(values[i])), holding_days=9.0)
+    assert result.t_stat == pytest.approx(compute_hac_t_stat(values, lag=9).t_stat)
+
+
+def test_a_month_that_sums_to_zero_is_not_positive() -> None:
+    zeros = {0: 0.1, 1: 0.2, 2: -0.3}
+    result = _judge(_daily(lambda day, _: zeros.get(day.day - 1, 0.0) if day.month == 1 else 0.5))
+    assert result.positive_months == 33
+
+
+def _simulated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bars: pl.DataFrame) -> Any:
+    controller, _ = market._controller(tmp_path / "c", monkeypatch, "parallel", SOURCE)
+    rng = np.random.default_rng(4)
+    signals = bars.select("ts", "symbol").with_columns(
+        pl.Series("target_position", rng.uniform(-0.19, 0.19, bars.height))
+    )
+    simulation = simulate_target_positions(
+        bars.select("ts", "symbol", "close"),
+        signals,
+        factsheet=controller._factsheet,
+        tick_bp_by_symbol=1.0,
+    )
+
+    def measure(horizon_bars: int, simulated: Any = simulation) -> Any:
+        card = market._hypothesis(FIVE)
+        estimand = {**card.primary_estimand, "horizon_bars": horizon_bars, "horizon": "1h"}
+        card = card.model_copy(update={"primary_estimand": estimand})
+        calendar = (date(2022, 1, 1), date(2022, 1, 10))
+        return controller._rank_ic(card, bars.lazy(), simulated, 60.0, calendar)
+
+    return simulation, measure
+
+
+@pytest.mark.parametrize("hour", [48, 49, 54])  # the decision, the execution and the exit of day 3
+def test_a_day_that_lacks_one_of_its_bars_is_not_measured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hour: int
+) -> None:
+    hours = [h for h in range(240) if h != hour]
+    _, measure = _simulated(tmp_path, monkeypatch, market._bars(FIVE, hours))
+    assert measure(5).measured_days == 9
+
+
+def test_no_horizon_and_no_early_ruin_can_stop_the_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bars = market._bars(FIVE, list(range(240)))
+    simulation, measure = _simulated(tmp_path, monkeypatch, bars)
+    for horizon in (10**6, 10**15, 10**400):
+        result = measure(horizon)
+        assert (result.status, result.measured_days) == ("INCONCLUSIVE", 0)
+    ruined = replace(
+        simulation,
+        bar_timestamps_ms=simulation.bar_timestamps_ms[:3],
+        positions_by_symbol={s: p[:3] for s, p in simulation.positions_by_symbol.items()},
+    )
+    assert measure(5, ruined).status == "INCONCLUSIVE"

@@ -740,7 +740,11 @@ def _assert_lesson_carryover(
     r06_plan = [s for s in results[1]["cycle_plan"]["slots"] if s["route"] == "R06"]
     assert len(r06_plan) == 1 and r06_plan[0]["effective_route"] == "R06"
     planned = {entry["lesson_id"] for entry in r06_plan[0]["context"] if "lesson_id" in entry}
-    assert planned == {row["lesson_id"] for row in carried}
+    market = {row["lesson_id"] for row in carried}
+    gaps = {r["lesson_id"] for r in first if r["lesson_type"] in {"EVIDENCE_GAP", "DATA_GAP"}}
+    # A gap lesson takes only the places that the market lessons leave free.
+    assert market <= planned <= market | gaps
+    assert len(planned) == min(3, len(market | gaps))
 
     r06_calls = [
         c

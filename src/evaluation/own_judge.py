@@ -17,7 +17,9 @@ Inputs beyond the T1B_06 MVS bundle (``run_mvs_bundle``) read from ``mvs_result`
   run ``INVALID`` (``REQUIRED_CHECK_ERROR``). At Stage 3 a check that is ``REQUIRED``,
   ``RUNNING``, ``FAIL`` or ``INCONCLUSIVE`` blocks ``ADVANCE`` as ``INCONCLUSIVE + REJECT``
   (``INSUFFICIENT_EVIDENCE``, ``REQUIRED_CHECK_NOT_PASSED``); only ``PASS`` and
-  ``NOT_APPLICABLE`` let it through.
+  ``NOT_APPLICABLE`` let it through. ``selection_bias`` and a failed ``date_cluster_ic`` ask
+  whether a good result is luck: on a result that misses the economic thresholds they add
+  nothing, and it stays the economic rejection that later cycles learn from.
 
 Economic rejection (``INCONCLUSIVE + REJECT``) and statistical refutation
 (``REFUTED_IN_SCOPE + REJECT``) are kept apart, and neither creates any holding area for a
@@ -58,6 +60,8 @@ REQUIRED_CHECK_ERROR: Final = "REQUIRED_CHECK_ERROR"
 CHECK_STATUSES: Final = frozenset(
     {"NOT_APPLICABLE", "REQUIRED", "RUNNING", "PASS", "FAIL", "INCONCLUSIVE", "ERROR"}
 )
+# (check, status) pairs that only a result worth advancing has to answer.
+_AGAINST_LUCK: Final = frozenset({("selection_bias", "INCONCLUSIVE"), ("date_cluster_ic", "FAIL")})
 _CHECK_NOT_PASSED: Final = frozenset({"REQUIRED", "RUNNING", "FAIL", "INCONCLUSIVE"})
 _NAV_REQUIRED_FLOATS: Final = ("leverage", "total_return", "max_drawdown", "es_95", "var_95")
 _NAV_OPTIONAL_FLOATS: Final = ("cagr", "calmar", "sharpe_annualized", "sortino_annualized")
@@ -242,14 +246,14 @@ class _Inputs:
         if errored:
             self.invalid(REQUIRED_CHECK_ERROR, f"required checks errored: {errored}")
 
-    def not_passed_check_tags(self) -> list[str]:
+    def not_passed_check_tags(self, *, uneconomic: bool) -> list[str]:
         """Stage 3 tags for required checks that are unrun, running, failed or inconclusive."""
         if self._stage != 3 or not self.required_checks:
             return []
         blocking = [
             f"CHECK_{name.upper()}_{status}"
             for name, status in self.required_checks.items()
-            if status in _CHECK_NOT_PASSED
+            if status in _CHECK_NOT_PASSED and not (uneconomic and (name, status) in _AGAINST_LUCK)
         ]
         return [REQUIRED_CHECK_NOT_PASSED, *blocking] if blocking else []
 
@@ -359,7 +363,10 @@ class OwnStage0To3Judge:
 
         # A Stage 3 required check that has not passed leaves the evidence unconcluded:
         # INCONCLUSIVE + REJECT, never a hold for a later retry (UD-01).
-        check_tags = inputs.not_passed_check_tags()
+        economic_tags = (
+            self._economic_shortfall(nav_metrics, cost_result, policy) if stage == 3 else []
+        )
+        check_tags = inputs.not_passed_check_tags(uneconomic=bool(economic_tags))
         insufficient = (
             inputs.evidence_sufficient is False
             or (stage >= 2 and nav_metrics.short_sample_warning)
@@ -369,9 +376,6 @@ class OwnStage0To3Judge:
             not insufficient
             and inputs.refutation is not None
             and inputs.refutation["ci_upper"] < inputs.refutation["min_economic_effect"]
-        )
-        economic_tags = (
-            self._economic_shortfall(nav_metrics, cost_result, policy) if stage == 3 else []
         )
 
         if insufficient:

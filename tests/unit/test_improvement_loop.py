@@ -22,7 +22,11 @@ from research.cycle import cli
 from research.cycle.autopsy import AUDIT_REJECTED
 from research.cycle.controller import BEHAVIORAL_OVERLAP
 from research.cycle.slot_allocator import FixedSlotAllocator
-from research.hypothesis import DeterministicTriageEngine, register_and_lock_spec
+from research.hypothesis import (
+    DeterministicTriageEngine,
+    compute_spec_hash,
+    register_and_lock_spec,
+)
 from research.hypothesis.similarity import Idea, approved_families, idea_of, located
 
 from .test_controller_fixes import _cards_cycle, jobs  # noqa: F401 - ``jobs`` is a fixture
@@ -265,3 +269,93 @@ def test_a_call_beyond_its_time_limit_costs_its_card_and_not_the_cycle(
     assert verdict["execution_status"] == "INVALID"
     if skill == "falsification_audit":
         assert AUDIT_REJECTED in verdict["payload_json"]
+
+
+# ----------------------------------------------------------- findings of the first review
+def test_an_audit_cannot_run_a_near_copy_of_a_card_that_runs(
+    engine: DeterministicTriageEngine,  # noqa: F811
+    mandate: ResearchMandate,  # noqa: F811
+) -> None:
+    ready = _idea_card("ready", "REVERSAL", DAY, 240)
+    requirements = [{**row, "availability_status": "PARTIAL"} for row in ready.data_requirements]
+    partial = _idea_card("partial", "REVERSAL", DAY + 1, 240)
+    partial = partial.model_copy(update={"data_requirements": requirements})
+    alone = by_id(engine.triage_batch([partial], mandate=mandate))["partial"]
+    assert alone.next_lifecycle_state is OwnLifecycleState.TRIAGED, alone.reason
+    comments = {"partial": {"feasible": True}}
+    table = by_id(
+        engine.triage_batch([ready, partial], mandate=mandate, reviewer_comments=comments)
+    )
+    assert table["ready"].next_lifecycle_state is OwnLifecycleState.TRIAGED
+    assert table["partial"].next_lifecycle_state is OwnLifecycleState.DEFERRED
+    assert "NEAR_DUPLICATE of ready" in table["partial"].reason
+
+
+def _add_lesson(controller: Any, name: str, kind: str, status: str = "ACTIVE") -> None:
+    scope = {"campaign_id": controller.mandate.campaign_id}
+    payload = {"lesson_id": name, "type": kind, "scope": scope}
+    controller.ledger.insert_record(
+        "lessons",
+        {
+            "lesson_id": name,
+            "learning_kind": "MARKET",
+            "lesson_type": kind,
+            "hypothesis_version": "card:v1",
+            "scope_json": scope,
+            "status": status,
+            "payload_json": payload,
+            "created_at_utc": "2026-12-26T00:00:00Z",
+        },
+    )
+
+
+def test_a_withdrawn_lesson_stays_out_and_gaps_never_hide_the_market(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    _add_lesson(controller, "withdrawn", "MECHANISM_EVIDENCE")
+    _add_lesson(controller, "market", "MECHANISM_EVIDENCE")
+    for index in range(30):
+        _add_lesson(controller, f"gap{index}", "EVIDENCE_GAP")
+    _add_lesson(controller, "withdrawn", "MECHANISM_EVIDENCE", "SUSPECT")
+    given: list[list[dict[str, Any]]] = []
+    allocate = controller._slots.allocate
+
+    def spy(**kwargs: Any) -> Any:
+        given.append(kwargs["lessons"])
+        return allocate(**kwargs)
+
+    monkeypatch.setattr(controller._slots, "allocate", spy)
+    controller._orient(1, 42)
+    names = [lesson["lesson_id"] for lesson in given[0]]
+    assert len(names) == 24 and "market" in names and "withdrawn" not in names
+    assert "gap29" in names and "gap0" not in names
+
+
+def test_defective_code_makes_no_later_card_a_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    answer = cli._FixtureRunner.invoke
+    audits: list[bool] = []
+
+    def invoke(self: Any, provider: CliProvider, model: str, prompt: str, **kwargs: Any) -> Any:
+        result = answer(self, provider, model, prompt, **kwargs)
+        if '"task_id": "falsification_audit"' not in prompt:
+            return result
+        audits.append(not audits)  # only the first audit finds a defect
+        artifact = {"confirmed_defect": audits[-1], "finding": "line 1"}
+        return replace(result, raw_stdout=json.dumps({"status": "OK", "artifact": artifact}))
+
+    monkeypatch.setattr(cli._FixtureRunner, "invoke", invoke)
+    result = _cards_cycle(controller, monkeypatch, [["A1"], ["A1"]])
+    assert result["registered"] == 2 and audits == [True, False]
+    assert result["behavioral_overlaps"] == {}
+    assert not controller.ledger.query_events(filters={"event_type": BEHAVIORAL_OVERLAP})
+
+
+def test_the_same_card_judged_as_a_comparison_is_another_spec() -> None:
+    card = make_card("a")
+    cells = [{**(card.map_cell or {}), "compare": name} for name in ("PER_SYMBOL", "CROSS_SECTION")]
+    single, crossed = (card.model_copy(update={"map_cell": cell}) for cell in cells)
+    assert compute_spec_hash(single) == compute_spec_hash(card) != compute_spec_hash(crossed)

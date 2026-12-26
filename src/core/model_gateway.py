@@ -168,6 +168,8 @@ class ModelGateway:
             # A killed CLI is measured past its limit. That overrun is not an exhausted budget.
             first.reserved_wall = timeout
             return first
+        # The calls before this one are over: a job never holds the time of two at once.
+        self._close(leases, aborted=False)
         reserve = getattr(self._budget, "reserve", None)
         reservation_id: str | None = None
         if reserve is not None:
@@ -193,6 +195,7 @@ class ModelGateway:
                 continue
             if not lease.used or lease.provider is None:
                 settle(lease.reservation_id, actual=BudgetDelta(), status="CANCELLED")
+                lease.reservation_id = None
                 continue
             wall = lease.wall
             if lease.reserved_wall is not None:
@@ -200,6 +203,7 @@ class ModelGateway:
             status = "ABORTED_LIMIT" if aborted and index == last_used else "SETTLED"
             actual = BudgetDelta(cli_provider=lease.provider, calls=1, session_wall_sec=wall)
             settle(lease.reservation_id, actual=actual, status=status)
+            lease.reservation_id = None
 
     # -------------------------------------------------------------- transcripts
     def _record(

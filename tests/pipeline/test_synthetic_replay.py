@@ -253,7 +253,7 @@ def test_smoke_replay_1_to_2_runs_classified_as_smoke_test_with_none_fdr(
             # Verdicts come from the shared Own judge under the synthetic mandate.
             for verdict in result.rows("verdicts", run):
                 record = _json(verdict["payload_json"])
-                assert record["policy_version"] == "synthetic_replay_t3_03@1.0"
+                assert record["policy_version"] == "synthetic_replay_t3_03@1.1"
                 assert record["evidence_scope"]["mandate_id"] == "synthetic_replay_t3_03"
                 assert record["evidence_scope"]["period_start"].startswith("1901-")
             # T06: no path writes a false-discovery number or a verified-FDR claim.

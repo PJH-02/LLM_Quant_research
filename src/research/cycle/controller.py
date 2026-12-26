@@ -235,6 +235,8 @@ _EDA_DEFINITION = {
 _MAX_GROSS_LEVERAGE = 1.0
 BEHAVIORAL_OVERLAP = "BEHAVIORAL_OVERLAP"  # two Cards whose backtests moved together
 _IS_DAILY_NET = "IS_DAILY_NET"  # the daily returns that later Cards are compared with
+_LESSONS = 24  # that one cycle reads
+_PROCEDURE_LESSONS = {"EVIDENCE_GAP", "DATA_GAP", "IMPL_DEFECT"}
 _OVERLAP_CORRELATION = 0.9
 _OVERLAP_DAYS = 60  # fewer common days say nothing about a correlation
 # This family needs settlements, which a strategy does not see.
@@ -258,6 +260,7 @@ _BAR_COLUMNS = ("ts", "symbol", *_BAR_VALUES)
 _MAX_SETTLEMENT_DELAY = timedelta(milliseconds=100)
 _BAR_ROW_BYTES = 64  # six 8-byte columns and a 16-byte string view
 _DAY_MINUTES = 1440.0
+_LONGEST_HOLDING = 100 * 366 * 1440  # minutes
 _YEAR_DAYS = 365.0  # crypto trades every calendar day (as evaluation.simulator)
 # Purged walk-forward defaults for daily IS series (05 §4).
 _WF_FOLDS = 3
@@ -589,13 +592,17 @@ def _compares_symbols(card: HypothesisCard) -> bool:
 
 
 def _holding_minutes(card: HypothesisCard, bar_minutes: float) -> float:
-    """The declared horizon, or zero. Of two statements the longer one is the cautious reading."""
+    """The declared horizon, or zero. Of two statements the longer one is the cautious reading.
+
+    It ends at ``_LONGEST_HOLDING``, beyond any window, so that no declaration overflows.
+    """
     bars = card.primary_estimand.get("horizon_bars")
     seconds = duration_seconds(card.primary_estimand.get("horizon"))
-    return max(
-        bars * bar_minutes if type(bars) is int and bars >= 1 else 0.0,
+    stated = max(
+        min(bars, _LONGEST_HOLDING) * bar_minutes if type(bars) is int and bars >= 1 else 0.0,
         seconds / 60 if seconds is not None else 0.0,
     )
+    return min(stated, float(_LONGEST_HOLDING))
 
 
 class _BarsRead:
@@ -837,11 +844,21 @@ class CycleController:
                 for row in observations
                 if _payload(row)["is_notable"]
             )
-        lessons = [
-            _payload(row)
-            for row in self.ledger.query_events(table="lessons", filters={"status": "ACTIVE"})
-            if _payload(row).get("scope", {}).get("campaign_id") == campaign
-        ][-24:]
+        # A later row of the same lesson replaces it, for instance once its run turned out invalid.
+        current = {
+            row["lesson_id"]: row
+            for row in self.ledger.query_events(table="lessons", limit=100_000)
+        }
+        known = [
+            lesson
+            for row in sorted(current.values(), key=lambda row: row["seq_id"])
+            if row["status"] == "ACTIVE"
+            and (lesson := _payload(row)).get("scope", {}).get("campaign_id") == campaign
+        ]
+        # What was learned about the market comes first, however many gaps came after it.
+        market = [row for row in known if row.get("type") not in _PROCEDURE_LESSONS][-_LESSONS:]
+        rest = [row for row in known if row.get("type") in _PROCEDURE_LESSONS]
+        lessons = [*rest[max(0, len(rest) - _LESSONS + len(market)) :], *market]
         atom_limit = 12
         atoms_by_id: dict[str, dict[str, Any]] = {}
         for keyword in self._knowledge_queries(notable, map_cells, lessons):
@@ -2448,31 +2465,30 @@ class CycleController:
         if holding <= 0:
             return None
         stamps = simulation.bar_timestamps_ms
-        days = stamps // round(_DAY_MINUTES * _MINUTE_MS)
-        # Decided at the first bar of a day, a position is held from the close of the bar after it.
-        entry = np.unique(days, return_index=True)[1] + 1
-        entry = entry[entry < stamps.size]
-        leave = np.searchsorted(stamps, stamps[entry] + round(holding * _MINUTE_MS))
-        entry, leave = entry[leave < stamps.size], leave[leave < stamps.size]
+        day_ms, bar_ms = round(_DAY_MINUTES * _MINUTE_MS), round(bar_minutes * _MINUTE_MS)
+        # Decided at the 00:00 bar, a position is held from the close of the bar after it. A day
+        # that lacks one of the three bars is not measured, never measured at another time.
+        midnight = stamps[stamps % day_ms == 0]
+        opened = midnight + bar_ms
+        closed = opened + round(holding * _MINUTE_MS)
+        whole = np.isin(opened, stamps) & np.isin(closed, stamps)
+        days = midnight[whole] // day_ms
+        entry, leave = (np.searchsorted(stamps, at[whole]) for at in (opened, closed))
         symbols = sorted(simulation.positions_by_symbol)
         needed = np.union1d(stamps[entry], stamps[leave])
+        daily: dict[date, float] = {}
         ts = pl.col("ts").dt.epoch("ms")
         closes = (
             bars.select(ts.alias("ts"), "symbol", pl.col("close").cast(pl.Float64))
             .filter(pl.col("ts").is_in(needed.tolist()))
             .collect()
-            .pivot(on="symbol", index="ts", values="close")
-            .sort("ts")
         )
-        table = closes.select(symbols).to_numpy()
-        at = closes["ts"].to_numpy()
-        gains = (
-            table[np.searchsorted(at, stamps[leave])] / table[np.searchsorted(at, stamps[entry])]
-            - 1
-        )
+        # Every symbol has a bar at every timestamp of the simulated grid.
+        table = closes.sort("symbol", "ts")["close"].to_numpy().reshape(len(symbols), -1).T
+        first, last = (np.searchsorted(needed, stamps[at]) for at in (entry, leave))
+        gains = table[last] / table[first] - 1
         held = np.column_stack([simulation.positions_by_symbol[name][entry] for name in symbols])
-        daily: dict[date, float] = {}
-        for day, positions, returns in zip(days[entry - 1].tolist(), held, gains, strict=True):
+        for day, positions, returns in zip(days.tolist(), held, gains, strict=True):
             value = rank_correlation(positions, returns)
             if value is not None:
                 daily[date(1970, 1, 1) + timedelta(days=day)] = value
@@ -2786,8 +2802,9 @@ class CycleController:
         The market sees what the wording hides. It changes no verdict: the Card is already
         tested and counted. The research map reads the event and marks the place as crowded.
         """
-        if assessment.daily_net is None:
-            return []
+        verdict = assessment.verdicts[-1]
+        if assessment.daily_net is None or verdict.execution_status is not ExecutionStatus.VALID:
+            return []  # the returns of defective code show nothing about the idea
         card = assessment.implementation.card
         version = f"{card.card_id}:v{card.version}"
         mine = assessment.daily_net

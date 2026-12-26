@@ -1344,3 +1344,28 @@ def test_triage_logs_batch_with_non_finite_floats_in_cards(
     )
     [other_payload] = _triage_events(other)
     assert other_payload["batch_hash"] != payload["batch_hash"]
+
+
+def test_the_checks_against_luck_leave_a_poor_result_an_economic_rejection(
+    factsheet: dict[str, Any],
+    mandate: ResearchMandate,
+    strong_nav: NAVMetrics,
+    weak_nav: NAVMetrics,
+) -> None:
+    cost = _cost(factsheet, 0.002, 0.1)
+
+    def tags(nav: NAVMetrics, **required: str) -> list[str]:
+        mvs = _mvs(3, cost, nav, required_checks=required)
+        verdict = _evaluate(make_card(), mandate, cost=cost, nav=nav, mvs=mvs)
+        assert verdict.decision is VerdictDecision.REJECT
+        assert verdict.evidence_status is EvidenceStatus.INCONCLUSIVE
+        return list(verdict.failure_tags)
+
+    luck = {"selection_bias": "INCONCLUSIVE", "date_cluster_ic": "FAIL"}
+    assert "INSUFFICIENT_EVIDENCE" not in tags(weak_nav, **luck)
+    assert "ECONOMIC_THRESHOLD_NOT_MET" in tags(weak_nav, **luck)
+    # A good result has to answer them, and an unmeasured ranking always counts as missing.
+    for name, status in luck.items():
+        assert "INSUFFICIENT_EVIDENCE" in tags(strong_nav, **{name: status})
+    assert "INSUFFICIENT_EVIDENCE" in tags(weak_nav, date_cluster_ic="INCONCLUSIVE")
+    assert "INSUFFICIENT_EVIDENCE" in tags(weak_nav, hac="FAIL")

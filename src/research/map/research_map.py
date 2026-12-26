@@ -275,9 +275,12 @@ class DeterministicResearchMap:
         )
 
         linked = {
-            _payload(event)["hypothesis_version"]
+            link["hypothesis_version"]
             for event in _rows(ledger, "events")
             if event["event_type"] == BEHAVIORAL_OVERLAP
+            # Similar to a run that turned out invalid is similar to nothing.
+            and not {(link := _payload(event))["hypothesis_version"], link["other_version"]}
+            & flagged_versions
         }
 
         changed = []

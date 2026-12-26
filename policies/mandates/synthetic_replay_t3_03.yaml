@@ -90,9 +90,9 @@ thresholds:
   max_drawdown_abs: 0.25
   # Deflated Sharpe: the chance that the true Sharpe is above zero, after the luck of as many
   # tries as the campaign has registered Cards. Bailey and Lopez de Prado (2014) use 0.95, which
-  # the user found too strict on 2026-12-26. 0.80 was chosen for that request; OOS still follows.
+  # the user found too strict. 0.80 was chosen for that request; OOS still follows.
   selection_confidence: 0.80
-  cross_section: # rank correlation of positions and next returns, chosen by the user on 2026-12-26
+  cross_section: # rank correlation of positions and next returns, chosen by the user
     min_symbols: 5
     positive_months: 20 # of 36; the same share of a window of another length
     of_months: 36
