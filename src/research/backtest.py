@@ -16,6 +16,10 @@ Targets of symbols that are not eligible or not listed any more become zero. Eve
 code that the research cycle and Zone B use: the leakage audit, a fill at the next bar's close, the
 pessimistic cost of the fact sheet, funding and NAV. 2025 and later cannot be read here.
 
+A position in a symbol that leaves the market is closed at its last price, and a fill in an hour
+without a trade uses the price before (share_filled_at_an_old_price). Sums per year and the
+break-even cost add hourly returns up, they do not compound.
+
 This is a quick look, not evidence: strategy code runs without the sandbox (only run files that
 you have read), and no verdict is written. Every run is appended to local/backtest/trials.jsonl,
 because the best of many tries looks good by luck.
@@ -28,6 +32,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import random
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -40,6 +45,7 @@ import polars as pl
 import yaml
 
 from adapters.crypto_legacy.data_bridge import CryptoLegacyDataBridge
+from evaluation.funding_coverage import INTERVAL_COLUMN, missing_funding
 from evaluation.sandbox import audit_strategy_leakage
 from evaluation.simulator import SimulationResult, simulate_chunks
 
@@ -55,6 +61,7 @@ _WARM_UP = timedelta(days=120)  # history before the window that a strategy may 
 _RANK_DAYS = 30
 _SUM = ("volume", "quote_volume")
 _ROUNDING = 1e-9
+_CUTS = 8
 
 Forecast = Callable[[pl.DataFrame], pl.DataFrame]
 
@@ -96,7 +103,9 @@ def prepare(bridge: CryptoLegacyDataBridge, store: Path) -> None:
         )
         draft = path.with_suffix(".tmp")
         bars.sort("symbol", "ts").write_parquet(draft)
-        funding.select("symbol", "ts", "funding_rate").write_parquet(path.with_suffix(".funding"))
+        funding.select("symbol", "ts", "funding_rate", INTERVAL_COLUMN).write_parquet(
+            path.with_suffix(".funding")
+        )
         draft.rename(path)
         print(f"{start:%Y-%m}: {bars['symbol'].n_unique()} symbols", file=sys.stderr, flush=True)
 
@@ -119,16 +128,34 @@ def eligible(bars: pl.DataFrame, top: int) -> pl.DataFrame:
     return pl.concat(found).with_columns(eligible=pl.lit(True))
 
 
+def without_funding(bars: pl.DataFrame, funding: pl.DataFrame) -> pl.DataFrame:
+    """``month``, ``symbol`` in which the archive lacks a settlement of a listed symbol."""
+    found = []
+    spans = bars.group_by("symbol").agg(low=pl.col("ts").min(), high=pl.col("ts").max())
+    for symbol, low, high in spans.sort("symbol").iter_rows():
+        ends = int(low.timestamp() * 1000), int(high.timestamp() * 1000)
+        own = funding.filter(pl.col("symbol") == symbol)
+        for start, stop in missing_funding(own, [symbol], *ends).get(symbol, []):
+            # The hour that closes at midnight belongs to the month before, as in load_panel.
+            a, b = (datetime.fromtimestamp(ms / 1000, UTC) for ms in (start, stop))
+            b -= timedelta(hours=1)
+            for number in range(a.year * 12 + a.month - 1, b.year * 12 + b.month):
+                month = datetime(number // 12, number % 12 + 1, 1, tzinfo=UTC)
+                found.append({"symbol": symbol, "month": month})
+    columns = [("symbol", pl.String), ("month", pl.Datetime("ms", "UTC"))]
+    return pl.DataFrame(found, schema=columns).unique().sort("symbol", "month")
+
+
 def load_panel(
     store: Path, window: str, top: int, ticks: dict[str, float]
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Bars of every symbol that is ever eligible, on one grid, and their funding rows."""
+    """Bars of every symbol that is ever eligible, on one grid, and their settlements."""
     start, end = WINDOWS[window]
     first = start - _WARM_UP
-    months = [path for path in sorted(store.glob("*.parquet")) if path.stem <= f"{end:%Y-%m}"]
+    months = [path for path in sorted(store.glob("*.parquet")) if path.stem < f"{end:%Y-%m}"]
     months = [path for path in months if path.stem >= f"{first - timedelta(31):%Y-%m}"]
-    wanted = (end.year - 2020) * 12 + end.month - 1
-    if len(sorted(store.glob("*.parquet"))) < wanted:
+    earliest = max(first - timedelta(31), datetime(2020, 1, 1, tzinfo=UTC))
+    if len(months) != (end.year - earliest.year) * 12 + end.month - earliest.month:
         raise FileNotFoundError(f"Run prepare first: {store} does not hold every month")
     # An hour that closes at 2025-01-01 00:00 would meet a settlement that may not be read.
     raw = pl.read_parquet(months).filter(pl.col("ts") < end)
@@ -136,15 +163,25 @@ def load_panel(
         print(f"Left out, no tick size: {unpriced}", file=sys.stderr)
         raw = raw.filter(~pl.col("symbol").is_in(unpriced))
     chosen = eligible(raw, top)
+    funding = pl.read_parquet([path.with_suffix(".funding") for path in months]).sort(
+        "symbol", "ts"
+    )
+    candidates = raw.join(chosen.select("symbol").unique(), on="symbol", how="semi")
+    gaps = without_funding(candidates, funding)
+    lost = chosen.filter(pl.col("month") >= start).join(gaps, on=["symbol", "month"], how="semi")
+    if lost.height:
+        text = ", ".join(
+            f"{name} {month:%Y-%m}"
+            for name, month in lost.sort("symbol", "month").select("symbol", "month").iter_rows()
+        )
+        print(f"Not traded, funding is missing: {text}", file=sys.stderr)
+    chosen = chosen.join(gaps, on=["symbol", "month"], how="anti")
     raw = raw.filter(pl.col("ts") >= first)
     inside = chosen.filter(pl.col("month") >= start)
     raw = raw.join(inside.select("symbol").unique(), on="symbol", how="semi")
 
-    funding = pl.read_parquet([path.with_suffix(".funding") for path in months])
-    funding = (
-        funding.sort("symbol", "ts")
-        .filter(pl.col("ts").is_between(first, end, "left"))
-        .join(raw.select("symbol").unique(), on="symbol", how="semi")
+    funding = funding.filter(pl.col("ts").is_between(first, end, "left")).join(
+        raw.select("symbol").unique(), on="symbol", how="semi"
     )
     hour = pl.col("ts").dt.offset_by("59m").dt.truncate("1h")
     by_hour = funding.group_by("symbol", ts=hour, maintain_order=True).agg(
@@ -165,6 +202,7 @@ def load_panel(
             pl.col("close").forward_fill().over("symbol"),
             pl.col("funding_rate").forward_fill().over("symbol"),
             pl.col("funding_sum", *_SUM).fill_null(0.0),
+            traded=pl.col("open").is_not_null(),
             live=pl.col("ts").is_between(pl.col("listed"), pl.col("gone")),
         )
         .with_columns(
@@ -173,7 +211,7 @@ def load_panel(
         )
         .drop("month", "listed", "gone")
     )
-    return bars, by_hour.select("ts", "symbol", funding_rate="funding_sum")
+    return bars, funding
 
 
 def load_strategy(path: Path) -> Forecast:
@@ -218,12 +256,77 @@ def on_grid(bars: pl.DataFrame, forecast: pl.DataFrame, start: datetime) -> pl.D
     return full.drop("eligible").with_columns(pl.col("target_position") * (1 - _ROUNDING))
 
 
+def seen_until(seen: pl.DataFrame, cut: datetime) -> pl.DataFrame:
+    """The bars as they were known at ``cut``, without symbols that become eligible later."""
+    past = seen.filter(pl.col("ts") <= cut)
+    return past.join(past.filter("eligible").select("symbol").unique(), on="symbol", how="semi")
+
+
+def uses_the_future(
+    forecast: Forecast, seen: pl.DataFrame, targets: pl.DataFrame, start: datetime
+) -> str | None:
+    """Repeat the forecast at its own decision times with nothing that came later.
+
+    The shared audit cuts at a few fixed times and changes only prices and volume. This also finds
+    a use of later funding, traded value or membership, and one that shows only between two of
+    those times. Every hour of the day at which the strategy decides is tried.
+    """
+    known = seen.filter("eligible").select("ts", "symbol")
+
+    def held(given: pl.DataFrame) -> pl.DataFrame:
+        return given.select("ts", "symbol", "target_position").join(
+            known, on=["ts", "symbol"], how="semi"
+        )
+
+    full = held(targets)
+    decided = targets.filter(pl.col("ts") >= start)["ts"].unique().sort().to_list()
+    rng = random.Random(0)
+    by_hour: dict[int, list[datetime]] = {}
+    for stamp in decided:
+        by_hour.setdefault(stamp.hour, []).append(stamp)
+    cuts = {rng.choice(stamps) for stamps in by_hour.values()}
+    cuts |= set(rng.sample(decided, min(_CUTS, len(decided))))
+    for cut in sorted(cuts):
+        past = seen_until(seen, cut)
+        given = forecast(past)
+        found = held(given).join(
+            full.filter(pl.col("ts") <= cut), on=["ts", "symbol"], how="full", suffix="_full"
+        )
+        target = pl.col("target_position", "target_position_full").fill_null(0.0)
+        moved = found.select(target).filter(
+            (pl.col("target_position") - pl.col("target_position_full")).abs() > _ROUNDING
+        )
+        times = targets.filter(pl.col("ts") <= cut)["ts"].unique().sort()
+        if moved.height or not times.equals(given["ts"].unique().sort()):
+            return f"The targets up to {cut.isoformat()} change with what came later"
+    return None
+
+
+def on_the_hour(funding: pl.DataFrame) -> pl.DataFrame:
+    """What the simulator charges. Every settlement counts at the close of its hour."""
+    hour = pl.col("ts").dt.offset_by("59m").dt.truncate("1h")
+    return funding.group_by("symbol", ts=hour).agg(pl.col("funding_rate").sum())
+
+
+def require_funding(held: pl.DataFrame, funding: pl.DataFrame) -> None:
+    """Refuse a position over a missing settlement, which would count as zero."""
+    for (symbol,), rows in held.partition_by("symbol", as_dict=True).items():
+        own = funding.filter(pl.col("symbol") == symbol)
+        at = rows["ts"].dt.epoch("ms").to_numpy()
+        for low, high in missing_funding(own, [symbol], int(at[0]), int(at[-1])).get(symbol, []):
+            if np.any((at > low) & (at < high)):
+                gap = " to ".join(f"{datetime.fromtimestamp(x / 1000, UTC)}" for x in (low, high))
+                raise ValueError(f"{symbol} is held where its funding is missing: {gap}")
+
+
 def simulate(
     bars: pl.DataFrame, targets: pl.DataFrame, funding: pl.DataFrame, ticks: dict[str, float]
 ) -> SimulationResult:
     used = targets.filter(pl.col("target_position") != 0)["symbol"].unique().sort().to_list()
     if not used:
         raise ValueError("The strategy never holds a position")
+    held = targets.filter(pl.col("target_position") != 0).sort("symbol", "ts")
+    require_funding(held, funding)
     panel = bars.select("ts", "symbol", "close").with_columns(
         target_position=targets["target_position"], year=pl.col("ts").dt.strftime("%Y-%m")
     )
@@ -238,7 +341,7 @@ def simulate(
         ((p.select("ts", "symbol", "close"), p.drop("close", "year")) for p in pieces),
         factsheet=yaml.safe_load(_FACTSHEET.read_text(encoding="utf-8")),
         tick_bp_by_symbol={symbol: ticks[symbol] for symbol in used},
-        funding=funding.filter(pl.col("symbol").is_in(used), pl.col("ts") >= first),
+        funding=on_the_hour(funding).filter(pl.col("symbol").is_in(used), pl.col("ts") >= first),
     )
 
 
@@ -248,15 +351,15 @@ def _sharpe(returns: np.ndarray[Any, np.dtype[np.float64]]) -> float | None:
     return float(np.mean(returns)) / deviation * math.sqrt(365) if deviation else None
 
 
-def summary(result: SimulationResult, bitcoin: pl.DataFrame) -> dict[str, Any]:
+def summary(result: SimulationResult, bars: pl.DataFrame, bitcoin: pl.DataFrame) -> dict[str, Any]:
     # Whole UTC days: the first hour of the window ends at 01:00, the last of a day at 00:00.
     starts = np.arange(0, result.net_returns.size, 24)
     first = datetime.fromtimestamp(int(result.bar_timestamps_ms[0]) / 1000, UTC).date()
     days = pl.DataFrame(
         {
             "day": [first + timedelta(days=n) for n in range(starts.size)],
-            "net": np.add.reduceat(result.net_returns, starts),
-            "gross": np.add.reduceat(result.gross_returns, starts),
+            "net": np.multiply.reduceat(1 + result.net_returns, starts) - 1,
+            "gross": np.multiply.reduceat(1 + result.gross_returns, starts) - 1,
         }
     )
     joined = days.join(bitcoin, on="day", how="inner")
@@ -266,6 +369,10 @@ def summary(result: SimulationResult, bitcoin: pl.DataFrame) -> dict[str, Any]:
         "funding": result.funding_returns.sum(),
         "cost": -result.cost_returns.sum(),
     }
+    fills = result.fills.join(
+        bars.select("symbol", "traded", ts_ms=pl.col("ts").dt.epoch("ms")), on=["symbol", "ts_ms"]
+    )
+    size, traded = fills["delta_position"].abs().to_numpy(), fills["traded"].to_numpy()
     yearly = days.group_by(year=pl.col("day").dt.year()).agg(pl.col("net")).sort("year")
     return {
         "net_sharpe": _sharpe(days["net"].to_numpy()),
@@ -273,6 +380,7 @@ def summary(result: SimulationResult, bitcoin: pl.DataFrame) -> dict[str, Any]:
         "net_cagr": result.metrics["net_cagr"],
         "max_drawdown": result.metrics["max_drawdown"],
         "turnover_per_year": float(result.turnover_one_way.sum()) / years,
+        "share_filled_at_an_old_price": float(size[~traded].sum() / size.sum()),
         "break_even_cost_bp": result.metrics["c_star_one_way_bp"],
         "charged_cost_bp": result.cost_result.realistic_rate_bp,
         "return_per_year": {name: float(total) / years for name, total in totals.items()},
@@ -305,9 +413,8 @@ def run(files: list[Path], names: list[str], top: int, bridge: CryptoLegacyDataB
     for window in names:
         start, end = WINDOWS[window]
         bars, funding = load_panel(_STORE / "hourly", window, top, ticks)
-        seen = bars.filter(pl.col("close").is_not_null()).drop(
-            "live"
-        )  # the last hour of a delisted symbol is not known in advance
+        # The last hour of a delisted symbol is not known in advance.
+        seen = bars.filter(pl.col("close").is_not_null()).drop("live", "traded")
         day = (pl.col("ts") - timedelta(hours=1)).dt.date()
         bitcoin = (
             bars.filter(pl.col("symbol") == "BTCUSDT", pl.col("ts") >= start)
@@ -328,12 +435,13 @@ def run(files: list[Path], names: list[str], top: int, bridge: CryptoLegacyDataB
             forecast = load_strategy(file)
             targets = forecast(seen)
             audit = audit_strategy_leakage(forecast, seen, n_cuts=3, signals=targets)
-            row["leakage"] = "passed" if audit.passed else audit.details
-            if audit.passed:
+            problem = uses_the_future(forecast, seen, targets, start) if audit.passed else None
+            row["leakage"] = problem or ("passed" if audit.passed else audit.details)
+            if row["leakage"] == "passed":
                 full = on_grid(bars, targets, start)
                 inside = bars["ts"] >= start
                 result = simulate(bars.filter(inside), full.filter(inside), funding, ticks)
-                row |= summary(result, bitcoin)
+                row |= summary(result, bars, bitcoin)
             with log.open("a", encoding="utf-8", newline="\n") as stream:
                 stream.write(json.dumps(row) + "\n")
             tried = {
