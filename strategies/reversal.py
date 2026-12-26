@@ -18,7 +18,7 @@ def compute_forecast(bars: pl.DataFrame) -> pl.DataFrame:
     ).with_columns(place=pl.col("score").rank().over("ts"), count=pl.len().over("ts"))
     third = pl.col("count") // 3
     daily = daily.with_columns(
-        long=pl.col("place") > pl.col("count") - third, short=pl.col("place") <= third
+        long=pl.col("place") >= pl.col("count") + 1 - third, short=pl.col("place") <= third
     )
     longs, shorts = pl.col("long").sum().over("ts"), pl.col("short").sum().over("ts")
     weight = pl.col("long") / longs - pl.col("short") / shorts

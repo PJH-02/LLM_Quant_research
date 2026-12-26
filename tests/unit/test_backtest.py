@@ -155,6 +155,57 @@ def test_a_position_over_a_missing_settlement_is_refused():
     b.simulate(bars, b.on_grid(bars, flat, START), settlements(rates), TICKS)
 
 
+def test_a_position_that_ends_in_a_missing_settlement_is_refused():
+    """The last target at 23:00 is held until 01:00, over the settlement that is missing."""
+    bars = panel().with_columns(eligible=pl.col("ts") <= START + 23 * HOUR)
+    hourly = settlements([portfolio(n, AAA=0.0) for n in range(72) if n != 25])
+    targets = b.on_grid(bars, portfolio(20, AAA=1.0), START)
+    with pytest.raises(ValueError, match="funding is missing"):
+        b.simulate(bars, targets, hourly.with_columns(funding_interval_hours=1), TICKS)
+
+
+def test_a_target_for_a_symbol_that_is_not_eligible_yet_is_dropped():
+    bars = panel().with_columns(
+        eligible=(pl.col("symbol") != "BBB") | (pl.col("ts") > START + 24 * HOUR)
+    )
+    full = b.on_grid(bars, portfolio(24, AAA=0.5, BBB=0.5), START)
+    assert full.filter(pl.col("target_position") != 0)["symbol"].unique().to_list() == ["AAA"]
+
+
+def test_a_leak_only_when_a_month_begins_is_found():
+    """Membership changes there. BBB joins in March, and AAA gets half until then."""
+    hours = 24 * 120
+    bars = panel(hours, hours).with_columns(
+        eligible=(pl.col("symbol") == "AAA") | (pl.col("ts") > START + 59 * 24 * HOUR)
+    )
+    first = "(pl.col('ts').dt.hour() == 6) & (pl.col('ts').dt.day() == 1)"
+    forecast = forecast_of(
+        "bars.with_columns(q=pl.col('quote_volume').shift(-2).over('symbol'))"
+        ".filter(pl.col('ts').dt.hour() == 6).select('ts', 'symbol', "
+        f"target_position=pl.when(({first}) & pl.col('q').is_null()).then(0.0).otherwise(0.25))"
+    )
+    assert "change with what came later" in str(
+        b.uses_the_future(forecast, bars, forecast(bars), START)
+    )
+
+
+@pytest.mark.parametrize("name", ["funding_carry", "reversal", "xs_momentum"])
+def test_equal_scores_are_treated_alike_on_both_sides(name):
+    """A tie across the boundary of a third leaves both the long and the short side."""
+    forecast = b.load_strategy(b._ROOT / f"strategies/{name}.py")
+    hours = 24 * 40
+    bars = panel(hours, hours)
+    column = "funding_sum" if name == "funding_carry" else "close"
+    for sizes in ((1.0, 2.0, 2.0), (1.0, 1.0, 2.0)):
+        rate = dict(zip(TICKS, sizes, strict=True))
+        steady = pl.col("symbol").replace_strict(rate, return_dtype=pl.Float64)
+        # Funding is constant. A price that moves by the rate each hour gives equal returns.
+        hour = pl.int_range(pl.len()).over("symbol")
+        value = steady if column == "funding_sum" else (steady * hour / 10_000).exp()
+        found = forecast(bars.with_columns(value.alias(column)))
+        assert found.height and found["target_position"].abs().max() == 0
+
+
 def test_a_month_without_a_settlement_is_named():
     bars = panel(24 * 70, 24 * 70)
     hours = [n for n in range(0, 24 * 70, 8) if n != 24 * 40]  # 10 February
