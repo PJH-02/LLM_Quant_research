@@ -159,7 +159,7 @@ class ModelGateway:
     ) -> _Lease:
         """Back one invocation with the job reservation, else a fresh incremental one.
 
-        The job's reservation is assumed to be for the first eligible route's provider.
+        The job's reservation serves only the CLI it was made for.
         Over-budget or limit errors from reserve() propagate (fail closed).
         """
         first = leases[0]
@@ -369,7 +369,13 @@ class ModelGateway:
     ) -> JobResult:
         original_sha = sha256_hex(compiled_prompt)
         initial = self._eligible(job.role, exclude_family)
-        leases.append(_Lease(job.budget_reservation_id, initial[0].provider if initial else None))
+        # The first route may have changed since the caller reserved, so the budget is asked.
+        owner = getattr(self._budget, "reservation_provider", None)
+        if owner is not None:
+            provider = owner(job.budget_reservation_id)
+        else:
+            provider = initial[0].provider if initial else None
+        leases.append(_Lease(job.budget_reservation_id, provider))
         prompt = compiled_prompt
         repairs = 0
         seq = 0

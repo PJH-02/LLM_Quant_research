@@ -847,6 +847,21 @@ def test_a_returned_reservation_is_never_used_again(tmp_path: Path) -> None:
     assert billed == [("SETTLED", "agy", 1)]
 
 
+def test_a_cooldown_after_the_reservation_bills_the_cli_that_ran(tmp_path: Path) -> None:
+    db = tmp_path / "budget.sqlite"
+    manager = BudgetManager(db, DEFAULTS)
+    reservation_id = reserve_claude(manager, "r-late")
+    until = utc_iso(datetime.now(UTC) + timedelta(hours=1))
+    manager.mark_cli_quota_exhausted(CliProvider.CLAUDE, until)
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout=OK_BODY))
+    result = gateway(tmp_path, runner, manager).execute_job(
+        make_job(reservation_id), "p", SCHEMA, work_dir=tmp_path
+    )
+    assert result.status is JobStatus.OK
+    assert [call[0] for call in runner.calls] == [CliProvider.AGY]
+    assert [row[1:4] for row in settle_rows(db)] == [("CANCELLED", None, 0), ("SETTLED", "agy", 1)]
+
+
 def test_the_unfinished_text_of_a_model_is_no_quota_message(tmp_path: Path) -> None:
     text = "the exchange has a rate limit"
     runner = FakeRunner(

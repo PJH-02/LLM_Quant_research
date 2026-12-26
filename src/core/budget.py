@@ -558,6 +558,15 @@ class BudgetManager:
             ).fetchone()
         return None if row is None else str(row["status"])
 
+    def reservation_provider(self, reservation_id: str) -> CliProvider | None:
+        """The CLI a reservation was made for, or ``None`` if it is unknown or for no CLI."""
+        with self._transaction(write=False) as conn:
+            row = conn.execute(
+                "SELECT cli_provider FROM reservation_ledger WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+        return None if row is None or row[0] is None else CliProvider(row[0])
+
     def cancel_if_open(self, reservation_id: str) -> bool:
         """Cancel an open reservation and return whether it was cancelled."""
         with self._transaction() as conn:
