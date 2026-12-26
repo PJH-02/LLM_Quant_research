@@ -862,6 +862,47 @@ def test_a_cooldown_after_the_reservation_bills_the_cli_that_ran(tmp_path: Path)
     assert [row[1:4] for row in settle_rows(db)] == [("CANCELLED", None, 0), ("SETTLED", "agy", 1)]
 
 
+def test_a_settled_job_cannot_be_run_again(tmp_path: Path) -> None:
+    manager = BudgetManager(tmp_path / "budget.sqlite", DEFAULTS)
+    job = make_job(reserve_claude(manager, "r-once"))
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout=OK_BODY))
+    subject = gateway(tmp_path, runner, manager)
+    assert subject.execute_job(job, "p", SCHEMA, work_dir=tmp_path).status is JobStatus.OK
+    with pytest.raises(ValueError, match="already settled"):
+        subject.execute_job(job, "p", SCHEMA, work_dir=tmp_path)
+    assert len(runner.calls) == 1
+
+
+@pytest.mark.parametrize("first", ["cooldown", "repair"])
+def test_every_call_of_a_job_counts_against_its_campaign(tmp_path: Path, first: str) -> None:
+    manager = BudgetManager(tmp_path / "budget.sqlite", DEFAULTS)
+    manager.init_campaign_limits("C", {"calls": 2})
+
+    def reserve(name: str, provider: CliProvider) -> str:
+        request = BudgetRequest(request_id=name, cli_provider=provider, calls=1)
+        return manager.reserve(request, campaign_id="C").reservation_id
+
+    if first == "cooldown":  # Claude is reserved, then AGY has to take over
+        job = make_job(reserve("job", CliProvider.CLAUDE))
+        until = utc_iso(datetime.now(UTC) + timedelta(hours=1))
+        manager.mark_cli_quota_exhausted(CliProvider.CLAUDE, until)
+        manager.settle(
+            manager.reserve(
+                BudgetRequest(request_id="spent", cli_provider=CliProvider.AGY, calls=1),
+                campaign_id="C",
+            ).reservation_id,
+            BudgetDelta(cli_provider=CliProvider.AGY, calls=1),
+        )
+        allowed = 0
+    else:
+        job = make_job(reserve("job", CliProvider.CLAUDE))
+        allowed = 1
+    runner = FakeRunner(lambda p, t: reply(p, t, stdout="{bad"))
+    with pytest.raises(BudgetExceededError):
+        gateway(tmp_path, runner, manager).execute_job(job, "p", SCHEMA, work_dir=tmp_path)
+    assert len(runner.calls) == allowed
+
+
 def test_the_unfinished_text_of_a_model_is_no_quota_message(tmp_path: Path) -> None:
     text = "the exchange has a rate limit"
     runner = FakeRunner(

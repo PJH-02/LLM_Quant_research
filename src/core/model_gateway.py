@@ -70,6 +70,7 @@ class _Lease:
     reserved_wall: float | None = None
     used: bool = False
     wall: float = 0.0
+    campaign: str | None = None  # whose limits the job counts against
 
 
 @dataclass(frozen=True)
@@ -180,7 +181,9 @@ class ModelGateway:
                 calls=1,
                 session_wall_sec=timeout,
             )
-            reservation_id = reserve(request).reservation_id
+            # Repairs and other CLIs count against the campaign of the job, like its first call.
+            campaign = {} if first.campaign is None else {"campaign_id": first.campaign}
+            reservation_id = reserve(request, **campaign).reservation_id
         lease = _Lease(reservation_id, route.provider, timeout, used=True)
         leases.append(lease)
         return lease
@@ -370,12 +373,13 @@ class ModelGateway:
         original_sha = sha256_hex(compiled_prompt)
         initial = self._eligible(job.role, exclude_family)
         # The first route may have changed since the caller reserved, so the budget is asked.
-        owner = getattr(self._budget, "reservation_provider", None)
-        if owner is not None:
-            provider = owner(job.budget_reservation_id)
+        look_up = getattr(self._budget, "open_reservation", None)
+        campaign: str | None = None
+        if look_up is not None:
+            provider, campaign = look_up(job.budget_reservation_id)
         else:
             provider = initial[0].provider if initial else None
-        leases.append(_Lease(job.budget_reservation_id, provider))
+        leases.append(_Lease(job.budget_reservation_id, provider, campaign=campaign))
         prompt = compiled_prompt
         repairs = 0
         seq = 0

@@ -558,14 +558,18 @@ class BudgetManager:
             ).fetchone()
         return None if row is None else str(row["status"])
 
-    def reservation_provider(self, reservation_id: str) -> CliProvider | None:
-        """The CLI a reservation was made for, or ``None`` if it is unknown or for no CLI."""
+    def open_reservation(self, reservation_id: str) -> tuple[CliProvider | None, str]:
+        """The CLI and the campaign of a reservation. One that is not open is refused."""
         with self._transaction(write=False) as conn:
             row = conn.execute(
-                "SELECT cli_provider FROM reservation_ledger WHERE reservation_id = ?",
+                "SELECT status, cli_provider, campaign_id FROM reservation_ledger "
+                "WHERE reservation_id = ?",
                 (reservation_id,),
             ).fetchone()
-        return None if row is None or row[0] is None else CliProvider(row[0])
+        if row is None or row["status"] != "RESERVED":
+            raise ValueError(f"reservation {reservation_id!r} is unknown or already settled")
+        provider = row["cli_provider"]
+        return None if provider is None else CliProvider(provider), str(row["campaign_id"])
 
     def cancel_if_open(self, reservation_id: str) -> bool:
         """Cancel an open reservation and return whether it was cancelled."""
