@@ -162,6 +162,21 @@ def test_refused_cards_take_no_place_from_runnable_ones(
     assert result["generated"] == result["candidates"] == limit + 1
 
 
+def test_a_campaign_tests_no_more_hypotheses_than_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jobs: list[str]
+) -> None:
+    controller, _ = _controller(tmp_path / "c", monkeypatch, "parallel", RANKING_SOURCE)
+    assert controller._hypothesis_cap == 60  # default_campaign_hypotheses
+    controller._hypothesis_cap = 2
+    result = _cards_cycle(controller, monkeypatch, [["A1"]] * 4)
+    states = [outcome["state"] for outcome in result["card_outcomes"]]
+    assert states.count("HYPOTHESIS_LIMIT") == 2
+    assert result["registered"] == 2 and jobs.count("implement_and_debug") == 2
+    assert len(controller.ledger.query_events(table="cards")) == 2
+    stopped = controller.ledger.query_events(filters={"event_type": "HYPOTHESIS_LIMIT"})
+    assert len(stopped) == 2
+
+
 def test_the_model_is_told_which_profiles_cannot_be_evaluated(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
