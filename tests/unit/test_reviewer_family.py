@@ -61,10 +61,10 @@ def test_audit_pauses_the_cycle_instead_of_using_the_implementer_family(
 ) -> None:
     test = controller._test
 
-    def implemented(impl: Any, seed: int) -> Any:
+    def implemented(impl: Any, seed: int, trials: int) -> Any:
         assert impl.family == "openai"
         _only_openai_left(controller)
-        return test(impl, seed)
+        return test(impl, seed, trials)
 
     monkeypatch.setattr(controller, "_test", implemented)
     assert controller.run_cycle(1, use_sandbox=False)["status"] == "PAUSED_QUOTA"
